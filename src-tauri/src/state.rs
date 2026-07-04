@@ -30,6 +30,31 @@ pub struct EngineState {
     pub engine: Mutex<cxx::UniquePtr<ffi::AudioEngine>>,
     pub presets_dir: PathBuf,
     pub pending_save: Mutex<Option<PendingSave>>,
+    pub event_pump: Mutex<Option<crate::event_pump::EventPumpHandle>>,
+    /// Node IDs whose plugin editors C++ has confirmed open (EVENT_WINDOW code=0
+    /// "opened:{id}"). Used by close_plugin_editor to guard against the open/hide
+    /// race: if the editor isn't confirmed open yet, the close is a no-op instead
+    /// of enqueuing a C++ close that would race the pending open.
+    pub open_editors: Mutex<std::collections::HashSet<String>>,
+}
+
+impl Drop for EngineState {
+    fn drop(&mut self) {
+        // H5 fix: stop the producer (engine) before the consumer (event pump),
+        // matching the RunEvent::Exit handler ordering in lib.rs. Stopping the
+        // engine first ensures the control thread stops emitting events before
+        // we shut down the pump that drains them.
+        if let Ok(mut guard) = self.engine.lock() {
+            if let Some(mut engine) = guard.as_mut() {
+                ffi::engine_stop(engine.as_mut());
+            }
+        }
+        if let Ok(mut guard) = self.event_pump.lock() {
+            if let Some(handle) = guard.take() {
+                handle.shutdown();
+            }
+        }
+    }
 }
 
 // SAFETY: the C++ AudioEngine is internally synchronized (its queues are mutex
@@ -56,6 +81,10 @@ pub struct PendingSave {
 pub struct AppLicenseState {
     pub state: RwLock<Option<license_manager::LocalLicenseState>>,
     pub license_path: PathBuf,
+}
+
+pub struct MinimizeToTrayState {
+    pub enabled: RwLock<bool>,
 }
 
 pub fn has_pro_license(license: &AppLicenseState) -> bool {

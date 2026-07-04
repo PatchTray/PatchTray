@@ -1,9 +1,10 @@
-import { Settings, Shield, Sliders, SlidersHorizontal, X } from "lucide-react";
+import { useState, useMemo } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Settings, Shield, Sliders, SlidersHorizontal, X, Plug, Plus, Trash2, Search } from "lucide-react";
 
-import { channelNames } from "../constants";
-import type { DeviceState, LicenseInfo } from "../types";
+import type { DeviceState, LicenseInfo, PluginLibraryItem } from "../types";
 
-type SettingsTab = "audio" | "preferences" | "license";
+type SettingsTab = "audio" | "preferences" | "plugins" | "license";
 
 type SettingsDialogProps = {
   activeTab: SettingsTab;
@@ -13,8 +14,6 @@ type SettingsDialogProps = {
   selectedDevice: string;
   onSelectedDeviceChange: (device: string) => void;
   deviceState: DeviceState;
-  activeChannels: number[];
-  onToggleChannel: (index: number) => void;
   startWithWindows: boolean;
   onStartWithWindowsChange: (checked: boolean) => void;
   minimizeToTray: boolean;
@@ -31,6 +30,12 @@ type SettingsDialogProps = {
   onActivateLicense: () => void;
   onDeactivateLicense: () => void;
   onClose: () => void;
+  libraryPlugins: PluginLibraryItem[];
+  pluginDirs: string[];
+  onAddPluginDir: (dir: string) => void;
+  onRemovePluginDir: (dir: string) => void;
+  disabledPlugins: string[];
+  onTogglePluginDisabled: (path: string) => void;
 };
 
 export function SettingsDialog({
@@ -41,8 +46,6 @@ export function SettingsDialog({
   selectedDevice,
   onSelectedDeviceChange,
   deviceState,
-  activeChannels,
-  onToggleChannel,
   startWithWindows,
   onStartWithWindowsChange,
   minimizeToTray,
@@ -59,6 +62,12 @@ export function SettingsDialog({
   onActivateLicense,
   onDeactivateLicense,
   onClose,
+  libraryPlugins,
+  pluginDirs,
+  onAddPluginDir,
+  onRemovePluginDir,
+  disabledPlugins,
+  onTogglePluginDisabled,
 }: SettingsDialogProps) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-6">
@@ -95,6 +104,14 @@ export function SettingsDialog({
             </button>
 
             <button
+              onClick={() => onActiveTabChange("plugins")}
+              className={`flex items-center gap-2.5 px-3 py-2 text-xs font-semibold rounded-md transition text-left cursor-pointer ${activeTab === "plugins" ? "bg-neutral-900 text-blue-400 border border-neutral-850" : "text-neutral-400 hover:text-neutral-200 hover:bg-neutral-900/40"}`}
+            >
+              <Plug className="h-4 w-4" />
+              <span>Plugins</span>
+            </button>
+
+            <button
               onClick={() => onActiveTabChange("license")}
               className={`flex items-center justify-between px-3 py-2 text-xs font-semibold rounded-md transition text-left cursor-pointer ${activeTab === "license" ? "bg-neutral-900 text-blue-400 border border-neutral-850" : "text-neutral-400 hover:text-neutral-200 hover:bg-neutral-900/40"}`}
             >
@@ -115,8 +132,6 @@ export function SettingsDialog({
                 selectedDevice={selectedDevice}
                 onSelectedDeviceChange={onSelectedDeviceChange}
                 deviceState={deviceState}
-                activeChannels={activeChannels}
-                onToggleChannel={onToggleChannel}
               />
             )}
 
@@ -130,6 +145,17 @@ export function SettingsDialog({
                 onHardwareAccelerationChange={onHardwareAccelerationChange}
                 uiScale={uiScale}
                 onUiScaleChange={onUiScaleChange}
+              />
+            )}
+
+            {activeTab === "plugins" && (
+              <PluginsSettings
+                libraryPlugins={libraryPlugins}
+                pluginDirs={pluginDirs}
+                onAddPluginDir={onAddPluginDir}
+                onRemovePluginDir={onRemovePluginDir}
+                disabledPlugins={disabledPlugins}
+                onTogglePluginDisabled={onTogglePluginDisabled}
               />
             )}
 
@@ -157,8 +183,6 @@ type AudioSettingsProps = {
   selectedDevice: string;
   onSelectedDeviceChange: (device: string) => void;
   deviceState: DeviceState;
-  activeChannels: number[];
-  onToggleChannel: (index: number) => void;
 };
 
 function AudioSettings({
@@ -166,43 +190,41 @@ function AudioSettings({
   selectedDevice,
   onSelectedDeviceChange,
   deviceState,
-  activeChannels,
-  onToggleChannel,
 }: AudioSettingsProps) {
   return (
     <div className="flex flex-col gap-5">
       <div>
         <h3 className="text-sm font-bold text-neutral-200">Audio Device Settings</h3>
-        <p className="text-[11px] text-neutral-500 mt-0.5">Configure driver inputs/outputs and map virtual Voicemeeter channels.</p>
+        <p className="text-[11px] text-neutral-500 mt-0.5">Configure driver inputs and outputs.</p>
       </div>
 
-      <div className="grid grid-cols-3 gap-3">
-        <div className="flex flex-col gap-1.5">
+      <div className="grid grid-cols-12 gap-3">
+        <div className="flex flex-col gap-1.5 col-span-6">
           <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">ASIO Driver</label>
           <select
             value={selectedDevice}
             onChange={(e) => onSelectedDeviceChange(e.target.value)}
-            className="w-full bg-neutral-900 text-xs border border-neutral-850 rounded-md px-3 py-2 outline-none text-neutral-300 cursor-pointer"
+            className="w-full bg-neutral-900 text-xs border border-neutral-850 rounded-md pl-3 pr-8 py-2 outline-none text-neutral-350 cursor-pointer"
           >
             {devices.length ? devices.map((device) => <option key={device} value={device}>{device}</option>) : <option value="">No devices</option>}
           </select>
         </div>
 
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-1.5 col-span-3">
           <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">Sample Rate</label>
           <select
             disabled
-            className="w-full bg-neutral-900 text-xs border border-neutral-900 rounded-md px-3 py-2 outline-none text-neutral-500 cursor-not-allowed"
+            className="w-full bg-neutral-900 text-xs border border-neutral-900 rounded-md pl-3 pr-8 py-2 outline-none text-neutral-500 cursor-not-allowed"
           >
             <option>{deviceState.sample_rate ? `${deviceState.sample_rate} Hz` : "Driver default"}</option>
           </select>
         </div>
 
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-1.5 col-span-3">
           <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">Buffer Size</label>
           <select
             disabled
-            className="w-full bg-neutral-900 text-xs border border-neutral-900 rounded-md px-3 py-2 outline-none text-neutral-500 cursor-not-allowed"
+            className="w-full bg-neutral-900 text-xs border border-neutral-900 rounded-md pl-3 pr-8 py-2 outline-none text-neutral-500 cursor-not-allowed"
           >
             <option>{deviceState.buffer_size ? `${deviceState.buffer_size} samples` : "Driver default"}</option>
           </select>
@@ -211,37 +233,6 @@ function AudioSettings({
 
       <div className="text-[10px] text-neutral-500 italic -mt-2">
         Note: Sample rate and buffer size are managed by your hardware's ASIO driver panel.
-      </div>
-
-      <div className="border border-neutral-900 rounded-lg bg-neutral-900/10 overflow-hidden">
-        <div className="bg-neutral-900/40 px-4 py-2 border-b border-neutral-900 flex items-center justify-between">
-          <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-400">Channel insert Routing Map</span>
-          <span className="text-[9px] text-neutral-500 font-medium">Bypass inactive channels on hardware</span>
-        </div>
-        <div className="p-2 flex flex-col gap-1 max-h-[160px] overflow-y-auto">
-          {channelNames.map((name, index) => {
-            const isActive = activeChannels.includes(index);
-            return (
-              <div key={index} className="flex items-center justify-between p-1.5 hover:bg-neutral-900/30 rounded transition">
-                <div className="flex items-center gap-2.5">
-                  <input
-                    type="checkbox"
-                    id={`settings-ch-${index}`}
-                    checked={isActive}
-                    onChange={() => onToggleChannel(index)}
-                    className="h-3.5 w-3.5 rounded border-neutral-800 bg-neutral-950 text-blue-500 focus:ring-blue-500 accent-blue-500 cursor-pointer"
-                  />
-                  <label htmlFor={`settings-ch-${index}`} className={`text-xs font-semibold cursor-pointer ${isActive ? "text-neutral-300" : "text-neutral-500"}`}>
-                    {name}
-                  </label>
-                </div>
-                <span className={`text-[9px] px-1.5 py-0.5 rounded ${isActive ? "bg-blue-500/10 text-blue-400 border border-blue-500/10" : "bg-neutral-900 text-neutral-500"}`}>
-                  {isActive ? "Route to Graph" : "Hardware Bypass"}
-                </span>
-              </div>
-            );
-          })}
-        </div>
       </div>
     </div>
   );
@@ -457,6 +448,203 @@ function LicenseField({ label, value }: LicenseFieldProps) {
     <div>
       <span className="text-neutral-500">{label}</span>
       <div className="text-neutral-200 font-medium">{value}</div>
+    </div>
+  );
+}
+
+type PluginsSettingsProps = {
+  libraryPlugins: PluginLibraryItem[];
+  pluginDirs: string[];
+  onAddPluginDir: (dir: string) => void;
+  onRemovePluginDir: (dir: string) => void;
+  disabledPlugins: string[];
+  onTogglePluginDisabled: (path: string) => void;
+};
+
+function PluginsSettings({
+  libraryPlugins,
+  pluginDirs,
+  onAddPluginDir,
+  onRemovePluginDir,
+  disabledPlugins,
+  onTogglePluginDisabled,
+}: PluginsSettingsProps) {
+  const [newDir, setNewDir] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedDeveloper, setSelectedDeveloper] = useState("all");
+
+  const handleBrowse = async () => {
+    const selected = await invoke<string | null>("pick_folder");
+    if (selected) {
+      setNewDir(selected);
+    }
+  };
+
+  const handleAddDir = () => {
+    const trimmed = newDir.trim();
+    if (trimmed) {
+      onAddPluginDir(trimmed);
+      setNewDir("");
+    }
+  };
+
+  // Get unique developers
+  const developers = useMemo(() => {
+    const devs = new Set<string>();
+    libraryPlugins.forEach((p) => {
+      if (p.developer) devs.add(p.developer);
+    });
+    return Array.from(devs).sort();
+  }, [libraryPlugins]);
+
+  // Filter plugins
+  const displayedPlugins = useMemo(() => {
+    return libraryPlugins.filter((p) => {
+      const matchesSearch =
+        p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        p.path.toLowerCase().includes(searchQuery.toLowerCase());
+      const matchesDev = selectedDeveloper === "all" || p.developer === selectedDeveloper;
+      return matchesSearch && matchesDev;
+    });
+  }, [libraryPlugins, searchQuery, selectedDeveloper]);
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div>
+        <h3 className="text-sm font-bold text-neutral-200">Plugins Management</h3>
+        <p className="text-[11px] text-neutral-500 mt-0.5">
+          Manage scanned VST3 plugin directories and enable/disable individual plugins.
+        </p>
+      </div>
+
+      {/* Directory Management */}
+      <div className="flex flex-col gap-3.5 border border-neutral-900 rounded-lg p-4 bg-neutral-900/10">
+        <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">
+          Scan Directories
+        </label>
+        
+        {/* List of directories */}
+        <div className="flex flex-col gap-1.5 max-h-[100px] overflow-y-auto pr-1">
+          {pluginDirs.length === 0 ? (
+            <div className="text-xs text-neutral-600 italic">No custom directories configured.</div>
+          ) : (
+            pluginDirs.map((dir) => (
+              <div key={dir} className="flex items-center justify-between bg-neutral-900/50 px-2.5 py-1.5 rounded border border-neutral-850 gap-2">
+                <span className="text-xs text-neutral-300 font-mono truncate">{dir}</span>
+                <button
+                  type="button"
+                  onClick={() => onRemovePluginDir(dir)}
+                  className="text-neutral-550 hover:text-rose-400 transition cursor-pointer p-0.5"
+                  title="Remove directory"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+
+        {/* Add directory form */}
+        <div className="flex gap-2">
+          <input
+            type="text"
+            value={newDir}
+            onChange={(e) => setNewDir(e.target.value)}
+            placeholder="C:\Program Files\Common Files\VST3"
+            className="flex-1 bg-neutral-900 border border-neutral-850 rounded px-3 py-1.5 text-xs text-neutral-300 placeholder:text-neutral-650 outline-none focus:border-neutral-700"
+          />
+          <button
+            type="button"
+            onClick={handleBrowse}
+            className="bg-neutral-900 hover:bg-neutral-800 text-neutral-300 border border-neutral-850 hover:border-neutral-700 font-semibold text-xs px-3.5 py-1.5 rounded transition duration-150 shadow-sm cursor-pointer shrink-0"
+          >
+            Browse...
+          </button>
+          <button
+            type="button"
+            onClick={handleAddDir}
+            disabled={!newDir.trim()}
+            className="bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs px-4 py-1.5 rounded transition shadow-sm disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1 shrink-0"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Add</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Plugin Listing & Filters */}
+      <div className="flex flex-col gap-3">
+        <div className="flex items-center justify-between">
+          <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">
+            Scanned Plugins ({displayedPlugins.length})
+          </label>
+        </div>
+
+        {/* Filters */}
+        <div className="flex gap-2">
+          <div className="relative flex-1">
+            <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-neutral-500" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search plugins..."
+              className="w-full bg-neutral-900 border border-neutral-850 rounded-md pl-8 pr-3 py-1.5 text-xs text-neutral-300 placeholder:text-neutral-650 outline-none focus:border-neutral-700"
+            />
+          </div>
+          <select
+            value={selectedDeveloper}
+            onChange={(e) => setSelectedDeveloper(e.target.value)}
+            className="bg-neutral-900 border border-neutral-850 rounded-md px-3 py-1.5 text-xs text-neutral-300 outline-none focus:border-neutral-700 max-w-[150px] cursor-pointer"
+          >
+            <option value="all">All Developers</option>
+            {developers.map((dev) => (
+              <option key={dev} value={dev}>
+                {dev}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Plugin Table/List */}
+        <div className="border border-neutral-900 rounded-lg bg-neutral-900/10 overflow-hidden flex flex-col max-h-[160px] min-h-[100px] overflow-y-auto">
+          {displayedPlugins.length === 0 ? (
+            <div className="text-xs text-neutral-600 italic p-4 text-center">No plugins match current filters.</div>
+          ) : (
+            <div className="divide-y divide-neutral-900">
+              {displayedPlugins.map((plugin) => {
+                const isDisabled = disabledPlugins.includes(plugin.path);
+                return (
+                  <div
+                    key={plugin.path}
+                    className={`flex items-center justify-between p-2.5 transition duration-155 ${
+                      isDisabled ? "opacity-40 bg-neutral-900/5" : "hover:bg-neutral-900/20"
+                    }`}
+                  >
+                    <div className="flex-1 min-w-0 pr-4 text-left">
+                      <div className="text-xs font-semibold text-neutral-250 truncate">{plugin.name}</div>
+                      <div className="text-[10px] text-neutral-500 truncate">
+                        {plugin.developer} • {plugin.category} • <span className="font-mono text-[9px]">{plugin.path}</span>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="relative inline-flex items-center cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={!isDisabled}
+                          onChange={() => onTogglePluginDisabled(plugin.path)}
+                          className="sr-only peer"
+                        />
+                        <div className="w-8 h-4 bg-neutral-850 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-neutral-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white" />
+                      </label>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

@@ -52,7 +52,7 @@ add_library(patchtray_engine STATIC
   src/CrashHandler.cpp
   src/JsonUtils.cpp
   src/PluginEditorWindow.cpp
-  src/TestWindow.cpp
+  src/PluginEditorChildWindow.cpp
 )
 
 target_include_directories(patchtray_engine PUBLIC include)

@@ -10,6 +10,14 @@ struct TelemetryRecord {
     double cpu_load{};
     double headroom_us{};
     bool xrun{};
+    double in_peak_l{};
+    double in_peak_r{};
+    double in_rms_l{};
+    double in_rms_r{};
+    double out_peak_l{};
+    double out_peak_r{};
+    double out_rms_l{};
+    double out_rms_r{};
 };
 
 // Lock-free single-producer/single-consumer ring buffer. The ASIO callback is

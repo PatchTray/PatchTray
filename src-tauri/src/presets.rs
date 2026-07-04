@@ -48,6 +48,12 @@ pub fn merge_ui_graph(engine_graph: &str, ui_graph: &str) -> Result<String, Stri
                 if let Some(y) = ui_node.get("y").cloned() {
                     node["y"] = y;
                 }
+                if let Some(port_type) = ui_node.get("portType").cloned() {
+                    node["portType"] = port_type;
+                }
+                if let Some(selected_channels) = ui_node.get("selectedChannels").cloned() {
+                    node["selectedChannels"] = selected_channels;
+                }
             }
         }
     }

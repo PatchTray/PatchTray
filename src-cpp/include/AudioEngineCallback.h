@@ -13,7 +13,9 @@ namespace patchtray {
 
 class AudioEngineCallback final : public juce::AudioIODeviceCallback {
 public:
-    explicit AudioEngineCallback(TelemetryFIFO<4096>& telemetry_fifo);
+    AudioEngineCallback(TelemetryFIFO<4096>& telemetry_fifo,
+                        std::atomic<double>& input_gain,
+                        std::atomic<double>& output_gain);
 
     void set_active_plugin(juce::AudioPluginInstance* plugin) noexcept;
     void set_graph_snapshot(GraphSnapshot* snapshot) noexcept;
@@ -28,10 +30,21 @@ public:
                                           const juce::AudioIODeviceCallbackContext&) override;
 
     std::uint64_t xrun_count() const noexcept;
+    std::uint64_t callback_count() const noexcept;
     double sample_rate() const noexcept;
     int buffer_size() const noexcept;
     int input_channels() const noexcept;
     int output_channels() const noexcept;
+
+    // --- Diagnostic accessors (debug logging only) -------------------------
+    // about_to_start_called_ is set when JUCE invokes audioDeviceAboutToStart.
+    // If it stays false while isPlaying reports true, JUCE never started the
+    // callback lifecycle (H1/H5). stopped_called_ is set when audioDeviceStopped
+    // fires; if it flips to true shortly after open, the device was torn down
+    // by a reset request (H4).
+    bool about_to_start_called() const noexcept;
+    bool stopped_called() const noexcept;
+    std::uint64_t last_callback_time_ms() const noexcept;
 
 private:
     void process_graph(GraphSnapshot& graph,
@@ -39,9 +52,12 @@ private:
                        int numInputChannels,
                        float* const* outputChannelData,
                        int numOutputChannels,
-                       int numSamples) noexcept;
+                       int numSamples,
+                       float input_gain) noexcept;
 
     TelemetryFIFO<4096>& telemetry_fifo_;
+    std::atomic<double>& input_gain_;
+    std::atomic<double>& output_gain_;
     std::atomic<juce::AudioPluginInstance*> active_plugin_{nullptr};
     std::atomic<GraphSnapshot*> graph_snapshot_{nullptr};
     std::atomic<double> sample_rate_{0.0};
@@ -49,6 +65,13 @@ private:
     std::atomic<int> input_channels_{0};
     std::atomic<int> output_channels_{0};
     std::atomic<std::uint64_t> xrun_count_{0};
+    std::atomic<std::uint64_t> callback_count_{0};  // diagnostic: incremented each callback invocation
+    std::atomic<std::uint64_t> pg_count_{0};  // process_graph call counter, resets per device session
+
+    // --- Diagnostic state (debug logging only) -----------------------------
+    std::atomic<bool> about_to_start_called_{false};
+    std::atomic<bool> stopped_called_{false};
+    std::atomic<std::uint64_t> last_callback_time_ms_{0};
 };
 
 }  // namespace patchtray

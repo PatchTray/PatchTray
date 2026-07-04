@@ -1,6 +1,7 @@
-import { Plus, Search } from "lucide-react";
+import { Plus, Search, RefreshCw } from "lucide-react";
 
 import type { PluginLibraryItem, Telemetry } from "../types";
+import { IOPanel } from "./IOPanel";
 
 type SidebarProps = {
   statusRunning: boolean;
@@ -10,10 +11,12 @@ type SidebarProps = {
   onSearchQueryChange: (query: string) => void;
   filteredPlugins: PluginLibraryItem[];
   onAddPluginByPath: (name: string, path: string) => void;
-  pluginPath: string;
-  onPluginPathChange: (path: string) => void;
-  onAddPluginNode: () => void;
   onToggleEngine: () => void;
+  isScanning: boolean;
+  onRefreshPlugins: () => void;
+  inputGain: number;
+  outputGain: number;
+  onGainChange: (type: "input" | "output", value: number) => void;
 };
 
 export function Sidebar({
@@ -24,10 +27,12 @@ export function Sidebar({
   onSearchQueryChange,
   filteredPlugins,
   onAddPluginByPath,
-  pluginPath,
-  onPluginPathChange,
-  onAddPluginNode,
   onToggleEngine,
+  isScanning,
+  onRefreshPlugins,
+  inputGain,
+  outputGain,
+  onGainChange,
 }: SidebarProps) {
   return (
     <aside className="w-80 bg-card border-r border-border flex flex-col transition-all duration-200 z-10 shadow-sm shrink-0 min-h-0">
@@ -76,8 +81,25 @@ export function Sidebar({
         </div>
       </div>
 
+      <IOPanel
+        telemetry={telemetry}
+        inputGain={inputGain}
+        outputGain={outputGain}
+        onGainChange={onGainChange}
+      />
+
       <div className="flex-1 flex flex-col min-h-0 p-4">
-        <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">VST3 Plugin Library</h3>
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">VST3 Plugin Library</h3>
+          <button
+            onClick={() => onRefreshPlugins()}
+            disabled={isScanning}
+            className="p-1 hover:bg-secondary rounded text-muted-foreground hover:text-foreground transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            title="Scan for VST3 Plugins"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isScanning ? "animate-spin" : ""}`} />
+          </button>
+        </div>
 
         <div className="relative mb-3">
           <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
@@ -91,42 +113,62 @@ export function Sidebar({
         </div>
 
         <div className="flex-1 overflow-y-auto pr-1 flex flex-col gap-2 min-h-0">
-          {filteredPlugins.map((plugin) => (
-            <button
-              key={plugin.name}
-              onClick={() => onAddPluginByPath(plugin.name, plugin.path)}
-              className="bg-card hover:bg-accent/50 border border-border hover:border-blue-500/50 p-2.5 rounded-lg cursor-pointer flex items-center justify-between text-left transition group shrink-0"
-            >
-              <div>
-                <div className="text-xs font-semibold text-foreground">{plugin.name}</div>
-                <div className="text-[10px] text-muted-foreground">{plugin.developer} ({plugin.category})</div>
+          {isScanning ? (
+            <div className="flex flex-col gap-2">
+              <div className="flex flex-col items-center justify-center p-6 border border-dashed border-border/60 rounded-xl bg-secondary/10 relative overflow-hidden select-none">
+                {/* Visual grid effect inside the scanner card */}
+                <div className="absolute inset-0 bg-[linear-gradient(to_right,#8080800a_1px,transparent_1px),linear-gradient(to_bottom,#8080800a_1px,transparent_1px)] bg-[size:14px_24px] pointer-events-none" />
+                <div className="relative z-10 flex flex-col items-center">
+                  <RefreshCw className="h-5 w-5 text-blue-500 animate-spin mb-2" />
+                  <span className="text-xs font-medium text-foreground">Scanning VST3 Library</span>
+                  <span className="text-[10px] text-muted-foreground mt-0.5 text-center">Parsing plugin descriptors...</span>
+                </div>
               </div>
-              <Plus className="h-3.5 w-3.5 text-muted-foreground group-hover:text-foreground opacity-50 group-hover:opacity-100 transition" />
-            </button>
-          ))}
-          {filteredPlugins.length === 0 && (
-            <div className="text-xs text-muted-foreground text-center py-4">No plugins found</div>
+              {Array.from({ length: 3 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="bg-card border border-border/40 p-2.5 rounded-lg flex items-center justify-between animate-pulse select-none"
+                  style={{ animationDelay: `${i * 150}ms` }}
+                >
+                  <div className="flex-1 space-y-1.5 py-0.5">
+                    <div className="h-3 bg-secondary rounded w-3/4" />
+                    <div className="h-2.5 bg-secondary rounded w-1/2" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <>
+              {filteredPlugins.map((plugin) => (
+                <div
+                  key={plugin.name}
+                  onClick={() => onAddPluginByPath(plugin.name, plugin.path)}
+                  draggable={true}
+                  onDragStart={(event) => {
+                    event.dataTransfer.setData("application/reactflow", JSON.stringify({ name: plugin.name, path: plugin.path }));
+                    event.dataTransfer.effectAllowed = "move";
+                  }}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      onAddPluginByPath(plugin.name, plugin.path);
+                    }
+                  }}
+                  className="bg-card hover:bg-accent/50 border border-border hover:border-blue-500/50 p-2.5 rounded-lg cursor-grab active:cursor-grabbing flex items-center justify-between text-left transition group shrink-0 select-none"
+                >
+                  <div>
+                    <div className="text-xs font-semibold text-foreground">{plugin.name}</div>
+                    <div className="text-[10px] text-muted-foreground">{plugin.developer} ({plugin.category})</div>
+                  </div>
+                  <Plus className="h-3.5 w-3.5 text-muted-foreground group-hover:text-foreground opacity-50 group-hover:opacity-100 transition" />
+                </div>
+              ))}
+              {filteredPlugins.length === 0 && (
+                <div className="text-xs text-muted-foreground text-center py-4">No plugins found</div>
+              )}
+            </>
           )}
-        </div>
-
-        <div className="mt-3 pt-3 border-t border-border flex flex-col gap-2">
-          <div className="flex gap-2">
-            <input
-              type="text"
-              value={pluginPath}
-              onChange={(e) => onPluginPathChange(e.target.value)}
-              placeholder="Add plugin by path..."
-              className="flex-1 bg-secondary border border-border rounded-md px-3 py-1.5 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:ring-1 focus:ring-ring transition"
-            />
-            <button
-              onClick={onAddPluginNode}
-              disabled={!pluginPath}
-              className="bg-blue-600 hover:bg-blue-700 text-white font-medium text-xs px-3 py-1.5 rounded-md transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1 shrink-0"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>Add</span>
-            </button>
-          </div>
         </div>
       </div>
     </aside>

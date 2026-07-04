@@ -14,10 +14,13 @@ public:
                        std::size_t parent_hwnd,
                        std::function<void()> on_closed);
 
+    ~PluginEditorWindow() override;
+
     void closeButtonPressed() override;
 
 private:
     std::function<void()> on_closed_;
+    std::size_t parent_hwnd_{0};
 };
 
 }  // namespace patchtray

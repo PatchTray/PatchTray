@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -12,17 +12,19 @@ import {
   type Node,
   useEdgesState,
   useNodesState,
+  type ReactFlowInstance,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
+import { X } from "lucide-react";
 
 import { Header } from "./components/Header";
 import { nodeTypes } from "./components/PatchNode";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
-import { eventLabels, inputChannels, outputChannels } from "./constants";
+import { eventLabels, channelNames } from "./constants";
 import type { DeviceState, EngineEvent, LicenseInfo, PatchNodeData, PluginLibraryItem, Telemetry } from "./types";
-import { graphToFlow, parseJson, serializeGraph } from "./utils/graphUtils";
+import { graphToFlow, parseJson, serializeGraph, graphSignature } from "./utils/graphUtils";
 
 const initialTelemetry: Telemetry = { cpu_load: 0, headroom_us: 0, peak_load: 0, xrun_count: 0 };
 const initialDeviceState: DeviceState = {
@@ -52,43 +54,91 @@ function App() {
     }
   }, [theme]);
 
-  const libraryPlugins = useMemo<PluginLibraryItem[]>(() => [
-    { name: "Valhalla VintageVerb", developer: "Valhalla DSP", category: "Reverb", path: "C:\\Program Files\\Common Files\\VST3\\ValhallaVintageVerb.vst3" },
-    { name: "FabFilter Pro-Q 3", developer: "FabFilter", category: "EQ", path: "C:\\Program Files\\Common Files\\VST3\\FabFilter Pro-Q 3.vst3" },
-    { name: "ReaComp", developer: "Cockos", category: "Dynamics", path: "C:\\Program Files\\Common Files\\VST3\\ReaComp.vst3" },
-    { name: "Soundtoys Decapitator", developer: "Soundtoys", category: "Saturation", path: "C:\\Program Files\\Common Files\\VST3\\Decapitator.vst3" },
-    { name: "Ozone Imager", developer: "iZotope", category: "Stereo", path: "C:\\Program Files\\Common Files\\VST3\\Ozone Imager.vst3" },
-    { name: "L2 Limiter", developer: "Waves", category: "Dynamics", path: "C:\\Program Files\\Common Files\\VST3\\L2.vst3" },
-  ], []);
-
-  const filteredPlugins = useMemo(() => {
-    const query = searchQuery.toLowerCase();
-    return libraryPlugins.filter((plugin) =>
-      plugin.name.toLowerCase().includes(query) ||
-      plugin.developer.toLowerCase().includes(query) ||
-      plugin.category.toLowerCase().includes(query),
-    );
-  }, [libraryPlugins, searchQuery]);
-
   const [engineRunning, setEngineRunning] = useState(false);
   const [devices, setDevices] = useState<string[]>([]);
-  const [selectedDevice, setSelectedDevice] = useState("");
+  const [selectedDevice, setSelectedDevice] = useState(() => {
+    return localStorage.getItem("selectedDevice") || "";
+  });
   const [deviceState, setDeviceState] = useState<DeviceState>(initialDeviceState);
   const [telemetry, setTelemetry] = useState<Telemetry>(initialTelemetry);
-  const [pluginPath, setPluginPath] = useState("");
   const [latencySamples, setLatencySamples] = useState(0);
   const [presets, setPresets] = useState<string[]>([]);
   const [selectedPreset, setSelectedPreset] = useState("");
   const [licenseInfo, setLicenseInfo] = useState<LicenseInfo>({ edition: "PatchTray Free", is_pro: false });
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<"audio" | "preferences" | "license">("audio");
+  const [portConfigNodeId, setPortConfigNodeId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"audio" | "preferences" | "license" | "plugins">("audio");
   const [licenseKey, setLicenseKey] = useState("");
   const [error, setError] = useState("");
 
-  const [activeChannels, setActiveChannels] = useState<number[]>(() => {
-    const saved = localStorage.getItem("activeChannels");
-    return saved ? parseJson<number[]>(saved) ?? [0, 1, 2, 3, 4, 5, 6, 7] : [0, 1, 2, 3, 4, 5, 6, 7];
+  const [libraryPlugins, setLibraryPlugins] = useState<PluginLibraryItem[]>([]);
+  const [isScanning, setIsScanning] = useState(false);
+  const [reactFlowInstance, setReactFlowInstance] = useState<ReactFlowInstance<Node<PatchNodeData>, Edge> | null>(null);
+
+  const [pluginDirs, setPluginDirs] = useState<string[]>(() => {
+    const saved = localStorage.getItem("pluginDirs");
+    return saved ? JSON.parse(saved) : ["C:\\Program Files\\Common Files\\VST3"];
   });
+
+  const [disabledPlugins, setDisabledPlugins] = useState<string[]>(() => {
+    const saved = localStorage.getItem("disabledPlugins");
+    return saved ? JSON.parse(saved) : [];
+  });
+
+  const [inputGain, setInputGain] = useState<number>(() => {
+    const saved = localStorage.getItem("inputGain");
+    return saved ? parseFloat(saved) : 0;
+  });
+
+  const [outputGain, setOutputGain] = useState<number>(() => {
+    const saved = localStorage.getItem("outputGain");
+    return saved ? parseFloat(saved) : 0;
+  });
+
+  useEffect(() => {
+    localStorage.setItem("pluginDirs", JSON.stringify(pluginDirs));
+  }, [pluginDirs]);
+
+  useEffect(() => {
+    localStorage.setItem("disabledPlugins", JSON.stringify(disabledPlugins));
+  }, [disabledPlugins]);
+
+  useEffect(() => {
+    localStorage.setItem("inputGain", inputGain.toString());
+  }, [inputGain]);
+
+  useEffect(() => {
+    localStorage.setItem("outputGain", outputGain.toString());
+  }, [outputGain]);
+
+  const scanPlugins = useCallback(async (dirs: string[] | any = pluginDirs) => {
+    const dirsArray = Array.isArray(dirs) ? dirs : pluginDirs;
+    setIsScanning(true);
+    try {
+      const plugins = await invoke<PluginLibraryItem[]>("scan_vst3_plugins", { directories: dirsArray });
+      setLibraryPlugins(plugins);
+    } catch (e) {
+      console.error("Failed to scan plugins:", e);
+      setError("Failed to scan plugins: " + String(e));
+    } finally {
+      setIsScanning(false);
+    }
+  }, [pluginDirs]);
+
+  useEffect(() => {
+    scanPlugins();
+  }, [scanPlugins]);
+
+  const filteredPlugins = useMemo(() => {
+    const query = searchQuery.toLowerCase();
+    return libraryPlugins
+      .filter((plugin) => !disabledPlugins.includes(plugin.path))
+      .filter((plugin) =>
+        plugin.name.toLowerCase().includes(query) ||
+        plugin.developer.toLowerCase().includes(query) ||
+        plugin.category.toLowerCase().includes(query),
+      );
+  }, [libraryPlugins, searchQuery, disabledPlugins]);
 
   const [startWithWindows, setStartWithWindows] = useState(() => localStorage.getItem("startWithWindows") === "true");
   const [minimizeToTray, setMinimizeToTray] = useState(() => localStorage.getItem("minimizeToTray") !== "false");
@@ -107,9 +157,9 @@ function App() {
     setEdges((eds) => eds.filter((edge) => edge.source !== id && edge.target !== id));
   }, []);
 
-  const openEditor = useCallback((id: string) => {
+  const openEditor = useCallback((id: string, name?: string) => {
     runCommand(async () => {
-      await invoke("open_plugin_editor", { nodeId: id });
+      await invoke("open_plugin_editor", { nodeId: id, pluginName: name ?? id });
       setNodes((nds) => nds.map((node) => node.id === id ? { ...node, data: { ...node.data, editorOpen: true } } : node));
     });
   }, []);
@@ -121,8 +171,6 @@ function App() {
     });
   }, []);
 
-  const savedActiveChannels = useMemo(() => activeChannels, [activeChannels]);
-
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<PatchNodeData>>([
     {
       id: "asio-input",
@@ -130,7 +178,13 @@ function App() {
       position: { x: 50, y: 180 },
       draggable: true,
       deletable: false,
-      data: { label: "ASIO Input", type: "input", channels: inputChannels, activeChannels: savedActiveChannels },
+      data: {
+        label: "ASIO Input",
+        type: "input",
+        channels: 2,
+        portType: "stereo",
+        selectedChannels: [0, 1]
+      },
     },
     {
       id: "asio-output",
@@ -138,7 +192,13 @@ function App() {
       position: { x: 820, y: 180 },
       draggable: true,
       deletable: false,
-      data: { label: "ASIO Output", type: "output", channels: outputChannels, activeChannels: savedActiveChannels },
+      data: {
+        label: "ASIO Output",
+        type: "output",
+        channels: 2,
+        portType: "stereo",
+        selectedChannels: [0, 1]
+      },
     },
   ]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -175,21 +235,59 @@ function App() {
     setEdges((eds) => eds.filter((e) => e.id !== edge.id));
   }, [setEdges]);
 
-  useEffect(() => {
-    localStorage.setItem("activeChannels", JSON.stringify(activeChannels));
-    setNodes((nds) => nds.map((node) => {
-      if (node.id === "asio-input" || node.id === "asio-output") {
-        return {
-          ...node,
-          data: {
-            ...node.data,
-            activeChannels,
-          },
-        };
-      }
-      return node;
-    }));
-  }, [activeChannels, setNodes]);
+  const handleNodeContextMenu = useCallback((event: any, node: Node<PatchNodeData>) => {
+    event.preventDefault();
+    if (node.data.type === "input" || node.data.type === "output") {
+      setPortConfigNodeId(node.id);
+    }
+  }, []);
+
+  const handleSavePortConfig = useCallback((nodeId: string, portType: "mono" | "stereo", selectedChannels: number[]) => {
+    const activeHandles = new Set<string>();
+    if (portType === "mono") {
+      activeHandles.add(nodeId === "asio-input" ? "out-0" : "in-0");
+    } else {
+      activeHandles.add(nodeId === "asio-input" ? "out-0" : "in-0");
+      activeHandles.add(nodeId === "asio-input" ? "out-1" : "in-1");
+    }
+
+    setNodes((nds) =>
+      nds.map((node) => {
+        if (node.id === nodeId) {
+          const channels = Math.max(...selectedChannels) + 1;
+          return {
+            ...node,
+            data: {
+              ...node.data,
+              portType,
+              selectedChannels,
+              channels,
+            },
+          };
+        }
+        return node;
+      })
+    );
+
+    // Remove any edges that were connected to handles that are no longer active on the node.
+    setEdges((eds) =>
+      eds.filter((edge) => {
+        if (edge.source === nodeId) {
+          return activeHandles.has(edge.sourceHandle ?? "");
+        }
+        if (edge.target === nodeId) {
+          return activeHandles.has(edge.targetHandle ?? "");
+        }
+        return true;
+      })
+    );
+
+    setPortConfigNodeId(null);
+  }, [setNodes, setEdges]);
+
+  const configNode = useMemo(() => {
+    return nodes.find((n) => n.id === portConfigNodeId);
+  }, [nodes, portConfigNodeId]);
 
   useEffect(() => {
     localStorage.setItem("startWithWindows", String(startWithWindows));
@@ -197,6 +295,7 @@ function App() {
 
   useEffect(() => {
     localStorage.setItem("minimizeToTray", String(minimizeToTray));
+    invoke("set_minimize_to_tray", { enabled: minimizeToTray }).catch(() => {});
   }, [minimizeToTray]);
 
   useEffect(() => {
@@ -207,20 +306,13 @@ function App() {
     localStorage.setItem("uiScale", String(uiScale));
   }, [uiScale]);
 
-  const handleToggleChannel = (index: number) => {
-    setActiveChannels((prev) => {
-      const next = prev.includes(index)
-        ? prev.filter((channelIndex) => channelIndex !== index)
-        : [...prev, index].sort((a, b) => a - b);
-      return next;
-    });
-  };
-
   useEffect(() => {
     const unlistenEngine = listen<EngineEvent>("engine-event", (event) => {
       const { kind, message } = event.payload;
       const label = eventLabels[kind] ?? `KIND_${kind}`;
-      console.log(`${new Date().toLocaleTimeString()} ${label}: ${message}`);
+      if (kind !== 3) {
+        console.log(`${new Date().toLocaleTimeString()} ${label}: ${message}`);
+      }
       if (kind === 3) setTelemetry(parseJson<Telemetry>(message) ?? initialTelemetry);
       if (kind === 6) {
         const parsed = parseJson<string[]>(message);
@@ -237,6 +329,22 @@ function App() {
         }
       }
       if (kind === 5) setError(message);
+      if (kind === 4) {
+        // EVENT_WINDOW: authoritative editorOpen sync from the C++ engine.
+        // code 0 = opened, code 2 = closed, code 1 = error.
+        // message: "plugin editor opened:<nodeId>" / "plugin editor closed:<nodeId>".
+        const openedPrefix = "plugin editor opened:";
+        const closedPrefix = "plugin editor closed:";
+        if (message.startsWith(openedPrefix) || message.startsWith(closedPrefix)) {
+          const isOpen = message.startsWith(openedPrefix);
+          const nodeId = message.substring((isOpen ? openedPrefix : closedPrefix).length);
+          setNodes((nds) => nds.map((node) =>
+            node.id === nodeId ? { ...node, data: { ...node.data, editorOpen: isOpen } } : node
+          ));
+        } else if (event.payload.code === 1) {
+          console.warn("Plugin editor error:", message);
+        }
+      }
     });
     const unlistenLatency = listen<EngineEvent>("latency-changed", (event) => {
       const parsed = parseJson<{ latency_samples: number }>(event.payload.message);
@@ -248,14 +356,68 @@ function App() {
     };
   }, []);
 
+  // Save selected device to local storage
   useEffect(() => {
-    invoke<boolean>("engine_running").then(setEngineRunning).catch(() => {});
-    invoke<LicenseInfo>("get_license_info").then(setLicenseInfo).catch(() => {});
-    invoke<string[]>("list_presets").then((list) => {
-      setPresets(list);
-      setSelectedDevice((current) => current || "");
-      setSelectedPreset((current) => current || list[0] || "");
-    }).catch(() => {});
+    if (selectedDevice) {
+      localStorage.setItem("selectedDevice", selectedDevice);
+    }
+  }, [selectedDevice]);
+
+  // Open the selected ASIO device when the engine is running and selectedDevice is set.
+  // Sends the input/output node selectedChannels so the C++ engine activates the
+  // correct ASIO channels (e.g. channels 2-3 for Voicemeeter IN #2 inserts, not
+  // the default 0-1 which may have inserts bypassed).
+  //
+  // CRITICAL: The dependency must be a STABLE string key derived from the channel
+  // selection, NOT the `nodes` array itself. The `nodes` array changes reference on
+  // every render (telemetry updates, deviceState changes, etc.), which would cause
+  // this effect to re-fire endlessly — sending open_device commands in an infinite
+  // ~200ms loop. By deriving a string key ("deviceName|in0,in1|out0,out1"), the
+  // effect only re-fires when the device name or channel selection actually changes.
+  const inputNode = nodes.find((n) => n.data.type === "input");
+  const outputNode = nodes.find((n) => n.data.type === "output");
+  const inputChannels = inputNode?.data.selectedChannels ?? [0, 1];
+  const outputChannels = outputNode?.data.selectedChannels ?? [0, 1];
+  const openDeviceKey = `${selectedDevice}|in${inputChannels.join(",")}|out${outputChannels.join(",")}`;
+
+  useEffect(() => {
+    if (engineRunning && selectedDevice) {
+      const payload = JSON.stringify({
+        device_name: selectedDevice,
+        input_channels: inputChannels,
+        output_channels: outputChannels,
+      });
+      console.log(`Opening ASIO device: ${selectedDevice} in_ch=[${inputChannels}] out_ch=[${outputChannels}]`);
+      invoke("open_device", { deviceName: payload }).catch((e) => {
+        console.error("Failed to open device:", e);
+        setError("Failed to open device: " + String(e));
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openDeviceKey, engineRunning]);
+
+  // Auto-start the engine and enumerate devices on app launch
+  useEffect(() => {
+    const initApp = async () => {
+      try {
+        const running = await invoke<boolean>("engine_running");
+        if (!running) {
+          await invoke("start_engine");
+        }
+        setEngineRunning(true);
+        await invoke("enumerate_devices");
+      } catch (e) {
+        console.error("Failed to start audio engine:", e);
+        setError("Failed to start audio engine: " + String(e));
+      }
+
+      invoke<LicenseInfo>("get_license_info").then(setLicenseInfo).catch(() => {});
+      invoke<string[]>("list_presets").then((list) => {
+        setPresets(list);
+        setSelectedPreset((current) => current || list[0] || "");
+      }).catch(() => {});
+    };
+    initApp();
   }, []);
 
   const runCommand = async (fn: () => Promise<unknown>) => {
@@ -267,13 +429,82 @@ function App() {
     }
   };
 
-  const handleToggleEngine = () => runCommand(async () => {
+  const lastSentGain = useRef<{ input: number; output: number; time: number }>({
+    input: 0,
+    output: 0,
+    time: 0,
+  });
+  const pendingGainTimeout = useRef<any>(null);
+
+  const applyGainThrottled = (input: number, output: number, force = false) => {
+    const now = Date.now();
+    const timeSinceLast = now - lastSentGain.current.time;
+
+    const doInvoke = () => {
+      lastSentGain.current = { input, output, time: Date.now() };
+      if (pendingGainTimeout.current) {
+        clearTimeout(pendingGainTimeout.current);
+        pendingGainTimeout.current = null;
+      }
+      invoke("send_command", {
+        cmdType: "set_gain",
+        payload: JSON.stringify({
+          input_gain_db: input,
+          output_gain_db: output,
+        }),
+      }).catch((e) => console.error("Failed to set gain:", e));
+    };
+
+    if (force || timeSinceLast >= 50) {
+      doInvoke();
+    } else {
+      if (pendingGainTimeout.current) {
+        clearTimeout(pendingGainTimeout.current);
+      }
+      pendingGainTimeout.current = setTimeout(doInvoke, 50 - timeSinceLast);
+    }
+  };
+
+  const handleGainChange = (type: "input" | "output", value: number) => {
+    let newInput = inputGain;
+    let newOutput = outputGain;
+    if (type === "input") {
+      newInput = value;
+      setInputGain(value);
+    } else {
+      newOutput = value;
+      setOutputGain(value);
+    }
+    applyGainThrottled(newInput, newOutput);
+  };
+
+  // Sync gain to the C++ engine when the engine runs or on initial startup
+  useEffect(() => {
     if (engineRunning) {
+      applyGainThrottled(inputGain, outputGain, true);
+    }
+  }, [engineRunning]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingGainTimeout.current) {
+        clearTimeout(pendingGainTimeout.current);
+      }
+    };
+  }, []);
+
+  const handleToggleEngine = () => runCommand(async () => {
+    // The engine control thread runs for the whole app lifetime (spawned once on
+    // mount). Interactive toggle is a DEVICE open/close, never a thread restart.
+    if (engineRunning) {
+      // Toggle OFF: close the device only. The [openDeviceKey, engineRunning]
+      // effect will NOT re-open because engineRunning is now false.
       await invoke("close_device");
-      await invoke("stop_engine");
       setEngineRunning(false);
     } else {
-      await invoke("start_engine");
+      // Toggle ON: flipping engineRunning true triggers the
+      // [openDeviceKey, engineRunning] effect, which calls open_device.
+      // No start_engine needed — the control thread is already running.
       setEngineRunning(true);
       await invoke("enumerate_devices");
     }
@@ -306,16 +537,96 @@ function App() {
     }]);
   };
 
-  const addPluginNode = () => {
-    if (!pluginPath) return;
-    addPluginByPath("VST3 Plugin", pluginPath);
-  };
+  const handleAddPluginDir = useCallback((dir: string) => {
+    if (pluginDirs.includes(dir)) return;
+    const next = [...pluginDirs, dir];
+    setPluginDirs(next);
+    scanPlugins(next);
+  }, [pluginDirs, scanPlugins]);
+
+  const handleRemovePluginDir = useCallback((dir: string) => {
+    const next = pluginDirs.filter((d) => d !== dir);
+    setPluginDirs(next);
+    scanPlugins(next);
+  }, [pluginDirs, scanPlugins]);
+
+  const handleTogglePluginDisabled = useCallback((path: string) => {
+    setDisabledPlugins((prev) => {
+      if (prev.includes(path)) {
+        return prev.filter((p) => p !== path);
+      } else {
+        return [...prev, path];
+      }
+    });
+  }, []);
+
+  const onDragOver = useCallback((event: DragEvent) => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+  }, []);
+
+  const onDrop = useCallback(
+    (event: DragEvent) => {
+      event.preventDefault();
+
+      if (!reactFlowInstance) return;
+
+      const rawData = event.dataTransfer.getData("application/reactflow");
+      if (!rawData) return;
+
+      try {
+        const { name, path } = JSON.parse(rawData);
+
+        if (!isProActive && nodes.filter((node) => node.data.type === "plugin").length >= 2) {
+          window.alert("Free tier is limited to 2 VST3 nodes. Unlock Pro in Settings to add unlimited nodes!");
+          setSettingsOpen(true);
+          return;
+        }
+
+        const screenPos = reactFlowInstance.screenToFlowPosition({
+          x: event.clientX,
+          y: event.clientY,
+        });
+
+        const position = {
+          x: screenPos.x - 104,
+          y: screenPos.y - 68,
+        };
+
+        const id = `plugin-${Date.now()}`;
+        setNodes((nds) => [
+          ...nds,
+          {
+            id,
+            type: "patch",
+            position,
+            draggable: true,
+            deletable: true,
+            data: {
+              label: name,
+              type: "plugin",
+              path,
+              channels: 2,
+              bypassed: false,
+              onToggleBypass: toggleBypass,
+              onDelete: deletePlugin,
+              onOpenEditor: openEditor,
+              onCloseEditor: closeEditor,
+            },
+          },
+        ]);
+      } catch (e) {
+        console.error("Failed to parse drag-and-drop data:", e);
+      }
+    },
+    [reactFlowInstance, isProActive, nodes, toggleBypass, deletePlugin, openEditor, closeEditor, setNodes]
+  );
 
   const handlePresetChange = (name: string) => runCommand(async () => {
     setSelectedPreset(name);
     if (!name) return;
     const preset = await invoke<string>("load_preset", { name });
-    const restored = graphToFlow(preset, activeChannels);
+    const restored = graphToFlow(preset);
     setNodes(restored.nodes);
     setEdges(restored.edges);
   });
@@ -323,7 +634,7 @@ function App() {
   const loadPreset = () => runCommand(async () => {
     if (!selectedPreset) return;
     const preset = await invoke<string>("load_preset", { name: selectedPreset });
-    const restored = graphToFlow(preset, activeChannels);
+    const restored = graphToFlow(preset);
     setNodes(restored.nodes);
     setEdges(restored.edges);
   });
@@ -371,13 +682,15 @@ function App() {
     localStorage.setItem("mockPro", String(checked));
   };
 
+  const graphSig = useMemo(() => graphSignature(nodes, edges), [nodes, edges]);
+
   useEffect(() => {
     if (!engineRunning) return;
     const handle = window.setTimeout(() => {
       void invoke("set_graph", { graphJson: serializeGraph(nodes, edges) }).catch(() => {});
     }, 700);
     return () => window.clearTimeout(handle);
-  }, [edges, engineRunning, nodes]);
+  }, [graphSig, engineRunning]);
 
   const statusRunning = deviceState.status === "Running";
   const latencyMs = deviceState.sample_rate > 0 ? (latencySamples / deviceState.sample_rate) * 1000 : 0;
@@ -412,13 +725,19 @@ function App() {
           onSearchQueryChange={setSearchQuery}
           filteredPlugins={filteredPlugins}
           onAddPluginByPath={addPluginByPath}
-          pluginPath={pluginPath}
-          onPluginPathChange={setPluginPath}
-          onAddPluginNode={addPluginNode}
           onToggleEngine={handleToggleEngine}
+          isScanning={isScanning}
+          onRefreshPlugins={scanPlugins}
+          inputGain={inputGain}
+          outputGain={outputGain}
+          onGainChange={handleGainChange}
         />
 
-        <section className="min-w-0 flex-1 bg-background relative">
+        <section 
+          className="min-w-0 flex-1 bg-background relative"
+          onDragOver={onDragOver}
+          onDrop={onDrop}
+        >
           <ReactFlow
             nodes={nodes}
             edges={edges}
@@ -429,9 +748,11 @@ function App() {
             onReconnectStart={onReconnectStart}
             onReconnectEnd={onReconnectEnd}
             onEdgeContextMenu={onEdgeContextMenu}
+            onNodeContextMenu={handleNodeContextMenu}
             edgesReconnectable={true}
             reconnectRadius={8}
             nodeTypes={nodeTypes}
+            onInit={setReactFlowInstance}
             fitView
             className="bg-[radial-gradient(circle_at_top,rgba(37,99,235,0.06),transparent_40%)]"
           >
@@ -456,8 +777,6 @@ function App() {
           selectedDevice={selectedDevice}
           onSelectedDeviceChange={setSelectedDevice}
           deviceState={deviceState}
-          activeChannels={activeChannels}
-          onToggleChannel={handleToggleChannel}
           startWithWindows={startWithWindows}
           onStartWithWindowsChange={setStartWithWindows}
           minimizeToTray={minimizeToTray}
@@ -474,9 +793,183 @@ function App() {
           onActivateLicense={activateLicense}
           onDeactivateLicense={deactivateLicense}
           onClose={() => setSettingsOpen(false)}
+          libraryPlugins={libraryPlugins}
+          pluginDirs={pluginDirs}
+          onAddPluginDir={handleAddPluginDir}
+          onRemovePluginDir={handleRemovePluginDir}
+          disabledPlugins={disabledPlugins}
+          onTogglePluginDisabled={handleTogglePluginDisabled}
+        />
+      )}
+
+      {configNode && (
+        <PortConfigDialog
+          node={configNode}
+          onClose={() => setPortConfigNodeId(null)}
+          onSave={(portType, selectedChannels) => handleSavePortConfig(configNode.id, portType, selectedChannels)}
         />
       )}
     </main>
+  );
+}
+
+function PortConfigDialog({
+  node,
+  onClose,
+  onSave,
+}: {
+  node: Node<PatchNodeData>;
+  onClose: () => void;
+  onSave: (portType: "mono" | "stereo", selectedChannels: number[]) => void;
+}) {
+  const [portType, setPortType] = useState<"mono" | "stereo">(
+    node.data.portType ?? "stereo"
+  );
+  const [selectedChannels, setSelectedChannels] = useState<number[]>(
+    node.data.selectedChannels ?? [0, 1]
+  );
+
+  const handlePortTypeChange = (type: "mono" | "stereo") => {
+    setPortType(type);
+    if (type === "mono") {
+      setSelectedChannels([selectedChannels[0] ?? 0]);
+    } else {
+      const first = selectedChannels[0] ?? 0;
+      const second = first === 7 ? 6 : first + 1;
+      setSelectedChannels([first, second]);
+    }
+  };
+
+  const handleChannelChange = (index: number, channelValue: number) => {
+    setSelectedChannels((prev) => {
+      const copy = [...prev];
+      copy[index] = channelValue;
+      return copy;
+    });
+  };
+
+  const handleSave = () => {
+    onSave(portType, selectedChannels);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-6">
+      <div className="w-full max-w-md flex flex-col rounded-2xl border border-neutral-800 bg-neutral-950 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+        <div className="h-12 border-b border-neutral-900 bg-neutral-900/30 flex items-center justify-between px-4 select-none">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-bold uppercase tracking-wider text-neutral-200">
+              Configure {node.data.label} Ports
+            </span>
+          </div>
+          <button
+            onClick={onClose}
+            className="p-1 hover:bg-neutral-900 rounded text-neutral-400 hover:text-neutral-100 transition duration-150 cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="p-5 flex flex-col gap-6">
+          <div className="flex flex-col gap-2">
+            <label className="text-[11px] font-bold text-neutral-400 uppercase tracking-wider">
+              Port Mode
+            </label>
+            <div className="grid grid-cols-2 gap-2 bg-neutral-900/50 p-1 rounded-lg border border-neutral-850">
+              <button
+                type="button"
+                onClick={() => handlePortTypeChange("mono")}
+                className={`py-1.5 px-3 text-xs font-semibold rounded-md transition duration-150 cursor-pointer ${
+                  portType === "mono"
+                    ? "bg-blue-600 text-white shadow"
+                    : "text-neutral-400 hover:text-neutral-200"
+                }`}
+              >
+                Mono
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePortTypeChange("stereo")}
+                className={`py-1.5 px-3 text-xs font-semibold rounded-md transition duration-150 cursor-pointer ${
+                  portType === "stereo"
+                    ? "bg-blue-600 text-white shadow"
+                    : "text-neutral-400 hover:text-neutral-200"
+                }`}
+              >
+                Stereo
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-4">
+            <label className="text-[11px] font-bold text-neutral-400 uppercase tracking-wider">
+              ASIO Physical Channels
+            </label>
+            {portType === "mono" ? (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-xs text-neutral-400">Channel</span>
+                <select
+                  value={selectedChannels[0] ?? 0}
+                  onChange={(e) => handleChannelChange(0, Number.parseInt(e.target.value, 10))}
+                  className="w-full bg-neutral-900 border border-neutral-850 rounded-lg pl-3 pr-8 py-2 text-xs text-neutral-200 focus:outline-none focus:border-blue-500 transition cursor-pointer"
+                >
+                  {Array.from({ length: 8 }).map((_, i) => (
+                    <option key={i} value={i}>
+                      Ch {i + 1}: {channelNames[i] || `Physical Input ${i + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-4">
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-xs text-neutral-400">Left Channel (L)</span>
+                  <select
+                    value={selectedChannels[0] ?? 0}
+                    onChange={(e) => handleChannelChange(0, Number.parseInt(e.target.value, 10))}
+                    className="w-full bg-neutral-900 border border-neutral-850 rounded-lg pl-3 pr-8 py-2 text-xs text-neutral-200 focus:outline-none focus:border-blue-500 transition cursor-pointer"
+                  >
+                    {Array.from({ length: 8 }).map((_, i) => (
+                      <option key={i} value={i}>
+                        Ch {i + 1}: {channelNames[i] || `Physical Input ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-xs text-neutral-400">Right Channel (R)</span>
+                  <select
+                    value={selectedChannels[1] ?? 1}
+                    onChange={(e) => handleChannelChange(1, Number.parseInt(e.target.value, 10))}
+                    className="w-full bg-neutral-900 border border-neutral-850 rounded-lg pl-3 pr-8 py-2 text-xs text-neutral-200 focus:outline-none focus:border-blue-500 transition cursor-pointer"
+                  >
+                    {Array.from({ length: 8 }).map((_, i) => (
+                      <option key={i} value={i}>
+                        Ch {i + 1}: {channelNames[i] || `Physical Input ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="h-14 border-t border-neutral-900 bg-neutral-900/10 flex items-center justify-end px-4 gap-2">
+          <button
+            onClick={onClose}
+            className="px-4 py-1.5 text-xs font-semibold border border-neutral-850 hover:bg-neutral-900 rounded-lg text-neutral-400 hover:text-neutral-250 transition cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            onClick={handleSave}
+            className="px-4 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white rounded-lg transition shadow-md shadow-blue-900/20 cursor-pointer"
+          >
+            Save Changes
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 

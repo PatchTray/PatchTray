@@ -9,6 +9,14 @@ export interface Telemetry {
   headroom_us: number;
   peak_load: number;
   xrun_count: number;
+  in_peak_l?: number;
+  in_peak_r?: number;
+  in_rms_l?: number;
+  in_rms_r?: number;
+  out_peak_l?: number;
+  out_peak_r?: number;
+  out_rms_l?: number;
+  out_rms_r?: number;
 }
 
 export interface DeviceState {
@@ -38,9 +46,11 @@ export type PatchNodeData = {
   editorOpen?: boolean;
   channels: number;
   activeChannels?: number[];
+  portType?: "mono" | "stereo";
+  selectedChannels?: number[];
   onToggleBypass?: (id: string) => void;
   onDelete?: (id: string) => void;
-  onOpenEditor?: (id: string) => void;
+  onOpenEditor?: (id: string, name?: string) => void;
   onCloseEditor?: (id: string) => void;
 };
 

@@ -16,10 +16,23 @@
 // package name ("patchtray") and the bridge module file ("src/bridge.rs").
 #include "patchtray/src/bridge.rs.h"
 
+#include <cstdio>
+#include <exception>
+
 namespace patchtray {
 
 std::unique_ptr<AudioEngine> new_audio_engine() {
-    return std::make_unique<AudioEngine>();
+    try {
+        return std::make_unique<AudioEngine>();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[PatchTray DBG] new_audio_engine exception: %s\n", e.what());
+        std::fflush(stderr);
+        return nullptr;
+    } catch (...) {
+        std::fprintf(stderr, "[PatchTray DBG] new_audio_engine exception: unknown\n");
+        std::fflush(stderr);
+        return nullptr;
+    }
 }
 
 bool engine_start(AudioEngine& engine) {
@@ -73,12 +86,15 @@ bool engine_is_running(const AudioEngine& engine) {
     }
 }
 
-bool engine_show_test_window(AudioEngine& engine, std::size_t parent_hwnd) {
+}  // namespace patchtray
+
+// extern "C" FFI for direct resize — defined OUTSIDE the namespace to avoid
+// C++ name mangling. Rust calls this via extern "C" (no cxx bridge).
+extern "C" void patchtray_resize_editor(patchtray::AudioEngine* engine, const char* node_id, size_t node_id_len, int width, int height, int strip_height_physical) {
     try {
-        return engine.show_test_window(parent_hwnd);
+        if (engine == nullptr || node_id == nullptr) return;
+        engine->resize_editor(std::string(node_id, node_id_len), width, height, strip_height_physical);
     } catch (...) {
-        return false;
+        // Swallow: resize failure must never unwind into Rust.
     }
 }
-
-}  // namespace patchtray

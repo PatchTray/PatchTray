@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -40,6 +41,7 @@ enum EventKind : std::uint32_t {
     EVENT_PLUGIN_STATE = 8,   // plugin state / status payloads
     EVENT_LATENCY_CHANGED = 9, // graph total latency changed (JSON)
     EVENT_GRAPH_STATE = 11,   // complete preset graph with plugin states (JSON)
+    EVENT_EDITOR_RESIZE = 12, // plugin editor measured size -> resize Tauri window (JSON)
 };
 
 // ---------------------------------------------------------------------------
@@ -74,14 +76,18 @@ public:
     // empty (non-blocking).
     bool poll_event(Event& out);
 
-    // Spawns a native, top-level Win32 window OWNED by `parent_hwnd` (the Tauri
-    // main window). Returns true if the spawn was dispatched.
-    bool show_test_window(std::size_t parent_hwnd);
-
     // Whether the engine threads are currently running.
     bool is_running() const;
 
+    // Directly resizes a plugin editor child window. Called from the Tauri
+    // Resized event handler (main thread = JUCE message thread) to avoid the
+    // control-thread queue hop that causes choppy resizing.
+    void resize_editor(const std::string& node_id, int width, int height, int strip_height_physical);
+
 private:
+    std::atomic<double> input_gain{1.0};
+    std::atomic<double> output_gain{1.0};
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -94,6 +100,9 @@ private:
 // declarations) and fully defined by the cxx-generated header that bridge.cpp
 // includes.
 // ---------------------------------------------------------------------------
+// Forward declaration: cxx generates the rust::String type in its header.
+// AudioEngine.h is compiled by CMake (not cxx_build), so it can't include the
+// cxx header. We use std::string for the engine method and convert in bridge.cpp.
 struct EngineCommand;
 struct EngineEvent;
 
@@ -103,6 +112,12 @@ void engine_stop(AudioEngine& engine);
 void engine_send_command(AudioEngine& engine, EngineCommand cmd);
 bool engine_poll_event(AudioEngine& engine, EngineEvent& out);
 bool engine_is_running(const AudioEngine& engine);
-bool engine_show_test_window(AudioEngine& engine, std::size_t parent_hwnd);
 
 }  // namespace patchtray
+
+// Direct resize FFI: a plain extern "C" function (not cxx) so Rust can call it
+// directly via extern "C" without name mangling. Declared OUTSIDE the namespace
+// with C linkage to avoid C++ name mangling. Rust calls this to resize the JUCE
+// child on the main thread without the control-thread queue hop that caused
+// choppy resizing.
+extern "C" void patchtray_resize_editor(patchtray::AudioEngine* engine, const char* node_id, size_t node_id_len, int width, int height, int strip_height_physical);

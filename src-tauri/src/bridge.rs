@@ -57,9 +57,21 @@ pub mod ffi {
         /// Whether the engine threads are currently running.
         #[cxx_name = "engine_is_running"]
         fn engine_is_running(engine: &AudioEngine) -> bool;
-
-        /// Spawns a native, top-level Win32 window owned by `parent_hwnd`.
-        #[cxx_name = "engine_show_test_window"]
-        fn engine_show_test_window(engine: Pin<&mut AudioEngine>, parent_hwnd: usize) -> bool;
     }
+}
+
+// Direct FFI for resize_editor — bypasses the cxx bridge to avoid the
+// rust::String/rust::Str type mismatch with AudioEngine.h (which is compiled
+// by CMake and doesn't have cxx types). Uses a plain extern "C" function
+// declared in AudioEngine.h with C-compatible types.
+#[cfg(windows)]
+extern "C" {
+    pub fn patchtray_resize_editor(
+        engine: *mut ffi::AudioEngine,
+        node_id: *const u8,
+        node_id_len: usize,
+        width: i32,
+        height: i32,
+        strip_height_physical: i32,
+    );
 }

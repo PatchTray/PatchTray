@@ -82,11 +82,27 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("TestWindow.cpp").display()
+        cpp_root.join("src").join("AudioEngineCallback.cpp").display()
     );
     println!(
         "cargo:rerun-if-changed={}",
         cpp_root.join("include").join("AudioEngine.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("include").join("AudioEngineCallback.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("include").join("TelemetryFIFO.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("include").join("GraphTypes.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("src").join("JsonUtils.cpp").display()
     );
 
     // ---- 5. Tauri build step (must run last) -----------------------------

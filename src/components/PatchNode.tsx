@@ -1,7 +1,6 @@
 import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
 import { ArrowLeft, ArrowRight, Sliders, Trash2 } from "lucide-react";
 
-import { channelNames } from "../constants";
 import type { PatchNodeData } from "../types";
 
 export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
@@ -73,7 +72,7 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
             </button>
 
             <button
-              onClick={() => data.onOpenEditor?.(id)}
+              onClick={() => data.onOpenEditor?.(id, data.label)}
               className={`flex-1 text-[11px] font-semibold py-1 rounded border transition-colors cursor-pointer ${
                 data.editorOpen
                   ? "bg-blue-500/10 text-blue-500 border-blue-500/20"
@@ -124,29 +123,87 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
           </div>
         ) : (
           <div className="flex flex-col gap-2">
-            {channelsToRender.map((channel) => (
-              <div key={channel} className="flex items-center justify-between relative h-6 px-1">
-                {isOutput && (
-                  <Handle
-                    id={`in-${channel}`}
-                    type="target"
-                    position={Position.Left}
-                    className="!bg-blue-500 !w-2.5 !h-2.5 !border-card hover:!scale-125 transition-transform !-left-[14px]"
-                  />
-                )}
-                <span className="text-[11px] font-medium text-muted-foreground font-mono truncate max-w-full">
-                  {channelNames[channel]?.split(" (")[0] || `Ch ${channel + 1}`}
-                </span>
-                {isInput && (
-                  <Handle
-                    id={`out-${channel}`}
-                    type="source"
-                    position={Position.Right}
-                    className="!bg-emerald-500 !w-2.5 !h-2.5 !border-card hover:!scale-125 transition-transform !-right-[14px]"
-                  />
-                )}
-              </div>
-            ))}
+            {(() => {
+              const selected = data.selectedChannels ?? [0, 1];
+              const portType = data.portType ?? "stereo";
+
+              if (portType === "mono") {
+                const ch = selected[0] ?? 0;
+                const label = `Mono (Ch ${ch + 1})`;
+                return (
+                  <div key="mono" className="flex items-center justify-between relative h-6 px-1">
+                    {isOutput && (
+                      <Handle
+                        id="in-0"
+                        type="target"
+                        position={Position.Left}
+                        className="!bg-blue-500 !w-2.5 !h-2.5 !border-card hover:!scale-125 transition-transform !-left-[14px]"
+                      />
+                    )}
+                    <span className="text-[11px] font-medium text-muted-foreground font-mono truncate max-w-full">
+                      {label}
+                    </span>
+                    {isInput && (
+                      <Handle
+                        id="out-0"
+                        type="source"
+                        position={Position.Right}
+                        className="!bg-emerald-500 !w-2.5 !h-2.5 !border-card hover:!scale-125 transition-transform !-right-[14px]"
+                      />
+                    )}
+                  </div>
+                );
+              } else {
+                const leftCh = selected[0] ?? 0;
+                const rightCh = selected[1] ?? 1;
+                return (
+                  <>
+                    <div key="left" className="flex items-center justify-between relative h-6 px-1">
+                      {isOutput && (
+                        <Handle
+                          id="in-0"
+                          type="target"
+                          position={Position.Left}
+                          className="!bg-blue-500 !w-2.5 !h-2.5 !border-card hover:!scale-125 transition-transform !-left-[14px]"
+                        />
+                      )}
+                      <span className="text-[11px] font-medium text-muted-foreground font-mono truncate max-w-full">
+                        L (Ch {leftCh + 1})
+                      </span>
+                      {isInput && (
+                        <Handle
+                          id="out-0"
+                          type="source"
+                          position={Position.Right}
+                          className="!bg-emerald-500 !w-2.5 !h-2.5 !border-card hover:!scale-125 transition-transform !-right-[14px]"
+                        />
+                      )}
+                    </div>
+                    <div key="right" className="flex items-center justify-between relative h-6 px-1">
+                      {isOutput && (
+                        <Handle
+                          id="in-1"
+                          type="target"
+                          position={Position.Left}
+                          className="!bg-blue-500 !w-2.5 !h-2.5 !border-card hover:!scale-125 transition-transform !-left-[14px]"
+                        />
+                      )}
+                      <span className="text-[11px] font-medium text-muted-foreground font-mono truncate max-w-full">
+                        R (Ch {rightCh + 1})
+                      </span>
+                      {isInput && (
+                        <Handle
+                          id="out-1"
+                          type="source"
+                          position={Position.Right}
+                          className="!bg-emerald-500 !w-2.5 !h-2.5 !border-card hover:!scale-125 transition-transform !-right-[14px]"
+                        />
+                      )}
+                    </div>
+                  </>
+                );
+              }
+            })()}
           </div>
         )}
       </div>

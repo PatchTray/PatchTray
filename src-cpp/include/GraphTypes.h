@@ -14,8 +14,10 @@ namespace patchtray {
 
 struct Connection {
     juce::String source_node_id;
+    std::string source_node_id_str;
     int source_channel{};
     juce::String target_node_id;
+    std::string target_node_id_str;
     int target_channel{};
 };
 
