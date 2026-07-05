@@ -1,9 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-# CMP0091: select the MSVC runtime library via CMAKE_MSVC_RUNTIME_LIBRARY
-# (abstract property) rather than by mutating CMAKE_CXX_FLAGS. This lets us keep
-# the C++ side on the dynamic CRT (/MD, /MDd) so it stays in lockstep with the
-# Rust MSVC toolchain, which links the dynamic CRT by default.
+# Select MSVC runtime via CMAKE_MSVC_RUNTIME_LIBRARY to align CRT with Rust.
 if(POLICY CMP0091)
   cmake_policy(SET CMP0091 NEW)
 endif()
@@ -14,10 +11,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Dynamic CRT. IMPORTANT: Rust on MSVC always links the NON-debug dynamic CRT
-# (msvcrt / _ITERATOR_DEBUG_LEVEL=0), even in debug builds. To avoid LNK2038
-# CRT-mismatch errors when this archive is linked into the Rust binary, we use
-# the non-debug dynamic CRT (/MD) unconditionally -- not /MDd in Debug.
+# Use /MD unconditionally to avoid LNK2038 CRT-mismatch errors with Rust.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 
 # ---------------------------------------------------------------------------
@@ -40,12 +34,7 @@ FetchContent_MakeAvailable(JUCE)
 # ---------------------------------------------------------------------------
 # The PatchTray audio engine, built as a static library.
 #
-# NOTE: bridge.cpp (the cxx FFI shim) is intentionally NOT compiled here. It
-# depends on the cxx-generated header (bridge.rs.h) which only exists during the
-# Rust build, so it is compiled by cxx_build in build.rs instead. This static
-# library carries the engine + native Win32 windowing; the FFI glue is linked
-# alongside it at the final Rust link stage.
-# ---------------------------------------------------------------------------
+# bridge.cpp is compiled by build.rs because it depends on cxx-generated headers.
 add_library(patchtray_engine STATIC
   src/AudioEngine.cpp
   src/AudioEngineCallback.cpp

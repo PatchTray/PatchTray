@@ -29,12 +29,16 @@ std::string device_state_json(const char* status,
                               const juce::String& driver_name,
                               double sample_rate,
                               int buffer_size,
+                              int input_latency_samples,
+                              int output_latency_samples,
                               const juce::String& error) {
     juce::String json;
     json << "{\"status\":\"" << status << "\""
          << ",\"driver_name\":\"" << json_escape(driver_name) << "\""
          << ",\"sample_rate\":" << juce::String(sample_rate, 1)
-         << ",\"buffer_size\":" << buffer_size;
+         << ",\"buffer_size\":" << buffer_size
+         << ",\"input_latency\":" << input_latency_samples
+         << ",\"output_latency\":" << output_latency_samples;
     if (error.isNotEmpty()) {
         json << ",\"error_message\":\"" << json_escape(error) << "\"";
     }

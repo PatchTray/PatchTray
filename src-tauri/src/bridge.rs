@@ -60,10 +60,7 @@ pub mod ffi {
     }
 }
 
-// Direct FFI for resize_editor — bypasses the cxx bridge to avoid the
-// rust::String/rust::Str type mismatch with AudioEngine.h (which is compiled
-// by CMake and doesn't have cxx types). Uses a plain extern "C" function
-// declared in AudioEngine.h with C-compatible types.
+// Bypasses the cxx bridge for resize_editor to avoid type mismatch with CMake-compiled headers, using plain extern "C".
 #[cfg(windows)]
 extern "C" {
     pub fn patchtray_resize_editor(

@@ -13,6 +13,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <commctrl.h>
+#pragma comment(lib, "Comctl32.lib")
 #endif
 
 namespace patchtray {
@@ -23,7 +25,7 @@ PluginEditorChildWindow::PluginEditorChildWindow(juce::AudioProcessorEditor* edi
                                                  std::function<void()> on_closed,
                                                  std::function<void(int, int)> on_editor_resized)
     : juce::DocumentWindow("",
-                           juce::Colours::black,
+                           juce::Colour(0xff1e1e1e) /* dark gray matching app --card token, not pure black */,
                            0 /* no title-bar buttons */,
                            true),
       on_closed_(std::move(on_closed)),
@@ -39,67 +41,73 @@ PluginEditorChildWindow::PluginEditorChildWindow(juce::AudioProcessorEditor* edi
         setSize(800, 520);
     }
 
-    setVisible(true);
+    setVisible(false);
 
 #if JUCE_WINDOWS
     if (auto* peer = getPeer()) {
-        auto* juce_hwnd = reinterpret_cast<HWND>(peer->getNativeHandle());
+        juce_hwnd_ = reinterpret_cast<HWND>(peer->getNativeHandle());
         auto* parent = reinterpret_cast<HWND>(parent_hwnd);
-        if (juce_hwnd != nullptr && parent != nullptr && ::IsWindow(parent)) {
-            // Convert the top-level JUCE window into a borderless child of the
-            // Tauri window. Strip the popup/overlapped/caption/frame bits and
-            // set WS_CHILD so it lives inside the Tauri window's client area,
-            // occupying the bare native region below the webview strip.
-            LONG_PTR style = ::GetWindowLongPtrW(juce_hwnd, GWL_STYLE);
+        if (juce_hwnd_ != nullptr && parent != nullptr && ::IsWindow(parent)) {
+            // Reparent the top-level JUCE window as a borderless WS_CHILD of the Tauri parent.
+            LONG_PTR style = ::GetWindowLongPtrW(juce_hwnd_, GWL_STYLE);
             style &= ~(WS_POPUP | WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME |
                        WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER |
                        WS_DLGFRAME);
             style |= WS_CHILD | WS_CLIPSIBLINGS;
-            ::SetWindowLongPtrW(juce_hwnd, GWL_STYLE, style);
+            ::SetWindowLongPtrW(juce_hwnd_, GWL_STYLE, style);
 
-            ::SetParent(juce_hwnd, parent);
+            ::SetParent(juce_hwnd_, parent);
 
             const int w = getWidth();
             const int h = getHeight();
-            ::SetWindowPos(juce_hwnd, HWND_TOP,
+            ::SetWindowPos(juce_hwnd_, HWND_TOP,
                            0, strip_height_physical_, w, h,
                            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+
+            // Intercept WM_ERASEBKGND to paint the client area dark gray, preventing a one-frame white flash.
+            subclass_id_ = 1; // arbitrary non-zero ID to identify our subclass
+            ::SetWindowSubclass(juce_hwnd_, &PluginEditorChildWindow::erase_subclass_proc,
+                                subclass_id_, 0);
         }
     }
 #else
     juce::ignoreUnused(parent_hwnd, strip_height_physical);
 #endif
+    // Re-enable visibility after reparenting to activate JUCE peer and preserve content listener.
+    setVisible(true);
     toFront(true);
 }
 
 PluginEditorChildWindow::~PluginEditorChildWindow() {
 #if JUCE_WINDOWS
-    // Detach from the Tauri parent before destruction so tearing down the JUCE
-    // window does not race the parent's own teardown.
+    // Remove the WM_ERASEBKGND subclass FIRST, before the base class chain runs
+    // clearContentComponent(). getPeer() may be null here, so use cached juce_hwnd_.
+    if (juce_hwnd_ != nullptr && subclass_id_ != 0 && ::IsWindow(juce_hwnd_)) {
+        ::RemoveWindowSubclass(juce_hwnd_, &PluginEditorChildWindow::erase_subclass_proc,
+                               subclass_id_);
+        subclass_id_ = 0;
+    }
+
+    // Synchronously hide the Tauri parent BEFORE the base destructor runs
+    // clearContentComponent() -> SetParent(hwnd, nullptr), which causes a
+    // one-frame DWM flash at screen (0,0). Covers all destruction paths.
     if (parent_hwnd_ != 0) {
-        auto* parent = reinterpret_cast<HWND>(parent_hwnd_);
-        if (::IsWindow(parent)) {
-            if (auto* peer = getPeer()) {
-                auto* juce_hwnd = reinterpret_cast<HWND>(peer->getNativeHandle());
-                if (juce_hwnd != nullptr && ::IsWindow(juce_hwnd)) {
-                    ::SetParent(juce_hwnd, nullptr);
-                }
+        if (auto* parent = reinterpret_cast<HWND>(parent_hwnd_)) {
+            if (::IsWindow(parent)) {
+                ::ShowWindow(parent, SW_HIDE);
             }
         }
     }
+
+    setVisible(false);
 #endif
 }
 
 void PluginEditorChildWindow::closeButtonPressed() {
     setVisible(false);
     if (on_closed_) {
-        // Same deferral + exception-boundary pattern as PluginEditorWindow:
-        // on_closed_ erases this window from editor_windows (delete-this), so we
-        // defer to the next message-pump cycle to let closeButtonPressed()
-        // return first. The lambda is try/catch-wrapped because it runs on the
-        // JUCE message thread (= Tauri main thread) and no C++ exception may
-        // unwind into the Rust/Windows event loop. (/EHsc: catches C++
-        // exceptions, not SEH.) This handles Alt+F4 routed to the child.
+        // Defer destruction callback to next message-pump cycle to avoid delete-this stack issues.
+        // Try-catch blocks prevent foreign exceptions from unwinding into the Rust event loop.
         auto cb = std::move(on_closed_);
         juce::MessageManager::callAsync([cb = std::move(cb)]() mutable {
             try {
@@ -134,22 +142,15 @@ void PluginEditorChildWindow::reposition(int strip_height_physical) {
 
 void PluginEditorChildWindow::resize_to(int width, int height, int strip_height_physical) {
     strip_height_physical_ = strip_height_physical;
-    // Suppress the resized() callback during user-driven resize to avoid a
-    // feedback loop (user resize -> RESIZE_EDITOR -> resize_to -> resized() ->
-    // EVENT_EDITOR_RESIZE -> window resize -> ...).
+    // Suppress resized() callback to avoid a feedback loop during programmatic resize.
     suppress_resized_ = true;
 #if JUCE_WINDOWS
-    // Use JUCE's setBounds to resize the component — this keeps the DocumentWindow
-    // and its content component (the VST3 editor) in sync. Calling raw MoveWindow
-    // on the HWND changes the native window size but JUCE's component model doesn
-    // t learn about it, so the content component stays at its old size and leaves
-    // blank space inside the child window.
+    // Use JUCE's setBounds to keep the DocumentWindow and VST3 editor in sync.
+    // Raw MoveWindow on the HWND would leave JUCE's component model unaware of the size change.
     const int child_w = juce::jmax(0, width);
     const int child_h = juce::jmax(0, height - strip_height_physical_);
     setBounds(0, strip_height_physical_, child_w, child_h);
-    // Force the content component to fill the new bounds. setContentOwned with
-    // resizeToFit=true should handle this, but explicitly resizing the content
-    // component ensures the VST3 editor fills the area.
+    // Explicitly resize the content component to ensure the VST3 editor fills the area.
     if (auto* content = getContentComponent()) {
         content->setBounds(0, 0, child_w, child_h);
     }
@@ -161,37 +162,20 @@ void PluginEditorChildWindow::resize_to(int width, int height, int strip_height_
 
 void PluginEditorChildWindow::resized() {
     juce::DocumentWindow::resized();
-    // Only handle plugin-driven resizes (when the editor itself changes size
-    // and setContentOwned auto-resizes the DocumentWindow to fit). User-driven
-    // resizes go through resize_to() which sets suppress_resized_.
+    // Only handle plugin-driven resizes; user-driven resizes go through resize_to() (sets suppress_resized_).
     if (suppress_resized_) return;
     const int w = getWidth();
     const int h = getHeight();
     if (w <= 0 || h <= 0) return;
 
 #if JUCE_WINDOWS
-    // Directly resize the parent Tauri window via Win32 SetWindowPos — one
-    // synchronous call, no event queue, no 10ms poll latency. The old path
-    // (emit EVENT_EDITOR_RESIZE -> event pump polls at 10ms -> set_size -> Resized
-    // -> resize_to) had too much latency and caused choppy resizing ("low fps").
-    //
-    // The parent window size = editor size + strip height (physical px). We
-    // resize the parent, which triggers Tauri's Resized event, which calls
-    // patchtray_resize_editor to resize this JUCE child to fill the area below
-    // the strip. But since the parent is already the right size, the child
-    // resize is immediate.
-    if (parent_hwnd_ != 0) {
-        auto* parent = reinterpret_cast<HWND>(parent_hwnd_);
-        if (::IsWindow(parent)) {
-            const int parent_w = w;
-            const int parent_h = h + strip_height_physical_;
-            // SWP_NOMOVE: keep the window position (don't move it, just resize).
-            // SWP_NOZORDER: keep the z-order (don't change always-on-top).
-            // SWP_NOACTIVATE: don't steal focus.
-            ::SetWindowPos(parent, nullptr, 0, 0, parent_w, parent_h,
-                           SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-    }
+    // NOTE: The parent Tauri window resize is handled exclusively by the Rust
+    // event pump's set_size() call (Tauri's API bypasses tao's WM_GETMINMAXINFO
+    // clamping that blocks raw Win32 SetWindowPos when .resizable(false) is set).
+    // A raw SetWindowPos(parent, ...) here is a silent no-op because tao clamps
+    // the max tracking size to the current size. We rely on on_editor_resized_()
+    // below to push EVENT_EDITOR_RESIZE to the event pump, which calls set_size().
+    juce::ignoreUnused(parent_hwnd_, strip_height_physical_);
 #endif
 
     // Still emit the event for the event pump to resize the strip webview width
@@ -202,5 +186,25 @@ void PluginEditorChildWindow::resized() {
         on_editor_resized_(w, h);
     }
 }
+
+#if JUCE_WINDOWS
+// WM_ERASEBKGND subclass: paints the client area dark gray (#1e1e1e) to prevent
+// a white flash before the VST3 plugin renders its first frame.
+LRESULT CALLBACK PluginEditorChildWindow::erase_subclass_proc(
+    HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+    UINT_PTR subclass_id, DWORD_PTR /*ref_data*/)
+{
+    if (msg == WM_ERASEBKGND) {
+        static HBRUSH dark_brush = ::CreateSolidBrush(RGB(0x1e, 0x1e, 0x1e));
+        RECT rc{};
+        if (::GetClientRect(hwnd, &rc)) {
+            auto* hdc = reinterpret_cast<HDC>(wparam);
+            ::FillRect(hdc, &rc, dark_brush);
+        }
+        return TRUE; // background erased; suppress default white fill
+    }
+    return ::DefSubclassProc(hwnd, msg, wparam, lparam);
+}
+#endif
 
 }  // namespace patchtray

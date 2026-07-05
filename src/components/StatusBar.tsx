@@ -5,11 +5,20 @@ import type { DeviceState } from "../types";
 type StatusBarProps = {
   deviceState: DeviceState;
   statusRunning: boolean;
-  latencyMs: number;
-  latencySamples: number;
+  totalLatencyMs: number;
+  totalLatencySamples: number;
+  pluginLatencyMs: number;
+  hardwareLatencyMs: number;
 };
 
-export function StatusBar({ deviceState, statusRunning, latencyMs, latencySamples }: StatusBarProps) {
+export function StatusBar({
+  deviceState,
+  statusRunning,
+  totalLatencyMs,
+  totalLatencySamples,
+  pluginLatencyMs,
+  hardwareLatencyMs,
+}: StatusBarProps) {
   return (
     <footer className="h-8 bg-card border-t border-border flex items-center justify-between px-4 text-xs text-muted-foreground z-20 shadow-sm transition-colors duration-200 select-none shrink-0">
       <div className="flex items-center gap-4">
@@ -28,7 +37,12 @@ export function StatusBar({ deviceState, statusRunning, latencyMs, latencySample
       <div className="flex items-center gap-4">
         <div className="flex items-center gap-1.5">
           <Clock className="h-3.5 w-3.5 text-muted-foreground" />
-          <span>Latency Sum: <span className="text-foreground font-semibold">{latencyMs.toFixed(1)} ms ({latencySamples} samples)</span></span>
+          <span>
+            Latency RTL: <span className="text-foreground font-semibold">{totalLatencyMs.toFixed(1)} ms ({totalLatencySamples} samples)</span>
+            <span className="text-[10px] text-muted-foreground ml-1">
+              (Plugins: {pluginLatencyMs.toFixed(1)} ms | ASIO: {hardwareLatencyMs.toFixed(1)} ms)
+            </span>
+          </span>
         </div>
         <div className="h-4 w-px bg-border" />
         <div className={`flex items-center gap-1.5 font-semibold transition-colors duration-200 ${statusRunning ? "text-emerald-500" : "text-muted-foreground"}`}>

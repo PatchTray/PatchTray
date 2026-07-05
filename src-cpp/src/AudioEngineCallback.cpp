@@ -414,6 +414,29 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
         }
     }
 
+    // LAYER 3: log buffer sizing on the first call so we can confirm the
+    // pre-allocation (set_graph) matches the RT sizing formula and that
+    // setSize(avoidReallocating=true) never reallocates. Scoped block keeps
+    // the diagnostic loop index from shadowing the main loop's `i`.
+    if (pg_n == 1) {
+        for (std::size_t di = 0; di < graph.nodes.size(); ++di) {
+            auto& dnode = graph.nodes[di];
+            auto& d_in_buf = *graph.input_buffers[di];
+            auto& d_out_buf = *graph.output_buffers[di];
+            int plugin_in = -1, plugin_out = -1;
+            if (dnode.type == "plugin" && dnode.plugin != nullptr) {
+                plugin_in = dnode.plugin->getTotalNumInputChannels();
+                plugin_out = dnode.plugin->getTotalNumOutputChannels();
+            }
+            RT_DBG_LOGF("  node[%s] type=%s num_in=%d num_out=%d plugin_in=%d plugin_out=%d "
+                        "in_buf_ch=%d out_buf_ch=%d out_buf_alloc_samples=%d",
+                        dnode.id.toStdString().c_str(), dnode.type.toStdString().c_str(),
+                        dnode.num_inputs, dnode.num_outputs, plugin_in, plugin_out,
+                        d_in_buf.getNumChannels(), d_out_buf.getNumChannels(),
+                        d_out_buf.getNumSamples());
+        }
+    }
+
     juce::MidiBuffer midi;
 
     for (std::size_t i = 0; i < graph.nodes.size(); ++i) {
@@ -421,7 +444,19 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
         auto& in_buf = *graph.input_buffers[i];
         auto& out_buf = *graph.output_buffers[i];
         in_buf.setSize(std::max(1, node.num_inputs), numSamples, false, false, true);
-        out_buf.setSize(std::max(1, node.num_outputs), numSamples, false, false, true);
+        int out_ch;
+        if (node.type == "plugin") {
+            out_ch = std::max({1, node.num_inputs, node.num_outputs});
+            if (node.plugin != nullptr) {
+                const int plugin_in = node.plugin->getTotalNumInputChannels();
+                const int plugin_out = node.plugin->getTotalNumOutputChannels();
+                if (plugin_in > 0) out_ch = std::max(out_ch, plugin_in);
+                if (plugin_out > 0) out_ch = std::max(out_ch, plugin_out);
+            }
+        } else {
+            out_ch = std::max(1, node.num_outputs);
+        }
+        out_buf.setSize(out_ch, numSamples, false, false, true);
         const int workSamples = std::min({numSamples, in_buf.getNumSamples(), out_buf.getNumSamples()});
         jassert(workSamples == numSamples);  // buffers should be pre-allocated to max
         in_buf.clear();

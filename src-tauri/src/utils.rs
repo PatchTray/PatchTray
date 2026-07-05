@@ -40,12 +40,10 @@ pub fn updater_config_exists(app: &tauri::AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-// Kept for fallback (old PluginEditorWindow path). No longer wired to a command
-// after the child-window spike replaced open_plugin_editor.
+// Fallback helper for raw HWND, currently unused.
 #[cfg(windows)]
 #[allow(dead_code)]
 pub fn main_window_hwnd(window: &tauri::Window) -> Result<usize, String> {
-    // `hwnd()` returns the raw Win32 window handle for the WebView2 host window.
     let hwnd = window.hwnd().map_err(|e| e.to_string())?;
     Ok(hwnd.0 as usize)
 }
@@ -56,8 +54,7 @@ pub fn main_window_hwnd(_window: &tauri::Window) -> Result<usize, String> {
     Err("native owned window is only supported on Windows".into())
 }
 
-// Returns the raw Win32 HWND of any Tauri window as a usize, for passing across
-// the FFI boundary to the C++ engine (which reparents the JUCE child into it).
+// Returns the Win32 HWND of a Tauri window for passing to the C++ engine.
 #[cfg(windows)]
 pub fn window_hwnd(window: &tauri::Window) -> Result<usize, String> {
     let hwnd = window.hwnd().map_err(|e| e.to_string())?;

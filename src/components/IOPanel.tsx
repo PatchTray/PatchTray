@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { SlidersHorizontal } from "lucide-react";
 import type { Telemetry } from "../types";
 
 interface IOPanelProps {
@@ -6,6 +7,8 @@ interface IOPanelProps {
   inputGain: number;
   outputGain: number;
   onGainChange: (type: "input" | "output", value: number) => void;
+  isCollapsed?: boolean;
+  onExpandSection?: () => void;
 }
 
 export function IOPanel({
@@ -13,6 +16,8 @@ export function IOPanel({
   inputGain,
   outputGain,
   onGainChange,
+  isCollapsed = false,
+  onExpandSection,
 }: IOPanelProps) {
   const [inClipped, setInClipped] = useState(false);
   const [outClipped, setOutClipped] = useState(false);
@@ -31,6 +36,10 @@ export function IOPanel({
   const outRmsRRef = useRef<HTMLDivElement>(null);
   const outPeakHoldLRef = useRef<HTMLDivElement>(null);
   const outPeakHoldRRef = useRef<HTMLDivElement>(null);
+
+  // Rail mode mini meter refs
+  const railMeterLRef = useRef<HTMLDivElement>(null);
+  const railMeterRRef = useRef<HTMLDivElement>(null);
 
   // Animation values stored in ref to avoid triggering React re-renders
   const animState = useRef({
@@ -62,13 +71,13 @@ export function IOPanel({
     targetOutRmsR: -60,
   });
 
-  // Convert linear amplitude (0.0 to 1.0+) to dB (-60 to +12)
+
   const ampToDb = (amp: number) => {
     if (amp <= 0.001) return -60;
     return Math.max(-60, Math.min(12, 20 * Math.log10(amp)));
   };
 
-  // Sync incoming telemetry with animation target values
+
   useEffect(() => {
     const s = animState.current;
 
@@ -91,7 +100,7 @@ export function IOPanel({
     }
   }, [telemetry]);
 
-  // Animation loop for decay and peak hold
+
   useEffect(() => {
     let lastTime = performance.now();
     let animFrameId: number;
@@ -110,7 +119,7 @@ export function IOPanel({
 
       const s = animState.current;
 
-      // Ballistics configuration
+
       const peakDecayRate = 25; // dB per second
       const rmsDecayRate = 35;  // dB per second
       const holdDecayRate = 12; // dB per second
@@ -144,7 +153,7 @@ export function IOPanel({
         return { val: newCurrent, hold: newHold, holdTime: newHoldTime };
       };
 
-      // Process Input Left / Right
+
       const inL = processChannel(s.inPeakL, s.targetInPeakL, peakDecayRate, s.inPeakHoldL, s.inPeakHoldTimeL);
       s.inPeakL = inL.val; s.inPeakHoldL = inL.hold; s.inPeakHoldTimeL = inL.holdTime;
 
@@ -154,7 +163,7 @@ export function IOPanel({
       s.inRmsL = s.targetInRmsL > s.inRmsL ? s.targetInRmsL : Math.max(-60, s.inRmsL - rmsDecayRate * dt);
       s.inRmsR = s.targetInRmsR > s.inRmsR ? s.targetInRmsR : Math.max(-60, s.inRmsR - rmsDecayRate * dt);
 
-      // Process Output Left / Right
+
       const outL = processChannel(s.outPeakL, s.targetOutPeakL, peakDecayRate, s.outPeakHoldL, s.outPeakHoldTimeL);
       s.outPeakL = outL.val; s.outPeakHoldL = outL.hold; s.outPeakHoldTimeL = outL.holdTime;
 
@@ -179,6 +188,10 @@ export function IOPanel({
       if (outPeakHoldLRef.current) outPeakHoldLRef.current.style.bottom = `${dbToPercent(s.outPeakHoldL)}%`;
       if (outPeakHoldRRef.current) outPeakHoldRRef.current.style.bottom = `${dbToPercent(s.outPeakHoldR)}%`;
 
+
+      if (railMeterLRef.current) railMeterLRef.current.style.height = `${dbToPercent(s.inRmsL)}%`;
+      if (railMeterRRef.current) railMeterRRef.current.style.height = `${dbToPercent(s.inRmsR)}%`;
+
       animFrameId = requestAnimationFrame(updateMeters);
     };
 
@@ -190,6 +203,39 @@ export function IOPanel({
     if (db <= -60) return "-∞ dB";
     return `${db > 0 ? "+" : ""}${db.toFixed(1)} dB`;
   };
+
+  if (isCollapsed) {
+    return (
+      <div className="rail-btn-group relative flex justify-center">
+        <button
+          onClick={onExpandSection}
+          className="p-3 hover:bg-secondary text-muted-foreground hover:text-foreground rounded-xl transition-all duration-150 cursor-pointer flex flex-col items-center gap-1.5 shrink-0"
+        >
+          <SlidersHorizontal className="h-5 w-5" />
+
+          <div className="flex gap-[2px] h-3 w-5 bg-black/20 rounded-[1px] p-[0.5px] items-end justify-center overflow-hidden">
+            <div className="h-full w-1.5 bg-neutral-800 dark:bg-neutral-900 rounded-[0.5px] overflow-hidden relative">
+              <div
+                ref={railMeterLRef}
+                className="absolute bottom-0 left-0 right-0 w-full bg-emerald-500 transition-[height] duration-75"
+                style={{ height: "0%" }}
+              />
+            </div>
+            <div className="h-full w-1.5 bg-neutral-800 dark:bg-neutral-900 rounded-[0.5px] overflow-hidden relative">
+              <div
+                ref={railMeterRRef}
+                className="absolute bottom-0 left-0 right-0 w-full bg-emerald-500 transition-[height] duration-75"
+                style={{ height: "0%" }}
+              />
+            </div>
+          </div>
+        </button>
+        <div className="rail-tooltip bg-popover text-popover-foreground border border-border text-xs px-2.5 py-1.5 rounded-lg shadow-md font-semibold">
+          Master I/O Gain & Meters (In: <span className="font-mono">{formatDb(inputGain)}</span> / Out: <span className="font-mono">{formatDb(outputGain)}</span>)
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="p-4 border-b border-border flex flex-col gap-3">
@@ -211,7 +257,7 @@ export function IOPanel({
           </div>
 
           <div className="flex items-center justify-between gap-2.5 h-36 w-full">
-            {/* Gain Slider */}
+
             <div className="relative w-8 h-32 flex items-center justify-center">
               <div className="absolute top-0 bottom-0 w-[3px] bg-secondary rounded-full border border-border/40 pointer-events-none" />
               <input
@@ -240,11 +286,11 @@ export function IOPanel({
               />
             </div>
 
-            {/* Stereo Meters */}
+
             <div className="flex gap-1 h-32 relative flex-1 justify-center items-end bg-black/10 dark:bg-black/25 rounded-md p-1 border border-border/20">
-              {/* L Channel */}
+
               <div className="relative h-full w-2.5 bg-black/20 dark:bg-black/45 rounded-xs overflow-hidden">
-                {/* RMS Bar */}
+
                 <div ref={inRmsLRef} className="absolute bottom-0 left-0 right-0 w-full overflow-hidden" style={{ height: "0%" }}>
                   <div
                     className="absolute bottom-0 left-0 right-0 w-full opacity-60"
@@ -254,7 +300,7 @@ export function IOPanel({
                     }}
                   />
                 </div>
-                {/* Peak Bar */}
+
                 <div ref={inPeakLRef} className="absolute bottom-0 left-[25%] right-[25%] w-[50%] overflow-hidden" style={{ height: "0%" }}>
                   <div
                     className="absolute bottom-0 left-0 right-0 w-full"
@@ -264,7 +310,7 @@ export function IOPanel({
                     }}
                   />
                 </div>
-                {/* Peak Hold Marker */}
+
                 <div
                   ref={inPeakHoldLRef}
                   className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10 shadow-[0_1px_2px_rgba(255,255,255,0.7)]"
@@ -272,9 +318,9 @@ export function IOPanel({
                 />
               </div>
 
-              {/* R Channel */}
+
               <div className="relative h-full w-2.5 bg-black/20 dark:bg-black/45 rounded-xs overflow-hidden">
-                {/* RMS Bar */}
+
                 <div ref={inRmsRRef} className="absolute bottom-0 left-0 right-0 w-full overflow-hidden" style={{ height: "0%" }}>
                   <div
                     className="absolute bottom-0 left-0 right-0 w-full opacity-60"
@@ -284,7 +330,7 @@ export function IOPanel({
                     }}
                   />
                 </div>
-                {/* Peak Bar */}
+
                 <div ref={inPeakRRef} className="absolute bottom-0 left-[25%] right-[25%] w-[50%] overflow-hidden" style={{ height: "0%" }}>
                   <div
                     className="absolute bottom-0 left-0 right-0 w-full"
@@ -294,7 +340,7 @@ export function IOPanel({
                     }}
                   />
                 </div>
-                {/* Peak Hold Marker */}
+
                 <div
                   ref={inPeakHoldRRef}
                   className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10 shadow-[0_1px_2px_rgba(255,255,255,0.7)]"
@@ -303,7 +349,7 @@ export function IOPanel({
               </div>
             </div>
 
-            {/* Scale */}
+
             <div className="relative w-6 h-32 text-[8px] font-mono text-muted-foreground/60 select-none">
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "100%" }}>+12</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "83.3%" }}>0</span>
@@ -339,7 +385,7 @@ export function IOPanel({
           </div>
 
           <div className="flex items-center justify-between gap-2.5 h-36 w-full">
-            {/* Gain Slider */}
+
             <div className="relative w-8 h-32 flex items-center justify-center">
               <div className="absolute top-0 bottom-0 w-[3px] bg-secondary rounded-full border border-border/40 pointer-events-none" />
               <input
@@ -368,11 +414,11 @@ export function IOPanel({
               />
             </div>
 
-            {/* Stereo Meters */}
+
             <div className="flex gap-1 h-32 relative flex-1 justify-center items-end bg-black/10 dark:bg-black/25 rounded-md p-1 border border-border/20">
-              {/* L Channel */}
+
               <div className="relative h-full w-2.5 bg-black/20 dark:bg-black/45 rounded-xs overflow-hidden">
-                {/* RMS Bar */}
+
                 <div ref={outRmsLRef} className="absolute bottom-0 left-0 right-0 w-full overflow-hidden" style={{ height: "0%" }}>
                   <div
                     className="absolute bottom-0 left-0 right-0 w-full opacity-60"
@@ -382,7 +428,7 @@ export function IOPanel({
                     }}
                   />
                 </div>
-                {/* Peak Bar */}
+
                 <div ref={outPeakLRef} className="absolute bottom-0 left-[25%] right-[25%] w-[50%] overflow-hidden" style={{ height: "0%" }}>
                   <div
                     className="absolute bottom-0 left-0 right-0 w-full"
@@ -392,7 +438,7 @@ export function IOPanel({
                     }}
                   />
                 </div>
-                {/* Peak Hold Marker */}
+
                 <div
                   ref={outPeakHoldLRef}
                   className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10 shadow-[0_1px_2px_rgba(255,255,255,0.7)]"
@@ -400,9 +446,9 @@ export function IOPanel({
                 />
               </div>
 
-              {/* R Channel */}
+
               <div className="relative h-full w-2.5 bg-black/20 dark:bg-black/45 rounded-xs overflow-hidden">
-                {/* RMS Bar */}
+
                 <div ref={outRmsRRef} className="absolute bottom-0 left-0 right-0 w-full overflow-hidden" style={{ height: "0%" }}>
                   <div
                     className="absolute bottom-0 left-0 right-0 w-full opacity-60"
@@ -412,7 +458,7 @@ export function IOPanel({
                     }}
                   />
                 </div>
-                {/* Peak Bar */}
+
                 <div ref={outPeakRRef} className="absolute bottom-0 left-[25%] right-[25%] w-[50%] overflow-hidden" style={{ height: "0%" }}>
                   <div
                     className="absolute bottom-0 left-0 right-0 w-full"
@@ -422,7 +468,7 @@ export function IOPanel({
                     }}
                   />
                 </div>
-                {/* Peak Hold Marker */}
+
                 <div
                   ref={outPeakHoldRRef}
                   className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10 shadow-[0_1px_2px_rgba(255,255,255,0.7)]"
@@ -431,7 +477,7 @@ export function IOPanel({
               </div>
             </div>
 
-            {/* Scale */}
+
             <div className="relative w-6 h-32 text-[8px] font-mono text-muted-foreground/60 select-none">
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "100%" }}>+12</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "83.3%" }}>0</span>

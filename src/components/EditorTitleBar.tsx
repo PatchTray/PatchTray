@@ -3,20 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { Minus, X } from "lucide-react";
 import { useEffect } from "react";
 
-// Title-bar strip rendered inside the plugin-editor window's top child webview.
-// The bare native region below hosts the reparented JUCE plugin editor (WS_CHILD).
-// Mirrors the main Header's window-control styling and theme.
+// Title-bar strip for plugin-editor window, mirroring the main Header's style and theme.
 export function EditorTitleBar() {
   const win = getCurrentWindow();
   const params = new URLSearchParams(window.location.search);
-  // URLSearchParams already percent-decodes the value; prefer the plugin name,
-  // fall back to the node ID, then a generic label.
+  // Extract title from parameters (name -> nodeId -> default label).
   const title = params.get("name") || params.get("nodeId") || "Plugin Editor";
 
-  // Match the main window's theme. The main app stores the theme in localStorage
-  // and applies it via the `dark` class on <html>. This strip webview loads the
-  // same bundle, so it shares localStorage — read the theme and apply the class
-  // here too so the title bar matches the main window's dark/light appearance.
+  // Sync local theme state with the main window using shared localStorage.
   useEffect(() => {
     const saved = localStorage.getItem("theme");
     const isDark = saved !== "light";

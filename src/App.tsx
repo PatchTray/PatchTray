@@ -32,6 +32,8 @@ const initialDeviceState: DeviceState = {
   driver_name: "No ASIO device open",
   sample_rate: 0,
   buffer_size: 0,
+  input_latency: 0,
+  output_latency: 0,
 };
 
 function App() {
@@ -160,14 +162,12 @@ function App() {
   const openEditor = useCallback((id: string, name?: string) => {
     runCommand(async () => {
       await invoke("open_plugin_editor", { nodeId: id, pluginName: name ?? id });
-      setNodes((nds) => nds.map((node) => node.id === id ? { ...node, data: { ...node.data, editorOpen: true } } : node));
     });
   }, []);
 
   const closeEditor = useCallback((id: string) => {
     runCommand(async () => {
       await invoke("close_plugin_editor", { nodeId: id });
-      setNodes((nds) => nds.map((node) => node.id === id ? { ...node, data: { ...node.data, editorOpen: false } } : node));
     });
   }, []);
 
@@ -330,9 +330,7 @@ function App() {
       }
       if (kind === 5) setError(message);
       if (kind === 4) {
-        // EVENT_WINDOW: authoritative editorOpen sync from the C++ engine.
-        // code 0 = opened, code 2 = closed, code 1 = error.
-        // message: "plugin editor opened:<nodeId>" / "plugin editor closed:<nodeId>".
+        // EVENT_WINDOW: Authoritative editor status sync from C++ engine (code 0 = open, 2 = closed, 1 = error).
         const openedPrefix = "plugin editor opened:";
         const closedPrefix = "plugin editor closed:";
         if (message.startsWith(openedPrefix) || message.startsWith(closedPrefix)) {
@@ -356,24 +354,14 @@ function App() {
     };
   }, []);
 
-  // Save selected device to local storage
+
   useEffect(() => {
     if (selectedDevice) {
       localStorage.setItem("selectedDevice", selectedDevice);
     }
   }, [selectedDevice]);
 
-  // Open the selected ASIO device when the engine is running and selectedDevice is set.
-  // Sends the input/output node selectedChannels so the C++ engine activates the
-  // correct ASIO channels (e.g. channels 2-3 for Voicemeeter IN #2 inserts, not
-  // the default 0-1 which may have inserts bypassed).
-  //
-  // CRITICAL: The dependency must be a STABLE string key derived from the channel
-  // selection, NOT the `nodes` array itself. The `nodes` array changes reference on
-  // every render (telemetry updates, deviceState changes, etc.), which would cause
-  // this effect to re-fire endlessly — sending open_device commands in an infinite
-  // ~200ms loop. By deriving a string key ("deviceName|in0,in1|out0,out1"), the
-  // effect only re-fires when the device name or channel selection actually changes.
+  // Open selected ASIO device. CRITICAL: dependency key must be a stable string derived from channel selection (not the raw nodes array) to avoid infinite loops during telemetry/state updates.
   const inputNode = nodes.find((n) => n.data.type === "input");
   const outputNode = nodes.find((n) => n.data.type === "output");
   const inputChannels = inputNode?.data.selectedChannels ?? [0, 1];
@@ -396,7 +384,7 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openDeviceKey, engineRunning]);
 
-  // Auto-start the engine and enumerate devices on app launch
+
   useEffect(() => {
     const initApp = async () => {
       try {
@@ -478,7 +466,7 @@ function App() {
     applyGainThrottled(newInput, newOutput);
   };
 
-  // Sync gain to the C++ engine when the engine runs or on initial startup
+
   useEffect(() => {
     if (engineRunning) {
       applyGainThrottled(inputGain, outputGain, true);
@@ -494,17 +482,13 @@ function App() {
   }, []);
 
   const handleToggleEngine = () => runCommand(async () => {
-    // The engine control thread runs for the whole app lifetime (spawned once on
-    // mount). Interactive toggle is a DEVICE open/close, never a thread restart.
+    // Engine control thread runs for app lifetime; interactive toggle only opens/closes the device.
     if (engineRunning) {
-      // Toggle OFF: close the device only. The [openDeviceKey, engineRunning]
-      // effect will NOT re-open because engineRunning is now false.
+
       await invoke("close_device");
       setEngineRunning(false);
     } else {
-      // Toggle ON: flipping engineRunning true triggers the
-      // [openDeviceKey, engineRunning] effect, which calls open_device.
-      // No start_engine needed — the control thread is already running.
+
       setEngineRunning(true);
       await invoke("enumerate_devices");
     }
@@ -693,7 +677,15 @@ function App() {
   }, [graphSig, engineRunning]);
 
   const statusRunning = deviceState.status === "Running";
-  const latencyMs = deviceState.sample_rate > 0 ? (latencySamples / deviceState.sample_rate) * 1000 : 0;
+  const sampleRate = deviceState.sample_rate || 48000;
+  const pluginLatencySamples = latencySamples;
+  const pluginLatencyMs = sampleRate > 0 ? (pluginLatencySamples / sampleRate) * 1000 : 0;
+
+  const hardwareLatencySamples = (deviceState.input_latency ?? 0) + (deviceState.output_latency ?? 0);
+  const hardwareLatencyMs = sampleRate > 0 ? (hardwareLatencySamples / sampleRate) * 1000 : 0;
+
+  const totalLatencyMs = pluginLatencyMs + hardwareLatencyMs;
+  const totalLatencySamples = pluginLatencySamples + hardwareLatencySamples;
 
   return (
     <main className="flex h-screen w-screen flex-col overflow-hidden bg-background text-foreground font-sans" style={{ zoom: uiScale / 100 }}>
@@ -720,7 +712,9 @@ function App() {
         <Sidebar
           statusRunning={statusRunning}
           telemetry={telemetry}
-          latencyMs={latencyMs}
+          pluginLatencyMs={pluginLatencyMs}
+          hardwareLatencyMs={hardwareLatencyMs}
+          totalLatencyMs={totalLatencyMs}
           searchQuery={searchQuery}
           onSearchQueryChange={setSearchQuery}
           filteredPlugins={filteredPlugins}
@@ -764,8 +758,10 @@ function App() {
       <StatusBar
         deviceState={deviceState}
         statusRunning={statusRunning}
-        latencyMs={latencyMs}
-        latencySamples={latencySamples}
+        totalLatencyMs={totalLatencyMs}
+        totalLatencySamples={totalLatencySamples}
+        pluginLatencyMs={pluginLatencyMs}
+        hardwareLatencyMs={hardwareLatencyMs}
       />
 
       {settingsOpen && (

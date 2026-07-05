@@ -13,6 +13,8 @@ std::string device_state_json(const char* status,
                               const juce::String& driver_name,
                               double sample_rate,
                               int buffer_size,
+                              int input_latency_samples = 0,
+                              int output_latency_samples = 0,
                               const juce::String& error = {});
 
 std::string plugin_status_json(const char* status,

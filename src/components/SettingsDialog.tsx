@@ -488,7 +488,7 @@ function PluginsSettings({
     }
   };
 
-  // Get unique developers
+
   const developers = useMemo(() => {
     const devs = new Set<string>();
     libraryPlugins.forEach((p) => {
@@ -497,7 +497,7 @@ function PluginsSettings({
     return Array.from(devs).sort();
   }, [libraryPlugins]);
 
-  // Filter plugins
+
   const displayedPlugins = useMemo(() => {
     return libraryPlugins.filter((p) => {
       const matchesSearch =
@@ -517,13 +517,13 @@ function PluginsSettings({
         </p>
       </div>
 
-      {/* Directory Management */}
+
       <div className="flex flex-col gap-3.5 border border-neutral-900 rounded-lg p-4 bg-neutral-900/10">
         <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">
           Scan Directories
         </label>
         
-        {/* List of directories */}
+
         <div className="flex flex-col gap-1.5 max-h-[100px] overflow-y-auto pr-1">
           {pluginDirs.length === 0 ? (
             <div className="text-xs text-neutral-600 italic">No custom directories configured.</div>
@@ -544,7 +544,7 @@ function PluginsSettings({
           )}
         </div>
 
-        {/* Add directory form */}
+
         <div className="flex gap-2">
           <input
             type="text"
@@ -572,7 +572,7 @@ function PluginsSettings({
         </div>
       </div>
 
-      {/* Plugin Listing & Filters */}
+
       <div className="flex flex-col gap-3">
         <div className="flex items-center justify-between">
           <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">
@@ -580,7 +580,7 @@ function PluginsSettings({
           </label>
         </div>
 
-        {/* Filters */}
+
         <div className="flex gap-2">
           <div className="relative flex-1">
             <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-neutral-500" />
@@ -606,7 +606,7 @@ function PluginsSettings({
           </select>
         </div>
 
-        {/* Plugin Table/List */}
+
         <div className="border border-neutral-900 rounded-lg bg-neutral-900/10 overflow-hidden flex flex-col max-h-[160px] min-h-[100px] overflow-y-auto">
           {displayedPlugins.length === 0 ? (
             <div className="text-xs text-neutral-600 italic p-4 text-center">No plugins match current filters.</div>

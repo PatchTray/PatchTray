@@ -267,7 +267,8 @@ struct AudioEngine::Impl {
     std::atomic<double>& output_gain;
     AudioEngineCallback audio_callback;
     juce::AudioDeviceManager device_manager;
-    bool audio_callback_registered{false};
+    std::atomic<bool> audio_callback_registered{false};
+    std::atomic<bool> device_switch_in_progress{false};
     bool device_manager_initialised{false};
     juce::String active_driver_name;
 
@@ -281,6 +282,10 @@ struct AudioEngine::Impl {
     // with the old graph. They are drained on the next successful quiesce or on
     // engine shutdown. See issue: plugin-audio-static.md (H6).
     std::unordered_map<std::string, PluginCacheEntry> pending_retirement;
+    // Defer destruction of an old GraphSnapshot whose quiesce wait TIMED OUT.
+    // Its output_buffers/input_buffers may still be in use by the RT callback.
+    // Drained on the next successful quiesce or on engine shutdown.
+    std::unique_ptr<GraphSnapshot> pending_graph_retirement;
     std::unordered_map<std::string, std::unique_ptr<PluginEditorChildWindow>> editor_windows;
     std::unique_ptr<GraphSnapshot> active_graph;
     int last_latency_samples{0};
@@ -343,6 +348,8 @@ struct AudioEngine::Impl {
             }
         }
         pending_retirement.clear();
+        // Drain a previously-deferred graph from a prior timed-out quiesce.
+        pending_graph_retirement.reset();
         // H6: destroying editor_windows can fire per-window close callbacks that
         // call editor_windows.erase(key). Erasing from the map while it is being
         // destroyed is undefined behaviour. Detach the map first (move out), then
@@ -406,8 +413,13 @@ struct AudioEngine::Impl {
         // duplicate event that desyncs the frontend label. emit_state=false
         // keeps the event path quiet; the command-driven close already
         // emitted the authoritative "Stopped" event.
-        const bool device_still_open = audio_callback_registered ||
-                                       device_manager.getCurrentAudioDevice() != nullptr;
+        // The audio_callback_registered flag is the authoritative source for
+        // whether we need to close. We deliberately do NOT call
+        // device_manager.getCurrentAudioDevice() here: that pointer can UAF
+        // if a device switch (close+reopen on the message thread) is in
+        // flight, and the callback flag already tells us whether we own a
+        // registered callback that must be removed.
+        const bool device_still_open = audio_callback_registered.load(std::memory_order_acquire);
         if (device_still_open) {
             dbg_log("control_loop: device still open, calling close_device(emit_state=false)");
             close_device(false);
@@ -644,7 +656,7 @@ struct AudioEngine::Impl {
             "open_device: on_message_thread=" + juce::String(on_msg_thread ? "true" : "false").toStdString()});
         dbg_logf("open_device_on_message_thread: ENTER on_msg_thread=%d initialised=%d cb_registered=%d",
                  on_msg_thread ? 1 : 0, device_manager_initialised ? 1 : 0,
-                 audio_callback_registered ? 1 : 0);
+                 audio_callback_registered.load(std::memory_order_acquire) ? 1 : 0);
 
         // For the first open, close_device is a no-op (nothing to close).
         // For subsequent switches, just remove the callback before switching.
@@ -653,10 +665,10 @@ struct AudioEngine::Impl {
             dbg_log("open_device_on_message_thread: first open, calling close_device_on_message_thread(false)");
             close_device_on_message_thread(false);
         } else {
-            if (audio_callback_registered) {
+            if (audio_callback_registered.load(std::memory_order_acquire)) {
                 dbg_log("open_device_on_message_thread: removing audio callback before switch");
                 device_manager.removeAudioCallback(&audio_callback);
-                audio_callback_registered = false;
+                audio_callback_registered.store(false, std::memory_order_release);
             }
         }
 
@@ -664,7 +676,7 @@ struct AudioEngine::Impl {
         if (type == nullptr) {
             dbg_log("open_device_on_message_thread: ASIO device type is unavailable");
             push_event(Event{EVENT_DEVICE_STATE, 1,
-                             device_state_json("Error", requested_name, 0.0, 0,
+                             device_state_json("Error", requested_name, 0.0, 0, 0, 0,
                                                "ASIO device type is unavailable")});
             return;
         }
@@ -675,7 +687,7 @@ struct AudioEngine::Impl {
             dbg_logf("open_device_on_message_thread: device \"%s\" not found in scan",
                      requested_name.toStdString().c_str());
             push_event(Event{EVENT_DEVICE_STATE, 1,
-                             device_state_json("Error", requested_name, 0.0, 0,
+                             device_state_json("Error", requested_name, 0.0, 0, 0, 0,
                                                "ASIO device was not found")});
             return;
         }
@@ -741,24 +753,22 @@ struct AudioEngine::Impl {
 
         // Sample rate / buffer size policy:
         //  - First open: leave sr/bs at 0 so JUCE picks the driver's defaults.
-        //  - Channel switch (re-init): deliberately ZERO sr/bs rather than
-        //    preserving the old device's values. Some ASIO drivers have
-        //    channel-count-dependent buffer limits; feeding the old sr/bs to
-        //    initialise() for a different channel mask can cause createBuffers()
-        //    to allocate an incompatible size and fault (H2). Letting JUCE
-        //    re-probe defaults for the new channel config is safer.
+        //  - Channel switches use the live setup returned by JUCE and only
+        //    change the active channel bitmasks.
         //  - The channel bitmasks (setup.inputChannels / outputChannels) are
-        //    ALWAYS preserved — they are the whole point of the re-init branch.
+        //    ALWAYS preserved for the first-open initialise call.
         setup.sampleRate = 0.0;
         setup.bufferSize = 0;
 
-        // Use initialise on the first open. For subsequent switches, some ASIO
-        // drivers (notably Voicemeeter Insert) fail with "Can't create i/o
-        // buffers" when setAudioDeviceSetup tries to change the active channel
-        // mask on an already-open device. The fix: close the device fully
-        // (closeAudioDevice) and re-initialise with the new channel masks,
-        // rather than calling setAudioDeviceSetup. This forces the driver to
-        // tear down and recreate its I/O buffers for the new channel set.
+        // Use initialise on the first open. For subsequent channel switches,
+        // fully close the device (releasing the ASIO COM object) and re-run
+        // initialise with the new channel masks. Many virtual/hardware ASIO
+        // drivers cannot reconfigure input channel buffers on a live COM
+        // object via setAudioDeviceSetup (fails with "Can't create i/o buffers"
+        // on Voicemeeter Potato), so a full COM release + CoCreateInstance is
+        // required. device_switch_in_progress stays set across the entire
+        // close+sleep+reopen sequence so publish_telemetry suppresses polling
+        // the dying device pointer.
         juce::String init_error;
         bool seh_faulted = false;
         if (!device_manager_initialised) {
@@ -771,29 +781,31 @@ struct AudioEngine::Impl {
             dbg_logf("open_device_on_message_thread: initialise returned faulted=%d error=\"%s\"",
                      seh_faulted ? 1 : 0, init_error.toStdString().c_str());
         } else {
-            // Close the existing device fully so the ASIO driver releases its
-            // I/O buffers. Then re-initialise with the new channel masks.
-            dbg_log("open_device_on_message_thread: closing device before channel switch (closeAudioDevice + re-initialise)");
+            dbg_log("open_device_on_message_thread: tearing down device before channel switch (full COM reload)");
+            device_switch_in_progress.store(true, std::memory_order_release);
+
+            // Remove callback already done above. Close fully to release the ASIO COM object.
+            // closeAudioDevice() destroys the ASIOAudioIODevice -> destructor calls removeCurrentDriver()
+            // -> asioObject->Release() -> COM object freed. This is required because Voicemeeter
+            // (and many virtual/hardware ASIO drivers) cannot reconfigure input channel buffers
+            // on a live COM object via setAudioDeviceSetup (fails with "Can't create i/o buffers").
             device_manager.closeAudioDevice();
-            dbg_log("open_device_on_message_thread: closeAudioDevice done");
+            device_manager_initialised = false;  // force the first-open initialise branch below
+            dbg_log("open_device_on_message_thread: closeAudioDevice done, COM released");
 
-            // H3 hedge: give the ASIO driver DLL a brief moment to finish
-            // releasing internal state (COM apartment, buffer allocations)
-            // before we CoCreateInstance a new device object for the same
-            // driver. Virtual ASIO drivers (Voicemeeter) may not fully reset
-            // across a rapid close/reopen. Bounded to 50ms and only on the
-            // open path, so it cannot regress the stop-start toggle fix.
-            juce::Thread::sleep(50);
-            dbg_log("open_device_on_message_thread: post-close quiesce sleep done, calling initialise with new channels");
+            // Give virtual ASIO driver helper threads time to exit before CoCreateInstance.
+            // Voicemeeter spawns internal threads that need to settle after Release().
+            juce::Thread::sleep(100);
+            dbg_log("open_device_on_message_thread: post-close quiesce done, re-initialising with new channels");
 
-            // D: sr/bs are deliberately zeroed (see setup policy above) so
-            // JUCE re-probes defaults for the new channel config. ALWAYS pass
-            // &setup so the explicit channel bitmasks survive — never nullptr
-            // (that would activate default channels 0-1 and drop the user's
-            // selected channels 2-3).
+            // Fresh initialise with new channel masks — forces CoCreateInstance + clean driver state.
+            // sr/bs are deliberately zeroed in `setup` (set earlier in the function) so JUCE re-probes
+            // defaults. ALWAYS pass &setup so the explicit channel bitmasks survive.
             std::string err_std;
             seh_faulted = !seh_initialise(&device_manager, max_inputs, max_outputs, &setup, err_std);
             init_error = juce::String(err_std);
+
+            device_switch_in_progress.store(false, std::memory_order_release);
             dbg_logf("open_device_on_message_thread: re-initialise returned faulted=%d error=\"%s\"",
                      seh_faulted ? 1 : 0, init_error.toStdString().c_str());
         }
@@ -801,19 +813,15 @@ struct AudioEngine::Impl {
         if (seh_faulted || init_error.isNotEmpty()) {
             dbg_logf("open_device_on_message_thread: init %s, aborting",
                      seh_faulted ? "SEH FAULT" : "error");
-            if (seh_faulted) {
-                // The driver faulted mid-COM-call. The device_manager and/or
-                // the ASIO COM object may be in an inconsistent state. Force
-                // a full close (JUCE's own SEH-protected Release path handles
-                // teardown) and reset the initialised flag so the next open
-                // takes the clean first-open branch. Do NOT register the
-                // callback. Do NOT retry in a loop.
-                device_manager.closeAudioDevice();
-                device_manager_initialised = false;
-                active_driver_name = {};
-            }
+            // Always fully clean up on ANY failure so the next open is recoverable.
+            // close_device_on_message_thread(false) calls closeAudioDevice() (safe on broken
+            // state), resets device_manager_initialised=false (so next open takes the clean
+            // first-open initialise branch), and clears active_driver_name. This prevents
+            // the "permanently broken device" state where a failed setAudioDeviceSetup left
+            // device_manager_initialised=true and all subsequent opens hit the broken path.
+            close_device_on_message_thread(false);
             push_event(Event{EVENT_DEVICE_STATE, 1,
-                             device_state_json("Error", requested_name, 0.0, 0, init_error)});
+                             device_state_json("Error", requested_name, 0.0, 0, 0, 0, init_error)});
             return;
         }
 
@@ -833,7 +841,7 @@ struct AudioEngine::Impl {
                  (device_before != nullptr && device_before->isPlaying()) ? 1 : 0);
 
         device_manager.addAudioCallback(&audio_callback);
-        audio_callback_registered = true;
+        audio_callback_registered.store(true, std::memory_order_release);
         dbg_log("open_device_on_message_thread: added main audio callback");
 
         active_driver_name = requested_name;
@@ -867,8 +875,15 @@ struct AudioEngine::Impl {
                 + " | isPlaying: " + juce::String(playing ? "true" : "false").toStdString()});
         }
 
+        int input_latency = 0;
+        int output_latency = 0;
+        if (device != nullptr) {
+            input_latency = device->getInputLatencyInSamples();
+            output_latency = device->getOutputLatencyInSamples();
+        }
+
         push_event(Event{EVENT_DEVICE_STATE, 0,
-                         device_state_json("Running", active_driver_name, sr, bs)});
+                         device_state_json("Running", active_driver_name, sr, bs, input_latency, output_latency)});
         dbg_log("open_device_on_message_thread: EXIT ok");
     }
 
@@ -884,7 +899,8 @@ struct AudioEngine::Impl {
         // and no-op — this prevents a delayed close lambda from tearing down a
         // device that a subsequent open re-established.
         dbg_logf("close_device: ENTER emit_state=%d cb_registered=%d",
-                 emit_state ? 1 : 0, audio_callback_registered ? 1 : 0);
+                 emit_state ? 1 : 0,
+                 audio_callback_registered.load(std::memory_order_acquire) ? 1 : 0);
 
         // Bump the session generation; the captured value is what the lambda
         // compares against to detect staleness.
@@ -918,11 +934,11 @@ struct AudioEngine::Impl {
 
     void close_device_on_message_thread(bool emit_state) {
         dbg_logf("close_device_on_message_thread: ENTER cb_registered=%d",
-                 audio_callback_registered ? 1 : 0);
-        if (audio_callback_registered) {
+                 audio_callback_registered.load(std::memory_order_acquire) ? 1 : 0);
+        if (audio_callback_registered.load(std::memory_order_acquire)) {
             dbg_log("close_device_on_message_thread: removeAudioCallback(audio_callback)");
             device_manager.removeAudioCallback(&audio_callback);
-            audio_callback_registered = false;
+            audio_callback_registered.store(false, std::memory_order_release);
         }
         dbg_log("close_device_on_message_thread: calling closeAudioDevice");
         device_manager.closeAudioDevice();
@@ -947,13 +963,13 @@ struct AudioEngine::Impl {
             return;
         }
 
-        const bool was_registered = audio_callback_registered;
+        const bool was_registered = audio_callback_registered.load(std::memory_order_acquire);
         // RISK 3: removeAudioCallback() below blocks until the in-flight callback
         // returns and guarantees no further invocations, so the callback is fully
         // quiesced by the time it returns. No separate quiesce wait is needed.
         if (was_registered) {
             device_manager.removeAudioCallback(&audio_callback);
-            audio_callback_registered = false;
+            audio_callback_registered.store(false, std::memory_order_release);
         }
         audio_callback.set_active_plugin(nullptr);
         close_plugin_editor({}, false);
@@ -968,7 +984,7 @@ struct AudioEngine::Impl {
         if (descriptions.isEmpty()) {
             if (was_registered) {
                 device_manager.addAudioCallback(&audio_callback);
-                audio_callback_registered = true;
+                audio_callback_registered.store(true, std::memory_order_release);
             }
             push_event(Event{EVENT_PLUGIN_STATE, 1,
                              plugin_status_json("Error", path, "No VST3 plugin found at path")});
@@ -976,16 +992,21 @@ struct AudioEngine::Impl {
         }
 
         auto description = *descriptions[0];
-        auto* device = device_manager.getCurrentAudioDevice();
-        const double sr = device != nullptr ? device->getCurrentSampleRate() : 48000.0;
-        const int bs = device != nullptr ? device->getCurrentBufferSizeSamples() : 512;
+        // Use cached atomics from audio_callback instead of querying the live device.
+        // device_manager.getCurrentAudioDevice() can UAF during a device switch (the
+        // control thread races the message-thread close+reopen). The callback's
+        // sample_rate()/buffer_size() are atomic accessors updated on
+        // audioDeviceAboutToStart, so they reflect the last successfully-opened
+        // device and are safe to read from any thread.
+        const double sr = audio_callback.sample_rate() > 0.0 ? audio_callback.sample_rate() : 48000.0;
+        const int bs = audio_callback.buffer_size() > 0 ? audio_callback.buffer_size() : 512;
         juce::String error;
         auto plugin = plugin_format_manager.createPluginInstance(description, sr, bs, error);
 
         if (plugin == nullptr) {
             if (was_registered) {
                 device_manager.addAudioCallback(&audio_callback);
-                audio_callback_registered = true;
+                audio_callback_registered.store(true, std::memory_order_release);
             }
             push_event(Event{EVENT_PLUGIN_STATE, 1,
                              plugin_status_json("Error", path, error.isNotEmpty() ? error : "Plugin load failed")});
@@ -1011,20 +1032,20 @@ struct AudioEngine::Impl {
 
         if (was_registered) {
             device_manager.addAudioCallback(&audio_callback);
-            audio_callback_registered = true;
+            audio_callback_registered.store(true, std::memory_order_release);
         }
 
         push_event(Event{EVENT_PLUGIN_STATE, 0, plugin_status_json("Loaded", path)});
     }
 
     void unload_plugin() {
-        const bool was_registered = audio_callback_registered;
+        const bool was_registered = audio_callback_registered.load(std::memory_order_acquire);
         // RISK 3: removeAudioCallback() below blocks until the in-flight callback
         // returns and guarantees no further invocations, so the callback is fully
         // quiesced by the time it returns. No separate quiesce wait is needed.
         if (was_registered) {
             device_manager.removeAudioCallback(&audio_callback);
-            audio_callback_registered = false;
+            audio_callback_registered.store(false, std::memory_order_release);
         }
         audio_callback.set_active_plugin(nullptr);
         close_plugin_editor({}, false);
@@ -1040,7 +1061,7 @@ struct AudioEngine::Impl {
         }
         if (was_registered) {
             device_manager.addAudioCallback(&audio_callback);
-            audio_callback_registered = true;
+            audio_callback_registered.store(true, std::memory_order_release);
         }
         push_event(Event{EVENT_PLUGIN_STATE, 0, plugin_status_json("Unloaded")});
     }
@@ -1315,6 +1336,8 @@ struct AudioEngine::Impl {
     }
 
     std::unique_ptr<juce::AudioPluginInstance> create_plugin_instance(const juce::String& path,
+                                                                      int num_inputs,
+                                                                      int num_outputs,
                                                                       double sr,
                                                                       int bs,
                                                                       juce::String& error) {
@@ -1331,8 +1354,8 @@ struct AudioEngine::Impl {
 
         auto plugin = plugin_format_manager.createPluginInstance(*descriptions[0], sr, bs, error);
         if (plugin != nullptr) {
-            const int ins = std::max(1, audio_callback.input_channels());
-            const int outs = std::max(1, audio_callback.output_channels());
+            const int ins = std::max(1, num_inputs);
+            const int outs = std::max(1, num_outputs);
             plugin->setPlayConfigDetails(ins, outs, sr, bs);
             plugin->prepareToPlay(sr, bs);
             plugin->suspendProcessing(false);
@@ -1436,21 +1459,23 @@ struct AudioEngine::Impl {
         // audioDeviceAboutToStart (resetting the telemetry FIFO) and, on some
         // ASIO drivers, failed to restart the callback — resulting in
         // callback_count freezing and no telemetry flowing.
-        const double sr = [&] {
-            auto* dev = device_manager.getCurrentAudioDevice();
-            return dev != nullptr ? dev->getCurrentSampleRate() : 48000.0;
-        }();
+        // Use cached atomics from audio_callback instead of querying the live
+        // device. device_manager.getCurrentAudioDevice() can UAF during a device
+        // switch (the control thread races the message-thread close+reopen).
+        const double sr = audio_callback.sample_rate() > 0.0 ? audio_callback.sample_rate() : 48000.0;
         // Allocate graph buffers to the device's MAXIMUM buffer size, not the current
         // size. This ensures setSize(avoidReallocating=true) in the real-time callback
         // always succeeds (numSamples <= max). See issue: plugin-audio-static.md (H1).
+        // The callback only caches the current buffer size (not the max), so use a
+        // safe upper bound when the cached value is unavailable.
         const int bs = [&] {
-            auto* dev = device_manager.getCurrentAudioDevice();
-            if (dev != nullptr) {
-                const auto sizes = dev->getAvailableBufferSizes();
-                if (!sizes.isEmpty()) {
-                    return sizes.getLast();
-                }
-                return dev->getCurrentBufferSizeSamples();
+            const int cached_bs = audio_callback.buffer_size();
+            if (cached_bs > 0) {
+                // Round up to a power-of-two ceiling to cover the driver's max buffer
+                // (JUCE reports available sizes as ascending powers of two; the cached
+                // current size is one of them, but the max may be larger). Use 4096 as
+                // the absolute ceiling — no common ASIO driver exposes a larger max.
+                return std::max(cached_bs, 4096);
             }
             return 4096;  // safe fallback when device is not yet open
         }();
@@ -1465,14 +1490,19 @@ struct AudioEngine::Impl {
             if (node.type == "plugin") {
                 const auto key = node.id.toStdString();
                 auto existing = plugin_cache.find(key);
-                if (existing != plugin_cache.end() && existing->second.path == node.path) {
+                if (existing != plugin_cache.end() &&
+                    existing->second.path == node.path &&
+                    existing->second.num_inputs == node.num_inputs &&
+                    existing->second.num_outputs == node.num_outputs) {
                     node.plugin = existing->second.instance.get();
                     next_cache.emplace(key, std::move(existing->second));
                 } else {
                     juce::String error;
                     PluginCacheEntry entry;
                     entry.path = node.path;
-                    entry.instance = create_plugin_instance(node.path, sr, bs, error);
+                    entry.num_inputs = node.num_inputs;
+                    entry.num_outputs = node.num_outputs;
+                    entry.instance = create_plugin_instance(node.path, node.num_inputs, node.num_outputs, sr, bs, error);
                     if (entry.instance == nullptr) {
                         node.failed = true;
                         push_event(Event{EVENT_ERROR, 1, "Plugin node failed: " + key + " - " + error.toStdString()});
@@ -1520,7 +1550,27 @@ struct AudioEngine::Impl {
             }
 
             graph->node_index[node.id.toStdString()] = graph->nodes.size();
-            graph->output_buffers.push_back(std::make_unique<juce::AudioBuffer<float>>(std::max(1, node.num_outputs), bs));
+            // LAYER 1: pre-allocate buffers using the SAME sizing formula as
+            // process_graph (AudioEngineCallback.cpp), which includes
+            // getTotalNumInputChannels()/getTotalNumOutputChannels(). This
+            // guarantees the pre-allocated buffer is always >= what the RT
+            // callback requests, so setSize(avoidReallocating=true) in the RT
+            // callback NEVER reallocates — eliminating the RT malloc/free that
+            // corrupted the Windows heap allocator metadata. See issue:
+            // plugin-audio-static.md (heap corruption).
+            int out_ch;
+            if (node.type == "plugin") {
+                out_ch = std::max({1, node.num_inputs, node.num_outputs});
+                if (node.plugin != nullptr) {
+                    const int plugin_in = node.plugin->getTotalNumInputChannels();
+                    const int plugin_out = node.plugin->getTotalNumOutputChannels();
+                    if (plugin_in > 0) out_ch = std::max(out_ch, plugin_in);
+                    if (plugin_out > 0) out_ch = std::max(out_ch, plugin_out);
+                }
+            } else {
+                out_ch = std::max(1, node.num_outputs);
+            }
+            graph->output_buffers.push_back(std::make_unique<juce::AudioBuffer<float>>(out_ch, bs));
             graph->input_buffers.push_back(std::make_unique<juce::AudioBuffer<float>>(std::max(1, node.num_inputs), bs));
             graph->nodes.push_back(node);
         }
@@ -1645,6 +1695,11 @@ struct AudioEngine::Impl {
                 }
             }
 
+            // Drain a previously-deferred graph from a prior timed-out quiesce.
+            // The RT callback is now guaranteed past 2 cycles on the NEW graph,
+            // so the old graph's buffers are no longer referenced.
+            pending_graph_retirement.reset();
+
             // Drain any previously-pending retirements from a prior timed-out quiesce.
             if (!pending_retirement.empty()) {
                 for (auto& pending_entry : pending_retirement) {
@@ -1664,6 +1719,9 @@ struct AudioEngine::Impl {
                     pending_retirement.emplace(std::move(retired_entry.first),
                                                std::move(retired_entry.second));
                 }
+                // Defer the old graph's destruction too — its output_buffers/input_buffers
+                // may still be in use by the RT callback. Drain on next successful quiesce.
+                pending_graph_retirement = std::move(retired_graph);
             } else {
                 for (auto& retired_entry : retired_cache) {
                     if (retired_entry.second.instance) {
@@ -1815,7 +1873,10 @@ struct AudioEngine::Impl {
             // Diagnostic: no telemetry records were popped from the FIFO,
             // meaning the audio callback is not running. Log this so we can
             // see it in the frontend console.
-            if (audio_callback_registered) {
+            if (device_switch_in_progress.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (audio_callback_registered.load(std::memory_order_acquire)) {
                 // --- Diagnostic: dump full callback lifecycle state (H1/H4/H5) ---
                 auto* dev = device_manager.getCurrentAudioDevice();
                 const bool is_playing = dev != nullptr && dev->isPlaying();
@@ -1930,7 +1991,7 @@ AudioEngine::~AudioEngine() {
                  static_cast<unsigned long long>(gen));
 
         const bool device_still_open =
-            impl_->audio_callback_registered ||
+            impl_->audio_callback_registered.load(std::memory_order_acquire) ||
             impl_->device_manager.getCurrentAudioDevice() != nullptr;
         if (device_still_open) {
             dbg_log("AudioEngine::~AudioEngine: device still open — closing directly "

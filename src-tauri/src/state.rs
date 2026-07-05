@@ -23,27 +23,19 @@ pub mod cmd_kind {
     pub const GET_GRAPH: u32 = 15;
 }
 
-/// Tauri-managed engine handle. The `UniquePtr<AudioEngine>` owns the C++
-/// instance; the `Mutex` serializes access from the IPC command workers and the
-/// background event poller. The engine's own threads live on the C++ side.
+/// Tauri state managing the C++ AudioEngine instance and background threads.
 pub struct EngineState {
     pub engine: Mutex<cxx::UniquePtr<ffi::AudioEngine>>,
     pub presets_dir: PathBuf,
     pub pending_save: Mutex<Option<PendingSave>>,
     pub event_pump: Mutex<Option<crate::event_pump::EventPumpHandle>>,
-    /// Node IDs whose plugin editors C++ has confirmed open (EVENT_WINDOW code=0
-    /// "opened:{id}"). Used by close_plugin_editor to guard against the open/hide
-    /// race: if the editor isn't confirmed open yet, the close is a no-op instead
-    /// of enqueuing a C++ close that would race the pending open.
+    /// Confirmed open editor node IDs, guarding against open/close races.
     pub open_editors: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Drop for EngineState {
     fn drop(&mut self) {
-        // H5 fix: stop the producer (engine) before the consumer (event pump),
-        // matching the RunEvent::Exit handler ordering in lib.rs. Stopping the
-        // engine first ensures the control thread stops emitting events before
-        // we shut down the pump that drains them.
+        // Stop the engine before shutting down the event pump to prevent trailing event issues.
         if let Ok(mut guard) = self.engine.lock() {
             if let Some(mut engine) = guard.as_mut() {
                 ffi::engine_stop(engine.as_mut());
@@ -57,10 +49,7 @@ impl Drop for EngineState {
     }
 }
 
-// SAFETY: the C++ AudioEngine is internally synchronized (its queues are mutex
-// guarded and lifecycle flags are atomic). We additionally serialize all
-// Rust-side access through `Mutex`, so sharing the handle across threads is
-// sound.
+// SAFETY: AudioEngine is internally synchronized and all Rust access is serialized via Mutex.
 unsafe impl Send for EngineState {}
 unsafe impl Sync for EngineState {}
 

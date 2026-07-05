@@ -47,6 +47,8 @@ struct GraphSnapshot {
 
 struct PluginCacheEntry {
     juce::String path;
+    int num_inputs{};
+    int num_outputs{};
     std::unique_ptr<juce::AudioPluginInstance> instance;
 };
 

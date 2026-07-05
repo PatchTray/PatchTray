@@ -4,12 +4,7 @@
   <Fragment>
     <DirectoryRef Id="INSTALLDIR">
       <Component Id="CloseAppFragmentComponent" Guid="*">
-        <!--
-          WiX v3 util:CloseApplication gracefully asks the running desktop app
-          to close during install/upgrade/uninstall, then terminates it if the
-          user continues. This prevents MSI upgrades while PatchTray still owns
-          ASIO/VST resources.
-        -->
+        <!-- Gracefully closes the app during install/upgrade/uninstall to release ASIO/VST resources. -->
         <util:CloseApplication
           Id="ClosePatchTray"
           Target="patchtray.exe"

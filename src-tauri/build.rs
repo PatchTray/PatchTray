@@ -1,25 +1,17 @@
 use std::path::PathBuf;
 
 fn main() {
-    // ---- 1. Build the C++/JUCE engine static library via CMake -----------
-    // The `cmake` crate configures + builds src-cpp and installs artifacts to
-    // OUT_DIR. It mirrors the Cargo profile: it forwards the debug/release
-    // selection so both halves stay on the matching dynamic CRT (/MD vs /MDd).
+    // Configures and builds the C++ engine via CMake, matching the Cargo profile dynamic CRT.
     let cpp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("src-tauri has a parent")
         .join("src-cpp");
 
     let dst = cmake::Config::new(&cpp_root)
-        // Rust on MSVC always links the NON-debug dynamic CRT, even in debug
-        // builds. Force the C++/JUCE side to the same (/MD, not /MDd) so the
-        // final link doesn't hit LNK2038 CRT/iterator-debug-level mismatches.
+        // Force C++ to link /MD (non-debug dynamic CRT) to prevent MSVC dynamic CRT mismatch LNK2038.
         .define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreadedDLL")
         .profile("Release")
-        // JUCE requires C++ exceptions. The `cmake` crate overrides MSVC's
-        // default flags (dropping /EHsc), so we re-add exception support here.
-        // Our FFI boundary (bridge.cpp) catches at the edge, so no exception
-        // unwinds across into Rust.
+        // JUCE requires exceptions; re-add /EHsc since the cmake crate drops it. Exceptions are caught at the FFI edge.
         .cxxflag("/EHsc")
         .build();
 
@@ -38,9 +30,7 @@ fn main() {
     // The engine archive (JUCE modules are compiled into it).
     println!("cargo:rustc-link-lib=static=patchtray_engine");
 
-    // ---- 2. Windows system libraries required by JUCE + Win32 windowing ---
-    // JUCE emits some autolink pragmas, but declaring these explicitly makes
-    // the final link deterministic across toolchains.
+    // Explicitly link Windows system libraries required by JUCE and Win32 windowing for determinism.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         for lib in [
             "ole32", "oleaut32", "uuid", "winmm", "wininet", "ws2_32",
@@ -51,19 +41,14 @@ fn main() {
         }
     }
 
-    // ---- 3. Generate + compile the cxx bridge glue -----------------------
-    // cxx_build parses the bridge module, emits the C++ header/source glue, and
-    // compiles our bridge.cpp shim against it. The include dir gives bridge.cpp
-    // access to AudioEngine.h; the crate name drives the generated header path
-    // ("patchtray_lib/src/bridge.rs.h").
+    // Generates and compiles the cxx bridge glue and bridge.cpp shim.
     let bridge_cpp = cpp_root.join("src").join("bridge.cpp");
     let mut bridge_build = cxx_build::bridge("src/bridge.rs");
     bridge_build
         .file(&bridge_cpp)
         .include(cpp_root.join("include"))
         .std("c++20");
-    // bridge.cpp uses try/catch to keep exceptions from crossing the FFI edge;
-    // MSVC needs /EHsc for that (the cc crate does not add it by default).
+    // MSVC needs /EHsc for try/catch exception handling at the FFI edge.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         bridge_build.flag("/EHsc");
     }

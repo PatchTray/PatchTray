@@ -1,5 +1,3 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-
 mod bridge;
 mod license_manager;
 mod state;
@@ -39,8 +37,7 @@ pub fn run() {
                         // If should_minimize is false, do nothing — the window closes normally
                     } else if label.starts_with("editor-") {
                         // Editor window: never close directly (Alt+F4 / OS close).
-                        // Prevent the close, enqueue the C++ detach first; the event
-                        // pump destroys this window after C++ confirms via EVENT_WINDOW.
+                        // Intercept close requests, enqueuing C++ CLOSE_PLUGIN_EDITOR; event pump handles destruction.
                         api.prevent_close();
                         let app = window.app_handle();
                         let node_id = label.strip_prefix("editor-").unwrap_or("").to_string();
@@ -56,12 +53,7 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Resized(physical_size) => {
-                    // When the Tauri editor window resizes (from the plugin-driven
-                    // EVENT_EDITOR_RESIZE -> set_size), resize the strip webview and
-                    // the JUCE child. This runs on the main thread (= JUCE message
-                    // thread), so we call the C++ resize directly via FFI instead
-                    // of enqueuing through the control thread — that queue hop was
-                    // the source of the choppy resize ("low fps" feeling).
+                    // Synchronously resize the child webview and JUCE editor via direct FFI to avoid control thread lag.
                     let label = window.label();
                     if label.starts_with("editor-") {
                         let app = window.app_handle();
@@ -73,16 +65,13 @@ pub fn run() {
                             if let Some(strip) = app.get_webview(&strip_label) {
                                 let _ = strip.set_size(tauri::LogicalSize::new(logical_w, 32.0));
                             }
-                            // Direct FFI call: resize the JUCE child synchronously
-                            // on this thread (main = JUCE message thread). Bypasses
-                            // the control-thread queue that caused choppy resizing.
+                            // Direct FFI call resizes JUCE child synchronously on the main thread.
                             let strip_phys = (32.0 * scale) as i32;
                             let w_phys = physical_size.width as i32;
                             let h_phys = physical_size.height as i32;
                             if let Some(state) = app.try_state::<state::EngineState>() {
                                 if let Ok(guard) = state.engine.lock() {
                                     if let Some(engine) = guard.as_ref() {
-                                        // cxx UniquePtr -> &AudioEngine -> *const AudioEngine
                                         let engine_ref: &crate::bridge::ffi::AudioEngine = engine;
                                         let engine_ptr = engine_ref as *const _ as *mut _;
                                         let node_bytes = node_id.as_bytes();
@@ -264,9 +253,7 @@ pub fn run() {
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(state) = app_handle.try_state::<state::EngineState>() {
-                    // Explicitly stop the engine control thread and ASIO device before dropping.
-                    // Note: C++ stop() joins the control thread, which finishes quickly (< 100ms)
-                    // because BUG 1's tearing_down fix prevents deadlocking on the message thread.
+                    // Explicitly stop and join the engine control thread before exit.
                     if let Ok(mut guard) = state.engine.lock() {
                         if let Some(mut engine) = guard.as_mut() {
                             bridge::ffi::engine_stop(engine.as_mut());

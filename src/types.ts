@@ -25,6 +25,8 @@ export interface DeviceState {
   sample_rate: number;
   buffer_size: number;
   error_message?: string;
+  input_latency?: number;
+  output_latency?: number;
 }
 
 export interface LicenseInfo {

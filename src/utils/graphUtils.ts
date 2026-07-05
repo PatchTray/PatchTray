@@ -26,13 +26,7 @@ type SerializedGraph = {
 };
 
 export function serializeGraph(nodes: Node<PatchNodeData>[], edges: Edge[]): string {
-  // The input/output nodes carry selectedChannels — the absolute ASIO channel
-  // indices the user selected (e.g. [2, 3] for Voicemeeter IN #2 L/R). The C++
-  // engine activates exactly these channels, so JUCE's callback receives them
-  // as a 0-based array: inputChannelData[0] = ASIO ch 2, [1] = ASIO ch 3.
-  // Therefore graph connections must use RELATIVE indices (0, 1) within the
-  // activated set, not the absolute ASIO channel numbers. We map absolute →
-  // relative here so the C++ process_graph never sees out-of-bounds channels.
+  // Map absolute ASIO channel indices to 0-based relative positions within the activated set so the C++ engine gets in-bounds indices.
   const inputNode = nodes.find((n) => n.data.type === "input");
   const outputNode = nodes.find((n) => n.data.type === "output");
   const inputSelected = inputNode?.data.selectedChannels ?? [0, 1];
@@ -58,10 +52,7 @@ export function serializeGraph(nodes: Node<PatchNodeData>[], edges: Edge[]): str
       x: node.position.x,
       y: node.position.y,
       bypassed: !!node.data.bypassed,
-      // Input node: num_outputs = number of activated channels (e.g. 2 for stereo).
-      // Output node: num_inputs = number of activated channels (e.g. 2 for stereo).
-      // Previously output nodes sent num_outputs=0 (clamped to 1 in C++), which
-      // dropped the second channel. Now both use the actual channel count.
+      // Input/Output nodes configure num_inputs/num_outputs based on actual activated channel counts.
       num_inputs: node.data.type === "input" ? 0 : (node.data.type === "output" ? outputSelected.length : node.data.channels ?? 2),
       num_outputs: node.data.type === "output" ? 0 : (node.data.type === "input" ? inputSelected.length : node.data.channels ?? 2),
       portType: node.data.portType,
