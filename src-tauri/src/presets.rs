@@ -54,6 +54,18 @@ pub fn merge_ui_graph(engine_graph: &str, ui_graph: &str) -> Result<String, Stri
                 if let Some(selected_channels) = ui_node.get("selectedChannels").cloned() {
                     node["selectedChannels"] = selected_channels;
                 }
+                if let Some(param_grid) = ui_node.get("paramGrid").cloned() {
+                    node["paramGrid"] = param_grid;
+                }
+                if let Some(current_page) = ui_node.get("currentPage").cloned() {
+                    node["currentPage"] = current_page;
+                }
+                if let Some(collapsed) = ui_node.get("collapsed").cloned() {
+                    node["collapsed"] = collapsed;
+                }
+                if let Some(configure_mode) = ui_node.get("configureMode").cloned() {
+                    node["configureMode"] = configure_mode;
+                }
             }
         }
     }

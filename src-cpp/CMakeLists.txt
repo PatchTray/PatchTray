@@ -40,6 +40,7 @@ add_library(patchtray_engine STATIC
   src/AudioEngineCallback.cpp
   src/CrashHandler.cpp
   src/JsonUtils.cpp
+  src/ParameterDiscovery.cpp
   src/PluginEditorWindow.cpp
   src/PluginEditorChildWindow.cpp
 )

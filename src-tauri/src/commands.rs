@@ -50,6 +50,8 @@ pub fn send_command(
         "open_plugin_editor" => cmd_kind::OPEN_PLUGIN_EDITOR,
         "close_plugin_editor" => cmd_kind::CLOSE_PLUGIN_EDITOR,
         "set_graph" => cmd_kind::SET_GRAPH,
+        "get_plugin_params" => cmd_kind::GET_PLUGIN_PARAMS,
+        "set_param" => cmd_kind::SET_PARAM,
         "noop" => cmd_kind::NOOP,
         other => return Err(format!("unknown command type: {other}")),
     };
@@ -119,6 +121,29 @@ pub fn get_plugin_state(state: tauri::State<'_, EngineState>) -> Result<(), Stri
 #[tauri::command]
 pub fn set_plugin_state(state_blob: String, state: tauri::State<'_, EngineState>) -> Result<(), String> {
     state::enqueue_engine_command(&state, cmd_kind::SET_PLUGIN_STATE, state_blob)
+}
+
+/// Requests the parameters for a specific plugin node. The payload is emitted
+/// asynchronously as EVENT_PLUGIN_PARAMS (kind 13).
+#[tauri::command]
+pub fn get_plugin_params(node_id: String, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "node_id": node_id
+    })
+    .to_string();
+    state::enqueue_engine_command(&state, cmd_kind::GET_PLUGIN_PARAMS, payload)
+}
+
+/// Changes the normalized value of a specific parameter on a plugin node.
+#[tauri::command]
+pub fn set_param(node_id: String, param_id: u32, value_norm: f64, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "node_id": node_id,
+        "param_id": param_id,
+        "value_norm": value_norm
+    })
+    .to_string();
+    state::enqueue_engine_command(&state, cmd_kind::SET_PARAM, payload)
 }
 
 /// Opens the plugin's native editor in a dedicated frameless Tauri window with a React titlebar.

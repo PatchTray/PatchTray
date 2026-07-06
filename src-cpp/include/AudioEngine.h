@@ -42,6 +42,9 @@ enum EventKind : std::uint32_t {
     EVENT_LATENCY_CHANGED = 9, // graph total latency changed (JSON)
     EVENT_GRAPH_STATE = 11,   // complete preset graph with plugin states (JSON)
     EVENT_EDITOR_RESIZE = 12, // plugin editor measured size -> resize Tauri window (JSON)
+    EVENT_PLUGIN_PARAMS = 13,      // parameter descriptors for a node (JSON)
+    EVENT_PARAMETER_CHANGED = 14,  // a parameter value changed (JSON, polling fallback)
+    EVENT_METER_UPDATE = 15,       // read-only meter values for a node (JSON)
 };
 
 // ---------------------------------------------------------------------------

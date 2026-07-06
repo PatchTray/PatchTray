@@ -238,6 +238,8 @@ pub fn run() {
             commands::load_plugin,
             commands::get_plugin_state,
             commands::set_plugin_state,
+            commands::get_plugin_params,
+            commands::set_param,
             commands::open_plugin_editor,
             commands::close_plugin_editor,
             commands::set_graph,

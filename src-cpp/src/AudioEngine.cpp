@@ -4,6 +4,7 @@
 #include "CrashHandler.h"
 #include "GraphTypes.h"
 #include "JsonUtils.h"
+#include "ParameterDiscovery.h"
 #include "PluginEditorWindow.h"
 #include "PluginEditorChildWindow.h"
 #include "TelemetryFIFO.h"
@@ -56,6 +57,8 @@ constexpr std::uint32_t kClosePluginEditor = 12;
 constexpr std::uint32_t kSetGraph = 13;
 constexpr std::uint32_t kResizeEditor = 14;
 constexpr std::uint32_t kGetGraph = 15;
+constexpr std::uint32_t kGetPluginParams = 16;
+constexpr std::uint32_t kSetParam = 17;
 }  // namespace cmd_kind
 
 namespace {
@@ -107,6 +110,22 @@ void dbg_logf(const char* fmt, ...) {
 
 double db_to_linear(double db) noexcept {
     return std::pow(10.0, db / 20.0);
+}
+
+// Parses a VST3 parameter ID string (from HostedAudioProcessorParameter::getParameterID)
+// to a uint32. JUCE VST3 IDs are typically the numeric ParamID rendered as a
+// string. Returns false on parse failure.
+bool parse_param_id_str(const juce::String& idStr, std::uint32_t& out) {
+    if (idStr.isEmpty()) {
+        return false;
+    }
+    try {
+        const auto v = std::stoul(idStr.trim().toStdString());
+        out = static_cast<std::uint32_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 double gain_db_from_json_property(const juce::var& value, const char* key) {
@@ -276,6 +295,8 @@ struct AudioEngine::Impl {
     std::mutex plugin_mutex;
     std::unique_ptr<juce::AudioPluginInstance> active_plugin;
     juce::String active_plugin_path;
+    // Standalone active_plugin parameter change FIFO (for the non-graph path).
+    ParamChangeFIFO<256> active_plugin_param_fifo;
     std::unordered_map<std::string, PluginCacheEntry> plugin_cache;
     // Plugins retired from a graph swap whose quiesce wait TIMED OUT. These cannot
     // be safely released yet because a callback may still be inside processBlock
@@ -393,6 +414,9 @@ struct AudioEngine::Impl {
             const auto now = std::chrono::steady_clock::now();
             if (now >= next_telemetry) {
                 publish_telemetry();
+                // Phase 7: piggyback parameter meter polling + performEdit
+                // polling fallback on the 30 Hz telemetry drain.
+                poll_plugin_parameters();
                 next_telemetry = now + std::chrono::milliseconds(33);
             }
         }
@@ -472,6 +496,12 @@ struct AudioEngine::Impl {
                 break;
             case cmd_kind::kGetGraph:
                 get_graph();
+                break;
+            case cmd_kind::kGetPluginParams:
+                get_plugin_params(c.payload);
+                break;
+            case cmd_kind::kSetParam:
+                set_param(c.payload);
                 break;
             case cmd_kind::kNoop:
             default:
@@ -1028,6 +1058,7 @@ struct AudioEngine::Impl {
             active_plugin = std::move(plugin);
             active_plugin_path = path;
             audio_callback.set_active_plugin(active_plugin.get());
+            audio_callback.set_active_plugin_param_changes(&active_plugin_param_fifo);
         }
 
         if (was_registered) {
@@ -1048,6 +1079,7 @@ struct AudioEngine::Impl {
             audio_callback_registered.store(false, std::memory_order_release);
         }
         audio_callback.set_active_plugin(nullptr);
+        audio_callback.set_active_plugin_param_changes(nullptr);
         close_plugin_editor({}, false);
 
         {
@@ -1495,6 +1527,7 @@ struct AudioEngine::Impl {
                     existing->second.num_inputs == node.num_inputs &&
                     existing->second.num_outputs == node.num_outputs) {
                     node.plugin = existing->second.instance.get();
+                    node.paramChanges = existing->second.paramChanges.get();
                     next_cache.emplace(key, std::move(existing->second));
                 } else {
                     juce::String error;
@@ -1503,11 +1536,13 @@ struct AudioEngine::Impl {
                     entry.num_inputs = node.num_inputs;
                     entry.num_outputs = node.num_outputs;
                     entry.instance = create_plugin_instance(node.path, node.num_inputs, node.num_outputs, sr, bs, error);
+                    entry.paramChanges = std::make_unique<ParamChangeFIFO<256>>();
                     if (entry.instance == nullptr) {
                         node.failed = true;
                         push_event(Event{EVENT_ERROR, 1, "Plugin node failed: " + key + " - " + error.toStdString()});
                     } else {
                         node.plugin = entry.instance.get();
+                        node.paramChanges = entry.paramChanges.get();
                     }
                     next_cache.emplace(key, std::move(entry));
                 }
@@ -1840,6 +1875,271 @@ struct AudioEngine::Impl {
             } else {
                 dbg_log("get_graph: WARNING MessageManager is null, skipping get_graph.");
                 push_event(Event{EVENT_GRAPH_STATE, 0, "{}"});
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 7: Parameter-Aware Node UI
+    // -----------------------------------------------------------------------
+
+    // CMD_GET_PLUGIN_PARAMS handler. Parses { "node_id": "..." }, looks up the
+    // plugin in plugin_cache, marshals discovery to the message thread, and
+    // emits EVENT_PLUGIN_PARAMS with the serialized descriptors. Also caches
+    // the descriptors on the PluginCacheEntry for meter polling and the
+    // performEdit polling fallback.
+    void get_plugin_params(const std::string& payload) {
+        const auto parsed = juce::JSON::parse(juce::String(payload));
+        auto* obj = parsed.getDynamicObject();
+        if (obj == nullptr) {
+            push_event(Event{EVENT_ERROR, 1, "get_plugin_params: expected JSON object"});
+            return;
+        }
+        const auto node_id = obj->getProperty("node_id").toString();
+        if (node_id.isEmpty()) {
+            push_event(Event{EVENT_ERROR, 1, "get_plugin_params: missing node_id"});
+            return;
+        }
+        const auto key = node_id.toStdString();
+
+        juce::AudioPluginInstance* plugin = nullptr;
+        PluginCacheEntry* entry = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            auto it = plugin_cache.find(key);
+            if (it == plugin_cache.end()) {
+                push_event(Event{EVENT_ERROR, 1, "get_plugin_params: node not in cache: " + key});
+                return;
+            }
+            entry = &it->second;
+            plugin = it->second.instance.get();
+        }
+        if (plugin == nullptr) {
+            push_event(Event{EVENT_ERROR, 1, "get_plugin_params: plugin instance is null: " + key});
+            return;
+        }
+
+        auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+        if (mm == nullptr) {
+            push_event(Event{EVENT_ERROR, 1, "get_plugin_params: MessageManager is null"});
+            return;
+        }
+
+        // Marshal discovery to the message thread (getParameterInfo etc. are
+        // UI-thread & connected APIs). Use the blocking-safe wrapper so the
+        // control thread waits for the result before emitting the event.
+        auto descriptors = std::make_shared<juce::Array<ParamDescriptor>>();
+        auto done = std::make_shared<juce::WaitableEvent>();
+        auto completed = std::make_shared<std::atomic<bool>>(false);
+        auto plugin_raw = plugin;
+
+        safe_call_async_blocking(mm, [alive = this->alive, plugin_raw, descriptors] {
+            if (!*alive) return;
+            *descriptors = discoverParameters(plugin_raw);
+        }, done, completed);
+
+        const bool signaled = done->wait(2000);
+        if (!signaled && !completed->load(std::memory_order_acquire)) {
+            push_event(Event{EVENT_ERROR, 1, "get_plugin_params: discovery timed out for " + key});
+            return;
+        }
+
+        // Cache descriptors + initialize lastParamValues for the polling fallback.
+        {
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            auto it = plugin_cache.find(key);
+            if (it != plugin_cache.end()) {
+                it->second.paramDescriptors = *descriptors;
+                it->second.lastParamValues.assign(static_cast<std::size_t>(descriptors->size()), 0.0);
+                // Seed lastParamValues with current values so the first poll
+                // doesn't emit a change event for every parameter.
+                for (int i = 0; i < descriptors->size(); ++i) {
+                    it->second.lastParamValues[static_cast<std::size_t>(i)] = (*descriptors)[i].currentValueNormalized;
+                }
+            }
+        }
+
+        push_event(Event{EVENT_PLUGIN_PARAMS, 0, serializeParamDescriptors(node_id, *descriptors).toStdString()});
+    }
+
+    // CMD_SET_PARAM handler. Parses { "node_id": "...", "param_id": N,
+    // "value_norm": 0.5 }. Marshals setParamNormalized to the message thread
+    // (UI-thread & connected API) and pushes the edit to the plugin's
+    // ParamChangeFIFO for the audio thread to apply.
+    void set_param(const std::string& payload) {
+        const auto parsed = juce::JSON::parse(juce::String(payload));
+        auto* obj = parsed.getDynamicObject();
+        if (obj == nullptr) {
+            push_event(Event{EVENT_ERROR, 1, "set_param: expected JSON object"});
+            return;
+        }
+        const auto node_id = obj->getProperty("node_id").toString();
+        const auto param_id_var = obj->getProperty("param_id");
+        const auto value_var = obj->getProperty("value_norm");
+        if (node_id.isEmpty() || param_id_var.isVoid() || value_var.isVoid()) {
+            push_event(Event{EVENT_ERROR, 1, "set_param: missing node_id/param_id/value_norm"});
+            return;
+        }
+        const auto param_id = static_cast<std::uint32_t>(static_cast<int>(param_id_var));
+        const double value_norm = static_cast<double>(value_var);
+        const auto key = node_id.toStdString();
+
+        juce::AudioPluginInstance* plugin = nullptr;
+        ParamChangeFIFO<256>* fifo = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            auto it = plugin_cache.find(key);
+            if (it == plugin_cache.end()) {
+                push_event(Event{EVENT_ERROR, 1, "set_param: node not in cache: " + key});
+                return;
+            }
+            plugin = it->second.instance.get();
+            fifo = it->second.paramChanges.get();
+        }
+        if (plugin == nullptr) {
+            push_event(Event{EVENT_ERROR, 1, "set_param: plugin instance is null: " + key});
+            return;
+        }
+
+        // Marshal setParamNormalized to the message thread. JUCE's VST3 wrapper
+        // asserts message-thread execution for setParamNormalized.
+        auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+        if (mm != nullptr) {
+            auto plugin_raw = plugin;
+            safe_call_async(mm, [alive = this->alive, plugin_raw, param_id, value_norm] {
+                if (!*alive) return;
+                auto& params = plugin_raw->getParameters();
+                // Find the parameter by VST3 id (via HostedAudioProcessorParameter)
+                // or by index fallback.
+                for (int i = 0; i < params.size(); ++i) {
+                    auto* p = params[i];
+                    if (p == nullptr) continue;
+                    if (auto* hosted = dynamic_cast<juce::HostedAudioProcessorParameter*>(p)) {
+                        std::uint32_t parsed = 0;
+                        if (parse_param_id_str(hosted->getParameterID(), parsed) && parsed == param_id) {
+                            p->setValue(static_cast<float>(value_norm));
+                            return;
+                        }
+                    }
+                }
+                // Fallback: if param_id is a valid index, use it directly.
+                if (param_id < static_cast<std::uint32_t>(params.size())) {
+                    params[static_cast<int>(param_id)]->setValue(static_cast<float>(value_norm));
+                }
+            });
+        }
+
+        // Queue the edit for the audio thread to apply before the next processBlock.
+        if (fifo != nullptr) {
+            fifo->push(param_id, value_norm);
+        }
+
+        push_event(Event{EVENT_ACK, 0, "set_param applied"});
+    }
+
+    // 30 Hz meter polling + performEdit polling fallback. Piggybacks on the
+    // existing telemetry drain (called from control_loop at 30 Hz). For each
+    // active plugin in plugin_cache, reads read-only parameters (meters) and
+    // rescans ALL parameters for changes (performEdit fallback), emitting
+    // EVENT_METER_UPDATE and EVENT_PARAMETER_CHANGED respectively.
+    //
+    // MVP NOTE: The proper performEdit capture requires implementing
+    // IComponentHandler and passing it to IEditController::setComponentHandler.
+    // That is deferred (TODO Phase 7+). This polling fallback rescans all
+    // params at 30 Hz and diffs against lastParamValues. It is less efficient
+    // but correct, and avoids COM handler implementation complexity.
+    void poll_plugin_parameters() {
+        // Snapshot the cache entries we need to poll under the lock, then
+        // release the lock before marshalling to the message thread.
+        struct PollEntry {
+            std::string node_id;
+            juce::AudioPluginInstance* plugin;
+            juce::Array<ParamDescriptor>* descriptors;
+            std::vector<double>* lastValues;
+        };
+        std::vector<PollEntry> entries;
+        {
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            entries.reserve(plugin_cache.size());
+            for (auto& kv : plugin_cache) {
+                if (kv.second.instance != nullptr && !kv.second.paramDescriptors.isEmpty()) {
+                    entries.push_back({kv.first, kv.second.instance.get(),
+                                       &kv.second.paramDescriptors, &kv.second.lastParamValues});
+                }
+            }
+        }
+        if (entries.empty()) {
+            return;
+        }
+
+        auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+        if (mm == nullptr) {
+            return;
+        }
+
+        for (auto& e : entries) {
+            // Build the meter + changed-param JSON on the message thread (reads
+            // must happen there). Use a blocking-safe wrapper so the values are
+            // consistent within one poll tick.
+            auto meters_json = std::make_shared<juce::String>();
+            auto changed_json = std::make_shared<juce::StringArray>();
+            auto done = std::make_shared<juce::WaitableEvent>();
+            auto completed = std::make_shared<std::atomic<bool>>(false);
+
+            safe_call_async_blocking(mm, [alive = this->alive, &e, meters_json, changed_json] {
+                if (!*alive) return;
+                auto& params = e.plugin->getParameters();
+                juce::String meters;
+                meters << "{\"node_id\":\"" << juce::String(e.node_id) << "\",\"meters\":[";
+                bool first_meter = true;
+                changed_json->clear();
+
+                for (int i = 0; i < e.descriptors->size() && i < static_cast<int>(params.size()); ++i) {
+                    const auto& d = (*e.descriptors)[i];
+                    auto* p = params[i];
+                    if (p == nullptr) continue;
+                    const double current = static_cast<double>(p->getValue());
+
+                    // Meter polling: read-only params.
+                    if (d.widgetType == WidgetType::Meter) {
+                        if (!first_meter) meters << ",";
+                        first_meter = false;
+                        meters << "{\"param_id\":" << static_cast<juce::int64>(d.id)
+                               << ",\"value_norm\":" << juce::String(current, 6)
+                               << ",\"plain\":\"" << p->getText(static_cast<float>(current), 1024).replace("\"", "\\\"")
+                               << "\"}";
+                    }
+
+                    // performEdit polling fallback: diff ALL params against lastValues.
+                    if (i < static_cast<int>(e.lastValues->size())) {
+                        const double prev = (*e.lastValues)[static_cast<std::size_t>(i)];
+                        if (std::abs(current - prev) > 1e-6) {
+                            (*e.lastValues)[static_cast<std::size_t>(i)] = current;
+                            juce::String c;
+                            c << "{\"node_id\":\"" << juce::String(e.node_id)
+                              << "\",\"param_id\":" << static_cast<juce::int64>(d.id)
+                              << ",\"value_norm\":" << juce::String(current, 6)
+                              << ",\"plain\":\"" << p->getText(static_cast<float>(current), 1024).replace("\"", "\\\"")
+                              << "\"}";
+                            changed_json->add(c);
+                        }
+                    }
+                }
+                meters << "]}";
+                *meters_json = meters;
+            }, done, completed);
+
+            const bool signaled = done->wait(500);
+            if (!signaled && !completed->load(std::memory_order_acquire)) {
+                dbg_logf("poll_plugin_parameters: timed out for node %s", e.node_id.c_str());
+                continue;
+            }
+
+            if (meters_json->isNotEmpty()) {
+                push_event(Event{EVENT_METER_UPDATE, 0, meters_json->toStdString()});
+            }
+            for (const auto& c : *changed_json) {
+                push_event(Event{EVENT_PARAMETER_CHANGED, 0, c.toStdString()});
             }
         }
     }

@@ -127,6 +127,10 @@ void AudioEngineCallback::set_active_plugin(juce::AudioPluginInstance* plugin) n
     active_plugin_.store(plugin, std::memory_order_release);
 }
 
+void AudioEngineCallback::set_active_plugin_param_changes(ParamChangeFIFO<256>* fifo) noexcept {
+    active_plugin_param_changes_.store(fifo, std::memory_order_release);
+}
+
 void AudioEngineCallback::set_graph_snapshot(GraphSnapshot* snapshot) noexcept {
     graph_snapshot_.store(snapshot, std::memory_order_release);
 }
@@ -286,6 +290,20 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
                 if (inputChannelData != nullptr && inputChannelData[ch] != nullptr) {
                     juce::FloatVectorOperations::copyWithMultiply(
                         buffer.getWritePointer(ch), inputChannelData[ch], input_gain, numSamples);
+                }
+            }
+            // Phase 7: drain host-initiated parameter changes before processBlock.
+            // MVP path: apply via AudioProcessorParameter::setValue (NOT sample-
+            // accurate, but correct and simple). The proper IParameterChanges +
+            // addPoint(0, value, index) path is deferred (TODO Phase 7+).
+            if (auto* fifo = active_plugin_param_changes_.load(std::memory_order_acquire)) {
+                std::uint32_t pid = 0;
+                double pval = 0.0;
+                auto& params = plugin->getParameters();
+                while (fifo->pop(pid, pval)) {
+                    if (pid < static_cast<std::uint32_t>(params.size())) {
+                        params[static_cast<int>(pid)]->setValue(static_cast<float>(pval));
+                    }
                 }
             }
             juce::MidiBuffer midi_messages;
@@ -499,6 +517,20 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                 out_buf.copyFrom(ch, 0, in_buf, ch, 0, workSamples);
             }
             if (!node.bypassed && !node.failed && node.plugin != nullptr && !node.plugin->isSuspended()) {
+                // Phase 7: drain host-initiated parameter changes before processBlock.
+                // MVP path: apply via AudioProcessorParameter::setValue (NOT sample-
+                // accurate, but correct and simple). The proper IParameterChanges +
+                // addPoint(0, value, index) path is deferred (TODO Phase 7+).
+                if (node.paramChanges != nullptr) {
+                    std::uint32_t pid = 0;
+                    double pval = 0.0;
+                    auto& params = node.plugin->getParameters();
+                    while (node.paramChanges->pop(pid, pval)) {
+                        if (pid < static_cast<std::uint32_t>(params.size())) {
+                            params[static_cast<int>(pid)]->setValue(static_cast<float>(pval));
+                        }
+                    }
+                }
                 try {
                     node.plugin->processBlock(out_buf, midi);
                 } catch (...) {

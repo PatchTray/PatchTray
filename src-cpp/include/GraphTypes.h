@@ -10,6 +10,9 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_core/juce_core.h>
 
+#include "ParameterTypes.h"
+#include "ParamChangeFIFO.h"
+
 namespace patchtray {
 
 struct Connection {
@@ -33,6 +36,9 @@ struct NodeState {
     int num_outputs{};
     bool failed{};
     juce::AudioPluginInstance* plugin{};
+    // Pointer to the matching PluginCacheEntry::paramChanges FIFO (non-owning).
+    // nullptr for non-plugin nodes. Set by set_graph when wiring the graph.
+    ParamChangeFIFO<256>* paramChanges{};
 };
 
 struct GraphSnapshot {
@@ -50,6 +56,14 @@ struct PluginCacheEntry {
     int num_inputs{};
     int num_outputs{};
     std::unique_ptr<juce::AudioPluginInstance> instance;
+    // Host-initiated parameter edits queued for the audio thread to apply.
+    std::unique_ptr<ParamChangeFIFO<256>> paramChanges;
+    // Cached parameter descriptors from the last discovery (for meter polling
+    // and the performEdit polling fallback). Populated by CMD_GET_PLUGIN_PARAMS.
+    juce::Array<ParamDescriptor> paramDescriptors;
+    // Last-seen normalized values for the performEdit polling fallback. Indexed
+    // in lockstep with paramDescriptors. Updated on each 30 Hz rescan.
+    std::vector<double> lastParamValues;
 };
 
 }  // namespace patchtray

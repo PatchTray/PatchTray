@@ -76,6 +76,15 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
             if payload.kind == 9 {
                 let _ = app.emit("latency-changed", payload.clone());
             }
+            if payload.kind == 13 {
+                let _ = app.emit("plugin-params", payload.clone());
+            }
+            if payload.kind == 14 {
+                let _ = app.emit("parameter-changed", payload.clone());
+            }
+            if payload.kind == 15 {
+                let _ = app.emit("meter-update", payload.clone());
+            }
             if payload.kind == 11 {
                 if let Some(ref state) = state_opt {
                     if let Ok(mut pending) = state.pending_save.lock() {

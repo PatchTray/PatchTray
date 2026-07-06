@@ -24,8 +24,10 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { eventLabels, channelNames } from "./constants";
-import type { DeviceState, EngineEvent, LicenseInfo, PatchNodeData, PluginLibraryItem, Telemetry } from "./types";
+import type { DeviceState, EngineEvent, LicenseInfo, PatchNodeData, PluginLibraryItem, Telemetry, ParamDescriptor } from "./types";
 import { graphToFlow, parseJson, serializeGraph, graphSignature } from "./utils/graphUtils";
+import { parameterStore } from "./stores/parameterStore";
+import { meterStore } from "./stores/meterStore";
 
 const initialTelemetry: Telemetry = { cpu_load: 0, headroom_us: 0, peak_load: 0, xrun_count: 0 };
 const initialDeviceState: DeviceState = {
@@ -172,6 +174,60 @@ function App() {
     });
   }, []);
 
+  const toggleCollapse = useCallback((id: string) => {
+    setNodes((nds) => nds.map((node) => node.id === id ? { ...node, data: { ...node.data, collapsed: !node.data.collapsed } } : node));
+  }, []);
+
+  const pageChange = useCallback((id: string, page: number) => {
+    setNodes((nds) => nds.map((node) => node.id === id ? { ...node, data: { ...node.data, currentPage: page } } : node));
+  }, []);
+
+  const toggleConfigure = useCallback((id: string) => {
+    setNodes((nds) => nds.map((node) => node.id === id ? { ...node, data: { ...node.data, configureMode: !node.data.configureMode } } : node));
+  }, []);
+
+  const updateParamGrid = useCallback((id: string, grid: number[]) => {
+    setNodes((nds) => nds.map((node) => node.id === id ? { ...node, data: { ...node.data, paramGrid: grid } } : node));
+  }, []);
+
+  const lastSentParams = useRef<Map<string, { value: number; time: number }>>(new Map());
+  const pendingParamTimeouts = useRef<Map<string, any>>(new Map());
+
+  const setParamThrottled = useCallback((nodeId: string, paramId: number, valueNorm: number) => {
+    const key = `${nodeId}:${paramId}`;
+    const now = Date.now();
+    const last = lastSentParams.current.get(key) ?? { value: 0, time: 0 };
+    const timeSinceLast = now - last.time;
+
+    const doInvoke = () => {
+      lastSentParams.current.set(key, { value: valueNorm, time: Date.now() });
+      const pending = pendingParamTimeouts.current.get(key);
+      if (pending) {
+        clearTimeout(pending);
+        pendingParamTimeouts.current.delete(key);
+      }
+      invoke("set_param", { nodeId, paramId, valueNorm }).catch((e) =>
+        console.error("Failed to set param:", e)
+      );
+    };
+
+    if (timeSinceLast >= 50) {
+      doInvoke();
+    } else {
+      const pending = pendingParamTimeouts.current.get(key);
+      if (pending) {
+        clearTimeout(pending);
+      }
+      const timeout = setTimeout(doInvoke, 50 - timeSinceLast);
+      pendingParamTimeouts.current.set(key, timeout);
+    }
+  }, []);
+
+  const handleSetParam = useCallback((id: string, paramId: number, valueNorm: number) => {
+    parameterStore.update(`${id}:${paramId}`, valueNorm);
+    setParamThrottled(id, paramId, valueNorm);
+  }, [setParamThrottled]);
+
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<PatchNodeData>>([
     {
       id: "asio-input",
@@ -207,7 +263,54 @@ function App() {
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
   useEffect(() => {
-    let changed = false;
+    let edgesChanged = false;
+    let nodesChanged = false;
+
+    // 1. Compute reachable from Input
+    const reachableFromInput = new Set<string>();
+    const inputNode = nodes.find((n) => n.data.type === "input");
+    if (inputNode) {
+      reachableFromInput.add(inputNode.id);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        edges.forEach((e) => {
+          if (reachableFromInput.has(e.source) && !reachableFromInput.has(e.target)) {
+            reachableFromInput.add(e.target);
+            changed = true;
+          }
+        });
+      }
+    }
+
+    // 2. Compute can reach Output
+    const canReachOutput = new Set<string>();
+    const outputNode = nodes.find((n) => n.data.type === "output");
+    if (outputNode) {
+      canReachOutput.add(outputNode.id);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        edges.forEach((e) => {
+          if (canReachOutput.has(e.target) && !canReachOutput.has(e.source)) {
+            canReachOutput.add(e.source);
+            changed = true;
+          }
+        });
+      }
+    }
+
+    const newNodes = nodes.map((node) => {
+      // Only plugin nodes use the isRouted flag for their LED
+      if (node.data.type !== "plugin") return node;
+      const routed = reachableFromInput.has(node.id) || canReachOutput.has(node.id);
+      if (node.data.isRouted !== routed) {
+        nodesChanged = true;
+        return { ...node, data: { ...node.data, isRouted: routed } };
+      }
+      return node;
+    });
+
     const newEdges = edges.map((edge) => {
       const sourceNode = nodes.find((n) => n.id === edge.source);
       if (!sourceNode) return edge;
@@ -231,7 +334,7 @@ function App() {
         edge.style?.strokeWidth !== 3 ||
         edge.style?.strokeDasharray !== "6, 4"
       ) {
-        changed = true;
+        edgesChanged = true;
         return {
           ...edge,
           animated,
@@ -241,16 +344,33 @@ function App() {
       return edge;
     });
 
-    if (changed) {
+    if (nodesChanged) {
+      setNodes(newNodes);
+    }
+    if (edgesChanged) {
       setEdges(newEdges);
     }
-  }, [nodes, edges, setEdges]);
+  }, [nodes, edges, setEdges, setNodes]);
 
   useEffect(() => {
     setNodes((nds) => nds.map((node) => node.data.type === "plugin"
-      ? { ...node, data: { ...node.data, onToggleBypass: toggleBypass, onDelete: deletePlugin, onOpenEditor: openEditor, onCloseEditor: closeEditor } }
+      ? {
+          ...node,
+          data: {
+            ...node.data,
+            onToggleBypass: toggleBypass,
+            onDelete: deletePlugin,
+            onOpenEditor: openEditor,
+            onCloseEditor: closeEditor,
+            onToggleCollapse: toggleCollapse,
+            onPageChange: pageChange,
+            onToggleConfigure: toggleConfigure,
+            onUpdateParamGrid: updateParamGrid,
+            onSetParam: handleSetParam,
+          }
+        }
       : node));
-  }, [closeEditor, deletePlugin, openEditor, setNodes, toggleBypass]);
+  }, [closeEditor, deletePlugin, openEditor, setNodes, toggleBypass, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, handleSetParam]);
 
   const onConnect = useCallback((connection: Connection) => {
     if (connection.source === connection.target) return;
@@ -405,9 +525,51 @@ function App() {
       const parsed = parseJson<{ latency_samples: number }>(event.payload.message);
       setLatencySamples(parsed?.latency_samples ?? event.payload.code);
     });
+    const unlistenPluginParams = listen<EngineEvent>("plugin-params", (event) => {
+      const { message } = event.payload;
+      const parsed = parseJson<{ node_id: string; params: ParamDescriptor[] }>(message);
+      if (parsed) {
+        const { node_id, params } = parsed;
+        setNodes((nds) => nds.map((n) => n.id === node_id ? { ...n, data: { ...n.data, params } } : n));
+        for (const p of params) {
+          parameterStore.update(`${node_id}:${p.id}`, p.currentValueNormalized, p.currentValuePlain);
+        }
+      }
+    });
+    const unlistenParameterChanged = listen<EngineEvent>("parameter-changed", (event) => {
+      const { message } = event.payload;
+      const parsed = parseJson<{ node_id: string; param_id: number; value_norm: number; plain: string }>(message);
+      if (parsed) {
+        const { node_id, param_id, value_norm, plain } = parsed;
+        parameterStore.update(`${node_id}:${param_id}`, value_norm, plain);
+        setNodes((nds) => nds.map((n) => {
+          if (n.id !== node_id) return n;
+          if (!n.data.params) return n;
+          const updatedParams = n.data.params.map((p) =>
+            p.id === param_id
+              ? { ...p, currentValueNormalized: value_norm, currentValuePlain: plain }
+              : p
+          );
+          return { ...n, data: { ...n.data, params: updatedParams } };
+        }));
+      }
+    });
+    const unlistenMeterUpdate = listen<EngineEvent>("meter-update", (event) => {
+      const { message } = event.payload;
+      const parsed = parseJson<{ node_id: string; meters: { param_id: number; value_norm: number; plain: string }[] }>(message);
+      if (parsed) {
+        const { node_id, meters } = parsed;
+        for (const m of meters) {
+          meterStore.update(`${node_id}:${m.param_id}`, m.value_norm, m.plain);
+        }
+      }
+    });
     return () => {
       unlistenEngine.then((fn) => fn());
       unlistenLatency.then((fn) => fn());
+      unlistenPluginParams.then((fn) => fn());
+      unlistenParameterChanged.then((fn) => fn());
+      unlistenMeterUpdate.then((fn) => fn());
     };
   }, []);
 
@@ -545,6 +707,7 @@ function App() {
       if (pendingGainTimeout.current) {
         clearTimeout(pendingGainTimeout.current);
       }
+      pendingParamTimeouts.current.forEach((timeout) => clearTimeout(timeout));
     };
   }, []);
 
@@ -584,6 +747,11 @@ function App() {
         onDelete: deletePlugin,
         onOpenEditor: openEditor,
         onCloseEditor: closeEditor,
+        onToggleCollapse: toggleCollapse,
+        onPageChange: pageChange,
+        onToggleConfigure: toggleConfigure,
+        onUpdateParamGrid: updateParamGrid,
+        onSetParam: handleSetParam,
       },
     }]);
   };
@@ -663,6 +831,11 @@ function App() {
               onDelete: deletePlugin,
               onOpenEditor: openEditor,
               onCloseEditor: closeEditor,
+              onToggleCollapse: toggleCollapse,
+              onPageChange: pageChange,
+              onToggleConfigure: toggleConfigure,
+              onUpdateParamGrid: updateParamGrid,
+              onSetParam: handleSetParam,
             },
           },
         ]);
@@ -670,7 +843,7 @@ function App() {
         console.error("Failed to parse drag-and-drop data:", e);
       }
     },
-    [reactFlowInstance, isProActive, nodes, toggleBypass, deletePlugin, openEditor, closeEditor, setNodes]
+    [reactFlowInstance, isProActive, nodes, toggleBypass, deletePlugin, openEditor, closeEditor, setNodes, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, handleSetParam]
   );
 
   const handlePresetChange = (name: string) => runCommand(async () => {
@@ -678,16 +851,61 @@ function App() {
     if (!name) return;
     const preset = await invoke<string>("load_preset", { name });
     const restored = graphToFlow(preset);
-    setNodes(restored.nodes);
+    
+    // Attach all required callbacks to the restored plugin nodes
+    const nodesWithCallbacks = restored.nodes.map(node => node.data.type === "plugin" ? {
+      ...node,
+      data: {
+        ...node.data,
+        onToggleBypass: toggleBypass,
+        onDelete: deletePlugin,
+        onOpenEditor: openEditor,
+        onCloseEditor: closeEditor,
+        onToggleCollapse: toggleCollapse,
+        onPageChange: pageChange,
+        onToggleConfigure: toggleConfigure,
+        onUpdateParamGrid: updateParamGrid,
+        onSetParam: handleSetParam,
+      }
+    } : node);
+
+    setNodes(nodesWithCallbacks);
     setEdges(restored.edges);
+    nodesWithCallbacks.forEach((node) => {
+      if (node.data.type === "plugin") {
+        invoke("get_plugin_params", { nodeId: node.id }).catch((err) => console.error("Rescan params failed:", err));
+      }
+    });
   });
 
   const loadPreset = () => runCommand(async () => {
     if (!selectedPreset) return;
     const preset = await invoke<string>("load_preset", { name: selectedPreset });
     const restored = graphToFlow(preset);
-    setNodes(restored.nodes);
+
+    const nodesWithCallbacks = restored.nodes.map(node => node.data.type === "plugin" ? {
+      ...node,
+      data: {
+        ...node.data,
+        onToggleBypass: toggleBypass,
+        onDelete: deletePlugin,
+        onOpenEditor: openEditor,
+        onCloseEditor: closeEditor,
+        onToggleCollapse: toggleCollapse,
+        onPageChange: pageChange,
+        onToggleConfigure: toggleConfigure,
+        onUpdateParamGrid: updateParamGrid,
+        onSetParam: handleSetParam,
+      }
+    } : node);
+
+    setNodes(nodesWithCallbacks);
     setEdges(restored.edges);
+    nodesWithCallbacks.forEach((node) => {
+      if (node.data.type === "plugin") {
+        invoke("get_plugin_params", { nodeId: node.id }).catch((err) => console.error("Rescan params failed:", err));
+      }
+    });
   });
 
   const applyGraph = () => runCommand(() => invoke("set_graph", { graphJson: serializeGraph(nodes, edges) }));
@@ -733,12 +951,31 @@ function App() {
     localStorage.setItem("mockPro", String(checked));
   };
 
+  const nodesRef = useRef(nodes);
+  const edgesRef = useRef(edges);
+
+  useEffect(() => {
+    nodesRef.current = nodes;
+  }, [nodes]);
+
+  useEffect(() => {
+    edgesRef.current = edges;
+  }, [edges]);
+
   const graphSig = useMemo(() => graphSignature(nodes, edges), [nodes, edges]);
 
   useEffect(() => {
     if (!engineRunning) return;
     const handle = window.setTimeout(() => {
-      void invoke("set_graph", { graphJson: serializeGraph(nodes, edges) }).catch(() => {});
+      void invoke("set_graph", { graphJson: serializeGraph(nodesRef.current, edgesRef.current) })
+        .then(() => {
+          nodesRef.current.forEach((node) => {
+            if (node.data.type === "plugin" && !node.data.params) {
+              invoke("get_plugin_params", { nodeId: node.id }).catch(() => {});
+            }
+          });
+        })
+        .catch(() => {});
     }, 700);
     return () => window.clearTimeout(handle);
   }, [graphSig, engineRunning]);
@@ -903,12 +1140,23 @@ function PortConfigDialog({
     }
   };
 
-  const handleChannelChange = (index: number, channelValue: number) => {
-    setSelectedChannels((prev) => {
-      const copy = [...prev];
-      copy[index] = channelValue;
-      return copy;
-    });
+  const handleToggleChannel = (ch: number) => {
+    if (portType === "mono") {
+      if (selectedChannels.includes(ch)) {
+        setSelectedChannels([]);
+      } else {
+        setSelectedChannels([ch]);
+      }
+    } else {
+      const isL = ch % 2 === 0;
+      if (selectedChannels.includes(ch)) {
+        setSelectedChannels(selectedChannels.filter((c) => c !== ch));
+      } else {
+        const otherChannels = selectedChannels.filter((c) => (c % 2 === 0) !== isL);
+        const newSelection = [...otherChannels, ch].sort((a, b) => a - b);
+        setSelectedChannels(newSelection);
+      }
+    }
   };
 
   const handleSave = () => {
@@ -916,35 +1164,35 @@ function PortConfigDialog({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-6">
-      <div className="w-full max-w-md flex flex-col rounded-2xl border border-neutral-800 bg-neutral-950 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-        <div className="h-12 border-b border-neutral-900 bg-neutral-900/30 flex items-center justify-between px-4 select-none">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-6">
+      <div className="w-full max-w-lg flex flex-col rounded-2xl border border-neutral-800 bg-neutral-900 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+        <div className="h-14 border-b border-neutral-800 bg-neutral-900/50 flex items-center justify-between px-5 select-none">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-neutral-200">
+            <span className="text-sm font-semibold tracking-wider text-neutral-200">
               Configure {node.data.label} Ports
             </span>
           </div>
           <button
             onClick={onClose}
-            className="p-1 hover:bg-neutral-900 rounded text-neutral-400 hover:text-neutral-100 transition duration-150 cursor-pointer"
+            className="p-1.5 hover:bg-neutral-800 rounded text-neutral-400 hover:text-neutral-100 transition duration-150 cursor-pointer"
           >
-            <X className="h-4 w-4" />
+            <X className="h-5 w-5" />
           </button>
         </div>
 
-        <div className="p-5 flex flex-col gap-6">
-          <div className="flex flex-col gap-2">
-            <label className="text-[11px] font-bold text-neutral-400 uppercase tracking-wider">
+        <div className="p-6 flex flex-col gap-8">
+          <div className="flex flex-col gap-3">
+            <label className="text-xs font-bold text-neutral-400 uppercase tracking-widest">
               Port Mode
             </label>
-            <div className="grid grid-cols-2 gap-2 bg-neutral-900/50 p-1 rounded-lg border border-neutral-850">
+            <div className="grid grid-cols-2 gap-2 bg-neutral-950 p-1.5 rounded-lg border border-neutral-800">
               <button
                 type="button"
                 onClick={() => handlePortTypeChange("mono")}
-                className={`py-1.5 px-3 text-xs font-semibold rounded-md transition duration-150 cursor-pointer ${
+                className={`py-2.5 px-4 text-sm font-semibold tracking-wider uppercase rounded-md transition duration-150 cursor-pointer flex items-center justify-center gap-2 ${
                   portType === "mono"
-                    ? "bg-blue-600 text-white shadow"
-                    : "text-neutral-400 hover:text-neutral-200"
+                    ? "bg-neutral-800 text-white shadow-sm"
+                    : "text-neutral-500 hover:text-neutral-300 hover:bg-neutral-900/50"
                 }`}
               >
                 Mono
@@ -952,10 +1200,10 @@ function PortConfigDialog({
               <button
                 type="button"
                 onClick={() => handlePortTypeChange("stereo")}
-                className={`py-1.5 px-3 text-xs font-semibold rounded-md transition duration-150 cursor-pointer ${
+                className={`py-2.5 px-4 text-sm font-semibold tracking-wider uppercase rounded-md transition duration-150 cursor-pointer flex items-center justify-center gap-2 ${
                   portType === "stereo"
-                    ? "bg-blue-600 text-white shadow"
-                    : "text-neutral-400 hover:text-neutral-200"
+                    ? "bg-neutral-800 text-white shadow-sm"
+                    : "text-neutral-500 hover:text-neutral-300 hover:bg-neutral-900/50"
                 }`}
               >
                 Stereo
@@ -964,69 +1212,64 @@ function PortConfigDialog({
           </div>
 
           <div className="flex flex-col gap-4">
-            <label className="text-[11px] font-bold text-neutral-400 uppercase tracking-wider">
+            <label className="text-xs font-bold text-neutral-400 uppercase tracking-widest">
               ASIO Physical Channels
             </label>
-            {portType === "mono" ? (
-              <div className="flex flex-col gap-1.5">
-                <span className="text-xs text-neutral-400">Channel</span>
-                <select
-                  value={selectedChannels[0] ?? 0}
-                  onChange={(e) => handleChannelChange(0, Number.parseInt(e.target.value, 10))}
-                  className="w-full bg-neutral-900 border border-neutral-850 rounded-lg pl-3 pr-8 py-2 text-xs text-neutral-200 focus:outline-none focus:border-blue-500 transition cursor-pointer"
-                >
-                  {Array.from({ length: 8 }).map((_, i) => (
-                    <option key={i} value={i}>
-                      Ch {i + 1}: {channelNames[i] || `Physical Input ${i + 1}`}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-4">
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-xs text-neutral-400">Left Channel (L)</span>
-                  <select
-                    value={selectedChannels[0] ?? 0}
-                    onChange={(e) => handleChannelChange(0, Number.parseInt(e.target.value, 10))}
-                    className="w-full bg-neutral-900 border border-neutral-850 rounded-lg pl-3 pr-8 py-2 text-xs text-neutral-200 focus:outline-none focus:border-blue-500 transition cursor-pointer"
-                  >
-                    {Array.from({ length: 8 }).map((_, i) => (
-                      <option key={i} value={i}>
-                        Ch {i + 1}: {channelNames[i] || `Physical Input ${i + 1}`}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-xs text-neutral-400">Right Channel (R)</span>
-                  <select
-                    value={selectedChannels[1] ?? 1}
-                    onChange={(e) => handleChannelChange(1, Number.parseInt(e.target.value, 10))}
-                    className="w-full bg-neutral-900 border border-neutral-850 rounded-lg pl-3 pr-8 py-2 text-xs text-neutral-200 focus:outline-none focus:border-blue-500 transition cursor-pointer"
-                  >
-                    {Array.from({ length: 8 }).map((_, i) => (
-                      <option key={i} value={i}>
-                        Ch {i + 1}: {channelNames[i] || `Physical Input ${i + 1}`}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            )}
+            <div className="grid grid-cols-2 gap-4">
+              {[0, 1, 2, 3].map((insertIndex) => {
+                const chL = insertIndex * 2;
+                const chR = insertIndex * 2 + 1;
+                const nameL = channelNames[chL] || `Ch ${chL + 1}`;
+                const nameR = channelNames[chR] || `Ch ${chR + 1}`;
+                return (
+                  <div key={insertIndex} className="flex flex-col bg-neutral-950 border border-neutral-800 rounded-lg p-4 gap-4 transition duration-150 hover:border-neutral-700">
+                    <div className="flex flex-col items-center">
+                      <span className="text-sm font-bold text-neutral-200 tracking-wide uppercase">Insert {insertIndex + 1}</span>
+                      <span className="text-[10px] text-neutral-500 uppercase tracking-wide w-full text-center mt-1" title={`${nameL} / ${nameR}`}>
+                        {nameL} / {nameR}
+                      </span>
+                    </div>
+                    <div className="flex bg-neutral-900 border border-neutral-800 rounded p-1 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleChannel(chL)}
+                        className={`flex-1 py-1.5 text-xs font-bold transition-all cursor-pointer rounded ${
+                          selectedChannels.includes(chL)
+                            ? "bg-blue-600 text-white"
+                            : "text-neutral-500 hover:text-neutral-300 hover:bg-neutral-800"
+                        }`}
+                      >
+                        L
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleChannel(chR)}
+                        className={`flex-1 py-1.5 text-xs font-bold transition-all cursor-pointer rounded ${
+                          selectedChannels.includes(chR)
+                            ? "bg-blue-600 text-white"
+                            : "text-neutral-500 hover:text-neutral-300 hover:bg-neutral-800"
+                        }`}
+                      >
+                        R
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
 
-        <div className="h-14 border-t border-neutral-900 bg-neutral-900/10 flex items-center justify-end px-4 gap-2">
+        <div className="h-16 border-t border-neutral-800 bg-neutral-900/50 flex items-center justify-end px-5 gap-3">
           <button
             onClick={onClose}
-            className="px-4 py-1.5 text-xs font-semibold border border-neutral-850 hover:bg-neutral-900 rounded-lg text-neutral-400 hover:text-neutral-250 transition cursor-pointer"
+            className="px-5 py-2.5 text-sm font-semibold border border-neutral-700 bg-neutral-800 hover:bg-neutral-700 rounded-lg text-neutral-300 transition cursor-pointer"
           >
             Cancel
           </button>
           <button
             onClick={handleSave}
-            className="px-4 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white rounded-lg transition shadow-md shadow-blue-900/20 cursor-pointer"
+            className="px-5 py-2.5 text-sm font-semibold bg-white hover:bg-neutral-200 text-black rounded-lg transition-all cursor-pointer"
           >
             Save Changes
           </button>

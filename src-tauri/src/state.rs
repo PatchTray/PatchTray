@@ -21,6 +21,8 @@ pub mod cmd_kind {
     pub const CLOSE_PLUGIN_EDITOR: u32 = 12;
     pub const SET_GRAPH: u32 = 13;
     pub const GET_GRAPH: u32 = 15;
+    pub const GET_PLUGIN_PARAMS: u32 = 16;
+    pub const SET_PARAM: u32 = 17;
 }
 
 /// Tauri state managing the C++ AudioEngine instance and background threads.

@@ -16,6 +16,10 @@ type SerializedGraph = {
     state?: string;
     portType?: "mono" | "stereo";
     selectedChannels?: number[];
+    paramGrid?: number[];
+    currentPage?: number;
+    collapsed?: boolean;
+    configureMode?: boolean;
   }>;
   connections: Array<{
     source: string;
@@ -110,6 +114,10 @@ export function serializeGraph(nodes: Node<PatchNodeData>[], edges: Edge[]): str
       num_outputs: node.data.type === "output" ? 0 : (node.data.type === "input" ? inputSelected.length : node.data.channels ?? 2),
       portType: node.data.portType,
       selectedChannels: node.data.selectedChannels,
+      paramGrid: node.data.paramGrid,
+      currentPage: node.data.currentPage,
+      collapsed: node.data.collapsed,
+      configureMode: node.data.configureMode,
     })),
     connections,
   });
@@ -231,6 +239,10 @@ export function graphToFlow(
         channels: Math.max(1, node.type === "output" ? node.num_inputs ?? outputChannels : node.num_outputs ?? inputChannels),
         portType: node.portType ?? "stereo",
         selectedChannels: node.selectedChannels ?? [0, 1],
+        paramGrid: node.paramGrid,
+        currentPage: node.currentPage,
+        collapsed: node.collapsed,
+        configureMode: node.configureMode,
       },
     })),
     edges: Array.from(edgeMap.values()),
