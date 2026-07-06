@@ -25,15 +25,36 @@ type SerializedGraph = {
   }>;
 };
 
+/**
+ * UI handle convention (single port per side):
+ *   - Input node:  source handle id "out-stereo"
+ *   - Output node: target handle id "in-stereo"
+ *   - Plugin node:  target handle id "in-stereo", source handle id "out-stereo"
+ *
+ * Backend convention (per-channel):
+ *   - Each stereo link is serialized as 2 connections with source_channel/target_channel = 0 and 1.
+ *   - Mono links use a single connection with channel 0.
+ *
+ * The serializer expands a single UI edge into per-channel backend connections.
+ * The loader collapses per-channel backend connections back into a single UI edge.
+ */
+
+function channelCount(node: Node<PatchNodeData>): number {
+  if (node.data.type === "input") {
+    return node.data.selectedChannels?.length ?? 2;
+  }
+  if (node.data.type === "output") {
+    return node.data.selectedChannels?.length ?? 2;
+  }
+  return node.data.channels ?? 2;
+}
+
 export function serializeGraph(nodes: Node<PatchNodeData>[], edges: Edge[]): string {
-  // Map absolute ASIO channel indices to 0-based relative positions within the activated set so the C++ engine gets in-bounds indices.
   const inputNode = nodes.find((n) => n.data.type === "input");
   const outputNode = nodes.find((n) => n.data.type === "output");
   const inputSelected = inputNode?.data.selectedChannels ?? [0, 1];
   const outputSelected = outputNode?.data.selectedChannels ?? [0, 1];
 
-  // Map an absolute ASIO channel index to its 0-based position in the activated set.
-  // If the channel isn't in the selected set, fall back to the handle index.
   const toRelativeInput = (absCh: number) => {
     const idx = inputSelected.indexOf(absCh);
     return idx >= 0 ? idx : absCh;
@@ -42,6 +63,39 @@ export function serializeGraph(nodes: Node<PatchNodeData>[], edges: Edge[]): str
     const idx = outputSelected.indexOf(absCh);
     return idx >= 0 ? idx : absCh;
   };
+
+  // Expand each UI edge into per-channel backend connections.
+  const connections: Array<{ source: string; source_channel: number; target: string; target_channel: number }> = [];
+  for (const edge of edges) {
+    const sourceNode = nodes.find((n) => n.id === edge.source);
+    const targetNode = nodes.find((n) => n.id === edge.target);
+    if (!sourceNode || !targetNode) continue;
+
+    const sourceChCount = channelCount(sourceNode);
+    const targetChCount = channelCount(targetNode);
+    const linkChCount = Math.min(sourceChCount, targetChCount);
+
+    for (let ch = 0; ch < linkChCount; ch++) {
+      let sourceChannel = ch;
+      if (sourceNode.data.type === "input" && sourceNode.data.selectedChannels) {
+        const absCh = sourceNode.data.selectedChannels[ch] ?? ch;
+        sourceChannel = toRelativeInput(absCh);
+      }
+
+      let targetChannel = ch;
+      if (targetNode.data.type === "output" && targetNode.data.selectedChannels) {
+        const absCh = targetNode.data.selectedChannels[ch] ?? ch;
+        targetChannel = toRelativeOutput(absCh);
+      }
+
+      connections.push({
+        source: edge.source,
+        source_channel: sourceChannel,
+        target: edge.target,
+        target_channel: targetChannel,
+      });
+    }
+  }
 
   return JSON.stringify({
     nodes: nodes.map((node) => ({
@@ -52,39 +106,12 @@ export function serializeGraph(nodes: Node<PatchNodeData>[], edges: Edge[]): str
       x: node.position.x,
       y: node.position.y,
       bypassed: !!node.data.bypassed,
-      // Input/Output nodes configure num_inputs/num_outputs based on actual activated channel counts.
       num_inputs: node.data.type === "input" ? 0 : (node.data.type === "output" ? outputSelected.length : node.data.channels ?? 2),
       num_outputs: node.data.type === "output" ? 0 : (node.data.type === "input" ? inputSelected.length : node.data.channels ?? 2),
       portType: node.data.portType,
       selectedChannels: node.data.selectedChannels,
     })),
-    connections: edges.map((edge) => {
-      const sourceNode = nodes.find((n) => n.id === edge.source);
-      const targetNode = nodes.find((n) => n.id === edge.target);
-
-      let sourceChannel = handleChannel(edge.sourceHandle);
-      if (sourceNode?.data.type === "input" && sourceNode.data.selectedChannels) {
-        const handleIndex = handleChannel(edge.sourceHandle);
-        const absCh = sourceNode.data.selectedChannels[handleIndex] ?? handleIndex;
-        // Map absolute ASIO channel → relative index in the activated set
-        sourceChannel = toRelativeInput(absCh);
-      }
-
-      let targetChannel = handleChannel(edge.targetHandle);
-      if (targetNode?.data.type === "output" && targetNode.data.selectedChannels) {
-        const handleIndex = handleChannel(edge.targetHandle);
-        const absCh = targetNode.data.selectedChannels[handleIndex] ?? handleIndex;
-        // Map absolute ASIO channel → relative index in the activated set
-        targetChannel = toRelativeOutput(absCh);
-      }
-
-      return {
-        source: edge.source,
-        source_channel: sourceChannel,
-        target: edge.target,
-        target_channel: targetChannel,
-      };
-    }),
+    connections,
   });
 }
 
@@ -116,31 +143,38 @@ export function graphSignature(nodes: Node<PatchNodeData>[], edges: Edge[]): str
   }));
   serializedNodes.sort((a, b) => a.id.localeCompare(b.id));
 
-  const serializedConnections = edges.map((edge) => {
+  // Expand edges to per-channel connections for signature stability.
+  const serializedConnections: Array<{ source: string; source_channel: number; target: string; target_channel: number }> = [];
+  for (const edge of edges) {
     const sourceNode = nodes.find((n) => n.id === edge.source);
     const targetNode = nodes.find((n) => n.id === edge.target);
+    if (!sourceNode || !targetNode) continue;
 
-    let sourceChannel = handleChannel(edge.sourceHandle);
-    if (sourceNode?.data.type === "input" && sourceNode.data.selectedChannels) {
-      const handleIndex = handleChannel(edge.sourceHandle);
-      const absCh = sourceNode.data.selectedChannels[handleIndex] ?? handleIndex;
-      sourceChannel = toRelativeInput(absCh);
+    const sourceChCount = channelCount(sourceNode);
+    const targetChCount = channelCount(targetNode);
+    const linkChCount = Math.min(sourceChCount, targetChCount);
+
+    for (let ch = 0; ch < linkChCount; ch++) {
+      let sourceChannel = ch;
+      if (sourceNode.data.type === "input" && sourceNode.data.selectedChannels) {
+        const absCh = sourceNode.data.selectedChannels[ch] ?? ch;
+        sourceChannel = toRelativeInput(absCh);
+      }
+
+      let targetChannel = ch;
+      if (targetNode.data.type === "output" && targetNode.data.selectedChannels) {
+        const absCh = targetNode.data.selectedChannels[ch] ?? ch;
+        targetChannel = toRelativeOutput(absCh);
+      }
+
+      serializedConnections.push({
+        source: edge.source,
+        source_channel: sourceChannel,
+        target: edge.target,
+        target_channel: targetChannel,
+      });
     }
-
-    let targetChannel = handleChannel(edge.targetHandle);
-    if (targetNode?.data.type === "output" && targetNode.data.selectedChannels) {
-      const handleIndex = handleChannel(edge.targetHandle);
-      const absCh = targetNode.data.selectedChannels[handleIndex] ?? handleIndex;
-      targetChannel = toRelativeOutput(absCh);
-    }
-
-    return {
-      source: edge.source,
-      source_channel: sourceChannel,
-      target: edge.target,
-      target_channel: targetChannel,
-    };
-  });
+  }
   serializedConnections.sort((a, b) => {
     const cmpSource = a.source.localeCompare(b.source);
     if (cmpSource !== 0) return cmpSource;
@@ -163,6 +197,24 @@ export function graphToFlow(
 
   if (!graph) return { nodes: [], edges: [] };
 
+  // Collapse per-channel backend connections into single UI edges keyed by (source, target).
+  // All channels between the same pair collapse to one stereo edge.
+  const edgeMap = new Map<string, Edge>();
+  graph.connections.forEach((conn, i) => {
+    const key = `${conn.source}->${conn.target}`;
+    if (!edgeMap.has(key)) {
+      edgeMap.set(key, {
+        id: `preset-edge-${i}`,
+        source: conn.source,
+        sourceHandle: "out-stereo",
+        target: conn.target,
+        targetHandle: "in-stereo",
+        animated: true,
+        style: { stroke: "#3b82f6", strokeWidth: 3, strokeDasharray: "6, 4" },
+      });
+    }
+  });
+
   return {
     nodes: graph.nodes.map((node) => ({
       id: node.id,
@@ -181,38 +233,8 @@ export function graphToFlow(
         selectedChannels: node.selectedChannels ?? [0, 1],
       },
     })),
-    edges: graph.connections.map((conn, i) => {
-      const sourceNode = graph.nodes.find((n) => n.id === conn.source);
-      const targetNode = graph.nodes.find((n) => n.id === conn.target);
-
-      let sourceHandleIdx = conn.source_channel;
-      if (sourceNode?.type === "input" && sourceNode.selectedChannels) {
-        sourceHandleIdx = sourceNode.selectedChannels.indexOf(conn.source_channel);
-        if (sourceHandleIdx === -1) sourceHandleIdx = 0;
-      }
-
-      let targetHandleIdx = conn.target_channel;
-      if (targetNode?.type === "output" && targetNode.selectedChannels) {
-        targetHandleIdx = targetNode.selectedChannels.indexOf(conn.target_channel);
-        if (targetHandleIdx === -1) targetHandleIdx = 0;
-      }
-
-      return {
-        id: `preset-edge-${i}`,
-        source: conn.source,
-        sourceHandle: `out-${sourceHandleIdx}`,
-        target: conn.target,
-        targetHandle: `in-${targetHandleIdx}`,
-        animated: true,
-        style: { stroke: "#3b82f6", strokeWidth: 2 },
-      };
-    }),
+    edges: Array.from(edgeMap.values()),
   };
-}
-
-export function handleChannel(handle?: string | null): number {
-  const value = handle?.split("-").at(-1);
-  return value ? Number.parseInt(value, 10) || 0 : 0;
 }
 
 export function parseJson<T>(value: string): T | null {

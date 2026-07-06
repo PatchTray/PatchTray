@@ -50,6 +50,7 @@ export type PatchNodeData = {
   activeChannels?: number[];
   portType?: "mono" | "stereo";
   selectedChannels?: number[];
+  driverName?: string;
   onToggleBypass?: (id: string) => void;
   onDelete?: (id: string) => void;
   onOpenEditor?: (id: string, name?: string) => void;

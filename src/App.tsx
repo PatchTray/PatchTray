@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   addEdge,
   Background,
+  BackgroundVariant,
   ReactFlow,
   reconnectEdge,
   type Connection,
@@ -183,7 +184,8 @@ function App() {
         type: "input",
         channels: 2,
         portType: "stereo",
-        selectedChannels: [0, 1]
+        selectedChannels: [0, 1],
+        driverName: initialDeviceState.driver_name,
       },
     },
     {
@@ -197,11 +199,52 @@ function App() {
         type: "output",
         channels: 2,
         portType: "stereo",
-        selectedChannels: [0, 1]
+        selectedChannels: [0, 1],
+        driverName: initialDeviceState.driver_name,
       },
     },
   ]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
+
+  useEffect(() => {
+    let changed = false;
+    const newEdges = edges.map((edge) => {
+      const sourceNode = nodes.find((n) => n.id === edge.source);
+      if (!sourceNode) return edge;
+
+      const isSourceInput = sourceNode.data.type === "input";
+      const isBypassed = sourceNode.data.bypassed;
+
+      let stroke = "#10b981";
+      let animated = true;
+
+      if (isSourceInput) {
+        stroke = "#3b82f6";
+      } else if (isBypassed) {
+        stroke = "#ff7a00";
+        animated = true;
+      }
+
+      if (
+        edge.animated !== animated ||
+        edge.style?.stroke !== stroke ||
+        edge.style?.strokeWidth !== 3 ||
+        edge.style?.strokeDasharray !== "6, 4"
+      ) {
+        changed = true;
+        return {
+          ...edge,
+          animated,
+          style: { stroke, strokeWidth: 3, strokeDasharray: "6, 4" },
+        };
+      }
+      return edge;
+    });
+
+    if (changed) {
+      setEdges(newEdges);
+    }
+  }, [nodes, edges, setEdges]);
 
   useEffect(() => {
     setNodes((nds) => nds.map((node) => node.data.type === "plugin"
@@ -211,8 +254,26 @@ function App() {
 
   const onConnect = useCallback((connection: Connection) => {
     if (connection.source === connection.target) return;
-    setEdges((eds) => addEdge({ ...connection, animated: true, style: { stroke: "#3b82f6", strokeWidth: 2 } }, eds));
-  }, [setEdges]);
+    const sourceNode = nodes.find((n) => n.id === connection.source);
+    const isSourceInput = sourceNode?.data.type === "input";
+    const isBypassed = sourceNode?.data.bypassed;
+
+    let stroke = "#10b981";
+    let animated = true;
+
+    if (isSourceInput) {
+      stroke = "#3b82f6";
+    } else if (isBypassed) {
+      stroke = "#ff7a00";
+      animated = true;
+    }
+
+    setEdges((eds) => addEdge({
+      ...connection,
+      animated,
+      style: { stroke, strokeWidth: 3, strokeDasharray: "6, 4" }
+    }, eds));
+  }, [nodes, setEdges]);
 
   const onReconnectStart = useCallback(() => {
     edgeReconnectSuccessful.current = false;
@@ -243,13 +304,9 @@ function App() {
   }, []);
 
   const handleSavePortConfig = useCallback((nodeId: string, portType: "mono" | "stereo", selectedChannels: number[]) => {
-    const activeHandles = new Set<string>();
-    if (portType === "mono") {
-      activeHandles.add(nodeId === "asio-input" ? "out-0" : "in-0");
-    } else {
-      activeHandles.add(nodeId === "asio-input" ? "out-0" : "in-0");
-      activeHandles.add(nodeId === "asio-input" ? "out-1" : "in-1");
-    }
+    // Single stereo/mono port per side — the handle id is always "out-stereo" (input node) or "in-stereo" (output node).
+    const activeHandle = nodeId === "asio-input" ? "out-stereo" : "in-stereo";
+    const activeHandles = new Set<string>([activeHandle]);
 
     setNodes((nds) =>
       nds.map((node) => {
@@ -360,6 +417,16 @@ function App() {
       localStorage.setItem("selectedDevice", selectedDevice);
     }
   }, [selectedDevice]);
+
+  // Sync the ASIO driver name onto the ASIO Input/Output node data so the cards can display it.
+  useEffect(() => {
+    const driverName = deviceState.driver_name || (deviceState.status === "Running" ? selectedDevice : "No ASIO device open");
+    setNodes((nds) => nds.map((node) =>
+      (node.data.type === "input" || node.data.type === "output")
+        ? { ...node, data: { ...node.data, driverName } }
+        : node
+    ));
+  }, [deviceState.driver_name, deviceState.status, selectedDevice, setNodes]);
 
   // Open selected ASIO device. CRITICAL: dependency key must be a stable string derived from channel selection (not the raw nodes array) to avoid infinite loops during telemetry/state updates.
   const inputNode = nodes.find((n) => n.data.type === "input");
@@ -750,7 +817,7 @@ function App() {
             fitView
             className="bg-[radial-gradient(circle_at_top,rgba(37,99,235,0.06),transparent_40%)]"
           >
-            <Background />
+            <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
           </ReactFlow>
         </section>
       </div>

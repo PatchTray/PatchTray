@@ -1,7 +1,8 @@
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&family=Geist+Mono:wght@300;400;500;600&display=swap');
 @import "tailwindcss";
 
 @theme {
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
   --color-ring: hsl(var(--ring));
@@ -85,7 +86,7 @@
   --xy-edge-stroke: #475569;
   --xy-edge-stroke-selected: #3b82f6;
   --xy-connection-path-stroke: #3b82f6;
-  --xy-background-pattern-color: #334155;
+  --xy-background-pattern-color: rgba(255, 255, 255, 0.04);
   color-scheme: dark;
 }
 
@@ -124,11 +125,11 @@ body {
 }
 
 circle.react-flow__edgeupdater[type="source"] {
-  transform: translateX(-8px) !important;
+  transform: translateX(-6px) !important;
 }
 
 circle.react-flow__edgeupdater[type="target"] {
-  transform: translateX(8px) !important;
+  transform: translateX(6px) !important;
 }
 
 .react-flow__edgeupdater:hover {
@@ -205,3 +206,40 @@ header {
   padding-bottom: 0 !important;
   pointer-events: none;
 }
+
+/* Custom Vintage Braun Pocket Radio Styles */
+.node-card {
+  background: #181a1f;
+  border: 1px solid #2d303a;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.6), 
+              0 4px 10px -3px rgba(0, 0, 0, 0.4),
+              inset 0 1px 1px rgba(255, 255, 255, 0.03);
+  transition: box-shadow 0.2s ease, border-color 0.2s ease;
+}
+.node-card:hover {
+  border-color: #3b3f4d;
+}
+
+/* ReactFlow node wrapper must not clip the protruding jack ports. */
+.react-flow__node {
+  overflow: visible !important;
+}
+
+/* Pulsing Green/Amber indicator lights */
+.led-green {
+  background-color: #10b981;
+  box-shadow: 0 0 6px #10b981, inset 0 1px 1px rgba(255, 255, 255, 0.4);
+}
+.led-amber {
+  background-color: #f59e0b;
+  box-shadow: 0 0 6px #f59e0b, inset 0 1px 1px rgba(255, 255, 255, 0.4);
+}
+.led-red {
+  background-color: #ef4444;
+  box-shadow: 0 0 6px #ef4444, inset 0 1px 1px rgba(255, 255, 255, 0.4);
+}
+.led-off {
+  background-color: #27272a;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.6);
+}
+
