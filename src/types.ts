@@ -114,6 +114,8 @@ export type PatchNodeData = {
   collapsed?: boolean;
   /** Whether the node is in "configure" mode (grid slots editable). */
   configureMode?: boolean;
+  /** Plugin's own latency in samples (Phase 6). */
+  latency?: number;
 };
 
 export interface PluginLibraryItem {

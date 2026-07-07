@@ -494,8 +494,14 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
           </button>
         </div>
 
-        {/* Right: empty (MOD IN removed per layout feedback) */}
-        <div className="w-1/3" />
+        {/* Right: latency or empty */}
+        <div className="w-1/3 flex justify-end">
+          {data.latency !== undefined && data.latency > 0 && (
+            <span className="font-mono text-[8px] tracking-[0.08em] text-[#b2b2b2] select-none">
+              {data.latency} smp
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Audio Input Port (Target) — left edge, aligned vertically with footer */}

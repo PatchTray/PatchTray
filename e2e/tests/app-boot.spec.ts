@@ -19,4 +19,24 @@ test.describe('App Boot', () => {
     const rootChildren = page.locator('#root > *');
     await expect(rootChildren.first()).toBeVisible();
   });
+
+  test('should render floating toolbar and toggle minimap', async ({ page }) => {
+    // Floating toolbar buttons should be visible
+    const mapButton = page.locator('button', { hasText: '[ map ]' });
+    await expect(mapButton).toBeVisible();
+    await expect(page.locator('button', { hasText: '[ fit ]' })).toBeVisible();
+    await expect(page.locator('button', { hasText: '[ - ]' })).toBeVisible();
+    await expect(page.locator('button', { hasText: '[ + ]' })).toBeVisible();
+
+    // Minimap should start hidden
+    await expect(page.locator('.react-flow__minimap')).not.toBeVisible();
+
+    // Click map to show minimap
+    await mapButton.click();
+    await expect(page.locator('.react-flow__minimap')).toBeVisible();
+
+    // Click map again to hide minimap
+    await mapButton.click();
+    await expect(page.locator('.react-flow__minimap')).not.toBeVisible();
+  });
 });

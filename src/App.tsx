@@ -2,10 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } fro
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   addEdge,
-  Background,
-  BackgroundVariant,
   ReactFlow,
   reconnectEdge,
   type Connection,
@@ -14,8 +13,11 @@ import {
   useEdgesState,
   useNodesState,
   type ReactFlowInstance,
+  MiniMap,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
+
+import { FloatingToolbar } from "./components/FloatingToolbar";
 
 
 import { Header } from "./components/Header";
@@ -67,6 +69,7 @@ function App() {
   const [deviceState, setDeviceState] = useState<DeviceState>(initialDeviceState);
   const [telemetry, setTelemetry] = useState<Telemetry>(initialTelemetry);
   const [latencySamples, setLatencySamples] = useState(0);
+  const [pluginLatencies, setPluginLatencies] = useState<Record<string, number>>({});
   const [presets, setPresets] = useState<string[]>([]);
   const [selectedPreset, setSelectedPreset] = useState("");
   const [licenseInfo, setLicenseInfo] = useState<LicenseInfo>({ edition: "PatchTray Free", is_pro: false });
@@ -75,6 +78,7 @@ function App() {
   const [activeTab, setActiveTab] = useState<"audio" | "preferences" | "license" | "plugins">("audio");
   const [licenseKey, setLicenseKey] = useState("");
   const [error, setError] = useState("");
+  const [showMiniMap, setShowMiniMap] = useState(false);
 
   const [libraryPlugins, setLibraryPlugins] = useState<PluginLibraryItem[]>([]);
   const [isScanning, setIsScanning] = useState(false);
@@ -481,7 +485,17 @@ function App() {
 
   useEffect(() => {
     localStorage.setItem("uiScale", String(uiScale));
-    document.body.style.zoom = String(uiScale / 100);
+    const scale = uiScale / 100;
+    // Native webview zoom scales client coordinates, getBoundingClientRect and
+    // devicePixelRatio consistently, keeping React Flow's coordinate math correct
+    // (unlike CSS `zoom` which breaks edge alignment, drop position and node dragging).
+    try {
+      getCurrentWebview().setZoom(scale).catch(() => {
+        document.body.style.zoom = String(scale);
+      });
+    } catch {
+      document.body.style.zoom = String(scale);
+    }
   }, [uiScale]);
 
   useEffect(() => {
@@ -523,8 +537,21 @@ function App() {
       }
     });
     const unlistenLatency = listen<EngineEvent>("latency-changed", (event) => {
-      const parsed = parseJson<{ latency_samples: number }>(event.payload.message);
+      const parsed = parseJson<{
+        latency_samples: number;
+        plugins?: Array<{ node_id: string; latency_samples: number }>;
+      }>(event.payload.message);
       setLatencySamples(parsed?.latency_samples ?? event.payload.code);
+
+      const latencies: Record<string, number> = {};
+      if (parsed?.plugins && Array.isArray(parsed.plugins)) {
+        for (const p of parsed.plugins) {
+          if (p && typeof p.node_id === "string" && typeof p.latency_samples === "number") {
+            latencies[p.node_id] = p.latency_samples;
+          }
+        }
+      }
+      setPluginLatencies(latencies);
     });
     const unlistenPluginParams = listen<EngineEvent>("plugin-params", (event) => {
       const { message } = event.payload;
@@ -590,6 +617,17 @@ function App() {
         : node
     ));
   }, [deviceState.driver_name, deviceState.status, selectedDevice, setNodes]);
+
+  // Sync plugin latencies to nodes
+  useEffect(() => {
+    setNodes((nds) => nds.map((n) => {
+      if (n.data.type !== "plugin") return n;
+      const currentLat = n.data.latency ?? 0;
+      const targetLat = pluginLatencies[n.id] ?? 0;
+      if (currentLat === targetLat) return n;
+      return { ...n, data: { ...n.data, latency: targetLat } };
+    }));
+  }, [pluginLatencies, setNodes]);
 
   // Open selected ASIO device. CRITICAL: dependency key must be a stable string derived from channel selection (not the raw nodes array) to avoid infinite loops during telemetry/state updates.
   const inputNode = nodes.find((n) => n.data.type === "input");
@@ -1033,7 +1071,7 @@ function App() {
         />
 
         <section 
-          className="min-w-0 flex-1 bg-background relative"
+          className="min-w-0 flex-1 speaker-grill relative"
           onDragOver={onDragOver}
           onDrop={onDrop}
         >
@@ -1053,9 +1091,49 @@ function App() {
             nodeTypes={nodeTypes}
             onInit={setReactFlowInstance}
             fitView
-            className="bg-[radial-gradient(circle_at_top,rgba(37,99,235,0.06),transparent_40%)]"
+            className="bg-transparent"
           >
-            <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
+            <FloatingToolbar
+              showMiniMap={showMiniMap}
+              onToggleMiniMap={() => setShowMiniMap((value) => !value)}
+            />
+            {showMiniMap && (
+              <div className="absolute bottom-4 right-4 z-50 flex w-[180px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] font-mono text-[9px] lowercase tracking-[0.08em] text-[#b2b2b2] shadow-[0_0_0_1px_rgba(0,0,0,0.6)]">
+                <div className="flex h-6 items-center justify-between border-b border-[#e5e5e5]/10 bg-[#0f0e12] px-2.5">
+                  <span>viewport scope</span>
+                  <span className="flex items-center gap-1.5 text-[#666666]">
+                    <span className="h-1 w-1 bg-[#ff6600]" />
+                    active
+                  </span>
+                </div>
+                <div className="relative h-[92px] bg-black">
+                  <MiniMap
+                    pannable
+                    zoomable
+                    position="bottom-right"
+                    style={{
+                      background: "#000000",
+                      border: "none",
+                      width: 180,
+                      height: 92,
+                      margin: 0,
+                      borderRadius: 0,
+                    }}
+                    maskColor="rgba(15, 14, 18, 0.72)"
+                    maskStrokeColor="#ff6600"
+                    maskStrokeWidth={1}
+                    nodeColor="rgba(229, 229, 229, 0.025)"
+                    nodeStrokeColor={(node) => {
+                      const nodeKind = (node.data as PatchNodeData | undefined)?.type;
+                      return nodeKind === "input" || nodeKind === "output"
+                        ? "rgba(229, 229, 229, 0.45)"
+                        : "rgba(255, 102, 0, 0.75)";
+                    }}
+                    nodeStrokeWidth={1.5}
+                  />
+                </div>
+              </div>
+            )}
           </ReactFlow>
         </section>
       </div>
@@ -1067,6 +1145,8 @@ function App() {
         totalLatencySamples={totalLatencySamples}
         pluginLatencyMs={pluginLatencyMs}
         hardwareLatencyMs={hardwareLatencyMs}
+        pluginLatencies={pluginLatencies}
+        nodes={nodes}
       />
 
       {settingsOpen && (
