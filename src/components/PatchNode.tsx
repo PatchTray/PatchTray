@@ -1,24 +1,15 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
-import {
-  Trash2,
-  Settings,
-  ChevronLeft,
-  ChevronRight,
-  Power,
-} from "lucide-react";
 
 import type { PatchNodeData, ParamDescriptor } from "../types";
 import { ParamWidget } from "./controls/ParamWidget";
 import { parameterStore } from "../stores/parameterStore";
 
 const PORT_BASE_CLASS =
-  "!w-3 !h-3 !rounded-full !bg-white !border !border-[#dfdfdf] !shadow-md !flex !items-center !justify-center !cursor-pointer hover:!scale-105 active:!scale-95 !transition-transform !border-solid !opacity-100";
+  "!w-3 !h-3 !rounded-none !bg-[#f5f5f5] !border !border-[#e5e5e5]/30 !shadow-none !flex !items-center !justify-center !cursor-pointer hover:!bg-[#ff6600] !transition-colors !border-solid !opacity-100";
 
 function JackInner() {
-  return (
-    <span className="w-1.5 h-1.5 rounded-full bg-[#0e1013] border border-neutral-700 shadow-inner block pointer-events-none" />
-  );
+  return <span className="w-1 h-1 rounded-none bg-[#0f0e12] block pointer-events-none" />;
 }
 
 export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
@@ -39,42 +30,37 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
 
   if (isInput) {
     return (
-      <div className="node-card w-48 rounded-lg flex flex-col font-sans select-none">
+      <div className="node-card w-48 flex flex-col select-none">
         {/* Header */}
-        <div className="node-header flex items-center justify-between px-3 py-2 border-b border-[#24262f] bg-[#1a1c22] rounded-t-lg cursor-grab active:cursor-grabbing">
+        <div className="node-header flex items-center justify-between px-3 py-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing">
           <div className="flex items-center gap-1.5">
-            <div className={`w-1.5 h-1.5 rounded-full ${statusRunning ? "led-green" : "led-off"}`}></div>
-            <span className="font-mono text-[10px] font-bold text-white tracking-wider uppercase">
-              {data.label.toUpperCase()}
+            <div className={`w-1.5 h-1.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : "bg-[#1a1a1a]"}`}></div>
+            <span className="font-mono text-[10px] tracking-[0.08em] lowercase text-[#f5f5f5]">
+              {data.label.toLowerCase()}
             </span>
-          </div>
-          <div className="text-neutral-500">
-            <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M4 8h16M4 16h16" />
-            </svg>
           </div>
         </div>
         {/* Body */}
         <div className="px-3 py-3 flex flex-col gap-3">
           <div>
-            <div className="font-mono text-[7px] text-neutral-500 uppercase tracking-widest font-semibold">SOURCE</div>
-            <div className="text-xs text-neutral-200 font-medium truncate" title={driverName}>
+            <div className="font-mono text-[7px] text-[#b2b2b2] lowercase tracking-[0.1em]">source</div>
+            <div className="text-xs text-[#f5f5f5] font-medium truncate" title={driverName}>
               {driverName}
             </div>
           </div>
           <div>
-            <div className="font-mono text-[7px] text-neutral-500 uppercase tracking-widest font-semibold">STATUS</div>
-            <div className={`text-xs font-medium flex items-center gap-1 ${statusRunning ? "text-emerald-400" : "text-neutral-500"}`}>
-              {statusRunning ? "Active" : "Idle"}
+            <div className="font-mono text-[7px] text-[#b2b2b2] lowercase tracking-[0.1em]">status</div>
+            <div className={`text-xs font-medium flex items-center gap-1 ${statusRunning ? "text-[#00ff66]" : "text-[#b2b2b2]"}`}>
+              {statusRunning ? "[ active ]" : "[ idle ]"}
             </div>
           </div>
 
-          <div className="border-t border-[#24262f]/60 pt-3 mt-1">
-            <div className="font-mono text-[7px] text-neutral-500 uppercase tracking-widest font-semibold mb-1">OUTPUT</div>
-            <div className="text-xs text-neutral-300 font-mono relative">
-              {data.portType === "mono" ? "Mono" : "Stereo"}
+          <div className="border-t border-[#e5e5e5]/10 pt-3 mt-1">
+            <div className="font-mono text-[7px] text-[#b2b2b2] lowercase tracking-[0.1em] mb-1">output</div>
+            <div className="text-xs text-[#f5f5f5] font-mono relative">
+              {data.portType === "mono" ? "mono" : "stereo"}
               {data.selectedChannels && data.selectedChannels.length > 0 && (
-                <span className="text-neutral-500"> · Ch {data.selectedChannels.map((c) => c + 1).join("+")}</span>
+                <span className="text-[#b2b2b2]"> · ch {data.selectedChannels.map((c) => c + 1).join("+")}</span>
               )}
               <Handle
                 id="out-stereo"
@@ -94,42 +80,37 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
 
   if (isOutput) {
     return (
-      <div className="node-card w-48 rounded-lg flex flex-col font-sans select-none">
+      <div className="node-card w-48 flex flex-col select-none">
         {/* Header */}
-        <div className="node-header flex items-center justify-between px-3 py-2 border-b border-[#24262f] bg-[#1a1c22] rounded-t-lg cursor-grab active:cursor-grabbing">
+        <div className="node-header flex items-center justify-between px-3 py-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing">
           <div className="flex items-center gap-1.5">
-            <div className={`w-1.5 h-1.5 rounded-full ${statusRunning ? "led-green" : "led-off"}`}></div>
-            <span className="font-mono text-[10px] font-bold text-white tracking-wider uppercase">
-              {data.label.toUpperCase()}
+            <div className={`w-1.5 h-1.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : "bg-[#1a1a1a]"}`}></div>
+            <span className="font-mono text-[10px] tracking-[0.08em] lowercase text-[#f5f5f5]">
+              {data.label.toLowerCase()}
             </span>
-          </div>
-          <div className="text-neutral-500">
-            <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M4 8h16M4 16h16" />
-            </svg>
           </div>
         </div>
         {/* Body */}
         <div className="px-3 py-3 flex flex-col gap-3">
           <div>
-            <div className="font-mono text-[7px] text-neutral-500 uppercase tracking-widest font-semibold">DESTINATION</div>
-            <div className="text-xs text-neutral-200 font-medium truncate" title={driverName}>
+            <div className="font-mono text-[7px] text-[#b2b2b2] lowercase tracking-[0.1em]">destination</div>
+            <div className="text-xs text-[#f5f5f5] font-medium truncate" title={driverName}>
               {driverName}
             </div>
           </div>
           <div>
-            <div className="font-mono text-[7px] text-neutral-500 uppercase tracking-widest font-semibold">STATUS</div>
-            <div className={`text-xs font-medium flex items-center gap-1 ${statusRunning ? "text-emerald-400" : "text-neutral-500"}`}>
-              {statusRunning ? "Active" : "Idle"}
+            <div className="font-mono text-[7px] text-[#b2b2b2] lowercase tracking-[0.1em]">status</div>
+            <div className={`text-xs font-medium flex items-center gap-1 ${statusRunning ? "text-[#00ff66]" : "text-[#b2b2b2]"}`}>
+              {statusRunning ? "[ active ]" : "[ idle ]"}
             </div>
           </div>
 
-          <div className="border-t border-[#24262f]/60 pt-3 mt-1">
-            <div className="font-mono text-[7px] text-neutral-500 uppercase tracking-widest font-semibold mb-1">INPUT</div>
-            <div className="text-xs text-neutral-300 font-mono relative">
-              {data.portType === "mono" ? "Mono" : "Stereo"}
+          <div className="border-t border-[#e5e5e5]/10 pt-3 mt-1">
+            <div className="font-mono text-[7px] text-[#b2b2b2] lowercase tracking-[0.1em] mb-1">input</div>
+            <div className="text-xs text-[#f5f5f5] font-mono relative">
+              {data.portType === "mono" ? "mono" : "stereo"}
               {data.selectedChannels && data.selectedChannels.length > 0 && (
-                <span className="text-neutral-500"> · Ch {data.selectedChannels.map((c) => c + 1).join("+")}</span>
+                <span className="text-[#b2b2b2]"> · ch {data.selectedChannels.map((c) => c + 1).join("+")}</span>
               )}
               <Handle
                 id="in-stereo"
@@ -152,21 +133,18 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
   const isRouted = data.isRouted ?? false;
 
   let ledStyle: CSSProperties = {
-    backgroundColor: "#3a3f48",
-    boxShadow: "inset 0 1px 2px rgba(0, 0, 0, 0.6)",
+    backgroundColor: "#1a1a1a",
   };
 
   if (isBypassed) {
     // Bypassed (Orange)
     ledStyle = {
-      backgroundColor: "#ff8a3d",
-      boxShadow: "0 0 6px #ff8a3d, inset 0 1px 1px rgba(255, 255, 255, 0.4)",
+      backgroundColor: "#ff6600",
     };
   } else if (isRouted) {
     // Active and routed (Green)
     ledStyle = {
-      backgroundColor: "#3ddc97",
-      boxShadow: "0 0 6px #3ddc97, inset 0 1px 1px rgba(255, 255, 255, 0.4)",
+      backgroundColor: "#00ff66",
     };
   }
   // Otherwise it stays gray (unrouted, not bypassed)
@@ -286,9 +264,9 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
 
   return (
     <div
-      className={`node-card w-80 rounded-lg flex flex-col font-sans select-none relative transition-all duration-200 ${
+      className={`node-card w-80 flex flex-col select-none relative transition-all duration-200 ${
         data.configureMode
-          ? "border-[#00f0ff] shadow-[0_0_12px_rgba(0,240,255,0.35)]"
+          ? "border-[#ff6600]/50"
           : ""
       }`}
     >
@@ -299,36 +277,36 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
       {/* TODO: Large variant - widen to 340px if labels overflow */}
 
       {/* Header (36px) — Left: non-clickable LED + plugin name. Right: flat bypass icon, settings (GUI), delete. */}
-      <div className="node-header h-[36px] flex items-center justify-between px-3 border-b border-[#24262f] bg-[#1a1c22] rounded-t-lg cursor-grab active:cursor-grabbing">
+      <div className="node-header h-[36px] flex items-center justify-between px-3 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing">
         {/* Left: status LED + plugin name (no longer centered) */}
         <div className="flex items-center gap-2 min-w-0">
           <div
-            className="w-3 h-3 rounded-full flex-shrink-0"
+            className="w-3 h-3 rounded-none flex-shrink-0"
             style={ledStyle}
             aria-label={isBypassed ? "Bypassed" : isRouted ? "Active" : "Disconnected"}
           />
           <span
-            className="font-mono text-[11px] font-medium text-white tracking-wider uppercase truncate"
+            className="font-mono text-[10px] tracking-[0.08em] lowercase text-[#f5f5f5] truncate"
             title={data.label}
           >
-            {data.label.toUpperCase()}
+            {data.label.toLowerCase()}
           </span>
         </div>
 
         {/* Right: flat bypass + settings (GUI) + delete */}
-        <div className="flex items-center gap-1 nodrag flex-shrink-0">
+        <div className="flex items-center gap-2.5 nodrag flex-shrink-0">
           {/* Flat bypass icon — no background chrome, just hover color */}
           <button
             onClick={() => data.onToggleBypass?.(id)}
-            className={`p-1 rounded transition-colors cursor-pointer ${
+            className={`font-mono text-[9px] tracking-[0.08em] cursor-pointer transition-colors ${
               isBypassed
-                ? "text-[#ff8a3d] hover:text-[#ffae6b]"
-                : "text-neutral-500 hover:text-neutral-200"
+                ? "text-[#ff6600]"
+                : "text-[#b2b2b2] hover:text-[#f5f5f5]"
             }`}
             title={isBypassed ? "Activate Plugin (Unbypass)" : "Bypass Plugin"}
             aria-label={isBypassed ? "Unbypass" : "Bypass"}
           >
-            <Power className="h-3.5 w-3.5" />
+            {isBypassed ? "[ byp ]" : "[ on ]"}
           </button>
 
           {/* Settings icon — replaces the old GUI/Sliders button */}
@@ -340,22 +318,22 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
                 data.onOpenEditor?.(id, data.label);
               }
             }}
-            className={`p-1 hover:bg-[#252831] rounded transition-colors cursor-pointer ${
-              data.editorOpen ? "text-[#3ddc97]" : "text-neutral-500 hover:text-neutral-200"
+            className={`font-mono text-[9px] tracking-[0.08em] cursor-pointer transition-colors ${
+              data.editorOpen ? "text-[#00ff66]" : "text-[#b2b2b2] hover:text-[#f5f5f5]"
             }`}
             title={data.editorOpen ? "Close GUI" : "Open GUI"}
             aria-label={data.editorOpen ? "Close GUI" : "Open GUI"}
           >
-            <Settings className="h-3.5 w-3.5" />
+            [ gui ]
           </button>
 
           <button
             onClick={() => data.onDelete?.(id)}
-            className="text-neutral-500 hover:text-red-400 p-1 hover:bg-[#252831] rounded transition-colors cursor-pointer"
+            className="font-mono text-[9px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#ff3b30] cursor-pointer transition-colors"
             title="Delete Plugin"
             aria-label="Delete Plugin"
           >
-            <Trash2 className="h-3.5 w-3.5" />
+            [ × ]
           </button>
         </div>
       </div>
@@ -374,7 +352,7 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
                     onDrop={(e) => handleDrop(e, index)}
                     className={`w-full h-[84px] flex flex-col items-center justify-center transition-all duration-150 relative nodrag ${
                       data.configureMode 
-                        ? "border border-dashed border-neutral-600 rounded bg-[#1a1c22]/50 hover:border-neutral-400 cursor-grab active:cursor-grabbing" 
+                        ? "border border-dashed border-[#e5e5e5]/15 rounded-none bg-[#0a090d]/50 hover:border-[#ff6600]/50 cursor-grab active:cursor-grabbing" 
                         : ""
                     } ${
                       draggedIndex === index && data.configureMode ? "opacity-30" : ""
@@ -386,12 +364,10 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
                           e.stopPropagation();
                           handleRemove(index);
                         }}
-                        className="absolute top-1 right-1 text-neutral-500 hover:text-red-400 bg-[#141519] rounded-full p-0.5 shadow-sm transition-colors"
+                        className="absolute top-1 right-1 font-mono text-[8px] text-[#b2b2b2] hover:text-[#ff3b30] bg-[#0a090d] transition-colors"
                         title="Remove Parameter"
                       >
-                        <svg className="w-2.5 h-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                        </svg>
+                        [ × ]
                       </button>
                     )}
                     <ParamWidget
@@ -417,21 +393,21 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
                       setAddingAtIndex(index);
                     }
                   }}
-                  className={`w-full h-[84px] flex flex-col items-center justify-center rounded border border-dashed transition-all duration-150 border-[#00f0ff] bg-[#00f0ff]/5 hover:bg-[#00f0ff]/10 cursor-pointer text-[#00f0ff] nodrag relative ${
+                  className={`w-full h-[84px] flex flex-col items-center justify-center rounded-none border border-dashed transition-all duration-150 border-[#ff6600] bg-[#ff6600]/5 hover:bg-[#ff6600]/10 cursor-pointer text-[#ff6600] nodrag relative ${
                     draggedIndex === index && data.configureMode ? "opacity-30" : ""
                   }`}
                   title="Empty Parameter Slot"
                 >
-                  <span className="text-[14px] font-medium leading-none pointer-events-none">+</span>
-                  <span className="text-[8px] font-mono mt-1 uppercase tracking-wider pointer-events-none">add</span>
+                  <span className="font-mono text-[10px] leading-none pointer-events-none">[ + ]</span>
+                  <span className="text-[7px] font-mono mt-1 lowercase tracking-[0.08em] pointer-events-none">add</span>
                   
                   {addingAtIndex === index && (
-                    <div className="absolute top-full left-1/2 -translate-x-1/2 mt-2 w-48 max-h-64 flex flex-col bg-[#1a1c22] border border-[#24262f] rounded-lg shadow-2xl z-50 py-1 cursor-default shadow-[0_4px_24px_rgba(0,0,0,0.5)]">
-                      <div className="px-2 pb-1 border-b border-[#24262f]">
+                    <div className="absolute top-full left-1/2 -translate-x-1/2 mt-2 w-48 max-h-64 flex flex-col bg-[#0a090d] border border-[#e5e5e5]/15 rounded-none z-50 py-1 cursor-default">
+                      <div className="px-2 pb-1 border-b border-[#e5e5e5]/10">
                         <input
                           autoFocus
-                          className="w-full bg-[#0e1013] text-neutral-300 font-mono text-[10px] px-2 py-1 rounded outline-none border border-transparent focus:border-[#4cc2ff]"
-                          placeholder="Search params..."
+                          className="w-full bg-[#0f0e12] text-[#f5f5f5] font-mono text-[9px] tracking-[0.08em] px-2 py-1 rounded-none outline-none border border-transparent focus:border-[#ff6600]"
+                          placeholder="search params..."
                           value={searchQuery}
                           onChange={(e) => setSearchQuery(e.target.value)}
                           onClick={(e) => e.stopPropagation()}
@@ -440,7 +416,7 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
                       <div className="overflow-y-auto flex-1 flex flex-col pt-1">
                         {(() => {
                            const filtered = availableParams.filter(p => p.title.toLowerCase().includes(searchQuery.toLowerCase()));
-                           if (filtered.length === 0) return <div className="px-3 py-2 text-[10px] text-neutral-500 font-mono text-center">No matches</div>;
+                           if (filtered.length === 0) return <div className="px-3 py-2 text-[8px] text-[#b2b2b2] font-mono text-center lowercase">no matches</div>;
                            // Limit rendering to 100 items to keep the DOM snappy, user can type to narrow down
                            return filtered.slice(0, 100).map(p => (
                              <button
@@ -450,10 +426,10 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
                                  handleAddParam(index, p.id);
                                  setSearchQuery("");
                                }}
-                               className="px-3 py-1.5 text-left text-[10px] font-mono text-neutral-300 hover:bg-[#252831] hover:text-white transition-colors truncate flex-shrink-0"
+                               className="px-3 py-1.5 text-left text-[8px] font-mono text-[#b2b2b2] hover:bg-[#ff6600]/10 hover:text-[#f5f5f5] transition-colors truncate flex-shrink-0 lowercase tracking-[0.08em]"
                                title={p.title}
                              >
-                               {p.title}
+                               {p.title.toLowerCase()}
                              </button>
                            ))
                         })()}
@@ -468,11 +444,11 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
       </div>
 
       {/* Footer (32px) */}
-      <div className="h-[32px] flex items-center justify-between px-6 border-t border-[#24262f] bg-[#141519] rounded-b-lg">
+      <div className="h-[32px] flex items-center justify-between px-6 border-t border-[#e5e5e5]/10 bg-[#0a090d]">
         {/* Left: Page selector */}
         <div className="w-1/3 flex justify-start">
           {totalPages > 1 && (
-            <div className="flex items-center gap-1 text-neutral-400">
+            <div className="flex items-center gap-1 text-[#b2b2b2]">
               <button
                 onClick={() => {
                   if (currentPage > 0) {
@@ -480,13 +456,13 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
                   }
                 }}
                 disabled={currentPage === 0}
-                className="p-0.5 hover:text-white disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+                className="font-mono text-[9px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#f5f5f5] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
                 title="Previous Page"
               >
-                <ChevronLeft className="h-3 w-3" />
+                [ ⮜ ]
               </button>
-              <span className="font-mono text-[9px] select-none">
-                PAGE <span className="text-[#00f0ff] font-semibold">{currentPage + 1}</span>/{totalPages}
+              <span className="font-mono text-[9px] tracking-[0.08em] select-none text-[#b2b2b2] lowercase">
+                pg <span className="text-[#ff6600] font-semibold">{currentPage + 1}</span>/{totalPages}
               </span>
               <button
                 onClick={() => {
@@ -495,10 +471,10 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
                   }
                 }}
                 disabled={currentPage === totalPages - 1}
-                className="p-0.5 hover:text-white disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+                className="font-mono text-[9px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#f5f5f5] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
                 title="Next Page"
               >
-                <ChevronRight className="h-3 w-3" />
+                [ ⮞ ]
               </button>
             </div>
           )}
@@ -508,13 +484,13 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
         <div className="w-1/3 flex justify-center nodrag">
           <button
             onClick={() => data.onToggleConfigure?.(id)}
-            className={`font-mono text-[8px] font-bold uppercase tracking-wider px-2 py-0.5 rounded cursor-pointer transition-colors ${
+            className={`font-mono text-[8px] tracking-[0.08em] px-2 py-0.5 rounded-none cursor-pointer transition-colors border ${
               data.configureMode
-                ? "bg-[#00f0ff]/10 text-[#00f0ff] border border-[#00f0ff]/30 hover:bg-[#00f0ff]/20"
-                : "bg-[#252831] text-neutral-400 hover:text-white hover:bg-[#2f333e]"
+                ? "text-[#ff6600] border-[#ff6600]/30 bg-[#ff6600]/10 hover:bg-[#ff6600]/20"
+                : "text-[#b2b2b2] border-[#e5e5e5]/10 hover:text-[#f5f5f5] hover:bg-[#ff6600]/10"
             }`}
           >
-            {data.configureMode ? "Done" : "Configure"}
+            {data.configureMode ? "[ done ]" : "[ cfg ]"}
           </button>
         </div>
 
@@ -533,10 +509,10 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
         <JackInner />
       </Handle>
       <div 
-        className="absolute font-mono text-[7px] text-neutral-500 uppercase tracking-widest font-semibold pointer-events-none"
+        className="absolute font-mono text-[7px] text-[#b2b2b2] lowercase tracking-[0.1em] pointer-events-none"
         style={{ left: "10px", top: "auto", bottom: "16px", transform: "translateY(50%)" }}
       >
-        IN
+        in
       </div>
 
       {/* Audio Output Port (Source) — right edge, aligned vertically with footer */}
@@ -550,10 +526,10 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
         <JackInner />
       </Handle>
       <div 
-        className="absolute font-mono text-[7px] text-neutral-500 uppercase tracking-widest font-semibold pointer-events-none"
+        className="absolute font-mono text-[7px] text-[#b2b2b2] lowercase tracking-[0.1em] pointer-events-none"
         style={{ right: "10px", top: "auto", bottom: "16px", transform: "translateY(50%)" }}
       >
-        OUT
+        out
       </div>
     </div>
   );

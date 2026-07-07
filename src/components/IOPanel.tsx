@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { SlidersHorizontal } from "lucide-react";
 import type { Telemetry } from "../types";
 
 interface IOPanelProps {
@@ -200,8 +199,8 @@ export function IOPanel({
   }, []);
 
   const formatDb = (db: number) => {
-    if (db <= -60) return "-∞ dB";
-    return `${db > 0 ? "+" : ""}${db.toFixed(1)} dB`;
+    if (db <= -60) return "-∞ db";
+    return `${db > 0 ? "+" : ""}${db.toFixed(1)} db`;
   };
 
   if (isCollapsed) {
@@ -209,57 +208,56 @@ export function IOPanel({
       <div className="rail-btn-group relative flex justify-center">
         <button
           onClick={onExpandSection}
-          className="p-3 hover:bg-secondary text-muted-foreground hover:text-foreground rounded-xl transition-all duration-150 cursor-pointer flex flex-col items-center gap-1.5 shrink-0"
+          className="p-3 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer flex flex-col items-center gap-1.5 shrink-0"
         >
-          <SlidersHorizontal className="h-5 w-5" />
+          <span className="font-mono text-[10px] tracking-[0.08em] lowercase select-none">i/o</span>
 
-          <div className="flex gap-[2px] h-3 w-5 bg-black/20 rounded-[1px] p-[0.5px] items-end justify-center overflow-hidden">
-            <div className="h-full w-1.5 bg-neutral-800 dark:bg-neutral-900 rounded-[0.5px] overflow-hidden relative">
+          <div className="flex gap-[2px] h-3 w-5 bg-black/40 p-[0.5px] items-end justify-center overflow-hidden border border-[#e5e5e5]/10 rounded-none">
+            <div className="h-full w-1.5 bg-black/60 overflow-hidden relative rounded-none">
               <div
                 ref={railMeterLRef}
-                className="absolute bottom-0 left-0 right-0 w-full bg-emerald-500 transition-[height] duration-75"
+                className="absolute bottom-0 left-0 right-0 w-full bg-[#00ff66] transition-[height] duration-75"
                 style={{ height: "0%" }}
               />
             </div>
-            <div className="h-full w-1.5 bg-neutral-800 dark:bg-neutral-900 rounded-[0.5px] overflow-hidden relative">
+            <div className="h-full w-1.5 bg-black/60 overflow-hidden relative rounded-none">
               <div
                 ref={railMeterRRef}
-                className="absolute bottom-0 left-0 right-0 w-full bg-emerald-500 transition-[height] duration-75"
+                className="absolute bottom-0 left-0 right-0 w-full bg-[#00ff66] transition-[height] duration-75"
                 style={{ height: "0%" }}
               />
             </div>
           </div>
         </button>
-        <div className="rail-tooltip bg-popover text-popover-foreground border border-border text-xs px-2.5 py-1.5 rounded-lg shadow-md font-semibold">
-          Master I/O Gain & Meters (In: <span className="font-mono">{formatDb(inputGain)}</span> / Out: <span className="font-mono">{formatDb(outputGain)}</span>)
+        <div className="rail-tooltip bg-[#0f0e12] text-[#f5f5f5] border border-[#e5e5e5]/10 text-[9px] font-mono tracking-[0.08em] lowercase px-2.5 py-1.5 rounded-none shadow-none font-normal">
+          master i/o gain & meters (in: <span>{formatDb(inputGain)}</span> / out: <span>{formatDb(outputGain)}</span>)
         </div>
       </div>
     );
   }
 
   return (
-    <div className="p-4 border-b border-border flex flex-col gap-3">
-      <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Master I/O & Gain</h3>
+    <div className="p-4 border-b border-[#e5e5e5]/10">
       <div className="grid grid-cols-2 gap-4">
         {/* INPUT CHANNEL SECTION */}
-        <div className="bg-secondary/20 border border-border/80 rounded-xl p-3 flex flex-col items-center gap-3">
+        <div className="bg-[#0a090d] border border-[#e5e5e5]/10 rounded-none p-3 flex flex-col items-center gap-3">
           <div className="flex items-center justify-between w-full">
-            <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wide">INPUT</span>
+            <span className="text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2]">input</span>
             <button
               onClick={() => setInClipped(false)}
-              className={`w-4 h-2 rounded-xs cursor-pointer transition-all duration-150 outline-none ${
+              className={`w-3 h-3 rounded-none cursor-pointer transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] outline-none ${
                 inClipped
-                  ? "bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.6)] animate-pulse"
-                  : "bg-neutral-850 hover:bg-neutral-800"
+                  ? "bg-[#ef4444]"
+                  : "bg-[#1a1a1a]"
               }`}
-              title={inClipped ? "Input Clipped! Click to reset indicator" : "Input Clip Status"}
+              title={inClipped ? "input clipped! click to reset indicator" : "input clip status"}
             />
           </div>
 
           <div className="flex items-center justify-between gap-2.5 h-36 w-full">
 
             <div className="relative w-8 h-32 flex items-center justify-center">
-              <div className="absolute top-0 bottom-0 w-[3px] bg-secondary rounded-full border border-border/40 pointer-events-none" />
+              <div className="absolute top-0 bottom-0 w-[3px] bg-[#1a1a1a] rounded-none border border-[#e5e5e5]/10 pointer-events-none" />
               <input
                 type="range"
                 min={-60}
@@ -274,120 +272,116 @@ export function IOPanel({
                   [&::-webkit-slider-thumb]:appearance-none
                   [&::-webkit-slider-thumb]:w-[10px]
                   [&::-webkit-slider-thumb]:h-[22px]
-                  [&::-webkit-slider-thumb]:bg-blue-500
+                  [&::-webkit-slider-thumb]:bg-[#ff6600]
                   [&::-webkit-slider-thumb]:border
-                  [&::-webkit-slider-thumb]:border-blue-400/80
-                  [&::-webkit-slider-thumb]:rounded-sm
-                  [&::-webkit-slider-thumb]:shadow-[0_2px_4px_rgba(0,0,0,0.3)]
-                  [&::-webkit-slider-thumb]:hover:bg-blue-400
+                  [&::-webkit-slider-thumb]:border-[#ff6600]/60
+                  [&::-webkit-slider-thumb]:rounded-none
+                  [&::-webkit-slider-thumb]:hover:bg-[#ff8833]
                   [&::-webkit-slider-thumb]:active:scale-95
-                  [&::-webkit-slider-thumb]:transition-all"
-                title="Input Gain (Double-click to reset)"
+                  [&::-webkit-slider-thumb]:transition-all
+                  [&::-webkit-slider-thumb]:ease-[cubic-bezier(0.16,1,0.3,1)]"
+                title="input gain (double-click to reset)"
               />
             </div>
 
 
-            <div className="flex gap-1 h-32 relative flex-1 justify-center items-end bg-black/10 dark:bg-black/25 rounded-md p-1 border border-border/20">
+            <div className="flex gap-1 h-32 relative flex-1 justify-center items-end bg-black/30 p-1 border border-[#e5e5e5]/10 rounded-none">
 
-              <div className="relative h-full w-2.5 bg-black/20 dark:bg-black/45 rounded-xs overflow-hidden">
+              <div className="relative h-full w-2.5 bg-black/40 rounded-none border border-[#e5e5e5]/10 overflow-hidden">
 
                 <div ref={inRmsLRef} className="absolute bottom-0 left-0 right-0 w-full overflow-hidden" style={{ height: "0%" }}>
                   <div
-                    className="absolute bottom-0 left-0 right-0 w-full opacity-60"
+                    className="absolute bottom-0 left-0 right-0 w-full opacity-40 bg-[#00ff66]"
                     style={{
                       height: "128px",
-                      background: "linear-gradient(to top, #10b981 0%, #10b981 66.7%, #f59e0b 83.3%, #ef4444 100%)",
                     }}
                   />
                 </div>
 
                 <div ref={inPeakLRef} className="absolute bottom-0 left-[25%] right-[25%] w-[50%] overflow-hidden" style={{ height: "0%" }}>
                   <div
-                    className="absolute bottom-0 left-0 right-0 w-full"
+                    className="absolute bottom-0 left-0 right-0 w-full bg-[#00ff66]"
                     style={{
                       height: "128px",
-                      background: "linear-gradient(to top, #34d399 0%, #34d399 66.7%, #fbbf24 83.3%, #f87171 100%)",
                     }}
                   />
                 </div>
 
                 <div
                   ref={inPeakHoldLRef}
-                  className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10 shadow-[0_1px_2px_rgba(255,255,255,0.7)]"
+                  className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10"
                   style={{ bottom: "0%" }}
                 />
               </div>
 
 
-              <div className="relative h-full w-2.5 bg-black/20 dark:bg-black/45 rounded-xs overflow-hidden">
+              <div className="relative h-full w-2.5 bg-black/40 rounded-none border border-[#e5e5e5]/10 overflow-hidden">
 
                 <div ref={inRmsRRef} className="absolute bottom-0 left-0 right-0 w-full overflow-hidden" style={{ height: "0%" }}>
                   <div
-                    className="absolute bottom-0 left-0 right-0 w-full opacity-60"
+                    className="absolute bottom-0 left-0 right-0 w-full opacity-40 bg-[#00ff66]"
                     style={{
                       height: "128px",
-                      background: "linear-gradient(to top, #10b981 0%, #10b981 66.7%, #f59e0b 83.3%, #ef4444 100%)",
                     }}
                   />
                 </div>
 
                 <div ref={inPeakRRef} className="absolute bottom-0 left-[25%] right-[25%] w-[50%] overflow-hidden" style={{ height: "0%" }}>
                   <div
-                    className="absolute bottom-0 left-0 right-0 w-full"
+                    className="absolute bottom-0 left-0 right-0 w-full bg-[#00ff66]"
                     style={{
                       height: "128px",
-                      background: "linear-gradient(to top, #34d399 0%, #34d399 66.7%, #fbbf24 83.3%, #f87171 100%)",
                     }}
                   />
                 </div>
 
                 <div
                   ref={inPeakHoldRRef}
-                  className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10 shadow-[0_1px_2px_rgba(255,255,255,0.7)]"
+                  className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10"
                   style={{ bottom: "0%" }}
                 />
               </div>
             </div>
 
 
-            <div className="relative w-6 h-32 text-[8px] font-mono text-muted-foreground/60 select-none">
+            <div className="relative w-6 h-32 text-[8px] font-mono text-[#b2b2b2]/60 select-none tracking-[0.08em] lowercase">
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "100%" }}>+12</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "83.3%" }}>0</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "66.7%" }}>-12</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "50.0%" }}>-24</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "27.8%" }}>-40</span>
-              <span className="absolute right-0 -translate-y-1/2 text-muted-foreground/30" style={{ bottom: "0%" }}>-60</span>
+              <span className="absolute right-0 -translate-y-1/2 text-[#b2b2b2]/30" style={{ bottom: "0%" }}>-60</span>
             </div>
           </div>
 
           <div
             onClick={() => onGainChange("input", 0)}
-            className="text-[10px] font-mono font-semibold text-muted-foreground hover:text-foreground cursor-pointer transition select-none tracking-tight"
-            title="Double-click fader or click here to reset to unity"
+            className="text-[10px] font-mono font-semibold text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] select-none tracking-[0.08em] lowercase"
+            title="double-click fader or click here to reset to unity"
           >
             {formatDb(inputGain)}
           </div>
         </div>
 
         {/* OUTPUT CHANNEL SECTION */}
-        <div className="bg-secondary/20 border border-border/80 rounded-xl p-3 flex flex-col items-center gap-3">
+        <div className="bg-[#0a090d] border border-[#e5e5e5]/10 rounded-none p-3 flex flex-col items-center gap-3">
           <div className="flex items-center justify-between w-full">
-            <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wide">OUTPUT</span>
+            <span className="text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2]">output</span>
             <button
               onClick={() => setOutClipped(false)}
-              className={`w-4 h-2 rounded-xs cursor-pointer transition-all duration-150 outline-none ${
+              className={`w-3 h-3 rounded-none cursor-pointer transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] outline-none ${
                 outClipped
-                  ? "bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.6)] animate-pulse"
-                  : "bg-neutral-850 hover:bg-neutral-800"
+                  ? "bg-[#ef4444]"
+                  : "bg-[#1a1a1a]"
               }`}
-              title={outClipped ? "Output Clipped! Click to reset indicator" : "Output Clip Status"}
+              title={outClipped ? "output clipped! click to reset indicator" : "output clip status"}
             />
           </div>
 
           <div className="flex items-center justify-between gap-2.5 h-36 w-full">
 
             <div className="relative w-8 h-32 flex items-center justify-center">
-              <div className="absolute top-0 bottom-0 w-[3px] bg-secondary rounded-full border border-border/40 pointer-events-none" />
+              <div className="absolute top-0 bottom-0 w-[3px] bg-[#1a1a1a] rounded-none border border-[#e5e5e5]/10 pointer-events-none" />
               <input
                 type="range"
                 min={-60}
@@ -402,96 +396,92 @@ export function IOPanel({
                   [&::-webkit-slider-thumb]:appearance-none
                   [&::-webkit-slider-thumb]:w-[10px]
                   [&::-webkit-slider-thumb]:h-[22px]
-                  [&::-webkit-slider-thumb]:bg-blue-500
+                  [&::-webkit-slider-thumb]:bg-[#ff6600]
                   [&::-webkit-slider-thumb]:border
-                  [&::-webkit-slider-thumb]:border-blue-400/80
-                  [&::-webkit-slider-thumb]:rounded-sm
-                  [&::-webkit-slider-thumb]:shadow-[0_2px_4px_rgba(0,0,0,0.3)]
-                  [&::-webkit-slider-thumb]:hover:bg-blue-400
+                  [&::-webkit-slider-thumb]:border-[#ff6600]/60
+                  [&::-webkit-slider-thumb]:rounded-none
+                  [&::-webkit-slider-thumb]:hover:bg-[#ff8833]
                   [&::-webkit-slider-thumb]:active:scale-95
-                  [&::-webkit-slider-thumb]:transition-all"
-                title="Output Gain (Double-click to reset)"
+                  [&::-webkit-slider-thumb]:transition-all
+                  [&::-webkit-slider-thumb]:ease-[cubic-bezier(0.16,1,0.3,1)]"
+                title="output gain (double-click to reset)"
               />
             </div>
 
 
-            <div className="flex gap-1 h-32 relative flex-1 justify-center items-end bg-black/10 dark:bg-black/25 rounded-md p-1 border border-border/20">
+            <div className="flex gap-1 h-32 relative flex-1 justify-center items-end bg-black/30 p-1 border border-[#e5e5e5]/10 rounded-none">
 
-              <div className="relative h-full w-2.5 bg-black/20 dark:bg-black/45 rounded-xs overflow-hidden">
+              <div className="relative h-full w-2.5 bg-black/40 rounded-none border border-[#e5e5e5]/10 overflow-hidden">
 
                 <div ref={outRmsLRef} className="absolute bottom-0 left-0 right-0 w-full overflow-hidden" style={{ height: "0%" }}>
                   <div
-                    className="absolute bottom-0 left-0 right-0 w-full opacity-60"
+                    className="absolute bottom-0 left-0 right-0 w-full opacity-40 bg-[#00ff66]"
                     style={{
                       height: "128px",
-                      background: "linear-gradient(to top, #10b981 0%, #10b981 66.7%, #f59e0b 83.3%, #ef4444 100%)",
                     }}
                   />
                 </div>
 
                 <div ref={outPeakLRef} className="absolute bottom-0 left-[25%] right-[25%] w-[50%] overflow-hidden" style={{ height: "0%" }}>
                   <div
-                    className="absolute bottom-0 left-0 right-0 w-full"
+                    className="absolute bottom-0 left-0 right-0 w-full bg-[#00ff66]"
                     style={{
                       height: "128px",
-                      background: "linear-gradient(to top, #34d399 0%, #34d399 66.7%, #fbbf24 83.3%, #f87171 100%)",
                     }}
                   />
                 </div>
 
                 <div
                   ref={outPeakHoldLRef}
-                  className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10 shadow-[0_1px_2px_rgba(255,255,255,0.7)]"
+                  className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10"
                   style={{ bottom: "0%" }}
                 />
               </div>
 
 
-              <div className="relative h-full w-2.5 bg-black/20 dark:bg-black/45 rounded-xs overflow-hidden">
+              <div className="relative h-full w-2.5 bg-black/40 rounded-none border border-[#e5e5e5]/10 overflow-hidden">
 
                 <div ref={outRmsRRef} className="absolute bottom-0 left-0 right-0 w-full overflow-hidden" style={{ height: "0%" }}>
                   <div
-                    className="absolute bottom-0 left-0 right-0 w-full opacity-60"
+                    className="absolute bottom-0 left-0 right-0 w-full opacity-40 bg-[#00ff66]"
                     style={{
                       height: "128px",
-                      background: "linear-gradient(to top, #10b981 0%, #10b981 66.7%, #f59e0b 83.3%, #ef4444 100%)",
                     }}
                   />
                 </div>
 
                 <div ref={outPeakRRef} className="absolute bottom-0 left-[25%] right-[25%] w-[50%] overflow-hidden" style={{ height: "0%" }}>
                   <div
-                    className="absolute bottom-0 left-0 right-0 w-full"
+                    className="absolute bottom-0 left-0 right-0 w-full bg-[#00ff66]"
                     style={{
                       height: "128px",
-                      background: "linear-gradient(to top, #34d399 0%, #34d399 66.7%, #fbbf24 83.3%, #f87171 100%)",
                     }}
                   />
                 </div>
 
                 <div
                   ref={outPeakHoldRRef}
-                  className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10 shadow-[0_1px_2px_rgba(255,255,255,0.7)]"
+                  className="absolute left-0 right-0 h-[2px] bg-white pointer-events-none z-10"
                   style={{ bottom: "0%" }}
                 />
               </div>
             </div>
 
 
-            <div className="relative w-6 h-32 text-[8px] font-mono text-muted-foreground/60 select-none">
+            <div className="relative w-6 h-32 text-[8px] font-mono text-[#b2b2b2]/60 select-none tracking-[0.08em] lowercase">
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "100%" }}>+12</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "83.3%" }}>0</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "66.7%" }}>-12</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "50.0%" }}>-24</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "27.8%" }}>-40</span>
-              <span className="absolute right-0 -translate-y-1/2 text-muted-foreground/30" style={{ bottom: "0%" }}>-60</span>
+              <span className="absolute right-0 -translate-y-1/2 text-[#b2b2b2]/30" style={{ bottom: "0%" }}>-60</span>
             </div>
           </div>
 
           <div
             onClick={() => onGainChange("output", 0)}
-            className="text-[10px] font-mono font-semibold text-muted-foreground hover:text-foreground cursor-pointer transition select-none tracking-tight"
-            title="Double-click fader or click here to reset to unity"
+            className="text-[10px] font-mono font-semibold text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] select-none tracking-[0.08em] lowercase"
+            title="double-click fader or click here to reset to unity"
           >
             {formatDb(outputGain)}
           </div>

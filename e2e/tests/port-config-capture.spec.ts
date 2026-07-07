@@ -1,0 +1,33 @@
+import { test, expect } from '../fixtures/browser.fixture';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const SCREENSHOT_DIR = path.join(__dirname, '..', 'screenshots');
+
+test.describe('Port Config Dialog Capture', () => {
+  test('should open port config dialog on right-clicking ASIO Input node and capture screenshot', async ({ page }) => {
+    // Wait for the app to be fully rendered
+    await page.waitForTimeout(1000);
+
+    // Locate the ASIO Input node
+    const asioInputNode = page.locator('.react-flow__node', { hasText: 'ASIO Input' }).first();
+    await expect(asioInputNode).toBeVisible();
+
+    // Right-click to trigger the context menu / PortConfigDialog
+    await asioInputNode.click({ button: 'right' });
+
+    // Wait for the dialog to appear (modal overlay with class "fixed inset-0 z-50")
+    const dialogOverlay = page.locator('.fixed.inset-0.z-50');
+    await expect(dialogOverlay).toBeVisible({ timeout: 5000 });
+
+    // Wait a brief moment for transition animations to complete
+    await page.waitForTimeout(500);
+
+    // Take screenshot and save it
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, 'port-config-dialog.png'),
+    });
+  });
+});

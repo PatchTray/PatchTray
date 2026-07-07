@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 type ButtonKeyEvent = import("react").KeyboardEvent<HTMLButtonElement>;
-import { ChevronDown } from "lucide-react";
 
 import type { ParamDescriptor } from "../../types";
 import { useParamValue } from "../../stores/parameterStore";
@@ -12,8 +11,8 @@ interface DropdownProps {
 }
 
 const MAX_VISIBLE = 8;
-const ACCENT = "#4cc2ff";
-const DIVIDER = "#2d303a";
+const ACCENT = "#ff6600";
+const DIVIDER = "rgba(229,229,229,0.15)";
 
 /**
  * Compact dropdown for discrete parameters. Shows current value + chevron,
@@ -101,35 +100,37 @@ export function Dropdown({ nodeId, param, onCommit }: DropdownProps) {
         tabIndex={0}
         onClick={() => setOpen((o) => !o)}
         onKeyDown={onKeyDown}
-        className="flex items-center justify-between w-full rounded px-2 py-1 cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#4cc2ff] transition-colors"
+        className="flex items-center justify-between w-full rounded-none px-2 py-1 cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] transition-colors"
         style={{
           border: `1px solid ${DIVIDER}`,
-          background: "#1a1c22",
+          background: "#0a090d",
           maxWidth: 120,
         }}
       >
         <span
           className="font-mono text-[9px] truncate"
-          style={{ color: "#dfdfdf", textTransform: "uppercase", letterSpacing: "0.04em" }}
+          style={{ color: "#f5f5f5", textTransform: "lowercase", letterSpacing: "0.08em" }}
         >
           {currentLabel}
         </span>
-        <ChevronDown
-          className="w-3 h-3 shrink-0 ml-1 transition-transform"
-          style={{ color: "#8a8f99", transform: open ? "rotate(180deg)" : undefined }}
-        />
+        <span
+          className="font-mono text-[9px] shrink-0 ml-1 inline-block"
+          style={{ color: "#b2b2b2" }}
+        >
+          {open ? "⮝" : "⮟"}
+        </span>
       </button>
 
       {open && (
         <div
           ref={listRef}
           role="listbox"
-          className="absolute z-50 w-full rounded shadow-lg overflow-auto"
+          className="absolute z-50 w-full overflow-auto"
           style={{
             top: "100%",
             left: 0,
             border: `1px solid ${DIVIDER}`,
-            background: "#181a1f",
+            background: "#0a090d",
             maxHeight: MAX_VISIBLE * 20 + 4,
           }}
         >
@@ -143,14 +144,14 @@ export function Dropdown({ nodeId, param, onCommit }: DropdownProps) {
                 aria-selected={isActive}
                 data-idx={i}
                 onClick={() => select(i)}
-                className="px-2 py-1 cursor-pointer transition-colors hover:bg-[#252831]"
+                className="px-2 py-1 cursor-pointer transition-colors hover:bg-[#1a1a1a]"
                 style={{
-                  background: isActive ? `rgba(76,194,255,0.15)` : "transparent",
-                  color: isActive ? ACCENT : "#b8bcc4",
+                  background: isActive ? `rgba(255,102,0,0.15)` : "transparent",
+                  color: isActive ? ACCENT : "#b2b2b2",
                   fontFamily: "var(--font-mono)",
                   fontSize: "9px",
-                  letterSpacing: "0.04em",
-                  textTransform: "uppercase",
+                  letterSpacing: "0.08em",
+                  textTransform: "lowercase",
                   whiteSpace: "nowrap",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
@@ -165,8 +166,8 @@ export function Dropdown({ nodeId, param, onCommit }: DropdownProps) {
       )}
 
       <span
-        className="font-mono text-[9px] uppercase truncate w-full text-center"
-        style={{ color: "#8a8f99", letterSpacing: "0.08em" }}
+        className="font-mono text-[9px] lowercase truncate w-full text-center"
+        style={{ color: "#b2b2b2", letterSpacing: "0.08em" }}
         title={param.title}
       >
         {label}

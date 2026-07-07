@@ -13,8 +13,8 @@ interface KnobProps {
 // circumference = 2π·20 ≈ 125.66; 270° arc = 0.75 × circumference ≈ 94.25.
 const ARC_LEN = 94.24778;
 const CIRC = 125.66371;
-const TRACK_COLOR = "#1a1d24";
-const VALUE_COLOR = "#4cc2ff";
+const TRACK_COLOR = "#1a1a1a";
+const VALUE_COLOR = "#ff6600";
 const MOD_COLOR = "#a259ff";
 const NEEDLE_COLOR = "#ffffff";
 
@@ -257,7 +257,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
         onDoubleClick={onDoubleClick}
         onWheel={onWheel}
         onKeyDown={onKeyDown}
-        className="knob-touch cursor-ns-resize outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#4cc2ff] focus-visible:outline-offset-1 rounded-full"
+        className="knob-touch cursor-ns-resize outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1"
         style={{ touchAction: "none" }}
       >
         <svg
@@ -270,8 +270,8 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
         >
           <defs>
             <radialGradient id={`knob-fill-${nodeId}-${param.id}`} cx="50%" cy="38%" r="65%">
-              <stop offset="0%" stopColor="#2a2e36" />
-              <stop offset="100%" stopColor="#181b20" />
+              <stop offset="0%" stopColor="#0f0e12" />
+              <stop offset="100%" stopColor="#0a090d" />
             </radialGradient>
           </defs>
 
@@ -319,7 +319,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
           />
 
           {/* Inner fill */}
-          <circle cx="24" cy="24" r="16" fill={`url(#knob-fill-${nodeId}-${param.id})`} stroke="#0e1013" strokeWidth="0.5" />
+          <circle cx="24" cy="24" r="16" fill={`url(#knob-fill-${nodeId}-${param.id})`} stroke="rgba(229, 229, 229, 0.1)" strokeWidth="0.5" />
 
           {/* Needle */}
           <line
@@ -334,7 +334,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
           />
 
           {/* Center dot */}
-          <circle cx="24" cy="24" r="1.5" fill="#4cc2ff" />
+          <circle cx="24" cy="24" r="1.5" fill="#ff6600" />
         </svg>
       </div>
 
@@ -343,13 +343,13 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
         {param.isModulated && (
           <span
             className="inline-block w-1 h-1 rounded-full"
-            style={{ backgroundColor: MOD_COLOR, boxShadow: `0 0 3px ${MOD_COLOR}` }}
+            style={{ backgroundColor: MOD_COLOR }}
             aria-hidden
           />
         )}
         <span
-          className="font-mono text-[9px] uppercase truncate"
-          style={{ color: "#8a8f99", letterSpacing: "0.08em" }}
+          className="font-mono text-[9px] lowercase truncate"
+          style={{ color: "#b2b2b2", letterSpacing: "0.08em" }}
           title={param.title}
         >
           {label}
@@ -364,14 +364,14 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
           onChange={(e) => setEditText(e.target.value)}
           onKeyDown={onEditKeyDown}
           onBlur={commitEdit}
-          className="absolute font-mono text-[9px] text-center bg-[#0e1013] border border-[#4cc2ff] rounded px-1 py-0.5 w-14 outline-none"
+          className="absolute font-mono text-[9px] text-center bg-[#0e1013] border border-[#ff6600] rounded-none px-1 py-0.5 w-14 outline-none"
           style={{ bottom: -2, left: "50%", transform: "translateX(-50%)", color: "#dfdfdf" }}
           aria-label={`${param.title} value`}
         />
       ) : (
         <span
           className="font-mono text-[9px] truncate max-w-[56px]"
-          style={{ color: "#b8bcc4" }}
+          style={{ color: "#b2b2b2" }}
           title={plain}
         >
           {plain}

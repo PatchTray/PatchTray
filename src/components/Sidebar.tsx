@@ -1,15 +1,4 @@
 import { useState } from "react";
-import {
-  Plus,
-  Search,
-  RefreshCw,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Gauge,
-  SlidersHorizontal,
-  PlugZap,
-} from "lucide-react";
 
 import type { PluginLibraryItem, Telemetry } from "../types";
 import { IOPanel } from "./IOPanel";
@@ -71,52 +60,43 @@ export function Sidebar({
 
   if (isCollapsed) {
     return (
-      <aside className="w-[56px] bg-card border-r border-border flex flex-col relative shrink-0 min-h-0 select-none z-10 transition-all duration-200">
-
+      <aside className="w-[56px] bg-[#0f0e12] border-r border-[#e5e5e5]/20 flex flex-col relative shrink-0 min-h-0 select-none z-10 font-mono text-[10px] tracking-[0.08em] font-normal transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]">
         <button
           id="sidebar-toggle-btn"
           onClick={() => setIsCollapsed(false)}
-          className="absolute top-4 -right-3 h-6 w-6 rounded-full bg-secondary dark:bg-neutral-800 border border-border flex items-center justify-center text-foreground hover:scale-105 shadow-md cursor-pointer transition-all duration-150 z-30 group"
+          className="absolute top-4 -right-3 h-6 w-6 rounded-none bg-[#0f0e12] border border-[#e5e5e5]/20 flex items-center justify-center text-[#f5f5f5] hover:text-[#ff6600] hover:border-[#ff6600] cursor-pointer transition-all duration-150 z-30 text-[11px] whitespace-nowrap"
           title="Expand Sidebar"
         >
-          <ChevronRight className="h-3.5 w-3.5 group-hover:translate-x-0.5 transition-transform" />
+          ⮞
         </button>
 
-
         <div className="absolute inset-0 flex flex-col items-center pt-6 pb-4 bg-transparent z-20">
-          
-
           <button
             onClick={onToggleEngine}
-            className="w-8 h-8 flex items-center justify-center hover:bg-secondary rounded-lg transition-colors mb-5 relative shrink-0"
-            title={`ASIO Engine: ${statusRunning ? "RUNNING" : "STOPPED"} (Click to Toggle)`}
+            className="w-8 h-8 flex items-center justify-center hover:bg-[#e5e5e5]/10 rounded-none transition-colors mb-5 relative shrink-0"
+            title={`asio engine: ${statusRunning ? "running" : "stopped"} (click to toggle)`}
           >
-            <span className={`h-2 w-2 rounded-full ${statusRunning ? "bg-emerald-500 animate-pulse shadow-[0_0_6px_rgba(16,185,129,0.8)]" : "bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.8)]"}`} />
+            <span className={`h-2.5 w-2.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : "bg-[#ff3333]"}`} />
           </button>
 
-
-          <div className="w-8 h-px bg-border mb-5 shrink-0" />
-
+          <div className="w-8 h-px bg-[#e5e5e5]/20 mb-5 shrink-0" />
 
           <div className="flex flex-col gap-4 w-full px-2 flex-1 items-center">
-            
-
-            <div className="rail-btn-group relative flex justify-center">
+            <div className="rail-btn-group relative flex justify-center w-full">
               <button
                 onClick={() => expandAndFocusSection("telemetry")}
-                className="p-3 hover:bg-secondary text-muted-foreground hover:text-foreground rounded-xl transition-all duration-150 cursor-pointer flex items-center justify-center relative"
+                className="w-10 h-8 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-all duration-150 cursor-pointer flex items-center justify-center relative font-mono text-[10px] tracking-[0.08em]"
                 title="ASIO Telemetry"
               >
-                <Gauge className="h-5 w-5" />
+                tel
               </button>
-              <div className="rail-tooltip bg-popover text-popover-foreground border border-border text-xs px-2.5 py-1.5 rounded-lg shadow-md font-semibold flex items-center gap-2">
-                <span>ASIO Telemetry</span>
-                <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-500 font-mono text-[10px]">
+              <div className="rail-tooltip bg-[#0f0e12] text-[#f5f5f5] border border-[#e5e5e5]/20 text-[10px] px-2 py-1.5 rounded-none shadow-none font-mono tracking-[0.08em] flex items-center gap-2">
+                <span>telemetry</span>
+                <span className="text-[#00ff66] font-mono">
                   {(telemetry.cpu_load * 100).toFixed(1)}%
                 </span>
               </div>
             </div>
-
 
             <IOPanel
               telemetry={telemetry}
@@ -127,164 +107,142 @@ export function Sidebar({
               onExpandSection={() => expandAndFocusSection("io-panel")}
             />
 
-
-            <div className="rail-btn-group relative flex justify-center">
+            <div className="rail-btn-group relative flex justify-center w-full">
               <button
                 onClick={() => expandAndFocusSection("plugins")}
-                className="p-3 hover:bg-secondary text-muted-foreground hover:text-foreground rounded-xl transition-all duration-150 cursor-pointer flex items-center justify-center shrink-0"
+                className="w-10 h-8 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-all duration-150 cursor-pointer flex items-center justify-center shrink-0 font-mono text-[10px] tracking-[0.08em]"
                 title="VST3 Plugins"
               >
-                <PlugZap className="h-5 w-5" />
+                vst
               </button>
-              <div className="rail-tooltip bg-popover text-popover-foreground border border-border text-xs px-2.5 py-1.5 rounded-lg shadow-md font-semibold">
-                VST3 Plugins ({filteredPlugins.length})
+              <div className="rail-tooltip bg-[#0f0e12] text-[#f5f5f5] border border-[#e5e5e5]/20 text-[10px] px-2 py-1.5 rounded-none shadow-none font-mono tracking-[0.08em]">
+                vst3 plugins ({filteredPlugins.length})
               </div>
             </div>
-
           </div>
-
 
           <div className="mt-auto px-2 w-full flex flex-col items-center gap-4 shrink-0">
             <button
               onClick={() => expandAndFocusSection("telemetry")}
-              className="w-3 h-3 rounded-full bg-neutral-700 hover:bg-neutral-600 transition"
-              title="Telemetry Status Area"
+              className="w-3.5 h-3.5 rounded-none bg-neutral-700 hover:bg-neutral-600 transition"
+              title="telemetry status area"
             />
           </div>
-
         </div>
       </aside>
     );
   }
 
   return (
-    <aside className="w-[320px] bg-card border-r border-border flex flex-col relative transition-all duration-200 z-10 shadow-sm shrink-0 min-h-0">
-      
-
+    <aside className="w-[320px] bg-[#0f0e12] border-r border-[#e5e5e5]/20 flex flex-col relative transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] z-10 shrink-0 min-h-0 font-mono text-[10px] tracking-[0.08em] font-normal">
       <button
         id="sidebar-toggle-btn"
         onClick={() => setIsCollapsed(true)}
-        className="absolute top-4 -right-3 h-6 w-6 rounded-full bg-secondary dark:bg-neutral-800 border border-border flex items-center justify-center text-foreground hover:scale-105 shadow-md cursor-pointer transition-all duration-150 z-30 group"
-        title="Collapse Sidebar"
-      >
-        <ChevronLeft className="h-3.5 w-3.5 group-hover:-translate-x-0.5 transition-transform" />
-      </button>
-
+        className="absolute top-4 -right-3 h-6 w-6 rounded-none bg-[#0f0e12] border border-[#e5e5e5]/20 flex items-center justify-center text-[#f5f5f5] hover:text-[#ff6600] hover:border-[#ff6600] cursor-pointer transition-all duration-150 z-30 text-[11px] whitespace-nowrap"
+          title="Collapse Sidebar"
+        >
+          ⮜
+        </button>
 
       <div id="sidebar-main-content" className="flex-1 flex flex-col min-h-0 overflow-y-auto overflow-x-hidden">
-        
         {/* SECTION 1: ASIO DRIVER TELEMETRY (ACCORDION) */}
-        <section id="sec-telemetry" className="border-b border-border transition-colors duration-150">
-          
-
+        <section id="sec-telemetry" className="border-b border-[#e5e5e5]/10 transition-colors duration-150">
           <div
             onClick={() => setTelemetryExpanded(!telemetryExpanded)}
-            className="flex items-center justify-between px-4 py-3.5 hover:bg-secondary/40 cursor-pointer select-none group focus:outline-none"
+            className="flex items-center justify-between px-4 py-3 hover:bg-[#e5e5e5]/5 cursor-pointer select-none group focus:outline-none text-[#b2b2b2]"
             role="button"
             tabIndex={0}
             aria-expanded={telemetryExpanded}
           >
-            <div className="flex items-center gap-2">
-              <Gauge className="h-4 w-4 text-muted-foreground group-hover:text-foreground transition-colors" />
-              <h2 className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider group-hover:text-foreground transition-colors">
-                ASIO Telemetry
-              </h2>
-            </div>
-            
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 flex-1 min-w-0 pr-2">
+              <span className="text-[#f5f5f5] shrink-0">telemetry ————</span>
               {!telemetryExpanded && (
-                <span className="text-[10px] font-mono font-semibold bg-secondary px-1.5 py-0.5 rounded text-foreground transition-all">
+                <span className="text-[#b2b2b2] shrink-0 font-mono text-[9px] font-normal">
                   {(telemetry.cpu_load * 100).toFixed(1)}%
                 </span>
               )}
-              
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0 font-mono text-[10px]">
               <button
                 onClick={(e) => {
                   e.stopPropagation();
                   onToggleEngine();
                 }}
-                className={`flex items-center gap-1.5 ${statusRunning ? "bg-emerald-500/10 border-emerald-500/20" : "bg-rose-500/10 border-rose-500/20"} border px-2 py-0.5 rounded-full transition-all duration-150`}
-                title={statusRunning ? "Click to Stop Engine" : "Click to Start Engine"}
+                className="focus:outline-none"
+                title={statusRunning ? "click to stop engine" : "click to start engine"}
               >
-                <span className={`h-1.5 w-1.5 rounded-full ${statusRunning ? "bg-emerald-500 animate-pulse shadow-[0_0_6px_rgba(16,185,129,0.8)]" : "bg-rose-500"}`} />
-                <span className={`text-[9px] font-bold tracking-wider ${statusRunning ? "text-emerald-500" : "text-rose-500"}`}>
-                  {statusRunning ? "RUNNING" : "STOPPED"}
+                <span className={`font-mono text-[9px] font-normal tracking-[0.08em] ${statusRunning ? "text-[#00ff66]" : "text-[#ff3333]"}`}>
+                  {statusRunning ? "[ running ]" : "[ stopped ]"}
                 </span>
               </button>
 
-              <ChevronDown className={`h-3.5 w-3.5 text-muted-foreground transition-transform duration-200 transform ${telemetryExpanded ? "rotate-180" : ""}`} />
+              <span className="text-[#b2b2b2] group-hover:text-[#f5f5f5] transition-colors font-mono">
+                {telemetryExpanded ? "[ ⮝ ]" : "[ ⮟ ]"}
+              </span>
             </div>
           </div>
 
-
-          <div className={`accordion-content px-4 pb-4 space-y-3 bg-secondary/15 ${!telemetryExpanded ? "accordion-collapsed" : ""}`}>
-            
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] font-medium">
-                <span className="text-muted-foreground">ASIO DSP Workload</span>
-                <span className="font-mono font-bold text-foreground">{(telemetry.cpu_load * 100).toFixed(1)}%</span>
+          <div className={`accordion-content px-4 pb-4 space-y-3 bg-[#e5e5e5]/5 ${!telemetryExpanded ? "accordion-collapsed" : ""}`}>
+            <div className="space-y-1.5 mt-2">
+              <div className="flex items-center justify-between text-[10px] font-mono tracking-[0.08em]">
+                <span className="text-[#b2b2b2]">asio dsp workload</span>
+                <span className="text-[#f5f5f5]">{(telemetry.cpu_load * 100).toFixed(1)}%</span>
               </div>
-              <div className="h-2 w-full bg-secondary dark:bg-neutral-800 rounded-full overflow-hidden relative border border-border/20">
+              <div className="h-2 w-full bg-[#e5e5e5]/10 rounded-none overflow-hidden relative">
                 <div
-                  className="h-full bg-emerald-500 rounded-full transition-all duration-75"
+                  className="h-full bg-[#00ff66] transition-all duration-75"
                   style={{ width: `${Math.min(100, telemetry.cpu_load * 100)}%` }}
                 />
                 <div
-                  className="absolute top-0 bottom-0 w-0.5 bg-foreground dark:bg-white shadow-[0_0_2px_rgba(255,255,255,0.8)]"
+                  className="absolute top-0 bottom-0 w-[1px] bg-[#f5f5f5]"
                   style={{ left: `${Math.min(100, telemetry.peak_load * 100)}%` }}
                 />
               </div>
             </div>
 
-
-            <div className="grid grid-cols-2 gap-2">
-              <div className="bg-card border border-border p-2 rounded-lg flex flex-col justify-between hover:border-foreground/10 transition-colors shadow-2xs">
-                <span className="text-[9px] text-muted-foreground font-semibold uppercase tracking-wider">Headroom</span>
-                <span className="text-xs font-bold font-mono text-foreground mt-1">{(telemetry.headroom_us / 1000).toFixed(1)} ms</span>
+            <div className="grid grid-cols-2 bg-[#e5e5e5]/20 gap-[1px] border border-[#e5e5e5]/20 rounded-none">
+              <div className="bg-[#0f0e12] p-2 flex flex-col justify-between">
+                <span className="text-[9px] text-[#b2b2b2] font-mono tracking-[0.08em]">headroom</span>
+                <span className="text-[10px] font-mono text-[#f5f5f5] mt-1">{(telemetry.headroom_us / 1000).toFixed(1)} ms</span>
               </div>
-              <div className="bg-card border border-border p-2 rounded-lg flex flex-col justify-between hover:border-foreground/10 transition-colors shadow-2xs" title={`ASIO Hardware: ${hardwareLatencyMs.toFixed(1)} ms\nPlugins (VST3): ${pluginLatencyMs.toFixed(1)} ms`}>
-                <span className="text-[9px] text-muted-foreground font-semibold uppercase tracking-wider">Total RTL</span>
-                <span className="text-xs font-bold font-mono text-blue-500 mt-1">{totalLatencyMs.toFixed(1)} ms</span>
+              <div className="bg-[#0f0e12] p-2 flex flex-col justify-between" title={`asio hardware: ${hardwareLatencyMs.toFixed(1)} ms\nplugins (vst3): ${pluginLatencyMs.toFixed(1)} ms`}>
+                <span className="text-[9px] text-[#b2b2b2] font-mono tracking-[0.08em]">total rtl</span>
+                <span className="text-[10px] font-mono text-[#ff6600] mt-1">{totalLatencyMs.toFixed(1)} ms</span>
               </div>
-              <div className="bg-card border border-border p-2 rounded-lg flex flex-col justify-between hover:border-foreground/10 transition-colors shadow-2xs">
-                <span className="text-[9px] text-muted-foreground font-semibold uppercase tracking-wider">Peak Load</span>
-                <span className="text-xs font-bold font-mono text-foreground mt-1">{(telemetry.peak_load * 100).toFixed(1)}%</span>
+              <div className="bg-[#0f0e12] p-2 flex flex-col justify-between">
+                <span className="text-[9px] text-[#b2b2b2] font-mono tracking-[0.08em]">peak load</span>
+                <span className="text-[10px] font-mono text-[#f5f5f5] mt-1">{(telemetry.peak_load * 100).toFixed(1)}%</span>
               </div>
-              <div className="bg-card border border-border p-2 rounded-lg flex flex-col justify-between hover:border-foreground/10 transition-colors shadow-2xs">
-                <span className="text-[9px] text-muted-foreground font-semibold uppercase tracking-wider">Xruns</span>
-                <span className={`text-xs font-bold font-mono mt-1 ${telemetry.xrun_count > 0 ? "text-rose-500" : "text-muted-foreground"}`}>
+              <div className="bg-[#0f0e12] p-2 flex flex-col justify-between">
+                <span className="text-[9px] text-[#b2b2b2] font-mono tracking-[0.08em]">xruns</span>
+                <span className={`text-[10px] font-mono mt-1 ${telemetry.xrun_count > 0 ? "text-[#ff3333]" : "text-[#b2b2b2]"}`}>
                   {telemetry.xrun_count}
                 </span>
               </div>
             </div>
-
           </div>
         </section>
 
         {/* SECTION 2: MASTER I/O & GAIN (ACCORDION) */}
-        <section id="sec-io-panel" className="border-b border-border transition-colors duration-150">
-          
-
+        <section id="sec-io-panel" className="border-b border-[#e5e5e5]/10 transition-colors duration-150">
           <div
             onClick={() => setIoExpanded(!ioExpanded)}
-            className="flex items-center justify-between px-4 py-3.5 hover:bg-secondary/40 cursor-pointer select-none group focus:outline-none"
+            className="flex items-center justify-between px-4 py-3 hover:bg-[#e5e5e5]/5 cursor-pointer select-none group focus:outline-none font-mono text-[10px] tracking-[0.08em] text-[#b2b2b2]"
             role="button"
             tabIndex={0}
             aria-expanded={ioExpanded}
           >
-            <div className="flex items-center gap-2">
-              <SlidersHorizontal className="h-4 w-4 text-muted-foreground group-hover:text-foreground transition-colors" />
-              <h2 className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider group-hover:text-foreground transition-colors">
-                Master I/O & Gain
-              </h2>
+            <div className="flex items-center gap-2 flex-1 min-w-0 pr-2">
+              <span className="text-[#f5f5f5] shrink-0">master i/o ————</span>
             </div>
-            
-            <div className="flex items-center gap-2.5">
-              <ChevronDown className={`h-3.5 w-3.5 text-muted-foreground transition-transform duration-200 transform ${ioExpanded ? "rotate-180" : ""}`} />
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <span className="text-[#b2b2b2] group-hover:text-[#f5f5f5] transition-colors font-mono">
+                {ioExpanded ? "[ ⮝ ]" : "[ ⮟ ]"}
+              </span>
             </div>
           </div>
-
 
           <div className={`accordion-content bg-transparent ${!ioExpanded ? "accordion-collapsed" : ""}`}>
             <IOPanel
@@ -299,93 +257,63 @@ export function Sidebar({
 
         {/* SECTION 3: VST3 PLUGIN LIBRARY (ACCORDION) */}
         <section id="sec-plugins" className="flex-1 flex flex-col min-h-0 min-w-0">
-          
-
           <div
             onClick={() => setPluginsExpanded(!pluginsExpanded)}
-            className="flex items-center justify-between px-4 py-3.5 hover:bg-secondary/40 cursor-pointer select-none group focus:outline-none shrink-0"
+            className="flex items-center justify-between px-4 py-3 hover:bg-[#e5e5e5]/5 cursor-pointer select-none group focus:outline-none shrink-0 font-mono text-[10px] tracking-[0.08em] text-[#b2b2b2]"
             role="button"
             tabIndex={0}
             aria-expanded={pluginsExpanded}
           >
-            <div className="flex items-center gap-2">
-              <PlugZap className="h-4 w-4 text-muted-foreground group-hover:text-foreground transition-colors" />
-              <h2 className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider group-hover:text-foreground transition-colors">
-                VST3 Plugins
-              </h2>
+            <div className="flex items-center gap-2 flex-1 min-w-0 pr-2">
+              <span className="text-[#f5f5f5] shrink-0">vst3 plugins ————</span>
+              <span className="text-[#b2b2b2] shrink-0 font-mono text-[9px] font-normal">
+                {filteredPlugins.length}
+              </span>
             </div>
-            
-            <div className="flex items-center gap-2">
-              {!pluginsExpanded && (
-                <span className="text-[10px] font-mono font-bold bg-secondary px-1.5 py-0.5 rounded text-foreground">
-                  {filteredPlugins.length}
-                </span>
-              )}
 
+            <div className="flex items-center gap-2.5 shrink-0">
               <button
                 onClick={(e) => {
                   e.stopPropagation();
                   onRefreshPlugins();
                 }}
                 disabled={isScanning}
-                className="p-1 hover:bg-secondary rounded text-muted-foreground hover:text-foreground transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                title="Scan for VST3 Plugins"
+                className="hover:text-[#ff6600] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer focus:outline-none font-mono text-[10px]"
+                title="scan for vst3 plugins"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${isScanning ? "animate-spin" : ""}`} />
+                {isScanning ? "[ scanning... ]" : "[ scan ]"}
               </button>
 
-              <ChevronDown className={`h-3.5 w-3.5 text-muted-foreground transition-transform duration-200 transform ${pluginsExpanded ? "rotate-180" : ""}`} />
+              <span className="text-[#b2b2b2] group-hover:text-[#f5f5f5] transition-colors font-mono font-normal">
+                {pluginsExpanded ? "[ ⮝ ]" : "[ ⮟ ]"}
+              </span>
             </div>
           </div>
 
-
           <div className={`accordion-content bg-transparent overflow-hidden ${pluginsExpanded ? "flex-1 flex flex-col min-h-0 px-4 pb-4" : "accordion-collapsed"}`}>
-            
-
-            <div className="relative shrink-0 mb-3 mt-1">
-              <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground pointer-events-none" />
+            <div className="relative shrink-0 mb-3 mt-1 font-mono">
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => onSearchQueryChange(e.target.value)}
-                className="w-full bg-secondary/85 hover:bg-secondary border border-border rounded-lg pl-9 pr-8 py-2 text-xs outline-none placeholder:text-muted-foreground focus:ring-2 focus:ring-ring focus:border-border transition-all duration-150"
-                placeholder="Search plugin library..."
+                className="w-full bg-[#0f0e12] hover:bg-[#e5e5e5]/5 border border-[#e5e5e5]/20 rounded-none px-3 py-1.5 text-[10px] tracking-[0.08em] outline-none placeholder:text-[#b2b2b2] text-[#f5f5f5] focus:border-[#ff6600] transition-colors duration-150"
+                placeholder="search..."
               />
               {searchQuery && (
                 <button
                   onClick={() => onSearchQueryChange("")}
-                  className="absolute right-2.5 top-2.5 text-muted-foreground hover:text-foreground transition-colors"
-                  title="Clear Search"
+                  className="absolute right-2 top-0 bottom-0 text-[#b2b2b2] hover:text-[#ff6600] font-mono text-[10px] cursor-pointer flex items-center"
+                  title="clear search"
                 >
-                  <Plus className="h-4 w-4 rotate-45" />
+                  [ × ]
                 </button>
               )}
             </div>
 
-
-            <div className="flex-1 overflow-y-auto pr-1 flex flex-col gap-2 min-h-0">
+            <div className="flex-1 overflow-y-auto pr-1 flex flex-col min-h-0 divide-y divide-[#e5e5e5]/10 border-t border-b border-[#e5e5e5]/10">
               {isScanning ? (
-                <div className="flex flex-col gap-2">
-                  <div className="flex flex-col items-center justify-center p-6 border border-dashed border-border/60 rounded-xl bg-secondary/10 relative overflow-hidden select-none">
-                    <div className="absolute inset-0 bg-[linear-gradient(to_right,#8080800a_1px,transparent_1px),linear-gradient(to_bottom,#8080800a_1px,transparent_1px)] bg-[size:14px_24px] pointer-events-none" />
-                    <div className="relative z-10 flex flex-col items-center">
-                      <RefreshCw className="h-5 w-5 text-blue-500 animate-spin mb-2" />
-                      <span className="text-xs font-medium text-foreground">Scanning VST3 Library</span>
-                      <span className="text-[10px] text-muted-foreground mt-0.5 text-center">Parsing plugin descriptors...</span>
-                    </div>
-                  </div>
-                  {Array.from({ length: 3 }).map((_, i) => (
-                    <div
-                      key={i}
-                      className="bg-card border border-border/40 p-2.5 rounded-lg flex items-center justify-between animate-pulse select-none"
-                      style={{ animationDelay: `${i * 150}ms` }}
-                    >
-                      <div className="flex-1 space-y-1.5 py-0.5">
-                        <div className="h-3 bg-secondary rounded w-3/4" />
-                        <div className="h-2.5 bg-secondary rounded w-1/2" />
-                      </div>
-                    </div>
-                  ))}
+                <div className="py-4 text-center font-mono text-[10px] tracking-[0.08em] text-[#b2b2b2] animate-pulse">
+                  scanning...
                 </div>
               ) : (
                 <>
@@ -405,25 +333,26 @@ export function Sidebar({
                           onAddPluginByPath(plugin.name, plugin.path);
                         }
                       }}
-                      className="bg-card hover:bg-accent/40 border border-border hover:border-blue-500/50 p-2.5 rounded-lg cursor-grab active:cursor-grabbing flex items-center justify-between text-left transition group shrink-0 select-none hover:shadow-2xs"
+                      className="bg-[#0f0e12] hover:bg-[#e5e5e5]/5 py-2 px-1 cursor-grab active:cursor-grabbing flex items-center justify-between text-left transition duration-150 group shrink-0 select-none font-mono"
                     >
                       <div className="min-w-0 flex-1 pr-2">
-                        <div className="text-xs font-semibold text-foreground truncate">{plugin.name}</div>
-                        <div className="text-[10px] text-muted-foreground truncate">{plugin.developer} &bull; {plugin.category}</div>
+                        <div className="text-[10px] text-[#f5f5f5] tracking-[0.08em] truncate lowercase">
+                          {plugin.name.toLowerCase()} · <span className="text-[#b2b2b2]">{plugin.developer.toLowerCase()}</span>
+                        </div>
                       </div>
-                      <Plus className="h-3.5 w-3.5 text-muted-foreground group-hover:text-foreground opacity-50 group-hover:opacity-100 transition shrink-0" />
+                      <span className="text-[10px] text-[#b2b2b2] group-hover:text-[#ff6600] transition-colors shrink-0">
+                        [ + ]
+                      </span>
                     </div>
                   ))}
                   {filteredPlugins.length === 0 && (
-                    <div className="text-xs text-muted-foreground text-center py-4">No plugins found</div>
+                    <div className="text-[10px] font-mono tracking-[0.08em] text-[#b2b2b2] text-center py-4">no plugins found</div>
                   )}
                 </>
               )}
             </div>
-
           </div>
         </section>
-
       </div>
     </aside>
   );

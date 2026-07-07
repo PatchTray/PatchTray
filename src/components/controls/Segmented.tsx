@@ -9,10 +9,10 @@ interface SegmentedProps {
   onCommit: (valueNorm: number) => void;
 }
 
-const ACTIVE_BG = "#4cc2ff";
-const ACTIVE_FG = "#0e1013";
-const INACTIVE_FG = "#b8bcc4";
-const DIVIDER = "#2d303a";
+const ACTIVE_BG = "#ff6600";
+const ACTIVE_FG = "#000000";
+const INACTIVE_FG = "#b2b2b2";
+const DIVIDER = "rgba(229,229,229,0.15)";
 
 /**
  * Single-row equal-width segmented control. Maps `param.discreteOptions` onto a
@@ -60,7 +60,7 @@ export function Segmented({ nodeId, param, onCommit }: SegmentedProps) {
         aria-activedescendant={`seg-${nodeId}-${param.id}-${activeIndex}`}
         tabIndex={0}
         onKeyDown={onKeyDown}
-        className="flex w-full rounded overflow-hidden outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#4cc2ff]"
+        className="flex w-full outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600]"
         style={{ border: `1px solid ${DIVIDER}` }}
       >
         {options.map((opt, i) => {
@@ -80,8 +80,8 @@ export function Segmented({ nodeId, param, onCommit }: SegmentedProps) {
                 borderRight: i < options.length - 1 ? `1px solid ${DIVIDER}` : "none",
                 fontFamily: "var(--font-mono)",
                 fontSize: "9px",
-                letterSpacing: "0.04em",
-                textTransform: "uppercase",
+                letterSpacing: "0.08em",
+                textTransform: "lowercase",
                 whiteSpace: "nowrap",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
@@ -94,8 +94,8 @@ export function Segmented({ nodeId, param, onCommit }: SegmentedProps) {
         })}
       </div>
       <span
-        className="font-mono text-[9px] uppercase truncate w-full text-center"
-        style={{ color: "#8a8f99", letterSpacing: "0.08em" }}
+        className="font-mono text-[9px] lowercase truncate w-full text-center"
+        style={{ color: "#b2b2b2", letterSpacing: "0.08em" }}
         title={param.title}
       >
         {label}

@@ -16,7 +16,7 @@ import {
   type ReactFlowInstance,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { X } from "lucide-react";
+
 
 import { Header } from "./components/Header";
 import { nodeTypes } from "./components/PatchNode";
@@ -318,27 +318,27 @@ function App() {
       const isSourceInput = sourceNode.data.type === "input";
       const isBypassed = sourceNode.data.bypassed;
 
-      let stroke = "#10b981";
+      let stroke = "#00ff66";
       let animated = true;
 
       if (isSourceInput) {
-        stroke = "#3b82f6";
+        stroke = "#ff6600";
       } else if (isBypassed) {
-        stroke = "#ff7a00";
+        stroke = "#ff6600";
         animated = true;
       }
 
       if (
         edge.animated !== animated ||
         edge.style?.stroke !== stroke ||
-        edge.style?.strokeWidth !== 3 ||
+        edge.style?.strokeWidth !== 2 ||
         edge.style?.strokeDasharray !== "6, 4"
       ) {
         edgesChanged = true;
         return {
           ...edge,
           animated,
-          style: { stroke, strokeWidth: 3, strokeDasharray: "6, 4" },
+          style: { stroke, strokeWidth: 2, strokeDasharray: "6, 4" },
         };
       }
       return edge;
@@ -378,13 +378,13 @@ function App() {
     const isSourceInput = sourceNode?.data.type === "input";
     const isBypassed = sourceNode?.data.bypassed;
 
-    let stroke = "#10b981";
+    let stroke = "#00ff66";
     let animated = true;
 
     if (isSourceInput) {
-      stroke = "#3b82f6";
+      stroke = "#ff6600";
     } else if (isBypassed) {
-      stroke = "#ff7a00";
+      stroke = "#ff6600";
       animated = true;
     }
 
@@ -481,6 +481,7 @@ function App() {
 
   useEffect(() => {
     localStorage.setItem("uiScale", String(uiScale));
+    document.body.style.zoom = String(uiScale / 100);
   }, [uiScale]);
 
   useEffect(() => {
@@ -992,7 +993,7 @@ function App() {
   const totalLatencySamples = pluginLatencySamples + hardwareLatencySamples;
 
   return (
-    <main className="flex h-screen w-screen flex-col overflow-hidden bg-background text-foreground font-sans" style={{ zoom: uiScale / 100 }}>
+    <main className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground font-sans">
       <Header
         theme={theme}
         isProActive={isProActive}
@@ -1163,117 +1164,205 @@ function PortConfigDialog({
     onSave(portType, selectedChannels);
   };
 
+  const selectedLCh = selectedChannels.find((c) => c % 2 === 0);
+  const selectedRCh = selectedChannels.find((c) => c % 2 !== 0);
+  const activeCh = selectedChannels[0];
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-6">
-      <div className="w-full max-w-lg flex flex-col rounded-2xl border border-neutral-800 bg-neutral-900 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-        <div className="h-14 border-b border-neutral-800 bg-neutral-900/50 flex items-center justify-between px-5 select-none">
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-semibold tracking-wider text-neutral-200">
-              Configure {node.data.label} Ports
-            </span>
-          </div>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-6">
+      <div className="w-full max-w-md max-h-[calc(100%-4rem)] overflow-hidden flex flex-col border border-[#e5e5e5]/20 bg-[#0f0e12] select-none font-mono text-[11px] tracking-[0.08em] font-light lowercase text-[#b2b2b2] animate-in fade-in zoom-in-95 duration-150">
+        {/* Header */}
+        <div className="h-10 shrink-0 border-b border-[#e5e5e5]/20 flex items-center justify-between px-5">
+          <span className="text-[11px] text-white">
+            configure {node.data.label.toLowerCase()} ports
+          </span>
           <button
             onClick={onClose}
-            className="p-1.5 hover:bg-neutral-800 rounded text-neutral-400 hover:text-neutral-100 transition duration-150 cursor-pointer"
+            className="text-[#b2b2b2] hover:text-white transition-colors cursor-pointer text-[12px] p-1 font-mono"
           >
-            <X className="h-5 w-5" />
+            [×]
           </button>
         </div>
 
-        <div className="p-6 flex flex-col gap-8">
+        {/* Content Body */}
+        <div className="p-6 flex flex-col gap-6 bg-[#0f0e12] overflow-y-auto min-h-0">
+          
+          {/* Mode Selection */}
           <div className="flex flex-col gap-3">
-            <label className="text-xs font-bold text-neutral-400 uppercase tracking-widest">
-              Port Mode
-            </label>
-            <div className="grid grid-cols-2 gap-2 bg-neutral-950 p-1.5 rounded-lg border border-neutral-800">
+            <div className="flex items-center gap-2 select-none">
+              <span className="text-[10px] text-[#b2b2b2]">mode</span>
+              <div className="flex-1 h-[1px] bg-[#e5e5e5]/10" />
+            </div>
+            <div className="flex gap-6">
               <button
                 type="button"
                 onClick={() => handlePortTypeChange("mono")}
-                className={`py-2.5 px-4 text-sm font-semibold tracking-wider uppercase rounded-md transition duration-150 cursor-pointer flex items-center justify-center gap-2 ${
-                  portType === "mono"
-                    ? "bg-neutral-800 text-white shadow-sm"
-                    : "text-neutral-500 hover:text-neutral-300 hover:bg-neutral-900/50"
+                className={`relative pb-1.5 text-[11px] cursor-pointer transition-colors ${
+                  portType === "mono" ? "text-[#ff6600] drop-shadow-[0_0_3px_rgba(255,102,0,0.6)] font-normal" : "text-[#b2b2b2] hover:text-white"
                 }`}
               >
-                Mono
+                mono
+                {portType === "mono" && (
+                  <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#ff6600]" />
+                )}
               </button>
               <button
                 type="button"
                 onClick={() => handlePortTypeChange("stereo")}
-                className={`py-2.5 px-4 text-sm font-semibold tracking-wider uppercase rounded-md transition duration-150 cursor-pointer flex items-center justify-center gap-2 ${
-                  portType === "stereo"
-                    ? "bg-neutral-800 text-white shadow-sm"
-                    : "text-neutral-500 hover:text-neutral-300 hover:bg-neutral-900/50"
+                className={`relative pb-1.5 text-[11px] cursor-pointer transition-colors ${
+                  portType === "stereo" ? "text-[#ff6600] drop-shadow-[0_0_3px_rgba(255,102,0,0.6)] font-normal" : "text-[#b2b2b2] hover:text-white"
                 }`}
               >
-                Stereo
+                stereo
+                {portType === "stereo" && (
+                  <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#ff6600]" />
+                )}
               </button>
             </div>
           </div>
 
-          <div className="flex flex-col gap-4">
-            <label className="text-xs font-bold text-neutral-400 uppercase tracking-widest">
-              ASIO Physical Channels
-            </label>
-            <div className="grid grid-cols-2 gap-4">
-              {[0, 1, 2, 3].map((insertIndex) => {
-                const chL = insertIndex * 2;
-                const chR = insertIndex * 2 + 1;
-                const nameL = channelNames[chL] || `Ch ${chL + 1}`;
-                const nameR = channelNames[chR] || `Ch ${chR + 1}`;
-                return (
-                  <div key={insertIndex} className="flex flex-col bg-neutral-950 border border-neutral-800 rounded-lg p-4 gap-4 transition duration-150 hover:border-neutral-700">
-                    <div className="flex flex-col items-center">
-                      <span className="text-sm font-bold text-neutral-200 tracking-wide uppercase">Insert {insertIndex + 1}</span>
-                      <span className="text-[10px] text-neutral-500 uppercase tracking-wide w-full text-center mt-1" title={`${nameL} / ${nameR}`}>
-                        {nameL} / {nameR}
-                      </span>
-                    </div>
-                    <div className="flex bg-neutral-900 border border-neutral-800 rounded p-1 gap-1">
+          {/* Channels Grid */}
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center gap-2 select-none">
+              <span className="text-[10px] text-[#b2b2b2]">channels</span>
+              <div className="flex-1 h-[1px] bg-[#e5e5e5]/10" />
+            </div>
+
+            <div className="border border-[#e5e5e5]/20 bg-[#070709] w-full">
+              {/* L Row */}
+              <div className="grid grid-cols-4 border-b border-[#e5e5e5]/20">
+                {[0, 1, 2, 3].map((insertIndex) => {
+                  const chL = insertIndex * 2;
+                  const nameL = channelNames[chL] || `ch ${chL + 1}`;
+                  const isSelected = selectedChannels.includes(chL);
+                  return (
+                    <div
+                      key={`L-${insertIndex}`}
+                      className="flex flex-col items-center justify-center py-4 border-r border-[#e5e5e5]/20 last:border-r-0"
+                    >
                       <button
                         type="button"
                         onClick={() => handleToggleChannel(chL)}
-                        className={`flex-1 py-1.5 text-xs font-bold transition-all cursor-pointer rounded ${
-                          selectedChannels.includes(chL)
-                            ? "bg-blue-600 text-white"
-                            : "text-neutral-500 hover:text-neutral-300 hover:bg-neutral-800"
-                        }`}
+                        title={nameL}
+                        className="w-10 h-10 rounded-full border border-neutral-700 hover:border-neutral-200 flex items-center justify-center transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer focus:outline-none"
+                        style={{
+                          backgroundColor: isSelected ? "#ffffff" : "transparent",
+                          borderColor: isSelected ? "#ffffff" : undefined,
+                        }}
                       >
-                        L
+                        {isSelected && (
+                          <div className="w-1.5 h-1.5 rounded-full bg-[#0f0e12]" />
+                        )}
                       </button>
+                      <span className="text-[9px] mt-1.5 text-[#b2b2b2] select-none">l</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* R Row */}
+              <div className="grid grid-cols-4 border-b border-[#e5e5e5]/20">
+                {[0, 1, 2, 3].map((insertIndex) => {
+                  const chR = insertIndex * 2 + 1;
+                  const nameR = channelNames[chR] || `ch ${chR + 1}`;
+                  const isSelected = selectedChannels.includes(chR);
+                  return (
+                    <div
+                      key={`R-${insertIndex}`}
+                      className="flex flex-col items-center justify-center py-4 border-r border-[#e5e5e5]/20 last:border-r-0"
+                    >
                       <button
                         type="button"
                         onClick={() => handleToggleChannel(chR)}
-                        className={`flex-1 py-1.5 text-xs font-bold transition-all cursor-pointer rounded ${
-                          selectedChannels.includes(chR)
-                            ? "bg-blue-600 text-white"
-                            : "text-neutral-500 hover:text-neutral-300 hover:bg-neutral-800"
-                        }`}
+                        title={nameR}
+                        className="w-10 h-10 rounded-full border border-neutral-700 hover:border-neutral-200 flex items-center justify-center transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer focus:outline-none"
+                        style={{
+                          backgroundColor: isSelected ? "#ff6600" : "transparent",
+                          borderColor: isSelected ? "#ff6600" : undefined,
+                        }}
                       >
-                        R
+                        {isSelected && (
+                          <div className="w-1.5 h-1.5 rounded-full bg-[#0f0e12]" />
+                        )}
                       </button>
+                      <span className="text-[9px] mt-1.5 text-[#b2b2b2] select-none">r</span>
                     </div>
+                  );
+                })}
+              </div>
+
+              {/* Pair Numbers Row */}
+              <div className="grid grid-cols-4 bg-[#0a0a0c]">
+                {[1, 2, 3, 4].map((num) => (
+                  <div
+                    key={`num-${num}`}
+                    className="flex items-center justify-center py-2 text-[10px] text-[#b2b2b2] border-r border-[#e5e5e5]/20 last:border-r-0 font-normal select-none"
+                  >
+                    {num}
                   </div>
-                );
-              })}
+                ))}
+              </div>
             </div>
           </div>
+
+          {/* OLED Readout */}
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center gap-2 select-none">
+              <span className="text-[10px] text-[#b2b2b2]">readout</span>
+              <div className="flex-1 h-[1px] bg-[#e5e5e5]/10" />
+            </div>
+
+            <div className="w-full bg-[#000000] border border-[#e5e5e5]/15 p-3 select-none flex flex-col gap-1 text-[11px] text-[#00ff66] font-mono lowercase">
+              {portType === "stereo" ? (
+                <>
+                  <div className="flex items-center gap-2">
+                    <span className="opacity-50">ch l:</span>
+                    <span>
+                      {selectedLCh !== undefined ? (channelNames[selectedLCh] || `ch ${selectedLCh + 1}`).toLowerCase() : "--- unassigned ---"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="opacity-50">ch r:</span>
+                    <span>
+                      {selectedRCh !== undefined ? (channelNames[selectedRCh] || `ch ${selectedRCh + 1}`).toLowerCase() : "--- unassigned ---"}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center gap-2">
+                    <span className="opacity-50">mono:</span>
+                    <span>
+                      {activeCh !== undefined ? (channelNames[activeCh] || `ch ${activeCh + 1}`).toLowerCase() : "--- unassigned ---"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 opacity-35">
+                    <span className="opacity-50">aux:</span>
+                    <span>floating</span>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+
         </div>
 
-        <div className="h-16 border-t border-neutral-800 bg-neutral-900/50 flex items-center justify-end px-5 gap-3">
+        {/* Footer */}
+        <div className="h-14 border-t border-[#e5e5e5]/20 flex items-center justify-end px-5 gap-5 bg-[#0f0e12]">
           <button
             onClick={onClose}
-            className="px-5 py-2.5 text-sm font-semibold border border-neutral-700 bg-neutral-800 hover:bg-neutral-700 rounded-lg text-neutral-300 transition cursor-pointer"
+            className="text-[#b2b2b2] hover:text-white transition-colors cursor-pointer text-[11px] font-mono"
           >
-            Cancel
+            [ cancel ]
           </button>
           <button
             onClick={handleSave}
-            className="px-5 py-2.5 text-sm font-semibold bg-white hover:bg-neutral-200 text-black rounded-lg transition-all cursor-pointer"
+            className="text-[#ff6600] hover:text-white transition-colors cursor-pointer text-[11px] font-mono"
           >
-            Save Changes
+            [ save ]
           </button>
         </div>
+
       </div>
     </div>
   );

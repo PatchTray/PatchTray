@@ -1,5 +1,3 @@
-import { Activity, Clock, Cpu } from "lucide-react";
-
 import type { DeviceState } from "../types";
 
 type StatusBarProps = {
@@ -20,35 +18,29 @@ export function StatusBar({
   hardwareLatencyMs,
 }: StatusBarProps) {
   return (
-    <footer className="h-8 bg-card border-t border-border flex items-center justify-between px-4 text-xs text-muted-foreground z-20 shadow-sm transition-colors duration-200 select-none shrink-0">
+    <footer className="h-7 bg-[#0a090d] border-t border-[#e5e5e5]/10 flex items-center justify-between px-4 text-[10px] tracking-[0.08em] lowercase text-[#b2b2b2] z-20 select-none shrink-0">
       <div className="flex items-center gap-4">
-        <div className="flex items-center gap-1.5">
-          <Cpu className="h-3.5 w-3.5 text-muted-foreground" />
-          <span>ASIO Driver: <span className="text-foreground font-semibold">{deviceState.driver_name || "No ASIO device open"}</span></span>
-        </div>
-        <div className="h-4 w-px bg-border" />
-        <div className="flex items-center gap-1.5">
-          <Activity className="h-3.5 w-3.5 text-muted-foreground" />
-          <span>Format: <span className="text-foreground font-semibold">
-            {statusRunning ? `${deviceState.sample_rate.toFixed(0)} Hz @ ${deviceState.buffer_size} samples` : "Stopped"}
-          </span></span>
-        </div>
+        <span>
+          drv: <span className="text-[#f5f5f5]">{deviceState.driver_name || "none"}</span>
+        </span>
+        <span className="text-[#e5e5e5]/20">│</span>
+        <span>
+          fmt: <span className="text-[#f5f5f5]">
+            {statusRunning ? `${deviceState.sample_rate.toFixed(0)} hz @ ${deviceState.buffer_size} smp` : "stopped"}
+          </span>
+        </span>
       </div>
       <div className="flex items-center gap-4">
-        <div className="flex items-center gap-1.5">
-          <Clock className="h-3.5 w-3.5 text-muted-foreground" />
-          <span>
-            Latency RTL: <span className="text-foreground font-semibold">{totalLatencyMs.toFixed(1)} ms ({totalLatencySamples} samples)</span>
-            <span className="text-[10px] text-muted-foreground ml-1">
-              (Plugins: {pluginLatencyMs.toFixed(1)} ms | ASIO: {hardwareLatencyMs.toFixed(1)} ms)
-            </span>
+        <span>
+          rtl: <span className="text-[#f5f5f5]">{totalLatencyMs.toFixed(1)} ms ({totalLatencySamples} smp)</span>
+          <span className="text-[#b2b2b2]/60 ml-1.5">
+            plg {pluginLatencyMs.toFixed(1)} ms · hw {hardwareLatencyMs.toFixed(1)} ms
           </span>
-        </div>
-        <div className="h-4 w-px bg-border" />
-        <div className={`flex items-center gap-1.5 font-semibold transition-colors duration-200 ${statusRunning ? "text-emerald-500" : "text-muted-foreground"}`}>
-          <span className={`h-1.5 w-1.5 rounded-full ${statusRunning ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)] animate-pulse" : "bg-muted-foreground"}`} />
-          <span>{statusRunning ? "SYNCED" : "OFFLINE"}</span>
-        </div>
+        </span>
+        <span className="text-[#e5e5e5]/20">│</span>
+        <span className={statusRunning ? "text-[#00ff66]" : "text-[#b2b2b2]/50"}>
+          [ {statusRunning ? "synced" : "offline"} ]
+        </span>
       </div>
     </footer>
   );

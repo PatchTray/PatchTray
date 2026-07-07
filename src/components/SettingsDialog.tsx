@@ -1,6 +1,5 @@
 import { useState, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Settings, Shield, Sliders, SlidersHorizontal, X, Plug, Plus, Trash2, Search } from "lucide-react";
 
 import type { DeviceState, LicenseInfo, PluginLibraryItem } from "../types";
 
@@ -70,62 +69,86 @@ export function SettingsDialog({
   onTogglePluginDisabled,
 }: SettingsDialogProps) {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-6">
-      <div className="w-full max-w-3xl h-[520px] flex flex-col rounded-2xl border border-neutral-800 bg-neutral-950 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-        <div className="h-12 border-b border-neutral-900 bg-neutral-900/30 flex items-center justify-between px-4 select-none">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-6 font-mono">
+      <div
+        className="w-full max-w-3xl flex flex-col rounded-none border border-[#e5e5e5]/15 bg-[#0f0e12] overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+        style={{ height: 520, maxHeight: "calc(100% - 4rem)" }}
+      >
+        <div className="h-12 border-b border-[#e5e5e5]/10 bg-[#0a090d] flex items-center justify-between px-4 select-none">
           <div className="flex items-center gap-2">
-            <Settings className="h-4 w-4 text-blue-500" />
-            <span className="text-xs font-bold uppercase tracking-wider text-neutral-200">Settings</span>
+            <span className="text-[11px] tracking-[0.08em] text-[#f5f5f5] lowercase">settings ————————</span>
           </div>
           <button
             onClick={onClose}
-            className="p-1 hover:bg-neutral-900 rounded text-neutral-400 hover:text-neutral-100 transition duration-150 cursor-pointer"
+            className="text-[11px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#f5f5f5] transition duration-150 cursor-pointer"
           >
-            <X className="h-4 w-4" />
+            [ × ]
           </button>
         </div>
 
         <div className="flex flex-1 min-h-0">
-          <aside className="w-56 bg-neutral-900/10 border-r border-neutral-900 p-3 flex flex-col gap-1 select-none">
+          <aside className="w-56 bg-[#0a090d]/10 border-r border-[#e5e5e5]/15 p-3 flex flex-col gap-1 select-none overflow-y-auto">
             <button
               onClick={() => onActiveTabChange("audio")}
-              className={`flex items-center gap-2.5 px-3 py-2 text-xs font-semibold rounded-md transition text-left cursor-pointer ${activeTab === "audio" ? "bg-neutral-900 text-blue-400 border border-neutral-850" : "text-neutral-400 hover:text-neutral-200 hover:bg-neutral-900/40"}`}
+              className={`flex items-center px-3 py-2 text-xs font-semibold transition text-left cursor-pointer rounded-none border-l-2 ${
+                activeTab === "audio"
+                  ? "border-[#ff6600] text-[#ff6600] bg-[#0a090d]"
+                  : "border-transparent text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#0a090d]/40"
+              }`}
             >
-              <Sliders className="h-4 w-4" />
-              <span>Audio Device (ASIO)</span>
+              <span className="mr-1.5 w-2 text-center">{activeTab === "audio" ? "⮞" : " "}</span>
+              <span className="tracking-[0.08em] lowercase">audio device (asio)</span>
             </button>
 
             <button
               onClick={() => onActiveTabChange("preferences")}
-              className={`flex items-center gap-2.5 px-3 py-2 text-xs font-semibold rounded-md transition text-left cursor-pointer ${activeTab === "preferences" ? "bg-neutral-900 text-blue-400 border border-neutral-850" : "text-neutral-400 hover:text-neutral-200 hover:bg-neutral-900/40"}`}
+              className={`flex items-center px-3 py-2 text-xs font-semibold transition text-left cursor-pointer rounded-none border-l-2 ${
+                activeTab === "preferences"
+                  ? "border-[#ff6600] text-[#ff6600] bg-[#0a090d]"
+                  : "border-transparent text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#0a090d]/40"
+              }`}
             >
-              <SlidersHorizontal className="h-4 w-4" />
-              <span>Preferences</span>
+              <span className="mr-1.5 w-2 text-center">{activeTab === "preferences" ? "⮞" : " "}</span>
+              <span className="tracking-[0.08em] lowercase">preferences</span>
             </button>
 
             <button
               onClick={() => onActiveTabChange("plugins")}
-              className={`flex items-center gap-2.5 px-3 py-2 text-xs font-semibold rounded-md transition text-left cursor-pointer ${activeTab === "plugins" ? "bg-neutral-900 text-blue-400 border border-neutral-850" : "text-neutral-400 hover:text-neutral-200 hover:bg-neutral-900/40"}`}
+              className={`flex items-center px-3 py-2 text-xs font-semibold transition text-left cursor-pointer rounded-none border-l-2 ${
+                activeTab === "plugins"
+                  ? "border-[#ff6600] text-[#ff6600] bg-[#0a090d]"
+                  : "border-transparent text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#0a090d]/40"
+              }`}
             >
-              <Plug className="h-4 w-4" />
-              <span>Plugins</span>
+              <span className="mr-1.5 w-2 text-center">{activeTab === "plugins" ? "⮞" : " "}</span>
+              <span className="tracking-[0.08em] lowercase">plugins</span>
             </button>
 
             <button
               onClick={() => onActiveTabChange("license")}
-              className={`flex items-center justify-between px-3 py-2 text-xs font-semibold rounded-md transition text-left cursor-pointer ${activeTab === "license" ? "bg-neutral-900 text-blue-400 border border-neutral-850" : "text-neutral-400 hover:text-neutral-200 hover:bg-neutral-900/40"}`}
+              className={`flex items-center justify-between px-3 py-2 text-xs font-semibold transition text-left cursor-pointer rounded-none border-l-2 ${
+                activeTab === "license"
+                  ? "border-[#ff6600] text-[#ff6600] bg-[#0a090d]"
+                  : "border-transparent text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#0a090d]/40"
+              }`}
             >
-              <div className="flex items-center gap-2.5">
-                <Shield className="h-4 w-4" />
-                <span>License &amp; Pro Tiers</span>
+              <div className="flex items-center">
+                <span className="mr-1.5 w-2 text-center">{activeTab === "license" ? "⮞" : " "}</span>
+                <span className="tracking-[0.08em] lowercase">license &amp; pro tiers</span>
               </div>
-              <span className={`text-[9px] px-1.5 py-0.5 rounded-full font-bold uppercase tracking-wide ${isProActive ? "bg-amber-500/10 text-amber-400 border border-amber-500/20" : "bg-neutral-850 text-neutral-500 border border-neutral-800"}`}>
-                {isProActive ? "Pro" : "Free"}
+              <span
+                className={`text-[9px] px-1.5 py-0.5 rounded-none font-bold uppercase tracking-wide border ${
+                  isProActive
+                    ? "text-[#ff6600] border-[#ff6600]/30 bg-[#ff6600]/5"
+                    : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
+                }`}
+              >
+                {isProActive ? "pro" : "free"}
               </span>
             </button>
           </aside>
 
-          <main className="flex-1 overflow-y-auto p-6 bg-neutral-950 text-neutral-100">
+          <main className="flex-1 overflow-y-auto p-6 bg-[#0f0e12] text-[#f5f5f5]">
             {activeTab === "audio" && (
               <AudioSettings
                 devices={devices}
@@ -192,47 +215,55 @@ function AudioSettings({
   deviceState,
 }: AudioSettingsProps) {
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-5 font-mono lowercase tracking-[0.08em]">
       <div>
-        <h3 className="text-sm font-bold text-neutral-200">Audio Device Settings</h3>
-        <p className="text-[11px] text-neutral-500 mt-0.5">Configure driver inputs and outputs.</p>
+        <h3 className="text-sm font-bold text-[#f5f5f5]">audio device settings</h3>
+        <p className="text-[11px] text-[#b2b2b2] mt-0.5">configure driver inputs and outputs.</p>
       </div>
 
       <div className="grid grid-cols-12 gap-3">
         <div className="flex flex-col gap-1.5 col-span-6">
-          <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">ASIO Driver</label>
+          <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">asio driver</label>
           <select
             value={selectedDevice}
             onChange={(e) => onSelectedDeviceChange(e.target.value)}
-            className="w-full bg-neutral-900 text-xs border border-neutral-850 rounded-md pl-3 pr-8 py-2 outline-none text-neutral-350 cursor-pointer"
+            className="w-full bg-[#0a090d] text-xs border border-[#e5e5e5]/15 rounded-none pl-3 pr-8 py-2 outline-none text-[#f5f5f5] cursor-pointer tracking-[0.08em] lowercase"
           >
-            {devices.length ? devices.map((device) => <option key={device} value={device}>{device}</option>) : <option value="">No devices</option>}
+            {devices.length ? (
+              devices.map((device) => (
+                <option key={device} value={device}>
+                  {device.toLowerCase()}
+                </option>
+              ))
+            ) : (
+              <option value="">no devices</option>
+            )}
           </select>
         </div>
 
         <div className="flex flex-col gap-1.5 col-span-3">
-          <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">Sample Rate</label>
+          <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">sample rate</label>
           <select
             disabled
-            className="w-full bg-neutral-900 text-xs border border-neutral-900 rounded-md pl-3 pr-8 py-2 outline-none text-neutral-500 cursor-not-allowed"
+            className="w-full bg-[#0a090d] text-xs border border-[#e5e5e5]/15 rounded-none pl-3 pr-8 py-2 outline-none text-[#b2b2b2]/40 cursor-not-allowed tracking-[0.08em] lowercase"
           >
-            <option>{deviceState.sample_rate ? `${deviceState.sample_rate} Hz` : "Driver default"}</option>
+            <option>{deviceState.sample_rate ? `${deviceState.sample_rate} hz` : "driver default"}</option>
           </select>
         </div>
 
         <div className="flex flex-col gap-1.5 col-span-3">
-          <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">Buffer Size</label>
+          <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">buffer size</label>
           <select
             disabled
-            className="w-full bg-neutral-900 text-xs border border-neutral-900 rounded-md pl-3 pr-8 py-2 outline-none text-neutral-500 cursor-not-allowed"
+            className="w-full bg-[#0a090d] text-xs border border-[#e5e5e5]/15 rounded-none pl-3 pr-8 py-2 outline-none text-[#b2b2b2]/40 cursor-not-allowed tracking-[0.08em] lowercase"
           >
-            <option>{deviceState.buffer_size ? `${deviceState.buffer_size} samples` : "Driver default"}</option>
+            <option>{deviceState.buffer_size ? `${deviceState.buffer_size} samples` : "driver default"}</option>
           </select>
         </div>
       </div>
 
-      <div className="text-[10px] text-neutral-500 italic -mt-2">
-        Note: Sample rate and buffer size are managed by your hardware's ASIO driver panel.
+      <div className="text-[10px] text-[#b2b2b2]">
+        note: sample rate and buffer size are managed by your hardware's asio driver panel.
       </div>
     </div>
   );
@@ -260,44 +291,43 @@ function PreferencesSettings({
   onUiScaleChange,
 }: PreferencesSettingsProps) {
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-5 font-mono lowercase tracking-[0.08em]">
       <div>
-        <h3 className="text-sm font-bold text-neutral-200">Application Preferences</h3>
-        <p className="text-[11px] text-neutral-500 mt-0.5">Adjust UI options, scaling, and execution behavior.</p>
+        <h3 className="text-sm font-bold text-[#f5f5f5]">application preferences</h3>
+        <p className="text-[11px] text-[#b2b2b2] mt-0.5">adjust ui options, scaling, and execution behavior.</p>
       </div>
 
-      <div className="border border-neutral-900 rounded-lg p-4 bg-neutral-900/10 flex flex-col gap-3.5">
+      <div className="border border-[#e5e5e5]/10 bg-[#0a090d] rounded-none p-4 flex flex-col gap-3.5">
         <ToggleRow
-          title="Start with Windows"
-          description="Launch PatchTray minimized in the system tray when logging in."
+          title="start with windows"
+          description="launch patchtray minimized in the system tray when logging in."
           checked={startWithWindows}
           onChange={onStartWithWindowsChange}
         />
 
-        <div className="h-px bg-neutral-900" />
+        <div className="h-px bg-[#e5e5e5]/10" />
 
         <ToggleRow
-          title="Minimize to System Tray"
-          description="Closing the app window hides it to the system tray, keeping processing alive."
+          title="minimize to system tray"
+          description="closing the app window hides it to the system tray, keeping processing alive."
           checked={minimizeToTray}
           onChange={onMinimizeToTrayChange}
         />
 
-        <div className="h-px bg-neutral-900" />
+        <div className="h-px bg-[#e5e5e5]/10" />
 
         <ToggleRow
-          title="Hardware Acceleration"
-          description="Use GPU rendering for modern flow diagrams and custom node animations."
+          title="hardware acceleration"
+          description="use gpu rendering for modern flow diagrams and custom node animations."
           checked={hardwareAcceleration}
           onChange={onHardwareAccelerationChange}
-          trackClassName="bg-neutral-855"
         />
       </div>
 
-      <div className="border border-neutral-900 rounded-lg p-4 bg-neutral-900/10 flex flex-col gap-2">
+      <div className="border border-[#e5e5e5]/10 bg-[#0a090d] rounded-none p-4 flex flex-col gap-2">
         <div className="flex justify-between items-center text-xs">
-          <span className="font-semibold text-neutral-300">User Interface Scale</span>
-          <span className="font-mono text-neutral-400">{uiScale}%</span>
+          <span className="font-semibold text-[#f5f5f5]">user interface scale</span>
+          <span className="font-mono text-[#b2b2b2]">{uiScale}%</span>
         </div>
         <input
           type="range"
@@ -305,9 +335,9 @@ function PreferencesSettings({
           max="150"
           value={uiScale}
           onChange={(e) => onUiScaleChange(Number(e.target.value))}
-          className="w-full accent-blue-500 cursor-pointer bg-neutral-800 h-1 rounded-lg"
+          className="w-full accent-[#ff6600] cursor-pointer bg-[#0a090d] h-1 rounded-none border-none outline-none"
         />
-        <p className="text-[9px] text-neutral-500 mt-1">Adjust scaling level of control frames, panels, and graph sizes.</p>
+        <p className="text-[9px] text-[#b2b2b2] mt-1">adjust scaling level of control frames, panels, and graph sizes.</p>
       </div>
     </div>
   );
@@ -335,65 +365,70 @@ function LicenseSettings({
   onDeactivateLicense,
 }: LicenseSettingsProps) {
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-5 font-mono lowercase tracking-[0.08em]">
       <div className="flex justify-between items-start">
         <div>
-          <h3 className="text-sm font-bold text-neutral-200">License Management</h3>
-          <p className="text-[11px] text-neutral-500 mt-0.5">Unlock professional features by activating your license key.</p>
+          <h3 className="text-sm font-bold text-[#f5f5f5]">license management</h3>
+          <p className="text-[11px] text-[#b2b2b2] mt-0.5">unlock professional features by activating your license key.</p>
         </div>
-        <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wider ${isProActive ? "bg-amber-500/10 text-amber-400 border border-amber-500/20" : "bg-neutral-900 text-neutral-500 border border-neutral-850"}`}>
-          {isProActive ? "Pro Active" : "Free Tier"}
+        <span
+          className={`text-[10px] px-2 py-0.5 rounded-none font-bold uppercase tracking-wider border ${
+            isProActive
+              ? "text-[#ff6600] border-[#ff6600]/30 bg-[#ff6600]/5"
+              : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
+          }`}
+        >
+          {isProActive ? "pro active" : "free tier"}
         </span>
       </div>
 
-      <div className="border border-neutral-900 rounded-lg p-4 bg-neutral-900/10 flex flex-col gap-3.5">
+      <div className="border border-[#e5e5e5]/10 bg-[#0a090d] rounded-none p-4 flex flex-col gap-3.5">
         {isProActive && !mockPro ? (
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-2 text-xs">
-              <LicenseField label="Customer" value={licenseInfo.customer_name ?? "-"} />
-              <LicenseField label="Email" value={licenseInfo.customer_email ?? "-"} />
-              <LicenseField label="Edition" value={licenseInfo.edition} />
-              <LicenseField label="Product" value={licenseInfo.product_name ?? "PatchTray Pro"} />
+              <LicenseField label="customer" value={licenseInfo.customer_name ?? "-"} />
+              <LicenseField label="email" value={licenseInfo.customer_email ?? "-"} />
+              <LicenseField label="edition" value={licenseInfo.edition} />
+              <LicenseField label="product" value={licenseInfo.product_name ?? "patchtray pro"} />
             </div>
             <button
               onClick={onDeactivateLicense}
-              className="w-full bg-red-955/30 border border-red-900/50 hover:bg-red-900/20 text-xs font-semibold py-2 px-3 rounded text-red-300 transition duration-150 cursor-pointer"
+              className="w-full border border-[#ef4444]/30 hover:bg-[#ef4444]/10 text-xs font-semibold py-2 px-3 rounded-none text-[#ef4444] transition duration-150 cursor-pointer tracking-[0.08em] lowercase"
             >
-              Deactivate License
+              [ deactivate license ]
             </button>
           </div>
         ) : (
           <div className="flex flex-col gap-2">
-            <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">License Key (LemonSqueezy)</label>
+            <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">license key (lemonsqueezy)</label>
             <div className="flex gap-2">
               <input
                 type="text"
                 value={licenseKey}
                 onChange={(e) => onLicenseKeyChange(e.target.value)}
                 disabled={mockPro}
-                placeholder={mockPro ? "Licensed Mock Pro" : "PT-XXXX-XXXX-XXXX-XXXX"}
-                className="flex-1 bg-neutral-900 border border-neutral-850 rounded px-3 py-1.5 text-xs text-neutral-300 placeholder:text-neutral-600 outline-none focus:border-neutral-700 disabled:opacity-50"
+                placeholder={mockPro ? "licensed mock pro" : "pt-xxxx-xxxx-xxxx-xxxx"}
+                className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 rounded-none px-3 py-1.5 text-xs text-[#f5f5f5] placeholder:text-[#b2b2b2]/40 outline-none focus:border-[#ff6600]/40 disabled:opacity-50 tracking-[0.08em] lowercase"
               />
               <button
                 disabled={!licenseKey || mockPro}
                 onClick={onActivateLicense}
-                className="bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs px-4 py-1.5 rounded transition shadow-sm disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                className="bg-[#ff6600] hover:bg-[#ff8833] text-black font-semibold text-xs px-4 py-1.5 rounded-none transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer tracking-[0.08em] lowercase"
               >
-                Activate
+                [ activate ]
               </button>
             </div>
           </div>
         )}
 
-        <div className="h-px bg-neutral-900 my-1" />
+        <div className="h-px bg-[#e5e5e5]/10 my-1" />
 
         <ToggleRow
-          title="Mock Pro Status"
-          description="Simulate Pro features for UI preview & development."
+          title="mock pro status"
+          description="simulate pro features for ui preview & development."
           checked={mockPro}
           onChange={onMockProChange}
-          titleClassName="text-neutral-305"
-          checkedTrackClassName="peer-checked:bg-amber-600"
+          titleClassName="text-[#f5f5f5]"
         />
       </div>
     </div>
@@ -406,8 +441,6 @@ type ToggleRowProps = {
   checked: boolean;
   onChange: (checked: boolean) => void;
   titleClassName?: string;
-  trackClassName?: string;
-  checkedTrackClassName?: string;
 };
 
 function ToggleRow({
@@ -415,25 +448,25 @@ function ToggleRow({
   description,
   checked,
   onChange,
-  titleClassName = "text-neutral-300",
-  trackClassName = "bg-neutral-850",
-  checkedTrackClassName = "peer-checked:bg-blue-600",
+  titleClassName = "text-[#f5f5f5]",
 }: ToggleRowProps) {
   return (
-    <div className="flex items-center justify-between">
-      <div>
+    <div className="flex items-center justify-between font-mono lowercase tracking-[0.08em]">
+      <div className="text-left">
         <h4 className={`text-xs font-semibold ${titleClassName}`}>{title}</h4>
-        <p className="text-[10px] text-neutral-500 mt-0.5">{description}</p>
+        <p className="text-[10px] text-[#b2b2b2] mt-0.5">{description}</p>
       </div>
-      <label className="relative inline-flex items-center cursor-pointer select-none">
-        <input
-          type="checkbox"
-          checked={checked}
-          onChange={(e) => onChange(e.target.checked)}
-          className="sr-only peer"
-        />
-        <div className={`w-8 h-4 ${trackClassName} rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-neutral-400 after:rounded-full after:h-3 after:w-3 after:transition-all ${checkedTrackClassName} peer-checked:after:bg-white`} />
-      </label>
+      <button
+        type="button"
+        onClick={() => onChange(!checked)}
+        className={`w-4 h-4 border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
+          checked
+            ? "bg-[#ff6600] border-[#ff6600]"
+            : "border-[#e5e5e5]/30 bg-[#0a090d]"
+        }`}
+      >
+        {checked && <span className="text-white text-[10px] font-bold">×</span>}
+      </button>
     </div>
   );
 }
@@ -445,9 +478,9 @@ type LicenseFieldProps = {
 
 function LicenseField({ label, value }: LicenseFieldProps) {
   return (
-    <div>
-      <span className="text-neutral-500">{label}</span>
-      <div className="text-neutral-200 font-medium">{value}</div>
+    <div className="font-mono lowercase tracking-[0.08em]">
+      <span className="text-[#b2b2b2]">{label}</span>
+      <div className="text-[#f5f5f5] font-medium">{value}</div>
     </div>
   );
 }
@@ -488,7 +521,6 @@ function PluginsSettings({
     }
   };
 
-
   const developers = useMemo(() => {
     const devs = new Set<string>();
     libraryPlugins.forEach((p) => {
@@ -496,7 +528,6 @@ function PluginsSettings({
     });
     return Array.from(devs).sort();
   }, [libraryPlugins]);
-
 
   const displayedPlugins = useMemo(() => {
     return libraryPlugins.filter((p) => {
@@ -509,134 +540,132 @@ function PluginsSettings({
   }, [libraryPlugins, searchQuery, selectedDeveloper]);
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-6 font-mono lowercase tracking-[0.08em]">
       <div>
-        <h3 className="text-sm font-bold text-neutral-200">Plugins Management</h3>
-        <p className="text-[11px] text-neutral-500 mt-0.5">
-          Manage scanned VST3 plugin directories and enable/disable individual plugins.
+        <h3 className="text-sm font-bold text-[#f5f5f5]">plugins management</h3>
+        <p className="text-[11px] text-[#b2b2b2] mt-0.5">
+          manage scanned vst3 plugin directories and enable/disable individual plugins.
         </p>
       </div>
 
-
-      <div className="flex flex-col gap-3.5 border border-neutral-900 rounded-lg p-4 bg-neutral-900/10">
-        <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">
-          Scan Directories
+      <div className="flex flex-col gap-3.5 border border-[#e5e5e5]/10 bg-[#0a090d] rounded-none p-4">
+        <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">
+          scan directories
         </label>
-        
 
         <div className="flex flex-col gap-1.5 max-h-[100px] overflow-y-auto pr-1">
           {pluginDirs.length === 0 ? (
-            <div className="text-xs text-neutral-600 italic">No custom directories configured.</div>
+            <div className="text-xs text-[#b2b2b2]/40">no custom directories configured.</div>
           ) : (
             pluginDirs.map((dir) => (
-              <div key={dir} className="flex items-center justify-between bg-neutral-900/50 px-2.5 py-1.5 rounded border border-neutral-850 gap-2">
-                <span className="text-xs text-neutral-300 font-mono truncate">{dir}</span>
+              <div
+                key={dir}
+                className="flex items-center justify-between bg-[#0a090d] px-2.5 py-1.5 rounded-none border border-[#e5e5e5]/10 gap-2"
+              >
+                <span className="text-xs text-[#f5f5f5] font-mono truncate">{dir}</span>
                 <button
                   type="button"
                   onClick={() => onRemovePluginDir(dir)}
-                  className="text-neutral-550 hover:text-rose-400 transition cursor-pointer p-0.5"
-                  title="Remove directory"
+                  className="text-[#b2b2b2] hover:text-[#ef4444] transition cursor-pointer text-xs font-mono tracking-[0.08em] lowercase"
+                  title="remove directory"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  [ × ]
                 </button>
               </div>
             ))
           )}
         </div>
 
-
         <div className="flex gap-2">
           <input
             type="text"
             value={newDir}
             onChange={(e) => setNewDir(e.target.value)}
-            placeholder="C:\Program Files\Common Files\VST3"
-            className="flex-1 bg-neutral-900 border border-neutral-850 rounded px-3 py-1.5 text-xs text-neutral-300 placeholder:text-neutral-650 outline-none focus:border-neutral-700"
+            placeholder="c:\program files\common files\vst3"
+            className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 rounded-none px-3 py-1.5 text-xs text-[#f5f5f5] placeholder:text-[#b2b2b2]/40 outline-none focus:border-[#ff6600]/40 tracking-[0.08em] lowercase"
           />
           <button
             type="button"
             onClick={handleBrowse}
-            className="bg-neutral-900 hover:bg-neutral-800 text-neutral-300 border border-neutral-850 hover:border-neutral-700 font-semibold text-xs px-3.5 py-1.5 rounded transition duration-150 shadow-sm cursor-pointer shrink-0"
+            className="bg-[#0a090d] hover:bg-[#0f0e12] text-[#f5f5f5] border border-[#e5e5e5]/15 hover:border-[#ff6600]/40 font-semibold text-xs px-3.5 py-1.5 rounded-none transition duration-150 cursor-pointer shrink-0 tracking-[0.08em] lowercase"
           >
-            Browse...
+            [ browse... ]
           </button>
           <button
             type="button"
             onClick={handleAddDir}
             disabled={!newDir.trim()}
-            className="bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs px-4 py-1.5 rounded transition shadow-sm disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1 shrink-0"
+            className="bg-[#ff6600] hover:bg-[#ff8833] text-black font-semibold text-xs px-4 py-1.5 rounded-none transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1 shrink-0 tracking-[0.08em] lowercase"
           >
-            <Plus className="h-3.5 w-3.5" />
-            <span>Add</span>
+            <span>[ add ]</span>
           </button>
         </div>
       </div>
 
-
       <div className="flex flex-col gap-3">
         <div className="flex items-center justify-between">
-          <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">
-            Scanned Plugins ({displayedPlugins.length})
+          <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">
+            scanned plugins ({displayedPlugins.length})
           </label>
         </div>
 
-
         <div className="flex gap-2">
           <div className="relative flex-1">
-            <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-neutral-500" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search plugins..."
-              className="w-full bg-neutral-900 border border-neutral-850 rounded-md pl-8 pr-3 py-1.5 text-xs text-neutral-300 placeholder:text-neutral-650 outline-none focus:border-neutral-700"
+              placeholder="search plugins..."
+              className="w-full bg-[#0a090d] border border-[#e5e5e5]/15 rounded-none px-3 py-1.5 text-xs text-[#f5f5f5] placeholder:text-[#b2b2b2]/40 outline-none focus:border-[#ff6600]/40 tracking-[0.08em] lowercase"
             />
           </div>
           <select
             value={selectedDeveloper}
             onChange={(e) => setSelectedDeveloper(e.target.value)}
-            className="bg-neutral-900 border border-neutral-850 rounded-md px-3 py-1.5 text-xs text-neutral-300 outline-none focus:border-neutral-700 max-w-[150px] cursor-pointer"
+            className="bg-[#0a090d] border border-[#e5e5e5]/15 rounded-none px-3 py-1.5 text-xs text-[#f5f5f5] outline-none focus:border-[#ff6600]/40 max-w-[150px] cursor-pointer tracking-[0.08em] lowercase"
           >
-            <option value="all">All Developers</option>
+            <option value="all">all developers</option>
             {developers.map((dev) => (
               <option key={dev} value={dev}>
-                {dev}
+                {dev.toLowerCase()}
               </option>
             ))}
           </select>
         </div>
 
-
-        <div className="border border-neutral-900 rounded-lg bg-neutral-900/10 overflow-hidden flex flex-col max-h-[160px] min-h-[100px] overflow-y-auto">
+        <div className="border border-[#e5e5e5]/10 bg-[#0a090d] rounded-none overflow-hidden flex flex-col max-h-[160px] min-h-[100px] overflow-y-auto">
           {displayedPlugins.length === 0 ? (
-            <div className="text-xs text-neutral-600 italic p-4 text-center">No plugins match current filters.</div>
+            <div className="text-xs text-[#b2b2b2]/40 p-4 text-center">no plugins match current filters.</div>
           ) : (
-            <div className="divide-y divide-neutral-900">
+            <div className="divide-y divide-[#e5e5e5]/10">
               {displayedPlugins.map((plugin) => {
                 const isDisabled = disabledPlugins.includes(plugin.path);
                 return (
                   <div
                     key={plugin.path}
                     className={`flex items-center justify-between p-2.5 transition duration-155 ${
-                      isDisabled ? "opacity-40 bg-neutral-900/5" : "hover:bg-neutral-900/20"
+                      isDisabled ? "opacity-40 bg-[#0a090d]/5" : "hover:bg-[#0a090d]/40"
                     }`}
                   >
                     <div className="flex-1 min-w-0 pr-4 text-left">
-                      <div className="text-xs font-semibold text-neutral-250 truncate">{plugin.name}</div>
-                      <div className="text-[10px] text-neutral-500 truncate">
-                        {plugin.developer} • {plugin.category} • <span className="font-mono text-[9px]">{plugin.path}</span>
+                      <div className="text-xs font-semibold text-[#f5f5f5] truncate">{plugin.name.toLowerCase()}</div>
+                      <div className="text-[10px] text-[#b2b2b2] truncate">
+                        {plugin.developer.toLowerCase()} • {plugin.category.toLowerCase()} •{" "}
+                        <span className="font-mono text-[9px]">{plugin.path.toLowerCase()}</span>
                       </div>
                     </div>
                     <div>
-                      <label className="relative inline-flex items-center cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={!isDisabled}
-                          onChange={() => onTogglePluginDisabled(plugin.path)}
-                          className="sr-only peer"
-                        />
-                        <div className="w-8 h-4 bg-neutral-850 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-neutral-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white" />
-                      </label>
+                      <button
+                        type="button"
+                        onClick={() => onTogglePluginDisabled(plugin.path)}
+                        className={`w-4 h-4 border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
+                          !isDisabled
+                            ? "bg-[#ff6600] border-[#ff6600]"
+                            : "border-[#e5e5e5]/30 bg-[#0a090d]"
+                        }`}
+                      >
+                        {!isDisabled && <span className="text-white text-[10px] font-bold">×</span>}
+                      </button>
                     </div>
                   </div>
                 );

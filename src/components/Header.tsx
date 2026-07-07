@@ -1,4 +1,4 @@
-import { FolderOpen, Minimize2, Minus, Moon, Save, Settings, Square, Sun, Trash2, X } from "lucide-react";
+import { Minus, Square, X } from "lucide-react";
 
 import appIcon from "../../src-tauri/icons/32x32.png";
 
@@ -20,7 +20,6 @@ type HeaderProps = {
 };
 
 export function Header({
-  theme,
   isProActive,
   presets,
   selectedPreset,
@@ -28,7 +27,6 @@ export function Header({
   onLoadPreset,
   onSavePreset,
   onDeletePreset,
-  onToggleTheme,
   onOpenSettings,
   onMinimizeToTray,
   onMinimize,
@@ -38,110 +36,98 @@ export function Header({
   return (
     <header
       data-tauri-drag-region
-      className="h-14 bg-card border-b border-border flex items-center justify-between px-4 z-20 shadow-sm transition-colors duration-200 select-none shrink-0"
+      className="h-11 bg-[#0a090d] border-b border-[#e5e5e5]/10 flex items-center justify-between px-4 z-20 select-none shrink-0"
     >
       <div className="flex items-center gap-4">
         <div className="flex items-center gap-2">
-          <img src={appIcon} className="h-8 w-8 object-contain rounded-lg" alt="PatchTray Logo" />
-          <div className="flex items-center gap-1.5">
-            <span className="font-bold tracking-tight text-lg text-foreground leading-none">PatchTray</span>
-            <span className={`text-[10px] font-semibold border px-1.5 py-0.5 rounded-full uppercase tracking-wider leading-none translate-y-[1px] ${
-              isProActive
-                ? "bg-amber-500/10 text-amber-500 border-amber-500/20"
-                : "bg-neutral-500/10 text-neutral-500 border-neutral-500/20"
-            }`}
-            >
-              {isProActive ? "Pro" : "Free"}
-            </span>
-          </div>
+          <img src={appIcon} className="h-5 w-5 object-contain" alt="" />
+          <span className="text-[11px] tracking-[0.08em] text-[#f5f5f5] lowercase">patchtray</span>
+          <span className={`text-[9px] tracking-[0.1em] lowercase border px-1.5 py-0.5 ${
+            isProActive
+              ? "text-[#ff6600] border-[#ff6600]/30"
+              : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
+          }`}>
+            {isProActive ? "pro" : "free"}
+          </span>
         </div>
 
-        <div className="h-6 w-px bg-border" />
+        <span className="text-[#e5e5e5]/20">│</span>
 
         <div className="flex items-center gap-2">
           <select
             value={selectedPreset}
             onChange={(e) => onPresetChange(e.target.value)}
-            className="h-9 bg-secondary text-secondary-foreground text-sm font-medium border border-border px-3 py-1.5 rounded-md outline-none cursor-pointer hover:bg-accent/80 transition"
+            className="h-7 bg-[#0f0e12] text-[10px] tracking-[0.08em] lowercase text-[#f5f5f5] border border-[#e5e5e5]/15 px-2 py-1 outline-none cursor-pointer hover:border-[#e5e5e5]/30 transition-colors"
           >
-            <option value="">No Preset</option>
-            {presets.map((preset) => <option key={preset} value={preset}>{preset}</option>)}
+            <option value="">no preset</option>
+            {presets.map((preset) => <option key={preset} value={preset}>{preset.toLowerCase()}</option>)}
           </select>
 
           <button
             onClick={onLoadPreset}
             disabled={!selectedPreset}
-            className="h-9 w-9 flex items-center justify-center rounded-md border border-border bg-secondary hover:bg-accent text-muted-foreground hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            className="h-7 px-2 text-[9px] tracking-[0.08em] lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"
             title="Load Preset"
           >
-            <FolderOpen className="h-4 w-4" />
+            [ load ]
           </button>
 
           <button
             onClick={onSavePreset}
-            className="h-9 w-9 flex items-center justify-center rounded-md border border-border bg-secondary hover:bg-accent text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+            className="h-7 px-2 text-[9px] tracking-[0.08em] lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 transition-colors cursor-pointer"
             title="Save Preset"
           >
-            <Save className="h-4 w-4" />
+            [ save ]
           </button>
 
           <button
             onClick={onDeletePreset}
             disabled={!selectedPreset}
-            className="h-9 w-9 flex items-center justify-center rounded-md border border-border bg-secondary hover:bg-accent hover:text-rose-500 text-muted-foreground disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            className="h-7 px-2 text-[9px] tracking-[0.08em] lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#ef4444] hover:border-[#ef4444]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"
             title="Delete Preset"
           >
-            <Trash2 className="h-4 w-4" />
+            [ del ]
           </button>
         </div>
       </div>
 
       <div className="flex items-center gap-3">
         <button
-          onClick={onToggleTheme}
-          className="h-9 w-9 flex items-center justify-center hover:bg-secondary rounded-md transition border border-border text-muted-foreground hover:text-foreground cursor-pointer"
-          title="Toggle Light/Dark Theme"
-        >
-          {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-        </button>
-
-        <button
           onClick={onOpenSettings}
-          className="h-9 w-9 flex items-center justify-center hover:bg-secondary rounded-md transition border border-border text-muted-foreground hover:text-foreground cursor-pointer"
+          className="h-7 px-2.5 text-[9px] tracking-[0.08em] lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#ff6600] hover:border-[#ff6600]/30 transition-colors cursor-pointer"
           title="ASIO Settings"
         >
-          <Settings className="h-4 w-4" />
+          [ settings ]
         </button>
 
         <button
           onClick={onMinimizeToTray}
-          className="h-9 px-3 flex items-center gap-1.5 hover:bg-secondary text-muted-foreground hover:text-foreground text-sm font-medium border border-border rounded-md transition cursor-pointer"
+          className="h-7 px-2.5 text-[9px] tracking-[0.08em] lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 transition-colors cursor-pointer"
           title="Minimize to Tray"
         >
-          <Minimize2 className="h-4 w-4" />
-          <span>To Tray</span>
+          [ to tray ]
         </button>
 
-        <div className="h-6 w-px bg-border" />
+        <span className="text-[#e5e5e5]/20">│</span>
 
         <div className="flex items-center gap-0.5">
           <button
             onClick={onMinimize}
-            className="h-8 w-8 flex items-center justify-center hover:bg-secondary rounded text-muted-foreground hover:text-foreground transition duration-150 cursor-pointer"
+            className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#e5e5e5]/10 transition-colors cursor-pointer"
             title="Minimize"
           >
             <Minus className="h-3.5 w-3.5" />
           </button>
           <button
             onClick={onToggleMaximize}
-            className="h-8 w-8 flex items-center justify-center hover:bg-secondary rounded text-muted-foreground hover:text-foreground transition duration-150 cursor-pointer"
+            className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#e5e5e5]/10 transition-colors cursor-pointer"
             title="Maximize / Restore"
           >
-            <Square className="h-3.5 w-3.5" />
+            <Square className="h-3 w-3" />
           </button>
           <button
             onClick={onClose}
-            className="h-8 w-8 flex items-center justify-center hover:bg-red-600 hover:text-white rounded text-muted-foreground transition duration-150 cursor-pointer"
+            className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#ef4444] transition-colors cursor-pointer"
             title="Close"
           >
             <X className="h-3.5 w-3.5" />

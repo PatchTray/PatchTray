@@ -1,8 +1,18 @@
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&family=Geist+Mono:wght@300;400;500;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Geist+Mono:wght@300;400;500;600&display=swap');
 @import "tailwindcss";
 
 @theme {
+  --font-sans: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+
+  /* TE palette */
+  --color-te-orange: #ff6600;
+  --color-te-green: #00ff66;
+  --color-te-carbon: #0f0e12;
+  --color-te-graphite: #b2b2b2;
+  --color-te-steel: #e5e5e5;
+
+  /* Semantic mappings */
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
   --color-ring: hsl(var(--ring));
@@ -23,69 +33,73 @@
   --color-card: hsl(var(--card));
   --color-card-foreground: hsl(var(--card-foreground));
 
-  --radius-lg: var(--radius);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-sm: calc(var(--radius) - 4px);
+  /* TE: zero radius globally */
+  --radius: 0px;
+  --radius-lg: 0px;
+  --radius-md: 0px;
+  --radius-sm: 0px;
 }
 
 @utility grid-bg {
-  background-image: radial-gradient(circle, var(--color-border) 1px, transparent 1px);
-  background-size: 16px 16px;
+  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.06) 1px, transparent 1px);
+  background-size: 20px 20px;
 }
 
 :root {
-  --background: 0 0% 100%;
-  --foreground: 240 10% 3.9%;
-  --card: 0 0% 100%;
-  --card-foreground: 240 10% 3.9%;
-  --popover: 0 0% 100%;
-  --popover-foreground: 240 10% 3.9%;
-  --primary: 240 5.9% 10%;
-  --primary-foreground: 0 0% 98%;
-  --secondary: 240 4.8% 95.9%;
-  --secondary-foreground: 240 5.9% 10%;
-  --muted: 240 4.8% 95.9%;
-  --muted-foreground: 240 3.8% 46.1%;
-  --accent: 240 4.8% 95.9%;
-  --accent-foreground: 240 5.9% 10%;
-  --destructive: 0 84.2% 60.2%;
+  /* TE: dark-only design system — no light theme */
+  --background: 240 10% 4%;
+  --foreground: 0 0% 96%;
+  --card: 240 10% 7%;
+  --card-foreground: 0 0% 96%;
+  --popover: 240 10% 4%;
+  --popover-foreground: 0 0% 96%;
+  --primary: 24 100% 50%;
+  --primary-foreground: 0 0% 0%;
+  --secondary: 240 4% 14%;
+  --secondary-foreground: 0 0% 96%;
+  --muted: 240 4% 14%;
+  --muted-foreground: 240 5% 55%;
+  --accent: 240 4% 14%;
+  --accent-foreground: 0 0% 96%;
+  --destructive: 0 62.8% 50%;
   --destructive-foreground: 0 0% 98%;
-  --border: 240 5.9% 90%;
-  --input: 240 5.9% 90%;
-  --ring: 240 5.9% 10%;
-  --radius: 0.5rem;
+  --border: 240 4% 18%;
+  --input: 240 4% 14%;
+  --ring: 24 100% 50%;
+  --radius: 0px;
   --xy-background-color: transparent;
-  --xy-edge-stroke: #cbd5e1;
-  --xy-edge-stroke-selected: #3b82f6;
-  --xy-connection-path-stroke: #3b82f6;
-  --xy-background-pattern-color: #cbd5e1;
-  color-scheme: light;
+  --xy-edge-stroke: rgba(255, 255, 255, 0.15);
+  --xy-edge-stroke-selected: #ff6600;
+  --xy-connection-path-stroke: #ff6600;
+  --xy-background-pattern-color: rgba(255, 255, 255, 0.04);
+  color-scheme: dark;
 }
 
+/* Keep .dark class for compatibility — maps to the same tokens */
 .dark {
-  --background: 240 10% 3.9%;
-  --foreground: 0 0% 98%;
-  --card: 240 10% 10%;
-  --card-foreground: 0 0% 98%;
-  --popover: 240 10% 3.9%;
-  --popover-foreground: 0 0% 98%;
-  --primary: 0 0% 98%;
-  --primary-foreground: 240 5.9% 10%;
-  --secondary: 240 3.7% 15.9%;
-  --secondary-foreground: 0 0% 98%;
-  --muted: 240 3.7% 15.9%;
-  --muted-foreground: 240 5% 64.9%;
-  --accent: 240 3.7% 15.9%;
-  --accent-foreground: 0 0% 98%;
-  --destructive: 0 62.8% 30.6%;
+  --background: 240 10% 4%;
+  --foreground: 0 0% 96%;
+  --card: 240 10% 7%;
+  --card-foreground: 0 0% 96%;
+  --popover: 240 10% 4%;
+  --popover-foreground: 0 0% 96%;
+  --primary: 24 100% 50%;
+  --primary-foreground: 0 0% 0%;
+  --secondary: 240 4% 14%;
+  --secondary-foreground: 0 0% 96%;
+  --muted: 240 4% 14%;
+  --muted-foreground: 240 5% 55%;
+  --accent: 240 4% 14%;
+  --accent-foreground: 0 0% 96%;
+  --destructive: 0 62.8% 50%;
   --destructive-foreground: 0 0% 98%;
-  --border: 240 3.7% 20%;
-  --input: 240 3.7% 15.9%;
-  --ring: 240 4.9% 83.9%;
+  --border: 240 4% 18%;
+  --input: 240 4% 14%;
+  --ring: 24 100% 50%;
   --xy-background-color: transparent;
-  --xy-edge-stroke: #475569;
-  --xy-edge-stroke-selected: #3b82f6;
-  --xy-connection-path-stroke: #3b82f6;
+  --xy-edge-stroke: rgba(255, 255, 255, 0.15);
+  --xy-edge-stroke-selected: #ff6600;
+  --xy-connection-path-stroke: #ff6600;
   --xy-background-pattern-color: rgba(255, 255, 255, 0.04);
   color-scheme: dark;
 }
@@ -96,20 +110,25 @@ body,
   margin: 0;
   height: 100%;
   width: 100%;
+  background-color: #0f0e12;
 }
 
 /* Dark background for editor-titlebar route, ensuring body/root don't flash white during React mount. */
 html.dark,
 html.dark body,
 html.dark #root {
-  background-color: hsl(240 10% 10%);
+  background-color: #0f0e12;
 }
 
 body {
-  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 400;
+  font-size: 12px;
+  letter-spacing: 0.04em;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  color: #f5f5f5;
 }
 
 .react-flow__attribution {
@@ -133,7 +152,7 @@ circle.react-flow__edgeupdater[type="target"] {
 }
 
 .react-flow__edgeupdater:hover {
-  fill: #3b82f6 !important;
+  fill: #ff6600 !important;
   stroke: #ffffff !important;
   stroke-width: 2px !important;
 }
@@ -161,20 +180,20 @@ header {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.15);
-  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 0;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.3);
+  background: rgba(255, 255, 255, 0.2);
 }
 
 .dark ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.12);
 }
 
 .dark ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.2);
 }
 
 
@@ -207,39 +226,41 @@ header {
   pointer-events: none;
 }
 
-/* Custom Vintage Braun Pocket Radio Styles */
+/* TE Hardware Panel Node Styles */
 .node-card {
-  background: #181a1f;
-  border: 1px solid #2d303a;
-  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.6), 
-              0 4px 10px -3px rgba(0, 0, 0, 0.4),
-              inset 0 1px 1px rgba(255, 255, 255, 0.03);
-  transition: box-shadow 0.2s ease, border-color 0.2s ease;
+  background: #0f0e12;
+  border: 1px solid rgba(229, 229, 229, 0.15);
+  transition: border-color 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
 }
 .node-card:hover {
-  border-color: #3b3f4d;
+  border-color: rgba(229, 229, 229, 0.3);
 }
 
 /* ReactFlow node wrapper must not clip the protruding jack ports. */
 .react-flow__node {
   overflow: visible !important;
+  will-change: transform;
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 
-/* Pulsing Green/Amber indicator lights */
+/* TE status indicators — flat colored squares with subtle glow */
 .led-green {
-  background-color: #10b981;
-  box-shadow: 0 0 6px #10b981, inset 0 1px 1px rgba(255, 255, 255, 0.4);
+  background-color: #00ff66;
 }
 .led-amber {
-  background-color: #f59e0b;
-  box-shadow: 0 0 6px #f59e0b, inset 0 1px 1px rgba(255, 255, 255, 0.4);
+  background-color: #ff6600;
 }
 .led-red {
   background-color: #ef4444;
-  box-shadow: 0 0 6px #ef4444, inset 0 1px 1px rgba(255, 255, 255, 0.4);
 }
 .led-off {
   background-color: #27272a;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.6);
+}
+
+/* TE transition timing */
+.te-transition {
+  transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
 }
 

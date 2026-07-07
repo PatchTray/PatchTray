@@ -25,6 +25,13 @@ pnpm-debug.log*
 *.sln
 *.sw?
 
+# Playwright
+e2e/results/
+e2e/screenshots/
+playwright-report/
+test-results/
+blob-report/
+
 # Local project ignores
 local_doc/
 AGENTS.md

@@ -9,9 +9,9 @@ interface ToggleProps {
   onCommit: (valueNorm: number) => void;
 }
 
-const ON_COLOR = "#4cc2ff";
-const ON_FILL = "rgba(76,194,255,0.15)";
-const OFF_BORDER = "#3b3f4d";
+const ON_COLOR = "#ff6600";
+const ON_FILL = "rgba(255,102,0,0.15)";
+const OFF_BORDER = "rgba(229,229,229,0.15)";
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 
@@ -46,10 +46,10 @@ export function Toggle({ nodeId, param, onCommit }: ToggleProps) {
         tabIndex={0}
         aria-checked={isOn}
         aria-label={param.title}
-        aria-valuetext={isOn ? "On" : "Off"}
+        aria-valuetext={isOn ? "on" : "off"}
         onClick={toggle}
         onKeyDown={onKeyDown}
-        className="cursor-pointer rounded-full outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#4cc2ff] transition-colors"
+        className="cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] transition-colors"
         style={{
           width: 56,
           height: 24,
@@ -61,23 +61,23 @@ export function Toggle({ nodeId, param, onCommit }: ToggleProps) {
         }}
       >
         <span
-          className="font-mono text-[9px] font-semibold uppercase"
+          className="font-mono text-[9px] font-semibold lowercase"
           style={{
-            color: isOn ? ON_COLOR : "#8a8f99",
+            color: isOn ? ON_COLOR : "#b2b2b2",
             letterSpacing: "0.08em",
           }}
         >
-          {isOn ? "ON" : "OFF"}
+          {isOn ? "on" : "off"}
         </span>
       </div>
       <span
-        className="font-mono text-[9px] uppercase truncate max-w-[64px]"
-        style={{ color: "#8a8f99", letterSpacing: "0.08em" }}
+        className="font-mono text-[9px] lowercase truncate max-w-[64px]"
+        style={{ color: "#b2b2b2", letterSpacing: "0.08em" }}
         title={param.title}
       >
         {label}
       </span>
-      <span className="font-mono text-[9px] truncate max-w-[64px]" style={{ color: "#b8bcc4" }} title={param.currentValuePlain}>
+      <span className="font-mono text-[9px] truncate max-w-[64px]" style={{ color: "#b2b2b2" }} title={param.currentValuePlain}>
         {param.currentValuePlain}
       </span>
     </div>

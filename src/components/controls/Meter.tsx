@@ -15,8 +15,8 @@ const VERTICAL_H = 48;
 const HORIZONTAL_W = 80;
 const HORIZONTAL_H = 8;
 
-const GRADIENT_VERTICAL = "linear-gradient(to top, #10b981 0%, #10b981 66.7%, #f59e0b 83.3%, #ef4444 100%)";
-const GRADIENT_HORIZONTAL = "linear-gradient(to right, #10b981 0%, #10b981 66.7%, #f59e0b 83.3%, #ef4444 100%)";
+const GRADIENT_VERTICAL = "#00ff66";
+const GRADIENT_HORIZONTAL = "#00ff66";
 
 /**
  * Meter widget — subscribes to `meterStore` and writes directly to a ref'd
@@ -56,7 +56,7 @@ export function Meter({ nodeId, paramId, orientation, label = "Meter" }: MeterPr
       aria-valuemin={0}
       aria-valuemax={1}
       aria-label={label}
-      className="nodrag relative shrink-0 rounded-[1px] overflow-hidden"
+      className="nodrag relative shrink-0 overflow-hidden"
       style={{
         width: w,
         height: h,

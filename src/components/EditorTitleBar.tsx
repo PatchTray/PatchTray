@@ -1,6 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
-import { Minus, X } from "lucide-react";
 import { useEffect } from "react";
 
 // Title-bar strip for plugin-editor window, mirroring the main Header's style and theme.
@@ -8,7 +7,7 @@ export function EditorTitleBar() {
   const win = getCurrentWindow();
   const params = new URLSearchParams(window.location.search);
   // Extract title from parameters (name -> nodeId -> default label).
-  const title = params.get("name") || params.get("nodeId") || "Plugin Editor";
+  const title = (params.get("name") || params.get("nodeId") || "plugin editor").toLowerCase();
 
   // Sync local theme state with the main window using shared localStorage.
   useEffect(() => {
@@ -24,11 +23,11 @@ export function EditorTitleBar() {
   return (
     <header
       data-tauri-drag-region
-      className="h-[32px] bg-card border-b border-border flex items-center justify-between px-3 select-none shrink-0"
+      className="h-7 bg-[#0a090d] border-b border-[#e5e5e5]/10 flex items-center justify-between px-3 select-none shrink-0"
     >
       <span
         data-tauri-drag-region
-        className="font-semibold text-sm text-foreground truncate"
+        className="text-[10px] tracking-[0.08em] lowercase text-[#b2b2b2] truncate"
         title={title}
       >
         {title}
@@ -36,10 +35,10 @@ export function EditorTitleBar() {
       <div className="flex items-center gap-0.5">
         <button
           onClick={() => win.minimize()}
-          className="h-8 w-8 flex items-center justify-center hover:bg-secondary rounded text-muted-foreground hover:text-foreground transition cursor-pointer"
+          className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#e5e5e5]/10 transition-colors cursor-pointer text-[11px]"
           title="Minimize"
         >
-          <Minus className="h-3.5 w-3.5" />
+          ‒
         </button>
         <button
           onClick={async () => {
@@ -55,10 +54,10 @@ export function EditorTitleBar() {
               }
             }
           }}
-          className="h-8 w-8 flex items-center justify-center hover:bg-red-600 hover:text-white rounded text-muted-foreground transition cursor-pointer"
+          className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#ef4444] transition-colors cursor-pointer text-[11px]"
           title="Close"
         >
-          <X className="h-3.5 w-3.5" />
+          ×
         </button>
       </div>
     </header>
