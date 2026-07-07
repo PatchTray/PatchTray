@@ -189,6 +189,77 @@ static bool seh_initialise(juce::AudioDeviceManager* dm,
     }
 }
 
+// --- RAII guard to manage device_switch_in_progress --------------------------
+struct SwitchInProgressGuard {
+    std::atomic<bool>& flag;
+    bool active;
+    SwitchInProgressGuard(std::atomic<bool>& f, bool act) : flag(f), active(act) {
+        if (active) {
+            flag.store(true, std::memory_order_release);
+        }
+    }
+    ~SwitchInProgressGuard() {
+        if (active) {
+            flag.store(false, std::memory_order_release);
+        }
+    }
+    SwitchInProgressGuard(const SwitchInProgressGuard&) = delete;
+    SwitchInProgressGuard& operator=(const SwitchInProgressGuard&) = delete;
+};
+
+// --- SEH guards for closeAudioDevice and createDevice probe -----------------
+
+static void call_close_audio_device_impl(juce::AudioDeviceManager* dm) {
+    dm->closeAudioDevice();
+}
+
+static bool seh_close_audio_device(juce::AudioDeviceManager* dm) noexcept {
+    __try {
+        call_close_audio_device_impl(dm);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const DWORD code = GetExceptionCode();
+        dbg_logf("seh_close_audio_device: CAUGHT SEH 0x%08lX inside closeAudioDevice()",
+                 static_cast<unsigned long>(code));
+        return false;
+    }
+}
+
+struct ProbeResult {
+    int raw_inputs = 0;
+    int raw_outputs = 0;
+    int max_inputs = 2;
+    int max_outputs = 2;
+    bool success = false;
+};
+
+static void call_probe_device_impl(juce::AudioIODeviceType* type,
+                                   const juce::String* requested_name,
+                                   ProbeResult* result) {
+    if (auto* dev = type->createDevice(*requested_name, *requested_name)) {
+        result->raw_inputs = dev->getInputChannelNames().size();
+        result->raw_outputs = dev->getOutputChannelNames().size();
+        result->max_inputs = juce::jmin(2, result->raw_inputs);
+        result->max_outputs = juce::jmin(2, result->raw_outputs);
+        result->success = true;
+        delete dev;
+    }
+}
+
+static bool seh_probe_device(juce::AudioIODeviceType* type,
+                             const juce::String* requested_name,
+                             ProbeResult* result) noexcept {
+    __try {
+        call_probe_device_impl(type, requested_name, result);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const DWORD code = GetExceptionCode();
+        dbg_logf("seh_probe_device: CAUGHT SEH 0x%08lX inside type->createDevice()",
+                 static_cast<unsigned long>(code));
+        return false;
+    }
+}
+
 // --- Exception-safe callAsync wrapper --------------------------------------
 // Every callAsync lambda executes on the JUCE message thread, which IS the
 // Tauri main thread (Thread 0). A C++ exception unwinding from a lambda
@@ -295,8 +366,6 @@ struct AudioEngine::Impl {
     std::mutex plugin_mutex;
     std::unique_ptr<juce::AudioPluginInstance> active_plugin;
     juce::String active_plugin_path;
-    // Standalone active_plugin parameter change FIFO (for the non-graph path).
-    ParamChangeFIFO<256> active_plugin_param_fifo;
     std::unordered_map<std::string, PluginCacheEntry> plugin_cache;
     // Plugins retired from a graph swap whose quiesce wait TIMED OUT. These cannot
     // be safely released yet because a callback may still be inside processBlock
@@ -310,6 +379,8 @@ struct AudioEngine::Impl {
     std::unordered_map<std::string, std::unique_ptr<PluginEditorChildWindow>> editor_windows;
     std::unique_ptr<GraphSnapshot> active_graph;
     int last_latency_samples{0};
+    int last_total_latency_samples{-1};
+    std::unordered_map<std::string, int> last_plugin_latency_samples;
 
     Impl(std::atomic<double>& input_gain_ref, std::atomic<double>& output_gain_ref)
         : input_gain(input_gain_ref),
@@ -417,6 +488,7 @@ struct AudioEngine::Impl {
                 // Phase 7: piggyback parameter meter polling + performEdit
                 // polling fallback on the 30 Hz telemetry drain.
                 poll_plugin_parameters();
+                re_evaluate_latency();
                 next_telemetry = now + std::chrono::milliseconds(33);
             }
         }
@@ -688,6 +760,9 @@ struct AudioEngine::Impl {
                  on_msg_thread ? 1 : 0, device_manager_initialised ? 1 : 0,
                  audio_callback_registered.load(std::memory_order_acquire) ? 1 : 0);
 
+        const bool is_switching = device_manager_initialised;
+        SwitchInProgressGuard switch_guard(device_switch_in_progress, is_switching);
+
         // For the first open, close_device is a no-op (nothing to close).
         // For subsequent switches, just remove the callback before switching.
         // setAudioDeviceSetup will handle teardown/reopen internally.
@@ -726,17 +801,16 @@ struct AudioEngine::Impl {
 
         int max_inputs = 2;
         int max_outputs = 2;
-        if (auto* dev = type->createDevice(requested_name, requested_name)) {
-            // Cap at stereo — PatchTray is a stereo patch application and many
-            // virtual ASIO drivers (e.g. Voicemeeter insert) fail to open if
-            // more channels are activated than the driver supports in its
-            // current routing configuration.
-            max_inputs = juce::jmin(2, dev->getInputChannelNames().size());
-            max_outputs = juce::jmin(2, dev->getOutputChannelNames().size());
-            dbg_logf("open_device_on_message_thread: probe device inCh=%d outCh=%d -> cap in=%d out=%d",
-                     dev->getInputChannelNames().size(), dev->getOutputChannelNames().size(),
-                     max_inputs, max_outputs);
-            delete dev;
+        if (!is_switching) {
+            ProbeResult res;
+            if (seh_probe_device(type, &requested_name, &res) && res.success) {
+                max_inputs = res.max_inputs;
+                max_outputs = res.max_outputs;
+                dbg_logf("open_device_on_message_thread: probe device inCh=%d outCh=%d -> cap in=%d out=%d",
+                         res.raw_inputs, res.raw_outputs, max_inputs, max_outputs);
+            } else {
+                dbg_log("open_device_on_message_thread: probe failed or faulted, falling back to stereo");
+            }
         }
 
         juce::AudioDeviceManager::AudioDeviceSetup setup;
@@ -796,31 +870,38 @@ struct AudioEngine::Impl {
         // drivers cannot reconfigure input channel buffers on a live COM
         // object via setAudioDeviceSetup (fails with "Can't create i/o buffers"
         // on Voicemeeter Potato), so a full COM release + CoCreateInstance is
-        // required. device_switch_in_progress stays set across the entire
-        // close+sleep+reopen sequence so publish_telemetry suppresses polling
-        // the dying device pointer.
+        // required.
         juce::String init_error;
         bool seh_faulted = false;
-        if (!device_manager_initialised) {
+        if (!is_switching) {
             dbg_logf("open_device_on_message_thread: calling device_manager.initialise(in=%d out=%d)",
                      max_inputs, max_outputs);
             std::string err_std;
             seh_faulted = !seh_initialise(&device_manager, max_inputs, max_outputs, &setup, err_std);
             init_error = juce::String(err_std);
-            device_manager_initialised = true;
+            if (!seh_faulted && init_error.isEmpty()) {
+                device_manager_initialised = true;
+            }
             dbg_logf("open_device_on_message_thread: initialise returned faulted=%d error=\"%s\"",
                      seh_faulted ? 1 : 0, init_error.toStdString().c_str());
         } else {
             dbg_log("open_device_on_message_thread: tearing down device before channel switch (full COM reload)");
-            device_switch_in_progress.store(true, std::memory_order_release);
 
             // Remove callback already done above. Close fully to release the ASIO COM object.
             // closeAudioDevice() destroys the ASIOAudioIODevice -> destructor calls removeCurrentDriver()
             // -> asioObject->Release() -> COM object freed. This is required because Voicemeeter
             // (and many virtual/hardware ASIO drivers) cannot reconfigure input channel buffers
             // on a live COM object via setAudioDeviceSetup (fails with "Can't create i/o buffers").
-            device_manager.closeAudioDevice();
+            const bool close_ok = seh_close_audio_device(&device_manager);
             device_manager_initialised = false;  // force the first-open initialise branch below
+            if (!close_ok) {
+                dbg_log("open_device_on_message_thread: closeAudioDevice FAULTED (SEH) during switch teardown");
+                audio_callback_registered.store(false, std::memory_order_release);
+                push_event(Event{EVENT_DEVICE_STATE, 1,
+                                 device_state_json("Error", requested_name, 0.0, 0, 0, 0,
+                                                   "ASIO driver crashed during close")});
+                return;
+            }
             dbg_log("open_device_on_message_thread: closeAudioDevice done, COM released");
 
             // Give virtual ASIO driver helper threads time to exit before CoCreateInstance.
@@ -834,8 +915,9 @@ struct AudioEngine::Impl {
             std::string err_std;
             seh_faulted = !seh_initialise(&device_manager, max_inputs, max_outputs, &setup, err_std);
             init_error = juce::String(err_std);
-
-            device_switch_in_progress.store(false, std::memory_order_release);
+            if (!seh_faulted && init_error.isEmpty()) {
+                device_manager_initialised = true;
+            }
             dbg_logf("open_device_on_message_thread: re-initialise returned faulted=%d error=\"%s\"",
                      seh_faulted ? 1 : 0, init_error.toStdString().c_str());
         }
@@ -971,7 +1053,22 @@ struct AudioEngine::Impl {
             audio_callback_registered.store(false, std::memory_order_release);
         }
         dbg_log("close_device_on_message_thread: calling closeAudioDevice");
-        device_manager.closeAudioDevice();
+        const bool close_ok = seh_close_audio_device(&device_manager);
+        if (!close_ok) {
+            dbg_log("close_device_on_message_thread: closeAudioDevice FAULTED (SEH)");
+            device_manager_initialised = false;
+            audio_callback_registered.store(false, std::memory_order_release);
+            device_switch_in_progress.store(false, std::memory_order_release);
+            const auto previous = active_driver_name;
+            active_driver_name = {};
+            if (emit_state) {
+                push_event(Event{EVENT_DEVICE_STATE, 1,
+                                 device_state_json("Error", previous, 0.0, 0, 0, 0,
+                                                   "ASIO driver crashed during close")});
+            }
+            dbg_log("close_device_on_message_thread: EXIT (faulted)");
+            return;
+        }
         dbg_log("close_device_on_message_thread: closeAudioDevice returned");
         // H4: reset the initialised flag so the NEXT open takes the first-open
         // branch (clean initialise with defaults) rather than the re-initialise
@@ -1058,7 +1155,6 @@ struct AudioEngine::Impl {
             active_plugin = std::move(plugin);
             active_plugin_path = path;
             audio_callback.set_active_plugin(active_plugin.get());
-            audio_callback.set_active_plugin_param_changes(&active_plugin_param_fifo);
         }
 
         if (was_registered) {
@@ -1079,7 +1175,6 @@ struct AudioEngine::Impl {
             audio_callback_registered.store(false, std::memory_order_release);
         }
         audio_callback.set_active_plugin(nullptr);
-        audio_callback.set_active_plugin_param_changes(nullptr);
         close_plugin_editor({}, false);
 
         {
@@ -1527,7 +1622,6 @@ struct AudioEngine::Impl {
                     existing->second.num_inputs == node.num_inputs &&
                     existing->second.num_outputs == node.num_outputs) {
                     node.plugin = existing->second.instance.get();
-                    node.paramChanges = existing->second.paramChanges.get();
                     next_cache.emplace(key, std::move(existing->second));
                 } else {
                     juce::String error;
@@ -1536,15 +1630,17 @@ struct AudioEngine::Impl {
                     entry.num_inputs = node.num_inputs;
                     entry.num_outputs = node.num_outputs;
                     entry.instance = create_plugin_instance(node.path, node.num_inputs, node.num_outputs, sr, bs, error);
-                    entry.paramChanges = std::make_unique<ParamChangeFIFO<256>>();
                     if (entry.instance == nullptr) {
                         node.failed = true;
                         push_event(Event{EVENT_ERROR, 1, "Plugin node failed: " + key + " - " + error.toStdString()});
                     } else {
                         node.plugin = entry.instance.get();
-                        node.paramChanges = entry.paramChanges.get();
                     }
                     next_cache.emplace(key, std::move(entry));
+                }
+
+                if (node.plugin != nullptr) {
+                    node.reported_latency_samples.store(node.plugin->getLatencySamples());
                 }
 
                 if (node.plugin != nullptr && node.state.isNotEmpty()) {
@@ -1622,7 +1718,7 @@ struct AudioEngine::Impl {
                     }
                 }
             }
-            const int node_latency = graph->nodes[i].plugin != nullptr ? graph->nodes[i].plugin->getLatencySamples() : 0;
+            const int node_latency = graph->nodes[i].reported_latency_samples.load();
             latency[i] = incoming + node_latency;
             if (graph->nodes[i].type == "output") {
                 graph->total_latency_samples = std::max(graph->total_latency_samples, latency[i]);
@@ -1793,12 +1889,35 @@ struct AudioEngine::Impl {
             dbg_log(dump.toStdString());
         }
 
-        if (active_graph->total_latency_samples != last_latency_samples) {
-            last_latency_samples = active_graph->total_latency_samples;
+        {
+            int current_total = active_graph->total_latency_samples;
+            std::unordered_map<std::string, int> current_plugin_latencies;
+            for (const auto& node : active_graph->nodes) {
+                if (node.type == "plugin") {
+                    current_plugin_latencies[node.id.toStdString()] = node.reported_latency_samples.load();
+                }
+            }
+
+            last_total_latency_samples = current_total;
+            last_plugin_latency_samples = current_plugin_latencies;
+            last_latency_samples = current_total;
+
             juce::String json;
-            json << "{\"latency_samples\":" << last_latency_samples
-                 << ",\"sample_rate\":" << juce::String(sr, 1) << "}";
-            push_event(Event{EVENT_LATENCY_CHANGED, last_latency_samples, json.toStdString()});
+            json << "{\"latency_samples\":" << current_total
+                 << ",\"sample_rate\":" << juce::String(sr, 1)
+                 << ",\"plugins\":[";
+            bool first = true;
+            for (const auto& node : active_graph->nodes) {
+                if (node.type == "plugin") {
+                    if (!first) json << ",";
+                    first = false;
+                    json << "{\"node_id\":\"" << json_escape(node.id) << "\""
+                         << ",\"latency_samples\":" << node.reported_latency_samples.load() << "}";
+                }
+            }
+            json << "]}";
+
+            push_event(Event{EVENT_LATENCY_CHANGED, current_total, json.toStdString()});
         }
         push_event(Event{EVENT_ACK, 0, "graph snapshot applied"});
     }
@@ -1963,9 +2082,10 @@ struct AudioEngine::Impl {
     }
 
     // CMD_SET_PARAM handler. Parses { "node_id": "...", "param_id": N,
-    // "value_norm": 0.5 }. Marshals setParamNormalized to the message thread
-    // (UI-thread & connected API) and pushes the edit to the plugin's
-    // ParamChangeFIFO for the audio thread to apply.
+    // "value_norm": 0.5 }. Applies parameter edits on the message thread only.
+    // The ASIO callback must never call AudioProcessorParameter::setValue():
+    // some VST3 plugins notify listeners, acquire locks, or touch UI state there,
+    // which can overrun the real-time callback budget and cause choppy audio.
     void set_param(const std::string& payload) {
         const auto parsed = juce::JSON::parse(juce::String(payload));
         auto* obj = parsed.getDynamicObject();
@@ -1984,8 +2104,7 @@ struct AudioEngine::Impl {
         const double value_norm = static_cast<double>(value_var);
         const auto key = node_id.toStdString();
 
-        juce::AudioPluginInstance* plugin = nullptr;
-        ParamChangeFIFO<256>* fifo = nullptr;
+        bool plugin_exists = false;
         {
             std::lock_guard<std::mutex> lock(plugin_mutex);
             auto it = plugin_cache.find(key);
@@ -1993,10 +2112,9 @@ struct AudioEngine::Impl {
                 push_event(Event{EVENT_ERROR, 1, "set_param: node not in cache: " + key});
                 return;
             }
-            plugin = it->second.instance.get();
-            fifo = it->second.paramChanges.get();
+            plugin_exists = it->second.instance != nullptr;
         }
-        if (plugin == nullptr) {
+        if (!plugin_exists) {
             push_event(Event{EVENT_ERROR, 1, "set_param: plugin instance is null: " + key});
             return;
         }
@@ -2005,10 +2123,15 @@ struct AudioEngine::Impl {
         // asserts message-thread execution for setParamNormalized.
         auto* mm = juce::MessageManager::getInstanceWithoutCreating();
         if (mm != nullptr) {
-            auto plugin_raw = plugin;
-            safe_call_async(mm, [alive = this->alive, plugin_raw, param_id, value_norm] {
+            safe_call_async(mm, [alive = this->alive, this, key, param_id, value_norm] {
                 if (!*alive) return;
-                auto& params = plugin_raw->getParameters();
+                std::lock_guard<std::mutex> lock(plugin_mutex);
+                auto it = plugin_cache.find(key);
+                if (it == plugin_cache.end() || it->second.instance == nullptr) {
+                    return;
+                }
+                auto* plugin = it->second.instance.get();
+                auto& params = plugin->getParameters();
                 // Find the parameter by VST3 id (via HostedAudioProcessorParameter)
                 // or by index fallback.
                 for (int i = 0; i < params.size(); ++i) {
@@ -2027,11 +2150,6 @@ struct AudioEngine::Impl {
                     params[static_cast<int>(param_id)]->setValue(static_cast<float>(value_norm));
                 }
             });
-        }
-
-        // Queue the edit for the audio thread to apply before the next processBlock.
-        if (fifo != nullptr) {
-            fifo->push(param_id, value_norm);
         }
 
         push_event(Event{EVENT_ACK, 0, "set_param applied"});
@@ -2253,6 +2371,71 @@ struct AudioEngine::Impl {
                          last_record.out_peak_l, last_record.out_peak_r);
             }
         }
+    }
+
+    void re_evaluate_latency() {
+        if (!active_graph) return;
+        if (!active_graph->latency_dirty.load(std::memory_order_acquire)) return;
+
+        // Collect current latency of each plugin
+        std::unordered_map<std::string, int> per_plugin;
+        for (const auto& node : active_graph->nodes) {
+            if (node.type == "plugin") {
+                per_plugin[node.id.toStdString()] = node.reported_latency_samples.load(std::memory_order_acquire);
+            }
+        }
+
+        // Recompute the longest-path total latency to the output node
+        int computed_total = 0;
+        std::vector<int> latency(active_graph->nodes.size(), 0);
+        for (std::size_t i = 0; i < active_graph->nodes.size(); ++i) {
+            int incoming = 0;
+            for (const auto& c : active_graph->connections) {
+                if (c.target_node_id == active_graph->nodes[i].id) {
+                    auto src = active_graph->node_index.find(c.source_node_id_str);
+                    if (src != active_graph->node_index.end()) {
+                        incoming = std::max(incoming, latency[src->second]);
+                    }
+                }
+            }
+            int node_latency = 0;
+            if (active_graph->nodes[i].type == "plugin") {
+                node_latency = per_plugin[active_graph->nodes[i].id.toStdString()];
+            }
+            latency[i] = incoming + node_latency;
+            if (active_graph->nodes[i].type == "output") {
+                computed_total = std::max(computed_total, latency[i]);
+            }
+        }
+        active_graph->total_latency_samples = computed_total;
+
+        // Check if anything changed
+        bool changed = (computed_total != last_total_latency_samples) || (per_plugin != last_plugin_latency_samples);
+        if (changed || last_total_latency_samples == -1) {
+            const double sr = audio_callback.sample_rate() > 0.0 ? audio_callback.sample_rate() : 48000.0;
+            juce::String json;
+            json << "{\"latency_samples\":" << computed_total
+                 << ",\"sample_rate\":" << juce::String(sr, 1)
+                 << ",\"plugins\":[";
+            bool first = true;
+            for (const auto& node : active_graph->nodes) {
+                if (node.type == "plugin") {
+                    if (!first) json << ",";
+                    first = false;
+                    json << "{\"node_id\":\"" << json_escape(node.id) << "\""
+                         << ",\"latency_samples\":" << node.reported_latency_samples.load(std::memory_order_acquire) << "}";
+                }
+            }
+            json << "]}";
+
+            push_event(Event{EVENT_LATENCY_CHANGED, computed_total, json.toStdString()});
+
+            last_total_latency_samples = computed_total;
+            last_plugin_latency_samples = per_plugin;
+            last_latency_samples = computed_total;
+        }
+
+        active_graph->latency_dirty.store(false, std::memory_order_release);
     }
 };
 

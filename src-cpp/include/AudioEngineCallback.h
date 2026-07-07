@@ -7,7 +7,6 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 
 #include "GraphTypes.h"
-#include "ParamChangeFIFO.h"
 #include "TelemetryFIFO.h"
 
 namespace patchtray {
@@ -19,10 +18,6 @@ public:
                         std::atomic<double>& output_gain);
 
     void set_active_plugin(juce::AudioPluginInstance* plugin) noexcept;
-    // Sets the ParamChangeFIFO for the standalone active_plugin path (non-owning).
-    // Pass nullptr when no plugin is active. Graph-mode plugins use the
-    // per-node NodeState::paramChanges pointer instead.
-    void set_active_plugin_param_changes(ParamChangeFIFO<256>* fifo) noexcept;
     void set_graph_snapshot(GraphSnapshot* snapshot) noexcept;
 
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
@@ -64,7 +59,6 @@ private:
     std::atomic<double>& input_gain_;
     std::atomic<double>& output_gain_;
     std::atomic<juce::AudioPluginInstance*> active_plugin_{nullptr};
-    std::atomic<ParamChangeFIFO<256>*> active_plugin_param_changes_{nullptr};
     std::atomic<GraphSnapshot*> graph_snapshot_{nullptr};
     std::atomic<double> sample_rate_{0.0};
     std::atomic<int> buffer_size_{0};
