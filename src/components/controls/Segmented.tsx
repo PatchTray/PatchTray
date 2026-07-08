@@ -51,6 +51,7 @@ export function Segmented({ nodeId, param, onCommit }: SegmentedProps) {
   );
 
   const label = param.shortTitle || param.title;
+  const segmentWidth = 100 / options.length;
 
   return (
     <div className="nodrag flex flex-col items-center gap-0.5 select-none" style={{ width: "100%" }}>
@@ -60,9 +61,21 @@ export function Segmented({ nodeId, param, onCommit }: SegmentedProps) {
         aria-activedescendant={`seg-${nodeId}-${param.id}-${activeIndex}`}
         tabIndex={0}
         onKeyDown={onKeyDown}
-        className="flex w-full outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600]"
+        className="relative flex w-full outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] overflow-hidden"
         style={{ border: `1px solid ${DIVIDER}` }}
       >
+        {/* Sliding indicator — transform-based, no layout animation.
+            Width is segmentWidth% of the parent; translateX percentages are
+            relative to the element's OWN width, so 100% = exactly one segment. */}
+        <div
+          aria-hidden="true"
+          className="te-seg-indicator absolute top-0 bottom-0 pointer-events-none"
+          style={{
+            width: `${segmentWidth}%`,
+            transform: `translateX(${activeIndex * 100}%)`,
+            background: ACTIVE_BG,
+          }}
+        />
         {options.map((opt, i) => {
           const isActive = i === activeIndex;
           return (
@@ -73,9 +86,9 @@ export function Segmented({ nodeId, param, onCommit }: SegmentedProps) {
               aria-checked={isActive}
               tabIndex={-1}
               onClick={() => select(i)}
-              className="flex-1 py-1 px-1 text-center cursor-pointer transition-colors"
+              className="relative flex-1 py-1 px-1 text-center cursor-pointer transition-colors"
               style={{
-                background: isActive ? ACTIVE_BG : "transparent",
+                background: "transparent",
                 color: isActive ? ACTIVE_FG : INACTIVE_FG,
                 borderRight: i < options.length - 1 ? `1px solid ${DIVIDER}` : "none",
                 fontFamily: "var(--font-mono)",

@@ -41,8 +41,8 @@ export function Header({
       <div className="flex items-center gap-4">
         <div className="flex items-center gap-2">
           <img src={appIcon} className="h-5 w-5 object-contain" alt="" />
-          <span className="text-[11px] tracking-[0.08em] text-[#f5f5f5] lowercase">patchtray</span>
-          <span className={`text-[9px] tracking-[0.1em] lowercase border px-1.5 py-0.5 ${
+          <span className="font-sans text-xs font-semibold tracking-tight text-[#f5f5f5] lowercase">patchtray</span>
+          <span className={`font-mono text-[9px] tracking-normal lowercase border px-1.5 py-0.5 ${
             isProActive
               ? "text-[#ff6600] border-[#ff6600]/30"
               : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
@@ -57,7 +57,7 @@ export function Header({
           <select
             value={selectedPreset}
             onChange={(e) => onPresetChange(e.target.value)}
-            className="h-7 bg-[#0f0e12] text-[10px] tracking-[0.08em] lowercase text-[#f5f5f5] border border-[#e5e5e5]/15 px-2 py-1 outline-none cursor-pointer hover:border-[#e5e5e5]/30 transition-colors"
+            className="h-7 bg-[#0f0e12] font-sans text-xs tracking-tight lowercase text-[#f5f5f5] border border-[#e5e5e5]/15 px-2 py-1 outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] cursor-pointer hover:border-[#e5e5e5]/30 transition-colors"
           >
             <option value="">no preset</option>
             {presets.map((preset) => <option key={preset} value={preset}>{preset.toLowerCase()}</option>)}
@@ -66,7 +66,7 @@ export function Header({
           <button
             onClick={onLoadPreset}
             disabled={!selectedPreset}
-            className="h-7 px-2 text-[9px] tracking-[0.08em] lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            className="h-7 px-2 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="Load Preset"
           >
             [ load ]
@@ -74,7 +74,7 @@ export function Header({
 
           <button
             onClick={onSavePreset}
-            className="h-7 px-2 text-[9px] tracking-[0.08em] lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 transition-colors cursor-pointer"
+            className="h-7 px-2 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="Save Preset"
           >
             [ save ]
@@ -83,7 +83,7 @@ export function Header({
           <button
             onClick={onDeletePreset}
             disabled={!selectedPreset}
-            className="h-7 px-2 text-[9px] tracking-[0.08em] lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#ef4444] hover:border-[#ef4444]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            className="h-7 px-2 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#ef4444] hover:border-[#ef4444]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="Delete Preset"
           >
             [ del ]
@@ -94,7 +94,7 @@ export function Header({
       <div className="flex items-center gap-3">
         <button
           onClick={onOpenSettings}
-          className="h-7 px-2.5 text-[9px] tracking-[0.08em] lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#ff6600] hover:border-[#ff6600]/30 transition-colors cursor-pointer"
+          className="h-7 px-2.5 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#ff6600] hover:border-[#ff6600]/30 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="ASIO Settings"
         >
           [ settings ]
@@ -102,7 +102,7 @@ export function Header({
 
         <button
           onClick={onMinimizeToTray}
-          className="h-7 px-2.5 text-[9px] tracking-[0.08em] lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 transition-colors cursor-pointer"
+          className="h-7 px-2.5 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Minimize to Tray"
         >
           [ to tray ]
@@ -113,21 +113,21 @@ export function Header({
         <div className="flex items-center gap-0.5">
           <button
             onClick={onMinimize}
-            className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#e5e5e5]/10 transition-colors cursor-pointer"
+            className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#e5e5e5]/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="Minimize"
           >
             <Minus className="h-3.5 w-3.5" />
           </button>
           <button
             onClick={onToggleMaximize}
-            className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#e5e5e5]/10 transition-colors cursor-pointer"
+            className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#e5e5e5]/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="Maximize / Restore"
           >
             <Square className="h-3 w-3" />
           </button>
           <button
             onClick={onClose}
-            className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#ef4444] transition-colors cursor-pointer"
+            className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#ef4444] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="Close"
           >
             <X className="h-3.5 w-3.5" />

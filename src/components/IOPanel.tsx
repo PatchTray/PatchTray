@@ -188,8 +188,8 @@ export function IOPanel({
       if (outPeakHoldRRef.current) outPeakHoldRRef.current.style.bottom = `${dbToPercent(s.outPeakHoldR)}%`;
 
 
-      if (railMeterLRef.current) railMeterLRef.current.style.height = `${dbToPercent(s.inRmsL)}%`;
-      if (railMeterRRef.current) railMeterRRef.current.style.height = `${dbToPercent(s.inRmsR)}%`;
+      if (railMeterLRef.current) railMeterLRef.current.style.transform = `scaleY(${dbToPercent(s.inRmsL) / 100})`;
+      if (railMeterRRef.current) railMeterRRef.current.style.transform = `scaleY(${dbToPercent(s.inRmsR) / 100})`;
 
       animFrameId = requestAnimationFrame(updateMeters);
     };
@@ -208,7 +208,7 @@ export function IOPanel({
       <div className="rail-btn-group relative flex justify-center">
         <button
           onClick={onExpandSection}
-          className="p-3 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer flex flex-col items-center gap-1.5 shrink-0"
+          className="p-3 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer flex flex-col items-center gap-1.5 shrink-0"
         >
           <span className="font-mono text-[10px] tracking-[0.08em] lowercase select-none">i/o</span>
 
@@ -216,15 +216,15 @@ export function IOPanel({
             <div className="h-full w-1.5 bg-black/60 overflow-hidden relative rounded-none">
               <div
                 ref={railMeterLRef}
-                className="absolute bottom-0 left-0 right-0 w-full bg-[#00ff66] transition-[height] duration-75"
-                style={{ height: "0%" }}
+                className="absolute bottom-0 left-0 right-0 h-full w-full origin-bottom bg-[#00ff66] transition-transform duration-75"
+                style={{ transform: "scaleY(0)" }}
               />
             </div>
             <div className="h-full w-1.5 bg-black/60 overflow-hidden relative rounded-none">
               <div
                 ref={railMeterRRef}
-                className="absolute bottom-0 left-0 right-0 w-full bg-[#00ff66] transition-[height] duration-75"
-                style={{ height: "0%" }}
+                className="absolute bottom-0 left-0 right-0 h-full w-full origin-bottom bg-[#00ff66] transition-transform duration-75"
+                style={{ transform: "scaleY(0)" }}
               />
             </div>
           </div>
@@ -245,7 +245,7 @@ export function IOPanel({
             <span className="text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2]">input</span>
             <button
               onClick={() => setInClipped(false)}
-              className={`w-3 h-3 rounded-none cursor-pointer transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] outline-none ${
+              className={`w-3 h-3 rounded-none cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
                 inClipped
                   ? "bg-[#ef4444]"
                   : "bg-[#1a1a1a]"
@@ -266,7 +266,7 @@ export function IOPanel({
                 value={inputGain}
                 onChange={(e) => onGainChange("input", parseFloat(e.target.value))}
                 onDoubleClick={() => onGainChange("input", 0)}
-                className="absolute w-32 h-8 appearance-none bg-transparent -rotate-90 origin-center cursor-ns-resize z-20 focus:outline-none
+                className="absolute w-32 h-8 appearance-none bg-transparent -rotate-90 origin-center cursor-ns-resize z-20 focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]
                   [&::-webkit-slider-runnable-track]:appearance-none
                   [&::-webkit-slider-runnable-track]:bg-transparent
                   [&::-webkit-slider-thumb]:appearance-none
@@ -278,7 +278,7 @@ export function IOPanel({
                   [&::-webkit-slider-thumb]:rounded-none
                   [&::-webkit-slider-thumb]:hover:bg-[#ff8833]
                   [&::-webkit-slider-thumb]:active:scale-95
-                  [&::-webkit-slider-thumb]:transition-all
+                  [&::-webkit-slider-thumb]:transition-colors
                   [&::-webkit-slider-thumb]:ease-[cubic-bezier(0.16,1,0.3,1)]"
                 title="input gain (double-click to reset)"
               />
@@ -356,7 +356,14 @@ export function IOPanel({
 
           <div
             onClick={() => onGainChange("input", 0)}
-            className="text-[10px] font-mono font-semibold text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] select-none tracking-[0.08em] lowercase"
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onGainChange("input", 0);
+              }
+            }}
+            tabIndex={0}
+            className="text-[10px] font-mono font-semibold text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] select-none tracking-[0.08em] lowercase focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="double-click fader or click here to reset to unity"
           >
             {formatDb(inputGain)}
@@ -369,7 +376,7 @@ export function IOPanel({
             <span className="text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2]">output</span>
             <button
               onClick={() => setOutClipped(false)}
-              className={`w-3 h-3 rounded-none cursor-pointer transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] outline-none ${
+              className={`w-3 h-3 rounded-none cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
                 outClipped
                   ? "bg-[#ef4444]"
                   : "bg-[#1a1a1a]"
@@ -390,7 +397,7 @@ export function IOPanel({
                 value={outputGain}
                 onChange={(e) => onGainChange("output", parseFloat(e.target.value))}
                 onDoubleClick={() => onGainChange("output", 0)}
-                className="absolute w-32 h-8 appearance-none bg-transparent -rotate-90 origin-center cursor-ns-resize z-20 focus:outline-none
+                className="absolute w-32 h-8 appearance-none bg-transparent -rotate-90 origin-center cursor-ns-resize z-20 focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]
                   [&::-webkit-slider-runnable-track]:appearance-none
                   [&::-webkit-slider-runnable-track]:bg-transparent
                   [&::-webkit-slider-thumb]:appearance-none
@@ -402,7 +409,7 @@ export function IOPanel({
                   [&::-webkit-slider-thumb]:rounded-none
                   [&::-webkit-slider-thumb]:hover:bg-[#ff8833]
                   [&::-webkit-slider-thumb]:active:scale-95
-                  [&::-webkit-slider-thumb]:transition-all
+                  [&::-webkit-slider-thumb]:transition-colors
                   [&::-webkit-slider-thumb]:ease-[cubic-bezier(0.16,1,0.3,1)]"
                 title="output gain (double-click to reset)"
               />
@@ -480,7 +487,14 @@ export function IOPanel({
 
           <div
             onClick={() => onGainChange("output", 0)}
-            className="text-[10px] font-mono font-semibold text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] select-none tracking-[0.08em] lowercase"
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onGainChange("output", 0);
+              }
+            }}
+            tabIndex={0}
+            className="text-[10px] font-mono font-semibold text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] select-none tracking-[0.08em] lowercase focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="double-click fader or click here to reset to unity"
           >
             {formatDb(outputGain)}

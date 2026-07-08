@@ -211,6 +211,9 @@ export function graphToFlow(
   graph.connections.forEach((conn, i) => {
     const key = `${conn.source}->${conn.target}`;
     if (!edgeMap.has(key)) {
+      const sourceNode = graph.nodes.find((n) => n.id === conn.source);
+      const isSourceInput = sourceNode?.type === "input";
+      const stroke = isSourceInput ? "#ff6600" : "#00ff66";
       edgeMap.set(key, {
         id: `preset-edge-${i}`,
         source: conn.source,
@@ -218,7 +221,7 @@ export function graphToFlow(
         target: conn.target,
         targetHandle: "in-stereo",
         animated: true,
-        style: { stroke: "#3b82f6", strokeWidth: 3, strokeDasharray: "6, 4" },
+        style: { stroke, strokeWidth: 3, strokeDasharray: "6, 4" },
       });
     }
   });

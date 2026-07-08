@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type MouseEvent } from "react";
 
 import type { PluginLibraryItem, Telemetry } from "../types";
 import { IOPanel } from "./IOPanel";
@@ -19,6 +19,7 @@ type SidebarProps = {
   inputGain: number;
   outputGain: number;
   onGainChange: (type: "input" | "output", value: number) => void;
+  onPluginContextMenu?: (event: MouseEvent, plugin: PluginLibraryItem) => void;
 };
 
 export function Sidebar({
@@ -37,6 +38,7 @@ export function Sidebar({
   inputGain,
   outputGain,
   onGainChange,
+  onPluginContextMenu,
 }: SidebarProps) {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [telemetryExpanded, setTelemetryExpanded] = useState(false);
@@ -60,11 +62,11 @@ export function Sidebar({
 
   if (isCollapsed) {
     return (
-      <aside className="w-[56px] bg-[#0f0e12] border-r border-[#e5e5e5]/20 flex flex-col relative shrink-0 min-h-0 select-none z-10 font-mono text-[10px] tracking-[0.08em] font-normal transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]">
+      <aside className="w-[56px] bg-[#0f0e12] border-r border-[#e5e5e5]/20 flex flex-col relative shrink-0 min-h-0 select-none z-10 font-mono text-[10px] tracking-[0.08em] font-normal">
         <button
           id="sidebar-toggle-btn"
           onClick={() => setIsCollapsed(false)}
-          className="absolute top-4 -right-3 h-6 w-6 rounded-none bg-[#0f0e12] border border-[#e5e5e5]/20 flex items-center justify-center text-[#f5f5f5] hover:text-[#ff6600] hover:border-[#ff6600] cursor-pointer transition-all duration-150 z-30 text-[11px] whitespace-nowrap"
+          className="absolute top-4 -right-3 h-6 w-6 rounded-none bg-[#0f0e12] border border-[#e5e5e5]/20 flex items-center justify-center text-[#f5f5f5] hover:text-[#ff6600] hover:border-[#ff6600] cursor-pointer transition-colors duration-150 z-30 text-[11px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Expand Sidebar"
         >
           ⮞
@@ -73,10 +75,10 @@ export function Sidebar({
         <div className="absolute inset-0 flex flex-col items-center pt-6 pb-4 bg-transparent z-20">
           <button
             onClick={onToggleEngine}
-            className="w-8 h-8 flex items-center justify-center hover:bg-[#e5e5e5]/10 rounded-none transition-colors mb-5 relative shrink-0"
+            className="w-8 h-8 flex items-center justify-center hover:bg-[#e5e5e5]/10 rounded-none transition-colors mb-5 relative shrink-0 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title={`asio engine: ${statusRunning ? "running" : "stopped"} (click to toggle)`}
           >
-            <span className={`h-2.5 w-2.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : "bg-[#ff3333]"}`} />
+            <span className={`h-2.5 w-2.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : "bg-[#ef4444]"}`} />
           </button>
 
           <div className="w-8 h-px bg-[#e5e5e5]/20 mb-5 shrink-0" />
@@ -85,7 +87,7 @@ export function Sidebar({
             <div className="rail-btn-group relative flex justify-center w-full">
               <button
                 onClick={() => expandAndFocusSection("telemetry")}
-                className="w-10 h-8 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-all duration-150 cursor-pointer flex items-center justify-center relative font-mono text-[10px] tracking-[0.08em]"
+                className="w-10 h-8 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-colors duration-150 cursor-pointer flex items-center justify-center relative font-mono text-[10px] tracking-[0.08em] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                 title="ASIO Telemetry"
               >
                 tel
@@ -110,7 +112,7 @@ export function Sidebar({
             <div className="rail-btn-group relative flex justify-center w-full">
               <button
                 onClick={() => expandAndFocusSection("plugins")}
-                className="w-10 h-8 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-all duration-150 cursor-pointer flex items-center justify-center shrink-0 font-mono text-[10px] tracking-[0.08em]"
+                className="w-10 h-8 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-colors duration-150 cursor-pointer flex items-center justify-center shrink-0 font-mono text-[10px] tracking-[0.08em] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                 title="VST3 Plugins"
               >
                 vst
@@ -124,7 +126,7 @@ export function Sidebar({
           <div className="mt-auto px-2 w-full flex flex-col items-center gap-4 shrink-0">
             <button
               onClick={() => expandAndFocusSection("telemetry")}
-              className="w-3.5 h-3.5 rounded-none bg-neutral-700 hover:bg-neutral-600 transition"
+              className="w-3.5 h-3.5 rounded-none bg-neutral-700 hover:bg-neutral-600 transition focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
               title="telemetry status area"
             />
           </div>
@@ -134,11 +136,11 @@ export function Sidebar({
   }
 
   return (
-    <aside className="w-[320px] bg-[#0f0e12] border-r border-[#e5e5e5]/20 flex flex-col relative transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] z-10 shrink-0 min-h-0 font-mono text-[10px] tracking-[0.08em] font-normal">
+    <aside className="w-[320px] bg-[#0f0e12] border-r border-[#e5e5e5]/20 flex flex-col relative z-10 shrink-0 min-h-0 font-mono text-[10px] tracking-[0.08em] font-normal">
       <button
         id="sidebar-toggle-btn"
         onClick={() => setIsCollapsed(true)}
-        className="absolute top-4 -right-3 h-6 w-6 rounded-none bg-[#0f0e12] border border-[#e5e5e5]/20 flex items-center justify-center text-[#f5f5f5] hover:text-[#ff6600] hover:border-[#ff6600] cursor-pointer transition-all duration-150 z-30 text-[11px] whitespace-nowrap"
+        className="absolute top-4 -right-3 h-6 w-6 rounded-none bg-[#0f0e12] border border-[#e5e5e5]/20 flex items-center justify-center text-[#f5f5f5] hover:text-[#ff6600] hover:border-[#ff6600] cursor-pointer transition-colors duration-150 z-30 text-[11px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Collapse Sidebar"
         >
           ⮜
@@ -149,7 +151,13 @@ export function Sidebar({
         <section id="sec-telemetry" className="border-b border-[#e5e5e5]/10 transition-colors duration-150">
           <div
             onClick={() => setTelemetryExpanded(!telemetryExpanded)}
-            className="flex items-center justify-between px-4 py-3 hover:bg-[#e5e5e5]/5 cursor-pointer select-none group focus:outline-none text-[#b2b2b2]"
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setTelemetryExpanded(!telemetryExpanded);
+              }
+            }}
+            className="flex items-center justify-between px-4 py-3 hover:bg-[#e5e5e5]/5 cursor-pointer select-none group focus:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] text-[#b2b2b2]"
             role="button"
             tabIndex={0}
             aria-expanded={telemetryExpanded}
@@ -169,10 +177,10 @@ export function Sidebar({
                   e.stopPropagation();
                   onToggleEngine();
                 }}
-                className="focus:outline-none"
+                className="focus:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                 title={statusRunning ? "click to stop engine" : "click to start engine"}
               >
-                <span className={`font-mono text-[9px] font-normal tracking-[0.08em] ${statusRunning ? "text-[#00ff66]" : "text-[#ff3333]"}`}>
+                <span className={`font-mono text-[9px] font-normal tracking-[0.08em] ${statusRunning ? "text-[#00ff66]" : "text-[#ef4444]"}`}>
                   {statusRunning ? "[ running ]" : "[ stopped ]"}
                 </span>
               </button>
@@ -191,8 +199,8 @@ export function Sidebar({
               </div>
               <div className="h-2 w-full bg-[#e5e5e5]/10 rounded-none overflow-hidden relative">
                 <div
-                  className="h-full bg-[#00ff66] transition-all duration-75"
-                  style={{ width: `${Math.min(100, telemetry.cpu_load * 100)}%` }}
+                  className="h-full origin-left bg-[#00ff66] transition-transform duration-75"
+                  style={{ transform: `scaleX(${Math.min(1, Math.max(0, telemetry.cpu_load))})` }}
                 />
                 <div
                   className="absolute top-0 bottom-0 w-[1px] bg-[#f5f5f5]"
@@ -216,7 +224,7 @@ export function Sidebar({
               </div>
               <div className="bg-[#0f0e12] p-2 flex flex-col justify-between">
                 <span className="text-[9px] text-[#b2b2b2] font-mono tracking-[0.08em]">xruns</span>
-                <span className={`text-[10px] font-mono mt-1 ${telemetry.xrun_count > 0 ? "text-[#ff3333]" : "text-[#b2b2b2]"}`}>
+                <span className={`text-[10px] font-mono mt-1 ${telemetry.xrun_count > 0 ? "text-[#ef4444]" : "text-[#b2b2b2]"}`}>
                   {telemetry.xrun_count}
                 </span>
               </div>
@@ -228,7 +236,13 @@ export function Sidebar({
         <section id="sec-io-panel" className="border-b border-[#e5e5e5]/10 transition-colors duration-150">
           <div
             onClick={() => setIoExpanded(!ioExpanded)}
-            className="flex items-center justify-between px-4 py-3 hover:bg-[#e5e5e5]/5 cursor-pointer select-none group focus:outline-none font-mono text-[10px] tracking-[0.08em] text-[#b2b2b2]"
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setIoExpanded(!ioExpanded);
+              }
+            }}
+            className="flex items-center justify-between px-4 py-3 hover:bg-[#e5e5e5]/5 cursor-pointer select-none group focus:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] font-mono text-[10px] tracking-[0.08em] text-[#b2b2b2]"
             role="button"
             tabIndex={0}
             aria-expanded={ioExpanded}
@@ -259,7 +273,13 @@ export function Sidebar({
         <section id="sec-plugins" className="flex-1 flex flex-col min-h-0 min-w-0">
           <div
             onClick={() => setPluginsExpanded(!pluginsExpanded)}
-            className="flex items-center justify-between px-4 py-3 hover:bg-[#e5e5e5]/5 cursor-pointer select-none group focus:outline-none shrink-0 font-mono text-[10px] tracking-[0.08em] text-[#b2b2b2]"
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setPluginsExpanded(!pluginsExpanded);
+              }
+            }}
+            className="flex items-center justify-between px-4 py-3 hover:bg-[#e5e5e5]/5 cursor-pointer select-none group focus:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] shrink-0 font-mono text-[10px] tracking-[0.08em] text-[#b2b2b2]"
             role="button"
             tabIndex={0}
             aria-expanded={pluginsExpanded}
@@ -278,7 +298,7 @@ export function Sidebar({
                   onRefreshPlugins();
                 }}
                 disabled={isScanning}
-                className="hover:text-[#ff6600] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer focus:outline-none font-mono text-[10px]"
+                className="hover:text-[#ff6600] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] font-mono text-[10px]"
                 title="scan for vst3 plugins"
               >
                 {isScanning ? "[ scanning... ]" : "[ scan ]"}
@@ -296,13 +316,13 @@ export function Sidebar({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => onSearchQueryChange(e.target.value)}
-                className="w-full bg-[#0f0e12] hover:bg-[#e5e5e5]/5 border border-[#e5e5e5]/20 rounded-none px-3 py-1.5 text-[10px] tracking-[0.08em] outline-none placeholder:text-[#b2b2b2] text-[#f5f5f5] focus:border-[#ff6600] transition-colors duration-150"
+                className="w-full bg-[#0f0e12] hover:bg-[#e5e5e5]/5 border border-[#e5e5e5]/20 rounded-none px-3 py-1.5 text-[10px] tracking-[0.08em] outline-none placeholder:text-[#a0a0a5] text-[#f5f5f5] focus:border-[#ff6600] focus-visible:ring-1 focus-visible:ring-[#ff6600] transition-colors duration-150"
                 placeholder="search..."
               />
               {searchQuery && (
                 <button
                   onClick={() => onSearchQueryChange("")}
-                  className="absolute right-2 top-0 bottom-0 text-[#b2b2b2] hover:text-[#ff6600] font-mono text-[10px] cursor-pointer flex items-center"
+                  className="absolute right-2 top-0 bottom-0 text-[#b2b2b2] hover:text-[#ff6600] font-mono text-[10px] cursor-pointer flex items-center focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                   title="clear search"
                 >
                   [ × ]
@@ -321,6 +341,12 @@ export function Sidebar({
                     <div
                       key={plugin.name}
                       onClick={() => onAddPluginByPath(plugin.name, plugin.path)}
+                      onContextMenu={(e) => {
+                        if (onPluginContextMenu) {
+                          e.preventDefault();
+                          onPluginContextMenu(e, plugin);
+                        }
+                      }}
                       draggable={true}
                       onDragStart={(event) => {
                         event.dataTransfer.setData("application/reactflow", JSON.stringify({ name: plugin.name, path: plugin.path }));
@@ -333,7 +359,7 @@ export function Sidebar({
                           onAddPluginByPath(plugin.name, plugin.path);
                         }
                       }}
-                      className="bg-[#0f0e12] hover:bg-[#e5e5e5]/5 py-2 px-1 cursor-grab active:cursor-grabbing flex items-center justify-between text-left transition duration-150 group shrink-0 select-none font-mono"
+                      className="bg-[#0f0e12] hover:bg-[#e5e5e5]/5 py-2 px-1 cursor-grab active:cursor-grabbing flex items-center justify-between text-left transition duration-150 group shrink-0 select-none font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                     >
                       <div className="min-w-0 flex-1 pr-2">
                         <div className="text-[10px] text-[#f5f5f5] tracking-[0.08em] truncate lowercase">

@@ -15,7 +15,7 @@ const ARC_LEN = 94.24778;
 const CIRC = 125.66371;
 const TRACK_COLOR = "#1a1a1a";
 const VALUE_COLOR = "#ff6600";
-const MOD_COLOR = "#a259ff";
+const MOD_COLOR = "#00ff66";
 const NEEDLE_COLOR = "#ffffff";
 
 /** Full vertical drag range (px) for the entire 0..1 sweep. */
@@ -53,6 +53,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
 
   // Drag state held in refs to avoid re-renders during pointer move.
   const dragState = useRef<{ startY: number; startValue: number; fine: boolean } | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState("");
   const editInputRef = useRef<HTMLInputElement>(null);
@@ -92,6 +93,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
         startValue: value,
         fine: e.shiftKey,
       };
+      setIsDragging(true);
     },
     [value, plain],
   );
@@ -125,6 +127,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
       }
       const finalValue = parameterStore.getSnapshot(key);
       dragState.current = null;
+      setIsDragging(false);
       // Single commit at drag end (parent throttles the invoke).
       onCommit(finalValue);
     },
@@ -268,13 +271,6 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
             transition: reducedMotion ? "none" : undefined,
           }}
         >
-          <defs>
-            <radialGradient id={`knob-fill-${nodeId}-${param.id}`} cx="50%" cy="38%" r="65%">
-              <stop offset="0%" stopColor="#0f0e12" />
-              <stop offset="100%" stopColor="#0a090d" />
-            </radialGradient>
-          </defs>
-
           {/* Modulation range arc (violet, outer) */}
           {param.isModulated && (
             <circle
@@ -319,9 +315,10 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
           />
 
           {/* Inner fill */}
-          <circle cx="24" cy="24" r="16" fill={`url(#knob-fill-${nodeId}-${param.id})`} stroke="rgba(229, 229, 229, 0.1)" strokeWidth="0.5" />
+          <circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229, 229, 229, 0.1)" strokeWidth="0.5" />
 
-          {/* Needle */}
+          {/* Needle — transitions only when NOT dragging (external automation updates).
+              During pointer drag the transition is disabled for 1:1 tracking. */}
           <line
             x1="24"
             y1="24"
@@ -331,6 +328,8 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
             strokeWidth="1.75"
             strokeLinecap="round"
             transform={`rotate(${needleRotation} 24 24)`}
+            className={!isDragging && !reducedMotion ? "te-knob-needle" : undefined}
+            style={!isDragging && !reducedMotion ? { transformBox: "fill-box", transformOrigin: "center" } : undefined}
           />
 
           {/* Center dot */}
@@ -342,7 +341,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
       <div className="flex items-center gap-1 mt-0.5 max-w-[56px]">
         {param.isModulated && (
           <span
-            className="inline-block w-1 h-1 rounded-full"
+            className="inline-block w-1 h-1 rounded-none"
             style={{ backgroundColor: MOD_COLOR }}
             aria-hidden
           />

@@ -34,11 +34,10 @@ export function Meter({ nodeId, paramId, orientation, label = "Meter" }: MeterPr
     const unsubscribe = meterStore.subscribe(key, (valueNorm: number, _plain: string) => {
       const el = fillRef.current;
       if (!el) return;
-      const pct = `${(valueNorm * 100).toFixed(2)}%`;
       if (orientation === "vertical") {
-        el.style.height = pct;
+        el.style.transform = `scaleY(${valueNorm})`;
       } else {
-        el.style.width = pct;
+        el.style.transform = `scaleX(${valueNorm})`;
       }
     });
     return unsubscribe;
@@ -48,6 +47,7 @@ export function Meter({ nodeId, paramId, orientation, label = "Meter" }: MeterPr
   const w = isVertical ? VERTICAL_W : HORIZONTAL_W;
   const h = isVertical ? VERTICAL_H : HORIZONTAL_H;
   const gradient = isVertical ? GRADIENT_VERTICAL : GRADIENT_HORIZONTAL;
+  const reducedMotion = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   return (
     <div
@@ -73,8 +73,10 @@ export function Meter({ nodeId, paramId, orientation, label = "Meter" }: MeterPr
           left: 0,
           [isVertical ? "bottom" : "left"]: 0,
           [isVertical ? "width" : "height"]: "100%",
-          [isVertical ? "height" : "width"]: "0%",
-          transition: isVertical ? "height 33ms linear" : "width 33ms linear",
+          [isVertical ? "height" : "width"]: "100%",
+          transformOrigin: isVertical ? "bottom" : "left",
+          transform: isVertical ? "scaleY(0)" : "scaleX(0)",
+          transition: reducedMotion ? "none" : "transform 33ms linear",
         }}
       />
       {/* Tick marks at 25/50/75% */}

@@ -10,8 +10,8 @@ interface ToggleProps {
 }
 
 const ON_COLOR = "#ff6600";
-const ON_FILL = "rgba(255,102,0,0.15)";
-const OFF_BORDER = "rgba(229,229,229,0.15)";
+const ON_FILL = "rgba(255,102,0,0.35)";
+const OFF_BORDER = "rgba(229,229,229,0.25)";
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 
@@ -58,6 +58,7 @@ export function Toggle({ nodeId, param, onCommit }: ToggleProps) {
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
+          transition: "background-color 0.15s ease, border-color 0.15s ease",
         }}
       >
         <span

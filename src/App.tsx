@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -25,6 +25,9 @@ import { nodeTypes } from "./components/PatchNode";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
+import { ContextMenu, type ContextMenuItem } from "./components/ContextMenu";
+import { useAppDialog } from "./components/AppDialog";
+import { useAppToast } from "./components/AppToast";
 import { eventLabels, channelNames } from "./constants";
 import type { DeviceState, EngineEvent, LicenseInfo, PatchNodeData, PluginLibraryItem, Telemetry, ParamDescriptor } from "./types";
 import { graphToFlow, parseJson, serializeGraph, graphSignature } from "./utils/graphUtils";
@@ -41,7 +44,27 @@ const initialDeviceState: DeviceState = {
   output_latency: 0,
 };
 
+type FlowPosition = { x: number; y: number };
+
+type GraphContextMenuState =
+  | { type: "pane"; x: number; y: number; flowPosition: FlowPosition }
+  | { type: "plugin-node" | "io-node" | "edge"; x: number; y: number; targetId: string }
+  | { type: "sidebar-plugin"; x: number; y: number; plugin: PluginLibraryItem };
+
+type GraphContextMenuEvent = ReactMouseEvent | globalThis.MouseEvent;
+
+function isEditableContextTarget(target: EventTarget | null) {
+  if (!(target instanceof HTMLElement)) return false;
+  return target.isContentEditable || target.closest("input, textarea, [contenteditable]") !== null;
+}
+
 function App() {
+  const {
+    alert: showDialogAlert,
+    confirm: showDialogConfirm,
+    prompt: showDialogPrompt,
+  } = useAppDialog();
+  const { showToast } = useAppToast();
   const appWindow = getCurrentWindow();
 
   const edgeReconnectSuccessful = useRef(true);
@@ -75,9 +98,9 @@ function App() {
   const [licenseInfo, setLicenseInfo] = useState<LicenseInfo>({ edition: "PatchTray Free", is_pro: false });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [portConfigNodeId, setPortConfigNodeId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<GraphContextMenuState | null>(null);
   const [activeTab, setActiveTab] = useState<"audio" | "preferences" | "license" | "plugins">("audio");
   const [licenseKey, setLicenseKey] = useState("");
-  const [error, setError] = useState("");
   const [showMiniMap, setShowMiniMap] = useState(false);
 
   const [libraryPlugins, setLibraryPlugins] = useState<PluginLibraryItem[]>([]);
@@ -128,11 +151,11 @@ function App() {
       setLibraryPlugins(plugins);
     } catch (e) {
       console.error("Failed to scan plugins:", e);
-      setError("Failed to scan plugins: " + String(e));
+      showToast("failed to scan plugins: " + String(e), { type: "error" });
     } finally {
       setIsScanning(false);
     }
-  }, [pluginDirs]);
+  }, [pluginDirs, showToast]);
 
   useEffect(() => {
     scanPlugins();
@@ -415,16 +438,53 @@ function App() {
     edgeReconnectSuccessful.current = true;
   }, [setEdges]);
 
-  const onEdgeContextMenu = useCallback((event: any, edge: Edge) => {
+  const onEdgeContextMenu = useCallback((event: GraphContextMenuEvent, edge: Edge) => {
+    if (isEditableContextTarget(event.target)) return;
     event.preventDefault();
-    setEdges((eds) => eds.filter((e) => e.id !== edge.id));
-  }, [setEdges]);
+    setContextMenu({
+      type: "edge",
+      x: event.clientX,
+      y: event.clientY,
+      targetId: edge.id,
+    });
+  }, []);
 
-  const handleNodeContextMenu = useCallback((event: any, node: Node<PatchNodeData>) => {
+  const handleNodeContextMenu = useCallback((event: GraphContextMenuEvent, node: Node<PatchNodeData>) => {
+    if (isEditableContextTarget(event.target)) return;
     event.preventDefault();
-    if (node.data.type === "input" || node.data.type === "output") {
-      setPortConfigNodeId(node.id);
-    }
+    const type = (node.data.type === "input" || node.data.type === "output") ? "io-node" : "plugin-node";
+    setContextMenu({
+      type,
+      x: event.clientX,
+      y: event.clientY,
+      targetId: node.id,
+    });
+  }, []);
+
+  const handlePaneContextMenu = useCallback((event: GraphContextMenuEvent) => {
+    if (isEditableContextTarget(event.target)) return;
+    event.preventDefault();
+    if (!reactFlowInstance) return;
+
+    const screenPos = { x: event.clientX, y: event.clientY };
+    const flowPos = reactFlowInstance.screenToFlowPosition(screenPos);
+
+    setContextMenu({
+      type: "pane",
+      x: event.clientX,
+      y: event.clientY,
+      flowPosition: flowPos,
+    });
+  }, [reactFlowInstance]);
+
+  const handleSidebarPluginContextMenu = useCallback((event: ReactMouseEvent, plugin: PluginLibraryItem) => {
+    event.preventDefault();
+    setContextMenu({
+      type: "sidebar-plugin",
+      x: event.clientX,
+      y: event.clientY,
+      plugin,
+    });
   }, []);
 
   const handleSavePortConfig = useCallback((nodeId: string, portType: "mono" | "stereo", selectedChannels: number[]) => {
@@ -517,10 +577,10 @@ function App() {
         const parsed = parseJson<DeviceState>(message);
         if (parsed) {
           setDeviceState(parsed);
-          if (parsed.error_message) setError(parsed.error_message);
+          if (parsed.error_message) showToast(parsed.error_message.toLowerCase(), { type: "error" });
         }
       }
-      if (kind === 5) setError(message);
+      if (kind === 5) showToast(message.toLowerCase(), { type: "error" });
       if (kind === 4) {
         // EVENT_WINDOW: Authoritative editor status sync from C++ engine (code 0 = open, 2 = closed, 1 = error).
         const openedPrefix = "plugin editor opened:";
@@ -646,11 +706,11 @@ function App() {
       console.log(`Opening ASIO device: ${selectedDevice} in_ch=[${inputChannels}] out_ch=[${outputChannels}]`);
       invoke("open_device", { deviceName: payload }).catch((e) => {
         console.error("Failed to open device:", e);
-        setError("Failed to open device: " + String(e));
+        showToast("failed to open device: " + String(e), { type: "error" });
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openDeviceKey, engineRunning]);
+  }, [openDeviceKey, engineRunning, showToast]);
 
 
   useEffect(() => {
@@ -664,7 +724,7 @@ function App() {
         await invoke("enumerate_devices");
       } catch (e) {
         console.error("Failed to start audio engine:", e);
-        setError("Failed to start audio engine: " + String(e));
+        showToast("failed to start audio engine: " + String(e), { type: "error" });
       }
 
       invoke<LicenseInfo>("get_license_info").then(setLicenseInfo).catch(() => {});
@@ -674,14 +734,13 @@ function App() {
       }).catch(() => {});
     };
     initApp();
-  }, []);
+  }, [showToast]);
 
   const runCommand = async (fn: () => Promise<unknown>) => {
     try {
-      setError("");
       await fn();
     } catch (e) {
-      setError(String(e));
+      showToast(String(e).toLowerCase(), { type: "error" });
     }
   };
 
@@ -763,17 +822,25 @@ function App() {
     }
   });
 
-  const addPluginByPath = (name: string, path: string) => {
+  const addPluginByPath = useCallback(async (name: string, path: string, customPosition?: FlowPosition) => {
     if (!isProActive && nodes.filter((node) => node.data.type === "plugin").length >= 2) {
-      window.alert("Free tier is limited to 2 VST3 nodes. Unlock Pro in Settings to add unlimited nodes!");
+      await showDialogAlert({
+        title: "system // limit",
+        message: "free tier is limited to 2 vst3 nodes. unlock pro in settings to add unlimited nodes",
+        confirmLabel: "ok"
+      });
       setSettingsOpen(true);
       return;
     }
     const id = `plugin-${Date.now()}`;
+    const defaultPosition = (nds: Node<PatchNodeData>[]) => ({
+      x: 380,
+      y: 140 + nds.filter((node) => node.data.type === "plugin").length * 120
+    });
     setNodes((nds) => [...nds, {
       id,
       type: "patch",
-      position: { x: 380, y: 140 + nds.filter((node) => node.data.type === "plugin").length * 120 },
+      position: customPosition ?? defaultPosition(nds),
       draggable: true,
       deletable: true,
       data: {
@@ -793,7 +860,7 @@ function App() {
         onSetParam: handleSetParam,
       },
     }]);
-  };
+  }, [isProActive, nodes, toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, handleSetParam, setNodes, showDialogAlert]);
 
   const handleAddPluginDir = useCallback((dir: string) => {
     if (pluginDirs.includes(dir)) return;
@@ -835,12 +902,6 @@ function App() {
       try {
         const { name, path } = JSON.parse(rawData);
 
-        if (!isProActive && nodes.filter((node) => node.data.type === "plugin").length >= 2) {
-          window.alert("Free tier is limited to 2 VST3 nodes. Unlock Pro in Settings to add unlimited nodes!");
-          setSettingsOpen(true);
-          return;
-        }
-
         const screenPos = reactFlowInstance.screenToFlowPosition({
           x: event.clientX,
           y: event.clientY,
@@ -851,38 +912,12 @@ function App() {
           y: screenPos.y - 68,
         };
 
-        const id = `plugin-${Date.now()}`;
-        setNodes((nds) => [
-          ...nds,
-          {
-            id,
-            type: "patch",
-            position,
-            draggable: true,
-            deletable: true,
-            data: {
-              label: name,
-              type: "plugin",
-              path,
-              channels: 2,
-              bypassed: false,
-              onToggleBypass: toggleBypass,
-              onDelete: deletePlugin,
-              onOpenEditor: openEditor,
-              onCloseEditor: closeEditor,
-              onToggleCollapse: toggleCollapse,
-              onPageChange: pageChange,
-              onToggleConfigure: toggleConfigure,
-              onUpdateParamGrid: updateParamGrid,
-              onSetParam: handleSetParam,
-            },
-          },
-        ]);
+        addPluginByPath(name, path, position);
       } catch (e) {
         console.error("Failed to parse drag-and-drop data:", e);
       }
     },
-    [reactFlowInstance, isProActive, nodes, toggleBypass, deletePlugin, openEditor, closeEditor, setNodes, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, handleSetParam]
+    [reactFlowInstance, addPluginByPath]
   );
 
   const handlePresetChange = (name: string) => runCommand(async () => {
@@ -957,9 +992,16 @@ function App() {
   const savePreset = () => runCommand(async () => {
     if (!isProActive) {
       setSettingsOpen(true);
-      throw new Error("Saving presets requires PatchTray Pro.");
+      showToast("saving presets requires patchtray pro.", { type: "warning" });
+      return;
     }
-    const name = window.prompt("Preset name", selectedPreset || "Default");
+    const name = await showDialogPrompt({
+      title: "system // preset",
+      message: "preset name",
+      defaultValue: selectedPreset || "Default",
+      confirmLabel: "save",
+      cancelLabel: "cancel"
+    });
     if (!name) return;
     await applyGraph();
     await invoke("save_preset", { name, currentUiGraph: serializeGraph(nodes, edges) });
@@ -1019,6 +1061,189 @@ function App() {
     return () => window.clearTimeout(handle);
   }, [graphSig, engineRunning]);
 
+  const contextMenuItems = useMemo<ContextMenuItem[]>(() => {
+    if (!contextMenu) return [];
+
+    switch (contextMenu.type) {
+      case "edge": {
+        return [
+          { label: "connections / routing", isHeader: true },
+          {
+            label: "disconnect",
+            shortcut: "del",
+            onClick: () => {
+              setEdges((eds) => eds.filter((e) => e.id !== contextMenu.targetId));
+            },
+          },
+        ];
+      }
+
+      case "plugin-node": {
+        const node = nodes.find((n) => n.id === contextMenu.targetId);
+        if (!node) return [];
+        return [
+          { label: `${node.data.label.toLowerCase()}`, isHeader: true },
+          {
+            label: node.data.editorOpen ? "close editor" : "open editor",
+            onClick: () => {
+              if (node.data.editorOpen) {
+                closeEditor(node.id);
+              } else {
+                openEditor(node.id, node.data.label);
+              }
+            },
+          },
+          {
+            label: node.data.configureMode ? "exit param config" : "configure params",
+            onClick: () => {
+              toggleConfigure(node.id);
+            },
+          },
+          {
+            label: node.data.bypassed ? "enable plugin" : "bypass plugin",
+            onClick: () => {
+              toggleBypass(node.id);
+            },
+          },
+          { isDivider: true },
+          {
+            label: "delete node",
+            shortcut: "del",
+            danger: true,
+            onClick: () => {
+              deletePlugin(node.id);
+            },
+          },
+        ];
+      }
+
+      case "io-node": {
+        const node = nodes.find((n) => n.id === contextMenu.targetId);
+        if (!node) return [];
+        return [
+          { label: `${node.data.label.toLowerCase()}`, isHeader: true },
+          {
+            label: "configure channels",
+            onClick: () => {
+              setPortConfigNodeId(node.id);
+            },
+          },
+          {
+            label: "open settings (asio)",
+            onClick: () => {
+              setSettingsOpen(true);
+              setActiveTab("audio");
+            },
+          },
+        ];
+      }
+
+      case "pane": {
+        return [
+          { label: "canvas controls", isHeader: true },
+          {
+            label: "add plugin",
+            disabled: filteredPlugins.length === 0,
+            submenu: filteredPlugins.length > 0 ? filteredPlugins.map((plugin) => ({
+              label: `${plugin.name.toLowerCase()} (${plugin.developer.toLowerCase()})`,
+              onClick: () => {
+                addPluginByPath(plugin.name, plugin.path, {
+                  x: contextMenu.flowPosition.x - 104,
+                  y: contextMenu.flowPosition.y - 68,
+                });
+              },
+            })) : [{ label: "no plugins available", disabled: true }],
+          },
+          { isDivider: true },
+          {
+            label: "fit view",
+            onClick: () => reactFlowInstance?.fitView({ duration: 200 }),
+          },
+          {
+            label: "reset zoom",
+            onClick: () => reactFlowInstance?.zoomTo(1),
+          },
+          {
+            label: showMiniMap ? "hide minimap" : "show minimap",
+            onClick: () => setShowMiniMap((val) => !val),
+          },
+          { isDivider: true },
+          {
+            label: "clear routing graph",
+            danger: true,
+            onClick: async () => {
+              const ok = await showDialogConfirm({
+                title: "system // warning",
+                message: "are you sure you want to clear the routing graph? this will delete all plugin instances and connections.",
+                confirmLabel: "clear graph",
+                cancelLabel: "cancel",
+                danger: true
+              });
+              if (ok) {
+                setNodes((nds) => nds.filter((n) => n.data.type === "input" || n.data.type === "output"));
+                setEdges([]);
+              }
+            },
+          },
+        ];
+      }
+
+      case "sidebar-plugin": {
+        const { plugin } = contextMenu;
+        return [
+          { label: `${plugin.name.toLowerCase()}`, isHeader: true },
+          {
+            label: "add instance to graph",
+            onClick: () => {
+              let centerPos: FlowPosition | undefined;
+              const container = document.querySelector(".react-flow");
+              if (container && reactFlowInstance) {
+                const rect = container.getBoundingClientRect();
+                const screenCenter = {
+                  x: rect.left + rect.width / 2,
+                  y: rect.top + rect.height / 2,
+                };
+                const flowPos = reactFlowInstance.screenToFlowPosition(screenCenter);
+                centerPos = { x: flowPos.x - 104, y: flowPos.y - 68 };
+              }
+              addPluginByPath(plugin.name, plugin.path, centerPos);
+            },
+          },
+          {
+            label: "blacklist plugin",
+            onClick: () => {
+              handleTogglePluginDisabled(plugin.path);
+            },
+          },
+          {
+            label: "reveal path in explorer",
+            disabled: true,
+          },
+        ];
+      }
+
+      default:
+        return [];
+    }
+  }, [
+    contextMenu,
+    nodes,
+    filteredPlugins,
+    showMiniMap,
+    reactFlowInstance,
+    closeEditor,
+    openEditor,
+    toggleConfigure,
+    toggleBypass,
+    deletePlugin,
+    addPluginByPath,
+    showDialogConfirm,
+    handleTogglePluginDisabled,
+    setEdges,
+    setNodes,
+    confirm,
+  ]);
+
   const statusRunning = deviceState.status === "Running";
   const sampleRate = deviceState.sample_rate || 48000;
   const pluginLatencySamples = latencySamples;
@@ -1048,9 +1273,6 @@ function App() {
         onToggleMaximize={() => appWindow.toggleMaximize()}
         onClose={() => appWindow.close()}
       />
-
-      {error && <div className="border-b border-red-955/60 bg-red-955/40 px-5 py-2 text-xs text-red-350">{error}</div>}
-
       <div className="flex min-h-0 flex-1">
         <Sidebar
           statusRunning={statusRunning}
@@ -1068,6 +1290,7 @@ function App() {
           inputGain={inputGain}
           outputGain={outputGain}
           onGainChange={handleGainChange}
+          onPluginContextMenu={handleSidebarPluginContextMenu}
         />
 
         <section 
@@ -1086,6 +1309,7 @@ function App() {
             onReconnectEnd={onReconnectEnd}
             onEdgeContextMenu={onEdgeContextMenu}
             onNodeContextMenu={handleNodeContextMenu}
+            onPaneContextMenu={handlePaneContextMenu}
             edgesReconnectable={true}
             reconnectRadius={8}
             nodeTypes={nodeTypes}
@@ -1098,7 +1322,7 @@ function App() {
               onToggleMiniMap={() => setShowMiniMap((value) => !value)}
             />
             {showMiniMap && (
-              <div className="absolute bottom-4 right-4 z-50 flex w-[180px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] font-mono text-[9px] lowercase tracking-[0.08em] text-[#b2b2b2] shadow-[0_0_0_1px_rgba(0,0,0,0.6)]">
+              <div className="absolute bottom-4 right-4 z-50 flex w-[180px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] font-mono text-[9px] lowercase tracking-[0.08em] text-[#b2b2b2]">
                 <div className="flex h-6 items-center justify-between border-b border-[#e5e5e5]/10 bg-[#0f0e12] px-2.5">
                   <span>viewport scope</span>
                   <span className="flex items-center gap-1.5 text-[#666666]">
@@ -1145,8 +1369,6 @@ function App() {
         totalLatencySamples={totalLatencySamples}
         pluginLatencyMs={pluginLatencyMs}
         hardwareLatencyMs={hardwareLatencyMs}
-        pluginLatencies={pluginLatencies}
-        nodes={nodes}
       />
 
       {settingsOpen && (
@@ -1188,6 +1410,15 @@ function App() {
           node={configNode}
           onClose={() => setPortConfigNodeId(null)}
           onSave={(portType, selectedChannels) => handleSavePortConfig(configNode.id, portType, selectedChannels)}
+        />
+      )}
+
+      {contextMenu && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          items={contextMenuItems}
+          onClose={() => setContextMenu(null)}
         />
       )}
     </main>
@@ -1249,8 +1480,8 @@ function PortConfigDialog({
   const activeCh = selectedChannels[0];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-6">
-      <div className="w-full max-w-md max-h-[calc(100%-4rem)] overflow-hidden flex flex-col border border-[#e5e5e5]/20 bg-[#0f0e12] select-none font-mono text-[11px] tracking-[0.08em] font-light lowercase text-[#b2b2b2] animate-in fade-in zoom-in-95 duration-150">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6">
+      <div className="w-full max-w-md max-h-[calc(100%-4rem)] overflow-hidden flex flex-col border border-[#e5e5e5]/20 bg-[#0f0e12] select-none font-mono text-[11px] tracking-[0.08em] font-light lowercase text-[#b2b2b2] motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-95 motion-safe:duration-150">
         {/* Header */}
         <div className="h-10 shrink-0 border-b border-[#e5e5e5]/20 flex items-center justify-between px-5">
           <span className="text-[11px] text-white">
@@ -1258,7 +1489,7 @@ function PortConfigDialog({
           </span>
           <button
             onClick={onClose}
-            className="text-[#b2b2b2] hover:text-white transition-colors cursor-pointer text-[12px] p-1 font-mono"
+            className="text-[#b2b2b2] hover:text-white transition-colors cursor-pointer text-[12px] p-1 font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           >
             [×]
           </button>
@@ -1277,8 +1508,8 @@ function PortConfigDialog({
               <button
                 type="button"
                 onClick={() => handlePortTypeChange("mono")}
-                className={`relative pb-1.5 text-[11px] cursor-pointer transition-colors ${
-                  portType === "mono" ? "text-[#ff6600] drop-shadow-[0_0_3px_rgba(255,102,0,0.6)] font-normal" : "text-[#b2b2b2] hover:text-white"
+                className={`relative pb-1.5 text-[11px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
+                  portType === "mono" ? "text-[#ff6600] font-normal" : "text-[#b2b2b2] hover:text-white"
                 }`}
               >
                 mono
@@ -1289,8 +1520,8 @@ function PortConfigDialog({
               <button
                 type="button"
                 onClick={() => handlePortTypeChange("stereo")}
-                className={`relative pb-1.5 text-[11px] cursor-pointer transition-colors ${
-                  portType === "stereo" ? "text-[#ff6600] drop-shadow-[0_0_3px_rgba(255,102,0,0.6)] font-normal" : "text-[#b2b2b2] hover:text-white"
+                className={`relative pb-1.5 text-[11px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
+                  portType === "stereo" ? "text-[#ff6600] font-normal" : "text-[#b2b2b2] hover:text-white"
                 }`}
               >
                 stereo
@@ -1324,14 +1555,14 @@ function PortConfigDialog({
                         type="button"
                         onClick={() => handleToggleChannel(chL)}
                         title={nameL}
-                        className="w-10 h-10 rounded-full border border-neutral-700 hover:border-neutral-200 flex items-center justify-center transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer focus:outline-none"
+                        className="w-10 h-10 rounded-none border border-neutral-700 hover:border-neutral-200 flex items-center justify-center transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                         style={{
-                          backgroundColor: isSelected ? "#ffffff" : "transparent",
+                          backgroundColor: "transparent",
                           borderColor: isSelected ? "#ffffff" : undefined,
                         }}
                       >
                         {isSelected && (
-                          <div className="w-1.5 h-1.5 rounded-full bg-[#0f0e12]" />
+                          <div className="w-2.5 h-2.5 rounded-none bg-white" />
                         )}
                       </button>
                       <span className="text-[9px] mt-1.5 text-[#b2b2b2] select-none">l</span>
@@ -1355,14 +1586,14 @@ function PortConfigDialog({
                         type="button"
                         onClick={() => handleToggleChannel(chR)}
                         title={nameR}
-                        className="w-10 h-10 rounded-full border border-neutral-700 hover:border-neutral-200 flex items-center justify-center transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer focus:outline-none"
+                        className="w-10 h-10 rounded-none border border-neutral-700 hover:border-neutral-200 flex items-center justify-center transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                         style={{
-                          backgroundColor: isSelected ? "#ff6600" : "transparent",
+                          backgroundColor: "transparent",
                           borderColor: isSelected ? "#ff6600" : undefined,
                         }}
                       >
                         {isSelected && (
-                          <div className="w-1.5 h-1.5 rounded-full bg-[#0f0e12]" />
+                          <div className="w-2.5 h-2.5 rounded-none bg-[#ff6600]" />
                         )}
                       </button>
                       <span className="text-[9px] mt-1.5 text-[#b2b2b2] select-none">r</span>
@@ -1431,13 +1662,13 @@ function PortConfigDialog({
         <div className="h-14 border-t border-[#e5e5e5]/20 flex items-center justify-end px-5 gap-5 bg-[#0f0e12]">
           <button
             onClick={onClose}
-            className="text-[#b2b2b2] hover:text-white transition-colors cursor-pointer text-[11px] font-mono"
+            className="text-[#b2b2b2] hover:text-white transition-colors cursor-pointer text-[11px] font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           >
             [ cancel ]
           </button>
           <button
             onClick={handleSave}
-            className="text-[#ff6600] hover:text-white transition-colors cursor-pointer text-[11px] font-mono"
+            className="text-[#ff6600] hover:text-white transition-colors cursor-pointer text-[11px] font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           >
             [ save ]
           </button>

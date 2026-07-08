@@ -1,4 +1,11 @@
-import { useState, useMemo } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 import type { DeviceState, LicenseInfo, PluginLibraryItem } from "../types";
@@ -37,6 +44,13 @@ type SettingsDialogProps = {
   onTogglePluginDisabled: (path: string) => void;
 };
 
+const TABS: { id: SettingsTab; label: string }[] = [
+  { id: "audio", label: "audio device (asio)" },
+  { id: "preferences", label: "preferences" },
+  { id: "plugins", label: "plugins" },
+  { id: "license", label: "license & pro tiers" },
+];
+
 export function SettingsDialog({
   activeTab,
   onActiveTabChange,
@@ -68,137 +82,246 @@ export function SettingsDialog({
   disabledPlugins,
   onTogglePluginDisabled,
 }: SettingsDialogProps) {
+  const tabRefs = useRef<Record<SettingsTab, HTMLButtonElement | null>>({
+    audio: null,
+    preferences: null,
+    plugins: null,
+    license: null,
+  });
+
+  useEffect(() => {
+    tabRefs.current[activeTab]?.focus();
+    // We only want to focus on initial mount and tab changes, not after user-driven focus moves.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    const last = TABS.length - 1;
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+      nextIndex = currentIndex === last ? 0 : currentIndex + 1;
+    } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+      nextIndex = currentIndex === 0 ? last : currentIndex - 1;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = last;
+    }
+    if (nextIndex !== null) {
+      event.preventDefault();
+      onActiveTabChange(TABS[nextIndex].id);
+      tabRefs.current[TABS[nextIndex].id]?.focus();
+    }
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-6 font-mono">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 font-sans"
+      role="presentation"
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          onClose();
+        }
+      }}
+    >
       <div
-        className="w-full max-w-3xl flex flex-col rounded-none border border-[#e5e5e5]/15 bg-[#0f0e12] overflow-hidden animate-in fade-in zoom-in-95 duration-150"
-        style={{ height: 520, maxHeight: "calc(100% - 4rem)" }}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-dialog-title"
+        className="w-full max-w-3xl min-h-[480px] max-h-[calc(100%-4rem)] flex flex-col border border-[#e5e5e5]/15 bg-[#0f0e12] overflow-hidden motion-safe:animate-[impeccable-dialog-in_150ms_cubic-bezier(0.16,1,0.3,1)]"
       >
-        <div className="h-12 border-b border-[#e5e5e5]/10 bg-[#0a090d] flex items-center justify-between px-4 select-none">
+        <div className="h-11 border-b border-[#e5e5e5]/10 bg-[#0a090d] flex items-center justify-between px-4 select-none">
           <div className="flex items-center gap-2">
-            <span className="text-[11px] tracking-[0.08em] text-[#f5f5f5] lowercase">settings ————————</span>
+            <span
+              id="settings-dialog-title"
+              className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase"
+            >
+              system
+            </span>
+            <span className="font-mono text-[10px] tracking-normal text-[#3a3a41]">——————</span>
+            <span className="font-mono text-[10px] tracking-normal text-[#f5f5f5] lowercase">
+              settings
+            </span>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="text-[11px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#f5f5f5] transition duration-150 cursor-pointer"
+            aria-label="close settings"
+            className="font-mono text-xs tracking-normal text-[#b2b2b2] hover:text-[#f5f5f5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer rounded-none"
           >
             [ × ]
           </button>
         </div>
 
         <div className="flex flex-1 min-h-0">
-          <aside className="w-56 bg-[#0a090d]/10 border-r border-[#e5e5e5]/15 p-3 flex flex-col gap-1 select-none overflow-y-auto">
-            <button
-              onClick={() => onActiveTabChange("audio")}
-              className={`flex items-center px-3 py-2 text-xs font-semibold transition text-left cursor-pointer rounded-none border-l-2 ${
-                activeTab === "audio"
-                  ? "border-[#ff6600] text-[#ff6600] bg-[#0a090d]"
-                  : "border-transparent text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#0a090d]/40"
-              }`}
+          <aside className="w-56 border-r border-[#e5e5e5]/15 bg-[#0a090d] p-2 flex flex-col gap-0.5 select-none overflow-y-auto">
+            <div
+              role="tablist"
+              aria-orientation="vertical"
+              aria-label="settings sections"
+              className="flex flex-col gap-0.5"
             >
-              <span className="mr-1.5 w-2 text-center">{activeTab === "audio" ? "⮞" : " "}</span>
-              <span className="tracking-[0.08em] lowercase">audio device (asio)</span>
-            </button>
-
-            <button
-              onClick={() => onActiveTabChange("preferences")}
-              className={`flex items-center px-3 py-2 text-xs font-semibold transition text-left cursor-pointer rounded-none border-l-2 ${
-                activeTab === "preferences"
-                  ? "border-[#ff6600] text-[#ff6600] bg-[#0a090d]"
-                  : "border-transparent text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#0a090d]/40"
-              }`}
-            >
-              <span className="mr-1.5 w-2 text-center">{activeTab === "preferences" ? "⮞" : " "}</span>
-              <span className="tracking-[0.08em] lowercase">preferences</span>
-            </button>
-
-            <button
-              onClick={() => onActiveTabChange("plugins")}
-              className={`flex items-center px-3 py-2 text-xs font-semibold transition text-left cursor-pointer rounded-none border-l-2 ${
-                activeTab === "plugins"
-                  ? "border-[#ff6600] text-[#ff6600] bg-[#0a090d]"
-                  : "border-transparent text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#0a090d]/40"
-              }`}
-            >
-              <span className="mr-1.5 w-2 text-center">{activeTab === "plugins" ? "⮞" : " "}</span>
-              <span className="tracking-[0.08em] lowercase">plugins</span>
-            </button>
-
-            <button
-              onClick={() => onActiveTabChange("license")}
-              className={`flex items-center justify-between px-3 py-2 text-xs font-semibold transition text-left cursor-pointer rounded-none border-l-2 ${
-                activeTab === "license"
-                  ? "border-[#ff6600] text-[#ff6600] bg-[#0a090d]"
-                  : "border-transparent text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#0a090d]/40"
-              }`}
-            >
-              <div className="flex items-center">
-                <span className="mr-1.5 w-2 text-center">{activeTab === "license" ? "⮞" : " "}</span>
-                <span className="tracking-[0.08em] lowercase">license &amp; pro tiers</span>
-              </div>
-              <span
-                className={`text-[9px] px-1.5 py-0.5 rounded-none font-bold uppercase tracking-wide border ${
-                  isProActive
-                    ? "text-[#ff6600] border-[#ff6600]/30 bg-[#ff6600]/5"
-                    : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
-                }`}
-              >
-                {isProActive ? "pro" : "free"}
-              </span>
-            </button>
+              {TABS.map((tab, index) => {
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    ref={(node) => {
+                      tabRefs.current[tab.id] = node;
+                    }}
+                    type="button"
+                    role="tab"
+                    id={`settings-tab-${tab.id}`}
+                    aria-selected={isActive}
+                    aria-controls={`settings-panel-${tab.id}`}
+                    tabIndex={isActive ? 0 : -1}
+                    onClick={() => onActiveTabChange(tab.id)}
+                    onKeyDown={(event) => handleTabKeyDown(event, index)}
+                    className={`group flex items-center gap-2 px-3 py-2 text-xs font-medium text-left transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] ${
+                      isActive
+                        ? "bg-[#0f0e12] text-[#ff6600]"
+                        : "text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#0f0e12]/60"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`font-mono w-2 text-center text-[10px] ${
+                        isActive ? "text-[#ff6600]" : "text-transparent group-hover:text-[#3a3a41]"
+                      }`}
+                    >
+                      ›
+                    </span>
+                    <span className="tracking-tight lowercase flex-1">{tab.label}</span>
+                    {tab.id === "license" && (
+                      <span
+                        className={`font-mono text-[9px] tracking-normal lowercase border px-1.5 py-0.5 ${
+                          isProActive
+                            ? "text-[#ff6600] border-[#ff6600]/30"
+                            : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
+                        }`}
+                      >
+                        {isProActive ? "pro" : "free"}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </aside>
 
-          <main className="flex-1 overflow-y-auto p-6 bg-[#0f0e12] text-[#f5f5f5]">
+          <main
+            className="flex-1 overflow-y-auto p-6 bg-[#0f0e12] text-[#f5f5f5] lowercase tracking-tight"
+          >
             {activeTab === "audio" && (
-              <AudioSettings
-                devices={devices}
-                selectedDevice={selectedDevice}
-                onSelectedDeviceChange={onSelectedDeviceChange}
-                deviceState={deviceState}
-              />
+              <div
+                role="tabpanel"
+                id="settings-panel-audio"
+                aria-labelledby="settings-tab-audio"
+              >
+                <AudioSettings
+                  devices={devices}
+                  selectedDevice={selectedDevice}
+                  onSelectedDeviceChange={onSelectedDeviceChange}
+                  deviceState={deviceState}
+                />
+              </div>
             )}
 
             {activeTab === "preferences" && (
-              <PreferencesSettings
-                startWithWindows={startWithWindows}
-                onStartWithWindowsChange={onStartWithWindowsChange}
-                minimizeToTray={minimizeToTray}
-                onMinimizeToTrayChange={onMinimizeToTrayChange}
-                hardwareAcceleration={hardwareAcceleration}
-                onHardwareAccelerationChange={onHardwareAccelerationChange}
-                uiScale={uiScale}
-                onUiScaleChange={onUiScaleChange}
-              />
+              <div
+                role="tabpanel"
+                id="settings-panel-preferences"
+                aria-labelledby="settings-tab-preferences"
+              >
+                <PreferencesSettings
+                  startWithWindows={startWithWindows}
+                  onStartWithWindowsChange={onStartWithWindowsChange}
+                  minimizeToTray={minimizeToTray}
+                  onMinimizeToTrayChange={onMinimizeToTrayChange}
+                  hardwareAcceleration={hardwareAcceleration}
+                  onHardwareAccelerationChange={onHardwareAccelerationChange}
+                  uiScale={uiScale}
+                  onUiScaleChange={onUiScaleChange}
+                />
+              </div>
             )}
 
             {activeTab === "plugins" && (
-              <PluginsSettings
-                libraryPlugins={libraryPlugins}
-                pluginDirs={pluginDirs}
-                onAddPluginDir={onAddPluginDir}
-                onRemovePluginDir={onRemovePluginDir}
-                disabledPlugins={disabledPlugins}
-                onTogglePluginDisabled={onTogglePluginDisabled}
-              />
+              <div
+                role="tabpanel"
+                id="settings-panel-plugins"
+                aria-labelledby="settings-tab-plugins"
+              >
+                <PluginsSettings
+                  libraryPlugins={libraryPlugins}
+                  pluginDirs={pluginDirs}
+                  onAddPluginDir={onAddPluginDir}
+                  onRemovePluginDir={onRemovePluginDir}
+                  disabledPlugins={disabledPlugins}
+                  onTogglePluginDisabled={onTogglePluginDisabled}
+                />
+              </div>
             )}
 
             {activeTab === "license" && (
-              <LicenseSettings
-                isProActive={isProActive}
-                licenseInfo={licenseInfo}
-                licenseKey={licenseKey}
-                onLicenseKeyChange={onLicenseKeyChange}
-                mockPro={mockPro}
-                onMockProChange={onMockProChange}
-                onActivateLicense={onActivateLicense}
-                onDeactivateLicense={onDeactivateLicense}
-              />
+              <div
+                role="tabpanel"
+                id="settings-panel-license"
+                aria-labelledby="settings-tab-license"
+              >
+                <LicenseSettings
+                  isProActive={isProActive}
+                  licenseInfo={licenseInfo}
+                  licenseKey={licenseKey}
+                  onLicenseKeyChange={onLicenseKeyChange}
+                  mockPro={mockPro}
+                  onMockProChange={onMockProChange}
+                  onActivateLicense={onActivateLicense}
+                  onDeactivateLicense={onDeactivateLicense}
+                />
+              </div>
             )}
           </main>
         </div>
       </div>
     </div>
   );
+}
+
+function SectionHeader({ title, description }: { title: string; description: string }) {
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center gap-2">
+        <span className="font-mono text-[10px] tracking-normal text-[#ff6600] lowercase">▸</span>
+        <h3 className="text-sm font-semibold text-[#f5f5f5] lowercase tracking-tight">{title}</h3>
+      </div>
+      <p className="text-[11px] text-[#b2b2b2] lowercase pl-4">{description}</p>
+    </div>
+  );
+}
+
+function FieldLabel({ htmlFor, children }: { htmlFor?: string; children: ReactNode }) {
+  return (
+    <label
+      htmlFor={htmlFor}
+      className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase"
+    >
+      {children}
+    </label>
+  );
+}
+
+function SectionCard({ children }: { children: ReactNode }) {
+  return (
+    <div className="border border-[#e5e5e5]/10 bg-[#0a090d] p-4 flex flex-col gap-3.5">
+      {children}
+    </div>
+  );
+}
+
+function Hairline() {
+  return <div aria-hidden="true" className="h-px bg-[#e5e5e5]/10" />;
 }
 
 type AudioSettingsProps = {
@@ -215,19 +338,20 @@ function AudioSettings({
   deviceState,
 }: AudioSettingsProps) {
   return (
-    <div className="flex flex-col gap-5 font-mono lowercase tracking-[0.08em]">
-      <div>
-        <h3 className="text-sm font-bold text-[#f5f5f5]">audio device settings</h3>
-        <p className="text-[11px] text-[#b2b2b2] mt-0.5">configure driver inputs and outputs.</p>
-      </div>
+    <div className="flex flex-col gap-6">
+      <SectionHeader
+        title="audio device settings"
+        description="configure driver inputs and outputs. patchtray reads sample rate and buffer size from the driver."
+      />
 
       <div className="grid grid-cols-12 gap-3">
         <div className="flex flex-col gap-1.5 col-span-6">
-          <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">asio driver</label>
+          <FieldLabel htmlFor="settings-asio-driver">asio driver</FieldLabel>
           <select
+            id="settings-asio-driver"
             value={selectedDevice}
-            onChange={(e) => onSelectedDeviceChange(e.target.value)}
-            className="w-full bg-[#0a090d] text-xs border border-[#e5e5e5]/15 rounded-none pl-3 pr-8 py-2 outline-none text-[#f5f5f5] cursor-pointer tracking-[0.08em] lowercase"
+            onChange={(event) => onSelectedDeviceChange(event.target.value)}
+            className="w-full bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#f5f5f5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] focus:border-[#ff6600]/40 cursor-pointer"
           >
             {devices.length ? (
               devices.map((device) => (
@@ -242,29 +366,38 @@ function AudioSettings({
         </div>
 
         <div className="flex flex-col gap-1.5 col-span-3">
-          <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">sample rate</label>
+          <FieldLabel htmlFor="settings-sample-rate">sample rate</FieldLabel>
           <select
+            id="settings-sample-rate"
             disabled
-            className="w-full bg-[#0a090d] text-xs border border-[#e5e5e5]/15 rounded-none pl-3 pr-8 py-2 outline-none text-[#b2b2b2]/40 cursor-not-allowed tracking-[0.08em] lowercase"
+            aria-label="sample rate, managed by the asio driver"
+            className="w-full bg-[#0a090d] border border-[#e5e5e5]/10 px-3 py-1.5 font-mono text-xs tracking-normal text-[#b2b2b2]/40 outline-none rounded-none cursor-not-allowed"
           >
-            <option>{deviceState.sample_rate ? `${deviceState.sample_rate} hz` : "driver default"}</option>
+            <option>
+              {deviceState.sample_rate ? `${deviceState.sample_rate} hz` : "driver default"}
+            </option>
           </select>
         </div>
 
         <div className="flex flex-col gap-1.5 col-span-3">
-          <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">buffer size</label>
+          <FieldLabel htmlFor="settings-buffer-size">buffer size</FieldLabel>
           <select
+            id="settings-buffer-size"
             disabled
-            className="w-full bg-[#0a090d] text-xs border border-[#e5e5e5]/15 rounded-none pl-3 pr-8 py-2 outline-none text-[#b2b2b2]/40 cursor-not-allowed tracking-[0.08em] lowercase"
+            aria-label="buffer size, managed by the asio driver"
+            className="w-full bg-[#0a090d] border border-[#e5e5e5]/10 px-3 py-1.5 font-mono text-xs tracking-normal text-[#b2b2b2]/40 outline-none rounded-none cursor-not-allowed"
           >
-            <option>{deviceState.buffer_size ? `${deviceState.buffer_size} samples` : "driver default"}</option>
+            <option>
+              {deviceState.buffer_size ? `${deviceState.buffer_size} samples` : "driver default"}
+            </option>
           </select>
         </div>
       </div>
 
-      <div className="text-[10px] text-[#b2b2b2]">
-        note: sample rate and buffer size are managed by your hardware's asio driver panel.
-      </div>
+      <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+        // sample rate and buffer size are managed by your hardware's asio driver panel. open
+        // the driver panel to change them.
+      </p>
     </div>
   );
 }
@@ -291,53 +424,59 @@ function PreferencesSettings({
   onUiScaleChange,
 }: PreferencesSettingsProps) {
   return (
-    <div className="flex flex-col gap-5 font-mono lowercase tracking-[0.08em]">
-      <div>
-        <h3 className="text-sm font-bold text-[#f5f5f5]">application preferences</h3>
-        <p className="text-[11px] text-[#b2b2b2] mt-0.5">adjust ui options, scaling, and execution behavior.</p>
-      </div>
+    <div className="flex flex-col gap-6">
+      <SectionHeader
+        title="application preferences"
+        description="adjust ui options, scaling, and execution behavior. settings persist across launches."
+      />
 
-      <div className="border border-[#e5e5e5]/10 bg-[#0a090d] rounded-none p-4 flex flex-col gap-3.5">
-        <ToggleRow
+      <SectionCard>
+        <ToggleField
+          id="pref-start-with-windows"
           title="start with windows"
           description="launch patchtray minimized in the system tray when logging in."
           checked={startWithWindows}
           onChange={onStartWithWindowsChange}
         />
-
-        <div className="h-px bg-[#e5e5e5]/10" />
-
-        <ToggleRow
+        <Hairline />
+        <ToggleField
+          id="pref-minimize-to-tray"
           title="minimize to system tray"
           description="closing the app window hides it to the system tray, keeping processing alive."
           checked={minimizeToTray}
           onChange={onMinimizeToTrayChange}
         />
-
-        <div className="h-px bg-[#e5e5e5]/10" />
-
-        <ToggleRow
+        <Hairline />
+        <ToggleField
+          id="pref-hardware-acceleration"
           title="hardware acceleration"
-          description="use gpu rendering for modern flow diagrams and custom node animations."
+          description="use gpu rendering for the node graph and live cable animations."
           checked={hardwareAcceleration}
           onChange={onHardwareAccelerationChange}
         />
-      </div>
+      </SectionCard>
 
-      <div className="border border-[#e5e5e5]/10 bg-[#0a090d] rounded-none p-4 flex flex-col gap-2">
-        <div className="flex justify-between items-center text-xs">
-          <span className="font-semibold text-[#f5f5f5]">user interface scale</span>
-          <span className="font-mono text-[#b2b2b2]">{uiScale}%</span>
+      <div className="flex flex-col gap-2 border border-[#e5e5e5]/10 bg-[#0a090d] p-4">
+        <div className="flex items-center justify-between">
+          <FieldLabel htmlFor="pref-ui-scale">user interface scale</FieldLabel>
+          <span className="font-mono text-[11px] tracking-normal text-[#f5f5f5]">
+            {uiScale}%
+          </span>
         </div>
         <input
+          id="pref-ui-scale"
           type="range"
-          min="75"
-          max="150"
+          min={75}
+          max={150}
+          step={5}
           value={uiScale}
-          onChange={(e) => onUiScaleChange(Number(e.target.value))}
-          className="w-full accent-[#ff6600] cursor-pointer bg-[#0a090d] h-1 rounded-none border-none outline-none"
+          onChange={(event) => onUiScaleChange(Number(event.target.value))}
+          aria-label={`user interface scale, ${uiScale} percent`}
+          className="w-full h-1 bg-[#0a090d] border border-[#e5e5e5]/10 outline-none cursor-pointer appearance-none rounded-none accent-[#ff6600] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
         />
-        <p className="text-[9px] text-[#b2b2b2] mt-1">adjust scaling level of control frames, panels, and graph sizes.</p>
+        <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+          // scale the canvas, control frames, and panel density between 75% and 150%.
+        </p>
       </div>
     </div>
   );
@@ -364,17 +503,30 @@ function LicenseSettings({
   onActivateLicense,
   onDeactivateLicense,
 }: LicenseSettingsProps) {
+  const [activatedOnce, setActivatedOnce] = useState(false);
+
+  const handleActivate = () => {
+    setActivatedOnce(true);
+    onActivateLicense();
+  };
+
+  const handleDeactivate = () => {
+    setActivatedOnce(false);
+    onDeactivateLicense();
+  };
+
   return (
-    <div className="flex flex-col gap-5 font-mono lowercase tracking-[0.08em]">
-      <div className="flex justify-between items-start">
-        <div>
-          <h3 className="text-sm font-bold text-[#f5f5f5]">license management</h3>
-          <p className="text-[11px] text-[#b2b2b2] mt-0.5">unlock professional features by activating your license key.</p>
-        </div>
+    <div className="flex flex-col gap-6">
+      <div className="flex items-start justify-between gap-4">
+        <SectionHeader
+          title="license management"
+          description="activate a license key to unlock the pro edition. the free tier is limited to two vst3 nodes."
+        />
         <span
-          className={`text-[10px] px-2 py-0.5 rounded-none font-bold uppercase tracking-wider border ${
+          aria-label={isProActive ? "pro edition active" : "free edition"}
+          className={`font-mono text-[9px] tracking-normal lowercase border px-1.5 py-0.5 shrink-0 ${
             isProActive
-              ? "text-[#ff6600] border-[#ff6600]/30 bg-[#ff6600]/5"
+              ? "text-[#ff6600] border-[#ff6600]/30"
               : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
           }`}
         >
@@ -382,90 +534,121 @@ function LicenseSettings({
         </span>
       </div>
 
-      <div className="border border-[#e5e5e5]/10 bg-[#0a090d] rounded-none p-4 flex flex-col gap-3.5">
+      <SectionCard>
         {isProActive && !mockPro ? (
-          <div className="space-y-3">
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <LicenseField label="customer" value={licenseInfo.customer_name ?? "-"} />
-              <LicenseField label="email" value={licenseInfo.customer_email ?? "-"} />
+          <div className="flex flex-col gap-3.5">
+            <div className="grid grid-cols-2 gap-x-6 gap-y-3">
+              <LicenseField label="customer" value={licenseInfo.customer_name ?? "—"} />
+              <LicenseField label="email" value={licenseInfo.customer_email ?? "—"} />
               <LicenseField label="edition" value={licenseInfo.edition} />
-              <LicenseField label="product" value={licenseInfo.product_name ?? "patchtray pro"} />
+              <LicenseField
+                label="product"
+                value={licenseInfo.product_name ?? "patchtray pro"}
+              />
             </div>
             <button
-              onClick={onDeactivateLicense}
-              className="w-full border border-[#ef4444]/30 hover:bg-[#ef4444]/10 text-xs font-semibold py-2 px-3 rounded-none text-[#ef4444] transition duration-150 cursor-pointer tracking-[0.08em] lowercase"
+              type="button"
+              onClick={handleDeactivate}
+              className="w-full border border-[#ef4444]/30 hover:bg-[#ef4444]/10 px-3 py-1.5 font-mono text-xs tracking-normal text-[#ef4444] transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ef4444] focus-visible:outline-offset-[-2px] lowercase"
             >
               [ deactivate license ]
             </button>
           </div>
         ) : (
           <div className="flex flex-col gap-2">
-            <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">license key (lemonsqueezy)</label>
+            <FieldLabel htmlFor="settings-license-key">license key (lemonsqueezy)</FieldLabel>
             <div className="flex gap-2">
               <input
+                id="settings-license-key"
                 type="text"
                 value={licenseKey}
-                onChange={(e) => onLicenseKeyChange(e.target.value)}
+                onChange={(event) => onLicenseKeyChange(event.target.value)}
                 disabled={mockPro}
                 placeholder={mockPro ? "licensed mock pro" : "pt-xxxx-xxxx-xxxx-xxxx"}
-                className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 rounded-none px-3 py-1.5 text-xs text-[#f5f5f5] placeholder:text-[#b2b2b2]/40 outline-none focus:border-[#ff6600]/40 disabled:opacity-50 tracking-[0.08em] lowercase"
+                aria-describedby="settings-license-key-help"
+                autoComplete="off"
+                spellCheck={false}
+                className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50 disabled:cursor-not-allowed"
               />
               <button
+                type="button"
                 disabled={!licenseKey || mockPro}
-                onClick={onActivateLicense}
-                className="bg-[#ff6600] hover:bg-[#ff8833] text-black font-semibold text-xs px-4 py-1.5 rounded-none transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer tracking-[0.08em] lowercase"
+                onClick={handleActivate}
+                aria-label="activate license"
+                className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
               >
                 [ activate ]
               </button>
             </div>
+            <p
+              id="settings-license-key-help"
+              className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase"
+            >
+              // paste the key from your lemonsqueezy receipt. mock pro above disables this field.
+            </p>
+            {activatedOnce && !isProActive && !mockPro && (
+              <p
+                role="status"
+                aria-live="polite"
+                className="font-mono text-[10px] tracking-normal text-[#ef4444] lowercase"
+              >
+                // activation failed. confirm the key and your network connection, then try again.
+              </p>
+            )}
           </div>
         )}
 
-        <div className="h-px bg-[#e5e5e5]/10 my-1" />
+        <Hairline />
 
-        <ToggleRow
+        <ToggleField
+          id="pref-mock-pro"
           title="mock pro status"
-          description="simulate pro features for ui preview & development."
+          description="simulate pro features for ui preview & development. clears on next launch."
           checked={mockPro}
           onChange={onMockProChange}
-          titleClassName="text-[#f5f5f5]"
         />
-      </div>
+      </SectionCard>
     </div>
   );
 }
 
-type ToggleRowProps = {
+type ToggleFieldProps = {
+  id: string;
   title: string;
   description: string;
   checked: boolean;
   onChange: (checked: boolean) => void;
-  titleClassName?: string;
 };
 
-function ToggleRow({
-  title,
-  description,
-  checked,
-  onChange,
-  titleClassName = "text-[#f5f5f5]",
-}: ToggleRowProps) {
+function ToggleField({ id, title, description, checked, onChange }: ToggleFieldProps) {
   return (
-    <div className="flex items-center justify-between font-mono lowercase tracking-[0.08em]">
-      <div className="text-left">
-        <h4 className={`text-xs font-semibold ${titleClassName}`}>{title}</h4>
-        <p className="text-[10px] text-[#b2b2b2] mt-0.5">{description}</p>
+    <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-col gap-0.5 text-left min-w-0">
+        <label
+          htmlFor={id}
+          className="text-xs font-semibold text-[#f5f5f5] lowercase tracking-tight cursor-pointer"
+        >
+          {title}
+        </label>
+        <p className="text-[10px] text-[#b2b2b2] lowercase leading-snug">{description}</p>
       </div>
       <button
         type="button"
+        id={id}
+        role="switch"
+        aria-checked={checked}
+        aria-label={title}
         onClick={() => onChange(!checked)}
-        className={`w-4 h-4 border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
-          checked
-            ? "bg-[#ff6600] border-[#ff6600]"
-            : "border-[#e5e5e5]/30 bg-[#0a090d]"
+        className={`shrink-0 w-9 h-4 border flex items-center px-0.5 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 bg-[#0a090d] ${
+          checked ? "border-[#ff6600] justify-end" : "border-[#e5e5e5]/30 justify-start"
         }`}
       >
-        {checked && <span className="text-white text-[10px] font-bold">×</span>}
+        <span
+          aria-hidden="true"
+          className={`block w-2.5 h-2.5 transition-transform duration-150 ${
+            checked ? "bg-[#ff6600]" : "bg-[#b2b2b2]/40"
+          }`}
+        />
       </button>
     </div>
   );
@@ -478,9 +661,13 @@ type LicenseFieldProps = {
 
 function LicenseField({ label, value }: LicenseFieldProps) {
   return (
-    <div className="font-mono lowercase tracking-[0.08em]">
-      <span className="text-[#b2b2b2]">{label}</span>
-      <div className="text-[#f5f5f5] font-medium">{value}</div>
+    <div className="flex flex-col gap-0.5">
+      <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+        {label}
+      </span>
+      <span className="font-mono text-xs tracking-normal text-[#f5f5f5] lowercase truncate">
+        {value}
+      </span>
     </div>
   );
 }
@@ -523,106 +710,138 @@ function PluginsSettings({
 
   const developers = useMemo(() => {
     const devs = new Set<string>();
-    libraryPlugins.forEach((p) => {
-      if (p.developer) devs.add(p.developer);
+    libraryPlugins.forEach((plugin) => {
+      if (plugin.developer) devs.add(plugin.developer);
     });
-    return Array.from(devs).sort();
+    return Array.from(devs).sort((a, b) => a.localeCompare(b));
   }, [libraryPlugins]);
 
   const displayedPlugins = useMemo(() => {
-    return libraryPlugins.filter((p) => {
+    const query = searchQuery.toLowerCase();
+    return libraryPlugins.filter((plugin) => {
       const matchesSearch =
-        p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        p.path.toLowerCase().includes(searchQuery.toLowerCase());
-      const matchesDev = selectedDeveloper === "all" || p.developer === selectedDeveloper;
+        plugin.name.toLowerCase().includes(query) ||
+        plugin.path.toLowerCase().includes(query);
+      const matchesDev =
+        selectedDeveloper === "all" || plugin.developer === selectedDeveloper;
       return matchesSearch && matchesDev;
     });
   }, [libraryPlugins, searchQuery, selectedDeveloper]);
 
+  const hasPlugins = libraryPlugins.length > 0;
+  const isFiltering = searchQuery.trim() !== "" || selectedDeveloper !== "all";
+
   return (
-    <div className="flex flex-col gap-6 font-mono lowercase tracking-[0.08em]">
-      <div>
-        <h3 className="text-sm font-bold text-[#f5f5f5]">plugins management</h3>
-        <p className="text-[11px] text-[#b2b2b2] mt-0.5">
-          manage scanned vst3 plugin directories and enable/disable individual plugins.
-        </p>
-      </div>
+    <div className="flex flex-col gap-6">
+      <SectionHeader
+        title="plugins management"
+        description="scan vst3 plugin directories and enable or disable individual plugins. changes apply to the next graph save."
+      />
 
-      <div className="flex flex-col gap-3.5 border border-[#e5e5e5]/10 bg-[#0a090d] rounded-none p-4">
-        <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">
-          scan directories
-        </label>
+      <SectionCard>
+        <div className="flex items-center justify-between">
+          <FieldLabel>scan directories</FieldLabel>
+          <span
+            aria-label={`${pluginDirs.length} scan director${
+              pluginDirs.length === 1 ? "y" : "ies"
+            } configured`}
+            className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase"
+          >
+            {pluginDirs.length} configured
+          </span>
+        </div>
 
-        <div className="flex flex-col gap-1.5 max-h-[100px] overflow-y-auto pr-1">
+        <ul
+          aria-label="configured scan directories"
+          className="flex flex-col gap-1.5 max-h-[100px] overflow-y-auto pr-1"
+        >
           {pluginDirs.length === 0 ? (
-            <div className="text-xs text-[#b2b2b2]/40">no custom directories configured.</div>
+            <li className="font-mono text-[11px] tracking-normal text-[#a0a0a5] lowercase">
+              // no custom directories configured. add one below or scan the system default.
+            </li>
           ) : (
             pluginDirs.map((dir) => (
-              <div
+              <li
                 key={dir}
-                className="flex items-center justify-between bg-[#0a090d] px-2.5 py-1.5 rounded-none border border-[#e5e5e5]/10 gap-2"
+                className="flex items-center justify-between bg-[#0a090d] border border-[#e5e5e5]/10 px-2.5 py-1.5 gap-2"
               >
-                <span className="text-xs text-[#f5f5f5] font-mono truncate">{dir}</span>
+                <span className="text-xs text-[#f5f5f5] font-mono tracking-normal truncate">
+                  {dir.toLowerCase()}
+                </span>
                 <button
                   type="button"
                   onClick={() => onRemovePluginDir(dir)}
-                  className="text-[#b2b2b2] hover:text-[#ef4444] transition cursor-pointer text-xs font-mono tracking-[0.08em] lowercase"
-                  title="remove directory"
+                  aria-label={`remove ${dir}`}
+                  className="text-[#b2b2b2] hover:text-[#ef4444] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ef4444] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer text-xs font-mono tracking-normal rounded-none lowercase"
                 >
                   [ × ]
                 </button>
-              </div>
+              </li>
             ))
           )}
-        </div>
+        </ul>
 
         <div className="flex gap-2">
           <input
             type="text"
             value={newDir}
-            onChange={(e) => setNewDir(e.target.value)}
+            onChange={(event) => setNewDir(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                handleAddDir();
+              }
+            }}
             placeholder="c:\program files\common files\vst3"
-            className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 rounded-none px-3 py-1.5 text-xs text-[#f5f5f5] placeholder:text-[#b2b2b2]/40 outline-none focus:border-[#ff6600]/40 tracking-[0.08em] lowercase"
+            aria-label="plugin directory path"
+            className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px]"
           />
           <button
             type="button"
             onClick={handleBrowse}
-            className="bg-[#0a090d] hover:bg-[#0f0e12] text-[#f5f5f5] border border-[#e5e5e5]/15 hover:border-[#ff6600]/40 font-semibold text-xs px-3.5 py-1.5 rounded-none transition duration-150 cursor-pointer shrink-0 tracking-[0.08em] lowercase"
+            className="bg-[#0a090d] hover:bg-[#0f0e12] text-[#f5f5f5] border border-[#e5e5e5]/15 hover:border-[#e5e5e5]/30 px-3.5 py-1.5 font-mono text-xs tracking-normal transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] shrink-0 lowercase"
           >
-            [ browse... ]
+            [ browse… ]
           </button>
           <button
             type="button"
             onClick={handleAddDir}
             disabled={!newDir.trim()}
-            className="bg-[#ff6600] hover:bg-[#ff8833] text-black font-semibold text-xs px-4 py-1.5 rounded-none transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1 shrink-0 tracking-[0.08em] lowercase"
+            aria-label="add directory"
+            className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 shrink-0 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
           >
-            <span>[ add ]</span>
+            [ add ]
           </button>
         </div>
-      </div>
+      </SectionCard>
 
       <div className="flex flex-col gap-3">
         <div className="flex items-center justify-between">
-          <label className="text-[10px] font-bold text-[#b2b2b2] uppercase tracking-wider">
-            scanned plugins ({displayedPlugins.length})
-          </label>
+          <FieldLabel>scanned plugins ({displayedPlugins.length})</FieldLabel>
+          {!hasPlugins && (
+            <span
+              role="status"
+              className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase"
+            >
+              // empty
+            </span>
+          )}
         </div>
 
         <div className="flex gap-2">
-          <div className="relative flex-1">
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="search plugins..."
-              className="w-full bg-[#0a090d] border border-[#e5e5e5]/15 rounded-none px-3 py-1.5 text-xs text-[#f5f5f5] placeholder:text-[#b2b2b2]/40 outline-none focus:border-[#ff6600]/40 tracking-[0.08em] lowercase"
-            />
-          </div>
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            placeholder="search plugins…"
+            aria-label="search plugins"
+            className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-sans text-xs tracking-tight text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] lowercase"
+          />
           <select
             value={selectedDeveloper}
-            onChange={(e) => setSelectedDeveloper(e.target.value)}
-            className="bg-[#0a090d] border border-[#e5e5e5]/15 rounded-none px-3 py-1.5 text-xs text-[#f5f5f5] outline-none focus:border-[#ff6600]/40 max-w-[150px] cursor-pointer tracking-[0.08em] lowercase"
+            onChange={(event) => setSelectedDeveloper(event.target.value)}
+            aria-label="filter by developer"
+            className="bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 max-w-[160px] font-sans text-xs tracking-tight text-[#f5f5f5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] cursor-pointer lowercase"
           >
             <option value="all">all developers</option>
             {developers.map((dev) => (
@@ -633,43 +852,99 @@ function PluginsSettings({
           </select>
         </div>
 
-        <div className="border border-[#e5e5e5]/10 bg-[#0a090d] rounded-none overflow-hidden flex flex-col max-h-[160px] min-h-[100px] overflow-y-auto">
-          {displayedPlugins.length === 0 ? (
-            <div className="text-xs text-[#b2b2b2]/40 p-4 text-center">no plugins match current filters.</div>
+        <div
+          aria-label="scanned plugins list"
+          aria-live="polite"
+          className="border border-[#e5e5e5]/10 bg-[#0a090d] flex flex-col max-h-[200px] min-h-[100px] overflow-y-auto"
+        >
+          {!hasPlugins ? (
+            <div className="p-4 flex flex-col gap-1 items-center justify-center text-center">
+              <span className="font-mono text-[11px] tracking-normal text-[#b2b2b2] lowercase">
+                // no plugins found.
+              </span>
+              <span className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+                add a vst3 directory above and press [ add ].
+              </span>
+            </div>
+          ) : displayedPlugins.length === 0 ? (
+            <div className="p-4 flex flex-col gap-1 items-center justify-center text-center">
+              <span className="font-mono text-[11px] tracking-normal text-[#b2b2b2] lowercase">
+                // no plugins match current filters.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery("");
+                  setSelectedDeveloper("all");
+                }}
+                className="font-mono text-[10px] tracking-normal text-[#ff6600] hover:text-[#ff8833] transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase"
+              >
+                [ clear filters ]
+              </button>
+            </div>
           ) : (
-            <div className="divide-y divide-[#e5e5e5]/10">
+            <ul className="divide-y divide-[#e5e5e5]/10">
               {displayedPlugins.map((plugin) => {
                 const isDisabled = disabledPlugins.includes(plugin.path);
                 return (
-                  <div
+                  <li
                     key={plugin.path}
-                    className={`flex items-center justify-between p-2.5 transition duration-155 ${
-                      isDisabled ? "opacity-40 bg-[#0a090d]/5" : "hover:bg-[#0a090d]/40"
+                    className={`flex items-center justify-between p-2.5 gap-3 transition-colors duration-150 ${
+                      isDisabled
+                        ? "opacity-40"
+                        : "hover:bg-[#0a090d]/60"
                     }`}
                   >
-                    <div className="flex-1 min-w-0 pr-4 text-left">
-                      <div className="text-xs font-semibold text-[#f5f5f5] truncate">{plugin.name.toLowerCase()}</div>
-                      <div className="text-[10px] text-[#b2b2b2] truncate">
-                        {plugin.developer.toLowerCase()} • {plugin.category.toLowerCase()} •{" "}
-                        <span className="font-mono text-[9px]">{plugin.path.toLowerCase()}</span>
+                    <div className="flex-1 min-w-0 text-left">
+                      <div className="text-xs font-semibold text-[#f5f5f5] truncate lowercase">
+                        {plugin.name.toLowerCase()}
+                      </div>
+                      <div className="text-[10px] text-[#b2b2b2] truncate lowercase">
+                        {plugin.developer.toLowerCase()} · {plugin.category.toLowerCase()} ·{" "}
+                        <span className="font-mono text-[9px] tracking-normal">
+                          {plugin.path.toLowerCase()}
+                        </span>
                       </div>
                     </div>
-                    <div>
-                      <button
-                        type="button"
-                        onClick={() => onTogglePluginDisabled(plugin.path)}
-                        className={`w-4 h-4 border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
-                          !isDisabled
-                            ? "bg-[#ff6600] border-[#ff6600]"
-                            : "border-[#e5e5e5]/30 bg-[#0a090d]"
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={!isDisabled}
+                      aria-label={`${isDisabled ? "enable" : "disable"} ${plugin.name}`}
+                      onClick={() => onTogglePluginDisabled(plugin.path)}
+                      className={`shrink-0 w-9 h-4 border flex items-center px-0.5 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 bg-[#0a090d] ${
+                        !isDisabled
+                          ? "border-[#ff6600] justify-end"
+                          : "border-[#e5e5e5]/30 justify-start"
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`block w-2.5 h-2.5 transition-transform duration-150 ${
+                          !isDisabled ? "bg-[#ff6600]" : "bg-[#b2b2b2]/40"
                         }`}
-                      >
-                        {!isDisabled && <span className="text-white text-[10px] font-bold">×</span>}
-                      </button>
-                    </div>
-                  </div>
+                      />
+                    </button>
+                  </li>
                 );
               })}
+            </ul>
+          )}
+          {hasPlugins && displayedPlugins.length > 0 && isFiltering && (
+            <div className="border-t border-[#e5e5e5]/10 px-2.5 py-1.5 flex items-center justify-between">
+              <span className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+                // showing {displayedPlugins.length} of {libraryPlugins.length}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery("");
+                  setSelectedDeveloper("all");
+                }}
+                className="font-mono text-[10px] tracking-normal text-[#b2b2b2] hover:text-[#ff6600] transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 lowercase"
+              >
+                [ clear ]
+              </button>
             </div>
           )}
         </div>

@@ -114,10 +114,10 @@ export function Dropdown({ nodeId, param, onCommit }: DropdownProps) {
           {currentLabel}
         </span>
         <span
-          className="font-mono text-[9px] shrink-0 ml-1 inline-block"
-          style={{ color: "#b2b2b2" }}
+          className="font-mono text-[9px] shrink-0 ml-1 inline-block transition-transform duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]"
+          style={{ color: "#b2b2b2", transform: open ? "rotate(180deg)" : "rotate(0deg)" }}
         >
-          {open ? "⮝" : "⮟"}
+          ⮟
         </span>
       </button>
 
@@ -125,7 +125,7 @@ export function Dropdown({ nodeId, param, onCommit }: DropdownProps) {
         <div
           ref={listRef}
           role="listbox"
-          className="absolute z-50 w-full overflow-auto"
+          className="te-popover-enter absolute z-50 w-full overflow-auto"
           style={{
             top: "100%",
             left: 0,

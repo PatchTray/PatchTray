@@ -1,8 +1,8 @@
-@import url('https://fonts.googleapis.com/css2?family=Geist+Mono:wght@300;400;500;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@300;400;500;600&display=swap');
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  --font-sans: "Geist", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 
   /* TE palette */
@@ -129,10 +129,10 @@ html.dark #root {
 }
 
 body {
-  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-sans);
   font-weight: 400;
-  font-size: 12px;
-  letter-spacing: 0.04em;
+  font-size: 13px;
+  line-height: 1.4;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -212,7 +212,7 @@ header {
   pointer-events: none;
   opacity: 0;
   transform: translateX(-10px);
-  transition: all 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: opacity 0.15s ease, transform 0.15s ease;
   z-index: 50;
 }
 .rail-btn-group:hover .rail-tooltip {
@@ -221,6 +221,8 @@ header {
 }
 
 
+/* Accordion: max-height technique. Works for any number of children and
+   does not conflict with Tailwind's flex utilities (no display: grid). */
 .accordion-content {
   max-height: 800px;
   transition: max-height 0.25s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.2s ease, padding 0.2s ease;
@@ -238,7 +240,7 @@ header {
 .node-card {
   background: #0f0e12;
   border: 1px solid rgba(229, 229, 229, 0.15);
-  transition: border-color 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: border-color 0.15s cubic-bezier(0.16, 1, 0.3, 1);
 }
 .node-card:hover {
   border-color: rgba(229, 229, 229, 0.3);
@@ -266,5 +268,180 @@ header {
 
 /* TE transition timing */
 .te-transition {
-  transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: opacity 0.15s cubic-bezier(0.16, 1, 0.3, 1), transform 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* TE easing tokens — shared by all state-conveying motion. */
+:root {
+  --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* LED state transitions — color conveys state change (gray↔green↔orange).
+   120ms is instant-feedback tier per the 100/300/500 rule. */
+.te-led {
+  transition: background-color 120ms var(--ease-out-quart);
+}
+
+/* Node entrance — the canvas hero moment. Scale + fade, 200ms ease-out-expo.
+   Applied via .node-card.node-entering on mount; removed after animationend. */
+@keyframes te-node-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+.node-card.node-entering {
+  animation: te-node-enter 200ms var(--ease-out-expo) both;
+  transform-origin: center center;
+}
+
+/* Dropdown / popover entrance — fade + 4px rise. 150ms. */
+@keyframes te-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.te-popover-enter {
+  animation: te-popover-in 150ms var(--ease-out-expo) both;
+}
+
+/* Context menu entrance — fade + 2px rise. Snappier (120ms) for a command surface. */
+@keyframes te-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.te-menu-enter {
+  animation: te-menu-in 120ms var(--ease-out-expo) both;
+  transform-origin: top left;
+}
+
+/* Toast exit — slide out to the right + fade. 180ms (exit ≈ 75% of 250ms enter). */
+@keyframes te-toast-out {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(120%);
+  }
+}
+.te-toast-exit {
+  animation: te-toast-out 180ms var(--ease-out-quart) forwards;
+}
+
+/* Dialog exit — fade + slight scale-down. 110ms (exit ≈ 75% of 150ms enter). */
+@keyframes te-dialog-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
+.te-dialog-exit {
+  animation: te-dialog-out 110ms var(--ease-out-quart) forwards;
+}
+
+/* Dialog backdrop fade — shared by enter and exit. */
+@keyframes te-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes te-backdrop-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+.te-backdrop-enter {
+  animation: te-backdrop-in 150ms var(--ease-out-quart) both;
+}
+.te-backdrop-exit {
+  animation: te-backdrop-out 110ms var(--ease-out-quart) forwards;
+}
+
+/* Cable connection pulse — fires once when a new edge is created.
+   A brief opacity + strokeWidth swell signals "connection established". */
+@keyframes te-cable-pulse {
+  0%   { stroke-opacity: 1; stroke-width: 2; }
+  40%  { stroke-opacity: 0.5; stroke-width: 5; }
+  100% { stroke-opacity: 1; stroke-width: 2; }
+}
+.te-cable-pulse {
+  animation: te-cable-pulse 320ms var(--ease-out-quart);
+}
+
+/* Segmented control sliding indicator — transform-based, no layout animation.
+   The indicator is absolutely positioned; we translateX it to the active slot. */
+.te-seg-indicator {
+  transition: transform 160ms var(--ease-out-expo);
+}
+
+/* Knob needle — only transitions when NOT being dragged (external automation updates).
+   The component toggles a class to disable the transition during pointer drag. */
+.te-knob-needle {
+  transition: transform 120ms var(--ease-out-quart);
+}
+
+/* Settings dialog open: opacity + transform only (no layout properties). */
+@keyframes impeccable-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-tooltip,
+  .accordion-content,
+  .node-card,
+  .te-transition,
+  .te-led,
+  .te-seg-indicator,
+  .te-knob-needle {
+    transition: none !important;
+  }
+  .rail-btn-group:hover .rail-tooltip {
+    transform: none !important;
+  }
+  .node-card.node-entering,
+  .te-popover-enter,
+  .te-menu-enter,
+  .te-toast-exit,
+  .te-dialog-exit,
+  .te-backdrop-enter,
+  .te-backdrop-exit,
+  .te-cable-pulse {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+  * {
+    animation-delay: 0s !important;
+    animation-duration: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0s !important;
+    scroll-behavior: auto !important;
+  }
 }
