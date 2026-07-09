@@ -270,7 +270,7 @@ export function Sidebar({
         </section>
 
         {/* SECTION 3: VST3 PLUGIN LIBRARY (ACCORDION) */}
-        <section id="sec-plugins" className="flex-1 flex flex-col min-h-0 min-w-0">
+        <section id="sec-plugins" data-tour="plugin-library" className="flex-1 flex flex-col min-h-0 min-w-0">
           <div
             onClick={() => { setPluginsExpanded(!pluginsExpanded); }}
             onKeyDown={(e) => {

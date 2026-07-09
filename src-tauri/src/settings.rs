@@ -8,6 +8,7 @@ pub const UI_SCALE_DEFAULT: u32 = 100;
 pub const SELECTED_DEVICE_MAX_LEN: usize = 256;
 pub const PLUGIN_DIR_MAX_LEN: usize = 512;
 pub const PLUGIN_DIRS_MAX: usize = 64;
+pub const ACTIVE_PRESET_MAX_LEN: usize = 256;
 
 /// GitHub raw URL for the committed JSON Schema (editor `$schema` + docs).
 pub const SETTINGS_SCHEMA_URL: &str =
@@ -69,6 +70,29 @@ impl Default for SetupState {
     }
 }
 
+/// Interactive tutorial state under `tutorial` in settings.json.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TutorialState {
+    pub completed: bool,
+    /// ISO-8601 timestamp when the tutorial was finished or skipped (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    pub skipped: bool,
+    pub current_step: u32,
+}
+
+impl Default for TutorialState {
+    fn default() -> Self {
+        Self {
+            completed: false,
+            completed_at: None,
+            skipped: false,
+            current_step: 0,
+        }
+    }
+}
+
 /// User settings stored at `%APPDATA%/<identifier>/settings.json`.
 ///
 /// Schema (see `json_schema/settings.schema.json`):
@@ -87,7 +111,14 @@ impl Default for SetupState {
 ///     "completed": true,
 ///     "completed_at": "2026-07-08T12:00:00Z",
 ///     "skipped": false
-///   }
+///   },
+///   "tutorial": {
+///     "completed": false,
+///     "completed_at": null,
+///     "skipped": false,
+///     "current_step": 0
+///   },
+///   "active_preset": "Default"
 /// }
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,6 +133,13 @@ pub struct AppSettings {
     /// First-run wizard completion flag (additive; missing key migrates on load).
     #[serde(default)]
     pub setup: SetupState,
+    /// Interactive tutorial state (additive; missing key keeps defaults).
+    #[serde(default)]
+    pub tutorial: TutorialState,
+    /// Last selected/saved preset name. Free tier may only use this single
+    /// preset when multiple files exist. Empty string means none selected.
+    #[serde(default)]
+    pub active_preset: String,
 }
 
 impl Default for AppSettings {
@@ -113,6 +151,8 @@ impl Default for AppSettings {
             plugin_directories: default_plugin_directories(),
             // Missing settings.json = cold install → show wizard.
             setup: SetupState::default(),
+            tutorial: TutorialState::default(),
+            active_preset: String::new(),
         }
     }
 }
@@ -137,7 +177,9 @@ pub fn normalize_settings(settings: &mut AppSettings) {
     // Always pin the canonical schema URL so editors resolve the repo schema.
     settings.schema = settings_schema_url();
     settings.selected_device = settings.selected_device.trim().to_string();
+    settings.active_preset = settings.active_preset.trim().to_string();
     settings.preferences.ui_scale = clamp_ui_scale(settings.preferences.ui_scale);
+    settings.tutorial.current_step = settings.tutorial.current_step.clamp(0, 5);
 
     let mut seen = std::collections::HashSet::new();
     let mut dirs = Vec::new();
@@ -171,10 +213,30 @@ pub fn validate_settings(settings: &AppSettings) -> Result<(), String> {
         return Err("selected_device contains invalid control characters".into());
     }
 
+    if settings.active_preset.len() > ACTIVE_PRESET_MAX_LEN {
+        return Err(format!(
+            "active_preset too long (max {ACTIVE_PRESET_MAX_LEN} characters)"
+        ));
+    }
+    if settings
+        .active_preset
+        .chars()
+        .any(|c| c.is_control() || c == '\0')
+    {
+        return Err("active_preset contains invalid control characters".into());
+    }
+
     let scale = settings.preferences.ui_scale;
     if !(UI_SCALE_MIN..=UI_SCALE_MAX).contains(&scale) {
         return Err(format!(
             "preferences.ui_scale must be between {UI_SCALE_MIN} and {UI_SCALE_MAX} (got {scale})"
+        ));
+    }
+
+    if settings.tutorial.current_step > 5 {
+        return Err(format!(
+            "tutorial.current_step must be between 0 and 5 (got {})",
+            settings.tutorial.current_step
         ));
     }
 
@@ -219,6 +281,14 @@ fn migrate_missing_setup_key(raw_value: &serde_json::Value, settings: &mut AppSe
     }
 }
 
+/// Existing installs that predate the tutorial: file exists without a
+/// `tutorial` key → keep defaults (completed: false).
+fn migrate_missing_tutorial_key(raw_value: &serde_json::Value, settings: &mut AppSettings) {
+    if raw_value.get("tutorial").is_none() {
+        settings.tutorial = TutorialState::default();
+    }
+}
+
 fn parse_settings_json(raw: &str) -> AppSettings {
     // Detect legacy flat shape first: top-level ui_scale without preferences object.
     // (Nested AppSettings still deserializes flat JSON via #[serde(default)], so order matters.)
@@ -237,6 +307,7 @@ fn parse_settings_json(raw: &str) -> AppSettings {
                 }
                 // Legacy files are pre-wizard installs.
                 migrate_missing_setup_key(&value, &mut settings);
+                migrate_missing_tutorial_key(&value, &mut settings);
                 normalize_settings(&mut settings);
                 return settings;
             }
@@ -244,6 +315,7 @@ fn parse_settings_json(raw: &str) -> AppSettings {
 
         if let Ok(mut settings) = serde_json::from_value::<AppSettings>(value.clone()) {
             migrate_missing_setup_key(&value, &mut settings);
+            migrate_missing_tutorial_key(&value, &mut settings);
             normalize_settings(&mut settings);
             return settings;
         }
@@ -473,5 +545,158 @@ mod tests {
         let _ = fs::remove_file(&path);
         let s = load_settings(&path);
         assert!(!s.setup.completed);
+    }
+
+    #[test]
+    fn default_tutorial_is_incomplete() {
+        let s = AppSettings::default();
+        assert!(!s.tutorial.completed);
+        assert!(!s.tutorial.skipped);
+        assert_eq!(s.tutorial.current_step, 0);
+        assert!(s.tutorial.completed_at.is_none());
+    }
+
+    #[test]
+    fn missing_tutorial_key_keeps_defaults() {
+        let raw = r#"{
+          "selected_device": "Driver",
+          "preferences": {
+            "ui_scale": 100,
+            "start_with_windows": false,
+            "minimize_to_system_tray": true,
+            "hardware_acceleration": true
+          },
+          "plugin_directories": ["D:/VST3"]
+        }"#;
+        let s = parse_settings_json(raw);
+        assert!(!s.tutorial.completed);
+        assert!(!s.tutorial.skipped);
+        assert_eq!(s.tutorial.current_step, 0);
+    }
+
+    #[test]
+    fn explicit_tutorial_completed_is_honored() {
+        let raw = r#"{
+          "selected_device": "ASIO4ALL",
+          "preferences": {
+            "ui_scale": 100,
+            "start_with_windows": false,
+            "minimize_to_system_tray": true,
+            "hardware_acceleration": true
+          },
+          "plugin_directories": ["C:\\Program Files\\Common Files\\VST3"],
+          "tutorial": {
+            "completed": true,
+            "completed_at": "2026-07-08T12:00:00Z",
+            "skipped": true,
+            "current_step": 3
+          }
+        }"#;
+        let s = parse_settings_json(raw);
+        assert!(s.tutorial.completed);
+        assert!(s.tutorial.skipped);
+        assert_eq!(s.tutorial.current_step, 3);
+        assert_eq!(
+            s.tutorial.completed_at.as_deref(),
+            Some("2026-07-08T12:00:00Z")
+        );
+    }
+
+    #[test]
+    fn save_round_trips_tutorial() {
+        let dir = std::env::temp_dir().join(format!(
+            "patchtray_settings_tutorial_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let mut s = AppSettings::default();
+        s.tutorial = TutorialState {
+            completed: true,
+            completed_at: Some("2026-07-08T12:00:00Z".into()),
+            skipped: false,
+            current_step: 4,
+        };
+        let saved = save_settings(&path, &s).expect("save");
+        assert!(saved.tutorial.completed);
+        assert_eq!(saved.tutorial.current_step, 4);
+        let loaded = load_settings(&path);
+        assert!(loaded.tutorial.completed);
+        assert_eq!(loaded.tutorial.current_step, 4);
+        assert_eq!(
+            loaded.tutorial.completed_at.as_deref(),
+            Some("2026-07-08T12:00:00Z")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_step_clamped_to_0_5() {
+        let mut s = AppSettings::default();
+        s.tutorial.current_step = 10;
+        normalize_settings(&mut s);
+        assert_eq!(s.tutorial.current_step, 5);
+        assert!(validate_settings(&s).is_ok());
+    }
+
+    #[test]
+    fn default_active_preset_is_empty() {
+        let s = AppSettings::default();
+        assert_eq!(s.active_preset, "");
+    }
+
+    #[test]
+    fn normalize_trims_active_preset() {
+        let mut s = AppSettings::default();
+        s.active_preset = "  Default  ".to_string();
+        normalize_settings(&mut s);
+        assert_eq!(s.active_preset, "Default");
+    }
+
+    #[test]
+    fn rejects_active_preset_too_long() {
+        let mut s = AppSettings::default();
+        s.active_preset = "x".repeat(ACTIVE_PRESET_MAX_LEN + 1);
+        assert!(validate_settings(&s).is_err());
+    }
+
+    #[test]
+    fn rejects_active_preset_control_chars() {
+        let mut s = AppSettings::default();
+        s.active_preset = "bad\nname".to_string();
+        assert!(validate_settings(&s).is_err());
+    }
+
+    #[test]
+    fn save_round_trips_active_preset() {
+        let dir = std::env::temp_dir().join(format!(
+            "patchtray_settings_active_preset_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let mut s = AppSettings::default();
+        s.active_preset = "My Preset".to_string();
+        let saved = save_settings(&path, &s).expect("save");
+        assert_eq!(saved.active_preset, "My Preset");
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.active_preset, "My Preset");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_active_preset_key_defaults_empty() {
+        let raw = r#"{
+          "selected_device": "Driver",
+          "preferences": {
+            "ui_scale": 100,
+            "start_with_windows": false,
+            "minimize_to_system_tray": true,
+            "hardware_acceleration": true
+          },
+          "plugin_directories": ["D:/VST3"]
+        }"#;
+        let s = parse_settings_json(raw);
+        assert_eq!(s.active_preset, "");
     }
 }

@@ -15,8 +15,13 @@ test.describe('Port Config Dialog Capture', () => {
     const asioInputNode = page.locator('.react-flow__node', { hasText: 'ASIO Input' }).first();
     await expect(asioInputNode).toBeVisible();
 
-    // Right-click to trigger the context menu / PortConfigDialog
+    // Right-click to trigger the context menu
     await asioInputNode.click({ button: 'right' });
+
+    // Click "configure channels" in the context menu
+    const configureButton = page.locator('button', { hasText: 'configure channels' });
+    await expect(configureButton).toBeVisible({ timeout: 5000 });
+    await configureButton.click();
 
     // Wait for the dialog to appear (modal overlay with class "fixed inset-0 z-50")
     const dialogOverlay = page.locator('.fixed.inset-0.z-50');

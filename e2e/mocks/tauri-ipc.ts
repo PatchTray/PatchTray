@@ -46,6 +46,13 @@ export const setupTauriMocks = `(function setupTauriMocks() {
         completed_at: "2026-01-01T00:00:00Z",
         skipped: false,
       },
+      tutorial: {
+        completed: false,
+        completed_at: null,
+        skipped: false,
+        current_step: 0,
+      },
+      active_preset: "",
     }),
     update_settings: (args) => args?.next ?? {
       $schema: "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json",
@@ -62,6 +69,13 @@ export const setupTauriMocks = `(function setupTauriMocks() {
         completed_at: "2026-01-01T00:00:00Z",
         skipped: false,
       },
+      tutorial: {
+        completed: false,
+        completed_at: null,
+        skipped: false,
+        current_step: 0,
+      },
+      active_preset: "",
     },
     enumerate_devices: () => null,
     open_device: () => null,

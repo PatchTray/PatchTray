@@ -76,6 +76,7 @@ export function Header({
 
           <button
             onClick={onSavePreset}
+            data-tour="save-preset"
             className="h-7 px-2 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="Save Preset"
           >

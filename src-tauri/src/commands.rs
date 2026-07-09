@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 use crate::bridge::ffi;
 use crate::state::{self, EngineState, AppLicenseState, AppSettingsState, PendingSave, cmd_kind};
 use crate::presets;
@@ -307,41 +308,10 @@ pub fn set_graph(
     state::enqueue_engine_command(&state, cmd_kind::SET_GRAPH, graph_json)
 }
 
-/// Starts an async preset save. Returns immediately after enqueueing GET_GRAPH.
-/// Completion is delivered via the `preset-saved` Tauri event:
-/// `{ "ok": true, "name": "..." }` or `{ "ok": false, "name": "...", "error": "..." }`.
-#[tauri::command]
-pub fn save_preset(
-    name: String,
-    current_ui_graph: String,
-    state: tauri::State<'_, EngineState>,
-    license: tauri::State<'_, AppLicenseState>,
-) -> Result<(), String> {
-    if !state::has_pro_license(&license) {
-        return Err("Saving presets requires PatchTray Pro.".into());
-    }
-    presets::validate_preset_name(&name)?;
-
-    *state.pending_save.lock().map_err(|e| e.to_string())? = Some(PendingSave {
-        name,
-        ui_graph: current_ui_graph,
-    });
-    state::enqueue_engine_command(&state, cmd_kind::GET_GRAPH, String::new())
-}
-
-#[tauri::command]
-pub fn load_preset(name: String, state: tauri::State<'_, EngineState>) -> Result<String, String> {
-    presets::validate_preset_name(&name)?;
-    let path = presets::preset_path(&state.presets_dir, &name);
-    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    state::enqueue_engine_command(&state, cmd_kind::SET_GRAPH, content.clone())?;
-    Ok(content)
-}
-
-#[tauri::command]
-pub fn list_presets(state: tauri::State<'_, EngineState>) -> Result<Vec<String>, String> {
+/// Scan the presets directory and return all decoded display names (sorted).
+fn list_preset_names(presets_dir: &Path) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(&state.presets_dir).map_err(|e| e.to_string())? {
+    for entry in fs::read_dir(presets_dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
             if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {
@@ -354,12 +324,166 @@ pub fn list_presets(state: tauri::State<'_, EngineState>) -> Result<Vec<String>,
     Ok(names)
 }
 
+/// Read the trimmed `active_preset` from the shared settings state.
+fn read_active_preset(settings: &AppSettingsState) -> String {
+    settings
+        .settings
+        .read()
+        .map(|guard| guard.active_preset.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Update `active_preset` in the shared settings state + persist to disk.
+fn write_active_preset(
+    settings_state: &AppSettingsState,
+    new_active: &str,
+) -> Result<(), String> {
+    let mut current = settings_state
+        .settings
+        .read()
+        .map_err(|e| e.to_string())?
+        .clone();
+    let trimmed = new_active.trim().to_string();
+    if current.active_preset == trimmed {
+        return Ok(());
+    }
+    current.active_preset = trimmed;
+    let saved = settings::save_settings(&settings_state.path, &current)?;
+    *settings_state
+        .settings
+        .write()
+        .map_err(|e| e.to_string())? = saved;
+    Ok(())
+}
+
+/// Starts an async preset save. Returns immediately after enqueueing GET_GRAPH.
+/// Completion is delivered via the `preset-saved` Tauri event:
+/// `{ "ok": true, "name": "..." }` or `{ "ok": false, "name": "...", "error": "..." }`.
 #[tauri::command]
-pub fn delete_preset(name: String, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+pub fn save_preset(
+    name: String,
+    current_ui_graph: String,
+    state: tauri::State<'_, EngineState>,
+    license: tauri::State<'_, AppLicenseState>,
+    settings: tauri::State<'_, AppSettingsState>,
+) -> Result<(), String> {
     presets::validate_preset_name(&name)?;
-    let path = presets::preset_path(&state.presets_dir, &name);
-    if path.exists() {
+    let trimmed_name = name.trim().to_string();
+
+    if !state::has_pro_license(&license) {
+        // Free tier: allow exactly one preset slot.
+        let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
+        let active = read_active_preset(&settings);
+        let name_exists = existing.iter().any(|n| *n == trimmed_name);
+        // Allow if: no presets on disk, name equals active, name is the only existing file,
+        // or the existing set is empty.
+        let allow = existing.is_empty()
+            || (!active.is_empty() && trimmed_name == active)
+            || (existing.len() == 1 && (name_exists || trimmed_name == existing[0]))
+            || name_exists;
+        if !allow {
+            return Err(
+                "Free tier is limited to 1 preset. Overwrite your existing preset or upgrade to PatchTray Pro.".into(),
+            );
+        }
+    }
+
+    *state.pending_save.lock().map_err(|e| e.to_string())? = Some(PendingSave {
+        name: trimmed_name.clone(),
+        ui_graph: current_ui_graph,
+    });
+    // Track the free slot in settings even if the frontend fails to persist.
+    let _ = write_active_preset(&settings, &trimmed_name);
+    state::enqueue_engine_command(&state, cmd_kind::GET_GRAPH, String::new())
+}
+
+#[tauri::command]
+pub fn load_preset(
+    name: String,
+    state: tauri::State<'_, EngineState>,
+    license: tauri::State<'_, AppLicenseState>,
+    settings: tauri::State<'_, AppSettingsState>,
+) -> Result<String, String> {
+    presets::validate_preset_name(&name)?;
+    let trimmed_name = name.trim().to_string();
+
+    if !state::has_pro_license(&license) {
+        // Free tier: only the active preset may be loaded.
+        let active = read_active_preset(&settings);
+        if active.is_empty() {
+            return Err("No active free-tier preset. Save one first or upgrade to Pro.".into());
+        }
+        if trimmed_name != active {
+            return Err(
+                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets.".into(),
+            );
+        }
+        let path = presets::preset_path(&state.presets_dir, &trimmed_name);
+        if !path.exists() {
+            return Err("No active free-tier preset. Save one first or upgrade to Pro.".into());
+        }
+    }
+
+    let path = presets::preset_path(&state.presets_dir, &trimmed_name);
+    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    state::enqueue_engine_command(&state, cmd_kind::SET_GRAPH, content.clone())?;
+    // Keep active_preset in sync on load for consistency.
+    let _ = write_active_preset(&settings, &trimmed_name);
+    Ok(content)
+}
+
+#[tauri::command]
+pub fn list_presets(
+    state: tauri::State<'_, EngineState>,
+    license: tauri::State<'_, AppLicenseState>,
+    settings: tauri::State<'_, AppSettingsState>,
+) -> Result<Vec<String>, String> {
+    let names = list_preset_names(&state.presets_dir)?;
+    if state::has_pro_license(&license) {
+        return Ok(names);
+    }
+    // Free tier: only expose the active preset if it exists on disk.
+    let active = read_active_preset(&settings);
+    if active.is_empty() {
+        return Ok(Vec::new());
+    }
+    if names.iter().any(|n| *n == active) {
+        Ok(vec![active])
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub fn delete_preset(
+    name: String,
+    state: tauri::State<'_, EngineState>,
+    license: tauri::State<'_, AppLicenseState>,
+    settings: tauri::State<'_, AppSettingsState>,
+) -> Result<(), String> {
+    presets::validate_preset_name(&name)?;
+    let trimmed_name = name.trim().to_string();
+
+    if !state::has_pro_license(&license) {
+        let active = read_active_preset(&settings);
+        if trimmed_name != active {
+            return Err(
+                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets.".into(),
+            );
+        }
+    }
+
+    let path = presets::preset_path(&state.presets_dir, &trimmed_name);
+    let existed = path.exists();
+    if existed {
         fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    // If the deleted preset was the active one, clear active_preset.
+    if existed {
+        let active = read_active_preset(&settings);
+        if trimmed_name == active {
+            let _ = write_active_preset(&settings, "");
+        }
     }
     Ok(())
 }
@@ -369,21 +493,41 @@ pub fn rename_preset(
     old_name: String,
     new_name: String,
     state: tauri::State<'_, EngineState>,
+    license: tauri::State<'_, AppLicenseState>,
+    settings: tauri::State<'_, AppSettingsState>,
 ) -> Result<(), String> {
     presets::validate_preset_name(&old_name)?;
     presets::validate_preset_name(&new_name)?;
-    if old_name == new_name {
+    let old_trimmed = old_name.trim().to_string();
+    let new_trimmed = new_name.trim().to_string();
+    if old_trimmed == new_trimmed {
         return Ok(());
     }
-    let old_path = presets::preset_path(&state.presets_dir, &old_name);
-    let new_path = presets::preset_path(&state.presets_dir, &new_name);
+
+    if !state::has_pro_license(&license) {
+        let active = read_active_preset(&settings);
+        if old_trimmed != active {
+            return Err(
+                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets.".into(),
+            );
+        }
+    }
+
+    let old_path = presets::preset_path(&state.presets_dir, &old_trimmed);
+    let new_path = presets::preset_path(&state.presets_dir, &new_trimmed);
     if !old_path.exists() {
-        return Err(format!("preset not found: {old_name}"));
+        return Err(format!("preset not found: {old_trimmed}"));
     }
     if new_path.exists() {
-        return Err(format!("preset already exists: {new_name}"));
+        return Err(format!("preset already exists: {new_trimmed}"));
     }
-    fs::rename(old_path, new_path).map_err(|e| e.to_string())
+    fs::rename(old_path, new_path).map_err(|e| e.to_string())?;
+    // If the renamed preset was active, update active_preset to the new name.
+    let active = read_active_preset(&settings);
+    if old_trimmed == active {
+        let _ = write_active_preset(&settings, &new_trimmed);
+    }
+    Ok(())
 }
 
 /// Updates the minimize-to-tray preference. When enabled, closing the window

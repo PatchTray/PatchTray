@@ -43,6 +43,16 @@
     "setup": {
       "$ref": "#/$defs/setup",
       "description": "First-run setup wizard gate. Optional; missing key is migrated to completed=true when the settings file already exists."
+    },
+    "tutorial": {
+      "$ref": "#/$defs/tutorial",
+      "description": "Interactive tutorial state. Optional; missing key → keeps defaults (completed: false)."
+    },
+    "active_preset": {
+      "type": "string",
+      "maxLength": 256,
+      "default": "",
+      "description": "Last selected/saved preset name. Free tier may only use this single preset when multiple files exist."
     }
   },
   "$defs": {
@@ -102,6 +112,35 @@
           "description": "True if the user skipped the wizard (or skip-all) rather than completing every step."
         }
       }
+    },
+    "tutorial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["completed", "skipped", "current_step"],
+      "properties": {
+        "completed": {
+          "type": "boolean",
+          "default": false,
+          "description": "True after the tutorial is completed or skipped."
+        },
+        "completed_at": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "ISO-8601 timestamp when the tutorial was finished or skipped."
+        },
+        "skipped": {
+          "type": "boolean",
+          "default": false,
+          "description": "True if the user skipped the tutorial."
+        },
+        "current_step": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5,
+          "default": 0,
+          "description": "0 = not in progress; 1-5 = last active step"
+        }
+      }
     }
   },
   "examples": [
@@ -121,7 +160,14 @@
         "completed": true,
         "completed_at": "2026-07-08T12:00:00Z",
         "skipped": false
-      }
+      },
+      "tutorial": {
+        "completed": false,
+        "completed_at": null,
+        "skipped": false,
+        "current_step": 0
+      },
+      "active_preset": "Default"
     }
   ]
 }

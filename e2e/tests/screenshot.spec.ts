@@ -1,4 +1,5 @@
 import { test, expect } from '../fixtures/browser.fixture';
+import { test as baseTest } from '@playwright/test';
 import { emitMockEvent } from '../mocks/tauri-ipc';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -8,6 +9,18 @@ const __dirname = path.dirname(__filename);
 const SCREENSHOT_DIR = path.join(__dirname, '..', 'screenshots');
 
 test.describe('Visual Capture', () => {
+  baseTest('Visual Capture - Lemon Squeezy product image', async ({ page }) => {
+    const htmlPath = path.resolve(__dirname, '../../assets/lemonsqueezy-product-image.html');
+    await page.goto(`file://${htmlPath}`);
+    await page.setViewportSize({ width: 1600, height: 1200 });
+    await page.waitForLoadState('networkidle');
+    await page.waitForTimeout(1000);
+    await page.screenshot({
+      path: path.resolve(__dirname, '../../assets/lemonsqueezy-product-1600x1200.png'),
+      fullPage: false,
+    });
+  });
+
   test('capture full application screenshot', async ({ page }) => {
     // Wait for React to finish rendering
     await page.waitForTimeout(1000);

@@ -42,6 +42,7 @@ type SettingsDialogProps = {
   onRemovePluginDir: (dir: string) => void;
   disabledPlugins: string[];
   onTogglePluginDisabled: (path: string) => void;
+  onReplayGuide?: () => void;
 };
 
 const TABS: { id: SettingsTab; label: string }[] = [
@@ -81,6 +82,7 @@ export function SettingsDialog({
   onRemovePluginDir,
   disabledPlugins,
   onTogglePluginDisabled,
+  onReplayGuide,
 }: SettingsDialogProps) {
   const tabRefs = useRef<Record<SettingsTab, HTMLButtonElement | null>>({
     audio: null,
@@ -116,7 +118,7 @@ export function SettingsDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 font-sans"
+      className="fixed inset-0 z-[130] flex items-center justify-center bg-black/80 p-6 font-sans"
       role="presentation"
       onKeyDown={(event) => {
         if (event.key === "Escape") {
@@ -243,6 +245,7 @@ export function SettingsDialog({
                   onHardwareAccelerationChange={onHardwareAccelerationChange}
                   uiScale={uiScale}
                   onUiScaleChange={onUiScaleChange}
+                  onReplayGuide={onReplayGuide}
                 />
               </div>
             )}
@@ -411,6 +414,7 @@ type PreferencesSettingsProps = {
   onHardwareAccelerationChange: (checked: boolean) => void;
   uiScale: number;
   onUiScaleChange: (scale: number) => void;
+  onReplayGuide?: () => void;
 };
 
 function PreferencesSettings({
@@ -422,6 +426,7 @@ function PreferencesSettings({
   onHardwareAccelerationChange,
   uiScale,
   onUiScaleChange,
+  onReplayGuide,
 }: PreferencesSettingsProps) {
   return (
     <div className="flex flex-col gap-6">
@@ -478,6 +483,24 @@ function PreferencesSettings({
           // scale the canvas, control frames, and panel density between 75% and 150%.
         </p>
       </div>
+
+      {onReplayGuide && (
+        <div className="flex flex-col gap-2 border border-[#e5e5e5]/10 bg-[#0a090d] p-4">
+          <div className="flex items-center justify-between">
+            <FieldLabel>interactive guide</FieldLabel>
+          </div>
+          <button
+            type="button"
+            onClick={onReplayGuide}
+            className="self-start border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
+          >
+            [ replay guide ]
+          </button>
+          <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+            // restart the interactive canvas guide from step 1
+          </p>
+        </div>
+      )}
     </div>
   );
 }

@@ -51,8 +51,10 @@ export type SetupWizardProps = {
   /**
    * Called when user finishes or skip-alls.
    * Parent persists settings + setup.completed (may be async).
+   * `options.startTutorial` is true when the user chose the interactive guide
+   * on the finish step; false (or omitted) means open a blank canvas.
    */
-  onComplete: (draft: SetupWizardDraft) => void | Promise<void>;
+  onComplete: (draft: SetupWizardDraft, options?: { startTutorial?: boolean }) => void | Promise<void>;
 };
 
 const STEP_TITLES = [
@@ -104,13 +106,13 @@ export function SetupWizard({
   }, []);
 
   const finishAndClose = useCallback(
-    (finalDraft: SetupWizardDraft) => {
+    (finalDraft: SetupWizardDraft, options?: { startTutorial?: boolean }) => {
       if (closing) return;
       const reducedMotion =
         typeof window !== "undefined" &&
         window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const run = () => {
-        void Promise.resolve(onComplete(finalDraft));
+        void Promise.resolve(onComplete(finalDraft, options));
       };
       if (reducedMotion) {
         run();
@@ -128,7 +130,10 @@ export function SetupWizard({
       return;
     }
     if (step >= TOTAL_STEPS) {
-      finishAndClose(draft);
+      // goNext on the finish step is no longer the primary path — the forked
+      // buttons call finishAndClose directly. Keep this as a safe fallback
+      // that opens a blank canvas (no guide).
+      finishAndClose(draft, { startTutorial: false });
       return;
     }
     setStep((s) => Math.min(TOTAL_STEPS, s + 1));
@@ -142,7 +147,8 @@ export function SetupWizard({
     const nextDraft = { ...draft, skippedAny: true };
     setDraft(nextDraft);
     if (step >= TOTAL_STEPS) {
-      finishAndClose(nextDraft);
+      // Skipping on the finish step = decline the guide → blank canvas.
+      finishAndClose(nextDraft, { startTutorial: false });
       return;
     }
     setStep((s) => Math.min(TOTAL_STEPS, s + 1));
@@ -153,7 +159,8 @@ export function SetupWizard({
       ...draft,
       skippedAny: true,
     };
-    finishAndClose(nextDraft);
+    // skip-all = decline the guide → blank canvas.
+    finishAndClose(nextDraft, { startTutorial: false });
   }, [draft, finishAndClose]);
 
   // Focus trap + Escape = skip step
@@ -231,7 +238,8 @@ export function SetupWizard({
   };
 
   const stepLabel = STEP_TITLES[step - 1] ?? "setup";
-  const primaryLabel = step === TOTAL_STEPS ? "open canvas" : "next";
+  // Finish step uses forked buttons with literal labels; non-finish uses "next".
+  const primaryLabel = "next";
 
   return (
     <div
@@ -365,39 +373,50 @@ export function SetupWizard({
         </div>
 
         {/* Footer */}
-        <div className="flex shrink-0 items-center justify-between border-t border-[#e5e5e5]/10 px-6 py-4">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-t border-[#e5e5e5]/10 px-4 sm:px-6 py-4">
           <button
             type="button"
             onClick={skipStep}
-            className="font-mono text-xs lowercase tracking-normal text-[#b2b2b2] hover:text-[#e5e5e5] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+            className="font-mono text-xs lowercase tracking-normal text-[#b2b2b2] hover:text-[#e5e5e5] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
           >
             [ skip ]
           </button>
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-2 min-w-0">
             {step > 1 && (
               <button
                 type="button"
                 onClick={goBack}
-                className="font-mono text-xs lowercase tracking-normal text-[#b2b2b2] hover:text-[#e5e5e5] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+                className="font-mono text-xs lowercase tracking-normal text-[#b2b2b2] hover:text-[#e5e5e5] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
               >
                 [ back ]
               </button>
             )}
             {step === TOTAL_STEPS ? (
-              <button
-                type="button"
-                onClick={() => {
-                  finishAndClose(draft);
-                }}
-                className="font-mono text-xs lowercase tracking-normal text-[#00ff66] hover:text-[#33ff88] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
-              >
-                [ {primaryLabel} ]
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    finishAndClose(draft, { startTutorial: false });
+                  }}
+                  className="font-mono text-xs lowercase tracking-normal text-[#b2b2b2] hover:text-[#e5e5e5] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
+                >
+                  [ open blank canvas ]
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    finishAndClose(draft, { startTutorial: true });
+                  }}
+                  className="font-mono text-xs lowercase tracking-normal text-[#ff6600] hover:text-[#ff8833] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
+                >
+                  [ start interactive guide ]
+                </button>
+              </>
             ) : (
               <button
                 type="button"
                 onClick={goNext}
-                className="font-mono text-xs lowercase tracking-normal text-[#ff6600] hover:text-[#ff8833] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+                className="font-mono text-xs lowercase tracking-normal text-[#ff6600] hover:text-[#ff8833] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
               >
                 [ {primaryLabel} ]
               </button>

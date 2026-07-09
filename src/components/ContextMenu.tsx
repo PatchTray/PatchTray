@@ -9,6 +9,7 @@ export interface ContextMenuItem {
   isHeader?: boolean;
   isDivider?: boolean;
   submenu?: ContextMenuItem[];
+  dataTour?: string;
 }
 
 interface ContextMenuProps {
@@ -112,6 +113,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
           >
             <button
               disabled={item.disabled}
+              data-tour={item.dataTour}
               onClick={() => {
                 if (!item.disabled && item.onClick) {
                   item.onClick();
@@ -196,6 +198,7 @@ function SubMenu({ items, onClose, parentX }: SubMenuProps) {
           <button
             key={index}
             disabled={item.disabled}
+            data-tour={item.dataTour}
             onClick={() => {
               if (!item.disabled && item.onClick) {
                 item.onClick();

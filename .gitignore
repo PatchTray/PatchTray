@@ -36,3 +36,6 @@ blob-report/
 local_doc/
 AGENTS.md
 
+# OpenCode deepwork session state
+.slim/deepwork/
+

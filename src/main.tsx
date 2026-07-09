@@ -5,6 +5,7 @@ import { EditorTitleBar } from "./components/EditorTitleBar";
 import { TrayMenu } from "./components/TrayMenu";
 import { AppDialogProvider } from "./components/AppDialog";
 import { AppToastProvider } from "./components/AppToast";
+import { TutorialProvider } from "./tutorial/TutorialProvider";
 import "./index.css";
 
 // Suppress the native WebView context menu app-wide. Editable text fields
@@ -30,7 +31,11 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <AppDialogProvider>
       <AppToastProvider>
-        {view === "editor-titlebar" ? <EditorTitleBar /> : view === "tray-menu" ? <TrayMenu /> : <App />}
+        {view === "editor-titlebar" ? <EditorTitleBar /> : view === "tray-menu" ? <TrayMenu /> : (
+          <TutorialProvider>
+            <App />
+          </TutorialProvider>
+        )}
       </AppToastProvider>
     </AppDialogProvider>
   </React.StrictMode>

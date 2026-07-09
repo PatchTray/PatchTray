@@ -59,6 +59,14 @@ export interface SetupState {
   skipped: boolean;
 }
 
+export interface TutorialState {
+  completed: boolean;
+  completed_at?: string | null;
+  skipped: boolean;
+  /** 0 = not in progress; 1–5 = last active step */
+  current_step: number;
+}
+
 /**
  * Backend settings document (`%APPDATA%/<identifier>/settings.json`).
  * Validated on the Rust side before save.
@@ -71,6 +79,9 @@ export interface AppSettings {
   preferences: AppPreferences;
   plugin_directories: string[];
   setup: SetupState;
+  tutorial: TutorialState;
+  /** Last selected/saved preset name. Free tier may only use this single preset. */
+  active_preset: string;
 }
 
 export const SETTINGS_SCHEMA_URL =
@@ -80,6 +91,13 @@ export const DEFAULT_SETUP_STATE: SetupState = {
   completed: false,
   completed_at: null,
   skipped: false,
+};
+
+export const DEFAULT_TUTORIAL_STATE: TutorialState = {
+  completed: false,
+  completed_at: null,
+  skipped: false,
+  current_step: 0,
 };
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -94,6 +112,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   plugin_directories: ["C:\\Program Files\\Common Files\\VST3"],
   // Cold-install default; backend migrates existing files without setup → completed.
   setup: { ...DEFAULT_SETUP_STATE },
+  tutorial: { ...DEFAULT_TUTORIAL_STATE },
+  active_preset: "",
 };
 
 /** Widget kind chosen by the descriptor classifier (mirrors C++ `WidgetType`). */
