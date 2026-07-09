@@ -38,7 +38,7 @@ function usePrefersReducedMotion(): boolean {
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const handler = (e: MediaQueryListEvent) => setReduced(e.matches);
+    const handler = (e: MediaQueryListEvent) => { setReduced(e.matches); };
     mq.addEventListener("change", handler);
     return () => mq.removeEventListener("change", handler);
   }, []);
@@ -360,7 +360,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
         <input
           ref={editInputRef}
           value={editText}
-          onChange={(e) => setEditText(e.target.value)}
+          onChange={(e) => { setEditText(e.target.value); }}
           onKeyDown={onEditKeyDown}
           onBlur={commitEdit}
           className="absolute font-mono text-[9px] text-center bg-[#0e1013] border border-[#ff6600] rounded-none px-1 py-0.5 w-14 outline-none"

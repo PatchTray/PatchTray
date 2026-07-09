@@ -85,7 +85,7 @@ export function Segmented({ nodeId, param, onCommit }: SegmentedProps) {
               role="radio"
               aria-checked={isActive}
               tabIndex={-1}
-              onClick={() => select(i)}
+              onClick={() => { select(i); }}
               className="relative flex-1 py-1 px-1 text-center cursor-pointer transition-colors"
               style={{
                 background: "transparent",

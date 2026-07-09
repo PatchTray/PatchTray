@@ -39,6 +39,63 @@ export interface LicenseInfo {
   last_verified_at?: number | null;
 }
 
+/** Nested preferences under settings.json `preferences`. */
+export interface AppPreferences {
+  ui_scale: number;
+  start_with_windows: boolean;
+  minimize_to_system_tray: boolean;
+  hardware_acceleration: boolean;
+}
+
+/**
+ * First-run setup wizard gate under settings.json `setup`.
+ * Cold install (missing settings.json) → completed: false.
+ * Existing files without a setup key migrate to completed: true on load.
+ */
+export interface SetupState {
+  completed: boolean;
+  /** ISO-8601 timestamp when setup finished or was skipped. */
+  completed_at?: string | null;
+  skipped: boolean;
+}
+
+/**
+ * Backend settings document (`%APPDATA%/<identifier>/settings.json`).
+ * Validated on the Rust side before save.
+ * JSON Schema: json_schema/settings.schema.json
+ */
+export interface AppSettings {
+  /** Optional; backend always rewrites this on save. */
+  $schema?: string;
+  selected_device: string;
+  preferences: AppPreferences;
+  plugin_directories: string[];
+  setup: SetupState;
+}
+
+export const SETTINGS_SCHEMA_URL =
+  "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json";
+
+export const DEFAULT_SETUP_STATE: SetupState = {
+  completed: false,
+  completed_at: null,
+  skipped: false,
+};
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  $schema: SETTINGS_SCHEMA_URL,
+  selected_device: "",
+  preferences: {
+    ui_scale: 100,
+    start_with_windows: false,
+    minimize_to_system_tray: true,
+    hardware_acceleration: true,
+  },
+  plugin_directories: ["C:\\Program Files\\Common Files\\VST3"],
+  // Cold-install default; backend migrates existing files without setup → completed.
+  setup: { ...DEFAULT_SETUP_STATE },
+};
+
 /** Widget kind chosen by the descriptor classifier (mirrors C++ `WidgetType`). */
 export type WidgetType =
   | "Knob"

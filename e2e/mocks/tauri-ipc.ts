@@ -30,6 +30,39 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     }),
     deactivate_license: () => null,
     set_minimize_to_tray: () => null,
+    get_settings: () => ({
+      $schema: "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json",
+      selected_device: "",
+      preferences: {
+        ui_scale: 100,
+        start_with_windows: false,
+        minimize_to_system_tray: true,
+        hardware_acceleration: true,
+      },
+      plugin_directories: ["C:\\\\Program Files\\\\Common Files\\\\VST3"],
+      // E2E defaults to completed so existing browser tests never open the wizard.
+      setup: {
+        completed: true,
+        completed_at: "2026-01-01T00:00:00Z",
+        skipped: false,
+      },
+    }),
+    update_settings: (args) => args?.next ?? {
+      $schema: "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json",
+      selected_device: "",
+      preferences: {
+        ui_scale: 100,
+        start_with_windows: false,
+        minimize_to_system_tray: true,
+        hardware_acceleration: true,
+      },
+      plugin_directories: ["C:\\\\Program Files\\\\Common Files\\\\VST3"],
+      setup: {
+        completed: true,
+        completed_at: "2026-01-01T00:00:00Z",
+        skipped: false,
+      },
+    },
     enumerate_devices: () => null,
     open_device: () => null,
     close_device: () => null,

@@ -148,7 +148,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
       setDialog({
         type: "alert",
         confirmLabel: opts.confirmLabel || "ok",
-        resolve: () => resolve(),
+        resolve: () => { resolve(); },
         ...opts,
       });
     });
@@ -161,7 +161,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
         type: "confirm",
         confirmLabel: opts.confirmLabel || "yes",
         cancelLabel: opts.cancelLabel || "no",
-        resolve: (value) => resolve(value === true),
+        resolve: (value) => { resolve(value === true); },
         ...opts,
       });
     });
@@ -174,7 +174,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
         type: "prompt",
         confirmLabel: opts.confirmLabel || "ok",
         cancelLabel: opts.cancelLabel || "cancel",
-        resolve: (value) => resolve(typeof value === "string" ? value : null),
+        resolve: (value) => { resolve(typeof value === "string" ? value : null); },
         ...opts,
       });
     });
@@ -219,7 +219,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
                   ref={inputRef}
                   type="text"
                   value={inputValue}
-                  onChange={(e) => setInputValue(e.target.value)}
+                  onChange={(e) => { setInputValue(e.target.value); }}
                   className="h-8 w-full rounded-none border border-[#e5e5e5]/15 bg-[#0a090d] px-3 py-1 font-mono text-xs lowercase text-[#f5f5f5] outline-none transition-colors focus:border-[#ff6600] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] tracking-normal"
                 />
               )}

@@ -92,7 +92,7 @@ export function AppToastProvider({ children }: { children: React.ReactNode }) {
             key={toast.id}
             className={`pointer-events-auto ${exitingIds.has(toast.id) ? "te-toast-exit" : "animate-toast-in"}`}
           >
-            <ToastCard {...toast} onDismiss={() => dismissToast(toast.id)} />
+            <ToastCard {...toast} onDismiss={() => { dismissToast(toast.id); }} />
           </div>
         ))}
       </div>
@@ -104,7 +104,7 @@ function ToastCard({ message, type, duration, onDismiss }: Omit<ToastItem, "id">
   useEffect(() => {
     if (duration === Infinity) return;
     const timer = setTimeout(onDismiss, duration);
-    return () => clearTimeout(timer);
+    return () => { clearTimeout(timer); };
   }, [duration, onDismiss]);
 
   const ledClass = 

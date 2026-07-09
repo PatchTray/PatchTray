@@ -10,6 +10,7 @@ type HeaderProps = {
   onPresetChange: (name: string) => void;
   onLoadPreset: () => void;
   onSavePreset: () => void;
+  onRenamePreset: () => void;
   onDeletePreset: () => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
@@ -26,6 +27,7 @@ export function Header({
   onPresetChange,
   onLoadPreset,
   onSavePreset,
+  onRenamePreset,
   onDeletePreset,
   onOpenSettings,
   onMinimizeToTray,
@@ -56,7 +58,7 @@ export function Header({
         <div className="flex items-center gap-2">
           <select
             value={selectedPreset}
-            onChange={(e) => onPresetChange(e.target.value)}
+            onChange={(e) => { onPresetChange(e.target.value); }}
             className="h-7 bg-[#0f0e12] font-sans text-xs tracking-tight lowercase text-[#f5f5f5] border border-[#e5e5e5]/15 px-2 py-1 outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] cursor-pointer hover:border-[#e5e5e5]/30 transition-colors"
           >
             <option value="">no preset</option>
@@ -78,6 +80,15 @@ export function Header({
             title="Save Preset"
           >
             [ save ]
+          </button>
+
+          <button
+            onClick={onRenamePreset}
+            disabled={!selectedPreset}
+            className="h-7 px-2 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+            title="Rename Preset"
+          >
+            [ rename ]
           </button>
 
           <button

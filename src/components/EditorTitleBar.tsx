@@ -34,7 +34,7 @@ export function EditorTitleBar() {
       </span>
       <div className="flex items-center gap-0.5">
         <button
-          onClick={() => win.minimize()}
+          onClick={() => { win.minimize(); }}
           className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#e5e5e5]/10 transition-colors cursor-pointer text-[11px]"
           title="Minimize"
         >

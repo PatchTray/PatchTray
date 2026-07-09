@@ -15,7 +15,7 @@ function JackInner() {
 /** Plays the node entrance animation once on mount, then removes the class. */
 function useNodeEntrance() {
   const [entering, setEntering] = useState(true);
-  const onAnimationEnd = useCallback(() => setEntering(false), []);
+  const onAnimationEnd = useCallback(() => { setEntering(false); }, []);
   return { entering, onAnimationEnd };
 }
 
@@ -420,8 +420,8 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
                           className="w-full bg-[#0f0e12] text-[#f5f5f5] font-mono text-[9px] tracking-[0.08em] px-2 py-1 rounded-none outline-none border border-transparent focus:border-[#ff6600]"
                           placeholder="search params..."
                           value={searchQuery}
-                          onChange={(e) => setSearchQuery(e.target.value)}
-                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => { setSearchQuery(e.target.value); }}
+                          onClick={(e) => { e.stopPropagation(); }}
                         />
                       </div>
                       <div className="overflow-y-auto flex-1 flex flex-col pt-1">

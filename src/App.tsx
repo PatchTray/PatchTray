@@ -23,13 +23,23 @@ import { FloatingToolbar } from "./components/FloatingToolbar";
 import { Header } from "./components/Header";
 import { nodeTypes } from "./components/PatchNode";
 import { SettingsDialog } from "./components/SettingsDialog";
+import { SetupIntro } from "./components/SetupIntro";
+import { SetupWizard, type SetupWizardDraft } from "./components/SetupWizard";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { ContextMenu, type ContextMenuItem } from "./components/ContextMenu";
 import { useAppDialog } from "./components/AppDialog";
 import { useAppToast } from "./components/AppToast";
 import { eventLabels, channelNames } from "./constants";
-import type { DeviceState, EngineEvent, LicenseInfo, PatchNodeData, PluginLibraryItem, Telemetry, ParamDescriptor } from "./types";
+import type { AppPreferences, AppSettings, DeviceState, EngineEvent, LicenseInfo, PatchNodeData, PluginLibraryItem, Telemetry, ParamDescriptor } from "./types";
+import { DEFAULT_APP_SETTINGS } from "./types";
+
+type SettingsPatch = {
+  selected_device?: string;
+  preferences?: Partial<AppPreferences>;
+  plugin_directories?: string[];
+  setup?: AppSettings["setup"];
+};
 import { graphToFlow, parseJson, serializeGraph, graphSignature } from "./utils/graphUtils";
 import { parameterStore } from "./stores/parameterStore";
 import { meterStore } from "./stores/meterStore";
@@ -84,19 +94,89 @@ function App() {
     }
   }, [theme]);
 
+  /**
+   * True only after the native window has been shown and painted.
+   * SetupIntro waits on this so boot CSS does not run while visible:false
+   * (white-flash prevention) and finish before the user sees the window.
+   */
+  const [windowRevealed, setWindowRevealed] = useState(false);
+
+  // Main window starts hidden (tauri.conf visible:false) to avoid WebView2 white flash.
+  // Reveal after first paint. Empty deps only — appWindow is a new object each render
+  // and must not be a dependency (that re-ran show/setFocus every update and stole focus).
+  // No setFocus: close-to-tray + continuous focus would fight the user.
+  // SetupIntro is mounted only after windowRevealed so boot CSS never runs while hidden.
+  useEffect(() => {
+    let cancelled = false;
+    let revealTimer: number | undefined;
+    const frame = requestAnimationFrame(() => {
+      void getCurrentWindow()
+        .show()
+        .then(async () => {
+          if (cancelled) return;
+          // Wait until the OS reports visible, then settle so the first frame is carbon.
+          try {
+            const win = getCurrentWindow();
+            for (let i = 0; i < 60; i++) {
+              if (cancelled) return;
+              if (await win.isVisible()) break;
+              await new Promise((r) => {
+                window.setTimeout(r, 16);
+              });
+            }
+          } catch {
+            /* browser / e2e */
+          }
+          if (cancelled) return;
+          requestAnimationFrame(() => {
+            if (cancelled) return;
+            // Longer settle: WebView2 can report visible before the user sees the surface.
+            revealTimer = window.setTimeout(() => {
+              if (!cancelled) setWindowRevealed(true);
+            }, 200);
+          });
+        })
+        .catch((err) => {
+          console.error("Failed to show main window:", err);
+          if (!cancelled) setWindowRevealed(true);
+        });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      if (revealTimer !== undefined) window.clearTimeout(revealTimer);
+    };
+  }, []);
+
   const [engineRunning, setEngineRunning] = useState(false);
   const [devices, setDevices] = useState<string[]>([]);
-  const [selectedDevice, setSelectedDevice] = useState(() => {
-    return localStorage.getItem("selectedDevice") || "";
-  });
+  // Restored from settings.json via get_settings on init (not localStorage).
+  const [selectedDevice, setSelectedDevice] = useState("");
+  const settingsHydrated = useRef(false);
+  /** Latest settings snapshot for partial updates (avoids stale closures). */
+  const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
   const [deviceState, setDeviceState] = useState<DeviceState>(initialDeviceState);
   const [telemetry, setTelemetry] = useState<Telemetry>(initialTelemetry);
   const [latencySamples, setLatencySamples] = useState(0);
   const [pluginLatencies, setPluginLatencies] = useState<Record<string, number>>({});
   const [presets, setPresets] = useState<string[]>([]);
-  const [selectedPreset, setSelectedPreset] = useState("");
+  const [selectedPreset, setSelectedPreset] = useState(
+    () => localStorage.getItem("selectedPreset") || "",
+  );
+  const didAutoloadPreset = useRef(false);
   const [licenseInfo, setLicenseInfo] = useState<LicenseInfo>({ edition: "PatchTray Free", is_pro: false });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /**
+   * First-run setup flow.
+   * null = not yet decided (settings still loading);
+   * true = first run (intro then wizard); false = hide (completed / migrated / dismissed).
+   */
+  const [showSetupWizard, setShowSetupWizard] = useState<boolean | null>(null);
+  /** Intro plays once before the wizard panel on first run. */
+  const [showSetupIntro, setShowSetupIntro] = useState(false);
+  const [setupFinishing, setSetupFinishing] = useState(false);
+  /** Ref mirror for async engine listeners (avoid opening ASIO mid-setup). */
+  const setupInProgressRef = useRef(false);
   const [portConfigNodeId, setPortConfigNodeId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<GraphContextMenuState | null>(null);
   const [activeTab, setActiveTab] = useState<"audio" | "preferences" | "license" | "plugins">("audio");
@@ -107,10 +187,10 @@ function App() {
   const [isScanning, setIsScanning] = useState(false);
   const [reactFlowInstance, setReactFlowInstance] = useState<ReactFlowInstance<Node<PatchNodeData>, Edge> | null>(null);
 
-  const [pluginDirs, setPluginDirs] = useState<string[]>(() => {
-    const saved = localStorage.getItem("pluginDirs");
-    return saved ? JSON.parse(saved) : ["C:\\Program Files\\Common Files\\VST3"];
-  });
+  // Restored from settings.json `plugin_directories` on init.
+  const [pluginDirs, setPluginDirs] = useState<string[]>(() => [
+    ...DEFAULT_APP_SETTINGS.plugin_directories,
+  ]);
 
   const [disabledPlugins, setDisabledPlugins] = useState<string[]>(() => {
     const saved = localStorage.getItem("disabledPlugins");
@@ -128,10 +208,6 @@ function App() {
   });
 
   useEffect(() => {
-    localStorage.setItem("pluginDirs", JSON.stringify(pluginDirs));
-  }, [pluginDirs]);
-
-  useEffect(() => {
     localStorage.setItem("disabledPlugins", JSON.stringify(disabledPlugins));
   }, [disabledPlugins]);
 
@@ -142,6 +218,15 @@ function App() {
   useEffect(() => {
     localStorage.setItem("outputGain", outputGain.toString());
   }, [outputGain]);
+
+  useEffect(() => {
+    const unlistenPromise = listen("open-settings", () => {
+      setSettingsOpen(true);
+    });
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
 
   const scanPlugins = useCallback(async (dirs: string[] | any = pluginDirs) => {
     const dirsArray = Array.isArray(dirs) ? dirs : pluginDirs;
@@ -172,10 +257,11 @@ function App() {
       );
   }, [libraryPlugins, searchQuery, disabledPlugins]);
 
-  const [startWithWindows, setStartWithWindows] = useState(() => localStorage.getItem("startWithWindows") === "true");
-  const [minimizeToTray, setMinimizeToTray] = useState(() => localStorage.getItem("minimizeToTray") !== "false");
-  const [hardwareAcceleration, setHardwareAcceleration] = useState(() => localStorage.getItem("hardwareAcceleration") !== "false");
-  const [uiScale, setUiScale] = useState(() => Number(localStorage.getItem("uiScale")) || 100);
+  // Preference toggles restored from settings.json on init.
+  const [startWithWindows, setStartWithWindows] = useState(false);
+  const [minimizeToTray, setMinimizeToTray] = useState(true);
+  const [hardwareAcceleration, setHardwareAcceleration] = useState(true);
+  const [uiScale, setUiScale] = useState(100);
   const [mockPro, setMockPro] = useState(() => localStorage.getItem("mockPro") === "true");
 
   const isProActive = licenseInfo.is_pro || mockPro;
@@ -218,22 +304,27 @@ function App() {
   }, []);
 
   const lastSentParams = useRef<Map<string, { value: number; time: number }>>(new Map());
-  const pendingParamTimeouts = useRef<Map<string, any>>(new Map());
+  const pendingParamTimeouts = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  /** Latest intended value per param key — used when flushing throttled set_param before save. */
+  const pendingParamValues = useRef<Map<string, number>>(new Map());
 
   const setParamThrottled = useCallback((nodeId: string, paramId: number, valueNorm: number) => {
     const key = `${nodeId}:${paramId}`;
+    pendingParamValues.current.set(key, valueNorm);
     const now = Date.now();
     const last = lastSentParams.current.get(key) ?? { value: 0, time: 0 };
     const timeSinceLast = now - last.time;
 
     const doInvoke = () => {
-      lastSentParams.current.set(key, { value: valueNorm, time: Date.now() });
+      const value = pendingParamValues.current.get(key) ?? valueNorm;
+      lastSentParams.current.set(key, { value, time: Date.now() });
       const pending = pendingParamTimeouts.current.get(key);
       if (pending) {
         clearTimeout(pending);
         pendingParamTimeouts.current.delete(key);
       }
-      invoke("set_param", { nodeId, paramId, valueNorm }).catch((e) =>
+      pendingParamValues.current.delete(key);
+      invoke("set_param", { nodeId, paramId, valueNorm: value }).catch((e) =>
         console.error("Failed to set param:", e)
       );
     };
@@ -248,6 +339,33 @@ function App() {
       const timeout = setTimeout(doInvoke, 50 - timeSinceLast);
       pendingParamTimeouts.current.set(key, timeout);
     }
+  }, []);
+
+  /** Flush any throttled set_param calls so engine state matches UI before GET_GRAPH. */
+  const flushPendingParams = useCallback(async () => {
+    const pending = Array.from(pendingParamTimeouts.current.entries());
+    if (pending.length === 0) return;
+
+    for (const [key, timeout] of pending) {
+      clearTimeout(timeout);
+      pendingParamTimeouts.current.delete(key);
+      const value = pendingParamValues.current.get(key);
+      if (value === undefined) continue;
+      pendingParamValues.current.delete(key);
+      const sep = key.lastIndexOf(":");
+      if (sep <= 0) continue;
+      const nodeId = key.slice(0, sep);
+      const paramId = Number(key.slice(sep + 1));
+      if (!Number.isFinite(paramId)) continue;
+      lastSentParams.current.set(key, { value, time: Date.now() });
+      try {
+        await invoke("set_param", { nodeId, paramId, valueNorm: value });
+      } catch (e) {
+        console.error("Failed to flush param:", e);
+      }
+    }
+    // Brief settle so the control/message thread can apply setValue before getStateInformation.
+    await new Promise((r) => setTimeout(r, 30));
   }, []);
 
   const handleSetParam = useCallback((id: string, paramId: number, valueNorm: number) => {
@@ -530,21 +648,37 @@ function App() {
     return nodes.find((n) => n.id === portConfigNodeId);
   }, [nodes, portConfigNodeId]);
 
-  useEffect(() => {
-    localStorage.setItem("startWithWindows", String(startWithWindows));
-  }, [startWithWindows]);
+  /** Build + validate-save the full settings document (backend schema). */
+  const persistSettings = useCallback(async (patch: SettingsPatch) => {
+    if (!settingsHydrated.current) return;
+    const prev = settingsRef.current;
+    const next: AppSettings = {
+      selected_device: patch.selected_device ?? prev.selected_device,
+      preferences: {
+        ...prev.preferences,
+        ...(patch.preferences ?? {}),
+      },
+      plugin_directories: patch.plugin_directories ?? prev.plugin_directories,
+      // Preserve setup gate across partial preference writes.
+      setup: patch.setup ?? prev.setup ?? DEFAULT_APP_SETTINGS.setup,
+    };
+    try {
+      const saved = await invoke<AppSettings>("update_settings", { next });
+      settingsRef.current = saved;
+      // Keep UI in sync with server-side clamp/normalize.
+      setSelectedDevice(saved.selected_device);
+      setUiScale(saved.preferences.ui_scale);
+      setStartWithWindows(saved.preferences.start_with_windows);
+      setMinimizeToTray(saved.preferences.minimize_to_system_tray);
+      setHardwareAcceleration(saved.preferences.hardware_acceleration);
+      setPluginDirs(saved.plugin_directories);
+    } catch (e) {
+      console.error("Failed to persist settings:", e);
+      showToast("failed to save settings: " + String(e).toLowerCase(), { type: "error" });
+    }
+  }, [showToast]);
 
   useEffect(() => {
-    localStorage.setItem("minimizeToTray", String(minimizeToTray));
-    invoke("set_minimize_to_tray", { enabled: minimizeToTray }).catch(() => {});
-  }, [minimizeToTray]);
-
-  useEffect(() => {
-    localStorage.setItem("hardwareAcceleration", String(hardwareAcceleration));
-  }, [hardwareAcceleration]);
-
-  useEffect(() => {
-    localStorage.setItem("uiScale", String(uiScale));
     const scale = uiScale / 100;
     // Native webview zoom scales client coordinates, getBoundingClientRect and
     // devicePixelRatio consistently, keeping React Flow's coordinate math correct
@@ -570,17 +704,28 @@ function App() {
         const parsed = parseJson<string[]>(message);
         if (parsed) {
           setDevices(parsed);
-          setSelectedDevice((current) => current || parsed[0] || "");
+          // During first-run setup, never auto-pick the first enumerated driver —
+          // that would open ASIO before the user chooses (and toast open failures).
+          setSelectedDevice((current) => {
+            if (current.trim()) return current;
+            if (setupInProgressRef.current) return "";
+            return parsed[0] || "";
+          });
         }
       }
       if (kind === 7) {
         const parsed = parseJson<DeviceState>(message);
         if (parsed) {
           setDeviceState(parsed);
-          if (parsed.error_message) showToast(parsed.error_message.toLowerCase(), { type: "error" });
+          // Suppress device-state error toasts during setup (user has not confirmed a driver yet).
+          if (parsed.error_message && !setupInProgressRef.current) {
+            showToast(parsed.error_message.toLowerCase(), { type: "error" });
+          }
         }
       }
-      if (kind === 5) showToast(message.toLowerCase(), { type: "error" });
+      if (kind === 5 && !setupInProgressRef.current) {
+        showToast(message.toLowerCase(), { type: "error" });
+      }
       if (kind === 4) {
         // EVENT_WINDOW: Authoritative editor status sync from C++ engine (code 0 = open, 2 = closed, 1 = error).
         const openedPrefix = "plugin editor opened:";
@@ -662,11 +807,30 @@ function App() {
   }, []);
 
 
-  useEffect(() => {
-    if (selectedDevice) {
-      localStorage.setItem("selectedDevice", selectedDevice);
-    }
-  }, [selectedDevice]);
+  const handleSelectedDeviceChange = useCallback((device: string) => {
+    setSelectedDevice(device);
+    void persistSettings({ selected_device: device });
+  }, [persistSettings]);
+
+  const handleStartWithWindowsChange = useCallback((checked: boolean) => {
+    setStartWithWindows(checked);
+    void persistSettings({ preferences: { start_with_windows: checked } });
+  }, [persistSettings]);
+
+  const handleMinimizeToTrayChange = useCallback((checked: boolean) => {
+    setMinimizeToTray(checked);
+    void persistSettings({ preferences: { minimize_to_system_tray: checked } });
+  }, [persistSettings]);
+
+  const handleHardwareAccelerationChange = useCallback((checked: boolean) => {
+    setHardwareAcceleration(checked);
+    void persistSettings({ preferences: { hardware_acceleration: checked } });
+  }, [persistSettings]);
+
+  const handleUiScaleChange = useCallback((scale: number) => {
+    setUiScale(scale);
+    void persistSettings({ preferences: { ui_scale: scale } });
+  }, [persistSettings]);
 
   // Sync the ASIO driver name onto the ASIO Input/Output node data so the cards can display it.
   useEffect(() => {
@@ -697,7 +861,9 @@ function App() {
   const openDeviceKey = `${selectedDevice}|in${inputChannels.join(",")}|out${outputChannels.join(",")}`;
 
   useEffect(() => {
-    if (engineRunning && selectedDevice) {
+    // Do not open ASIO during first-run intro/wizard — no driver is confirmed yet.
+    if (setupInProgressRef.current || showSetupWizard === true) return;
+    if (engineRunning && selectedDevice.trim()) {
       const payload = JSON.stringify({
         device_name: selectedDevice,
         input_channels: inputChannels,
@@ -710,12 +876,43 @@ function App() {
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openDeviceKey, engineRunning, showToast]);
+  }, [openDeviceKey, engineRunning, showToast, showSetupWizard]);
 
 
   useEffect(() => {
     const initApp = async () => {
       try {
+        // Load settings before device enum so the saved driver wins over "first device".
+        try {
+          const settings = await invoke<AppSettings>("get_settings");
+          settingsRef.current = settings;
+          const savedDevice = (settings.selected_device ?? "").trim();
+          if (savedDevice) setSelectedDevice(savedDevice);
+          const prefs = settings.preferences ?? DEFAULT_APP_SETTINGS.preferences;
+          setUiScale(Math.min(150, Math.max(75, Math.round(Number(prefs.ui_scale) || 100))));
+          setStartWithWindows(!!prefs.start_with_windows);
+          setMinimizeToTray(prefs.minimize_to_system_tray !== false);
+          setHardwareAcceleration(prefs.hardware_acceleration !== false);
+          if (Array.isArray(settings.plugin_directories) && settings.plugin_directories.length > 0) {
+            setPluginDirs(settings.plugin_directories);
+          }
+          // Backend migrates missing setup key → completed:true for existing installs.
+          // Cold install (defaults) has completed:false → intro + wizard.
+          const setupCompleted = settings.setup?.completed === true;
+          const needsSetup = !setupCompleted;
+          setupInProgressRef.current = needsSetup;
+          setShowSetupWizard(needsSetup);
+          setShowSetupIntro(needsSetup);
+        } catch (e) {
+          console.error("Failed to load settings:", e);
+          // Fail closed for returning users: do not trap behind wizard if settings load fails.
+          setupInProgressRef.current = false;
+          setShowSetupWizard(false);
+          setShowSetupIntro(false);
+        } finally {
+          settingsHydrated.current = true;
+        }
+
         const running = await invoke<boolean>("engine_running");
         if (!running) {
           await invoke("start_engine");
@@ -728,10 +925,6 @@ function App() {
       }
 
       invoke<LicenseInfo>("get_license_info").then(setLicenseInfo).catch(() => {});
-      invoke<string[]>("list_presets").then((list) => {
-        setPresets(list);
-        setSelectedPreset((current) => current || list[0] || "");
-      }).catch(() => {});
     };
     initApp();
   }, [showToast]);
@@ -805,7 +998,7 @@ function App() {
       if (pendingGainTimeout.current) {
         clearTimeout(pendingGainTimeout.current);
       }
-      pendingParamTimeouts.current.forEach((timeout) => clearTimeout(timeout));
+      pendingParamTimeouts.current.forEach((timeout) => { clearTimeout(timeout); });
     };
   }, []);
 
@@ -866,14 +1059,16 @@ function App() {
     if (pluginDirs.includes(dir)) return;
     const next = [...pluginDirs, dir];
     setPluginDirs(next);
+    void persistSettings({ plugin_directories: next });
     scanPlugins(next);
-  }, [pluginDirs, scanPlugins]);
+  }, [pluginDirs, scanPlugins, persistSettings]);
 
   const handleRemovePluginDir = useCallback((dir: string) => {
     const next = pluginDirs.filter((d) => d !== dir);
     setPluginDirs(next);
+    void persistSettings({ plugin_directories: next });
     scanPlugins(next);
-  }, [pluginDirs, scanPlugins]);
+  }, [pluginDirs, scanPlugins, persistSettings]);
 
   const handleTogglePluginDisabled = useCallback((path: string) => {
     setDisabledPlugins((prev) => {
@@ -920,73 +1115,109 @@ function App() {
     [reactFlowInstance, addPluginByPath]
   );
 
-  const handlePresetChange = (name: string) => runCommand(async () => {
-    setSelectedPreset(name);
-    if (!name) return;
+  /** Stamp live ASIO driver label onto I/O nodes (presets do not store device identity). */
+  const withLiveDriverName = useCallback((flowNodes: Node<PatchNodeData>[]) => {
+    const driverName =
+      deviceState.driver_name ||
+      (deviceState.status === "Running" ? selectedDevice : "No ASIO device open");
+    return flowNodes.map((node) =>
+      node.data.type === "input" || node.data.type === "output"
+        ? { ...node, data: { ...node.data, driverName } }
+        : node,
+    );
+  }, [deviceState.driver_name, deviceState.status, selectedDevice]);
+
+  const attachPluginCallbacks = useCallback((flowNodes: Node<PatchNodeData>[]) => {
+    return flowNodes.map((node) =>
+      node.data.type === "plugin"
+        ? {
+            ...node,
+            data: {
+              ...node.data,
+              onToggleBypass: toggleBypass,
+              onDelete: deletePlugin,
+              onOpenEditor: openEditor,
+              onCloseEditor: closeEditor,
+              onToggleCollapse: toggleCollapse,
+              onPageChange: pageChange,
+              onToggleConfigure: toggleConfigure,
+              onUpdateParamGrid: updateParamGrid,
+              onSetParam: handleSetParam,
+            },
+          }
+        : node,
+    );
+  }, [
+    toggleBypass,
+    deletePlugin,
+    openEditor,
+    closeEditor,
+    toggleCollapse,
+    pageChange,
+    toggleConfigure,
+    updateParamGrid,
+    handleSetParam,
+  ]);
+
+  const applyLoadedPreset = useCallback(async (name: string) => {
     const preset = await invoke<string>("load_preset", { name });
     const restored = graphToFlow(preset);
-    
-    // Attach all required callbacks to the restored plugin nodes
-    const nodesWithCallbacks = restored.nodes.map(node => node.data.type === "plugin" ? {
-      ...node,
-      data: {
-        ...node.data,
-        onToggleBypass: toggleBypass,
-        onDelete: deletePlugin,
-        onOpenEditor: openEditor,
-        onCloseEditor: closeEditor,
-        onToggleCollapse: toggleCollapse,
-        onPageChange: pageChange,
-        onToggleConfigure: toggleConfigure,
-        onUpdateParamGrid: updateParamGrid,
-        onSetParam: handleSetParam,
-      }
-    } : node);
-
+    const nodesWithCallbacks = withLiveDriverName(attachPluginCallbacks(restored.nodes));
     setNodes(nodesWithCallbacks);
     setEdges(restored.edges);
     nodesWithCallbacks.forEach((node) => {
       if (node.data.type === "plugin") {
-        invoke("get_plugin_params", { nodeId: node.id }).catch((err) => console.error("Rescan params failed:", err));
+        invoke("get_plugin_params", { nodeId: node.id }).catch((err) =>
+          console.error("Rescan params failed:", err),
+        );
       }
     });
+  }, [attachPluginCallbacks, withLiveDriverName, setNodes, setEdges]);
+
+  // Persist selection so restart can restore + autoload the same preset.
+  useEffect(() => {
+    if (selectedPreset) {
+      localStorage.setItem("selectedPreset", selectedPreset);
+    } else {
+      localStorage.removeItem("selectedPreset");
+    }
+  }, [selectedPreset]);
+
+  // After the engine is up, restore the last selected preset (if it still exists).
+  useEffect(() => {
+    if (!engineRunning || didAutoloadPreset.current) return;
+    didAutoloadPreset.current = true;
+
+    void (async () => {
+      try {
+        const list = await invoke<string[]>("list_presets");
+        setPresets(list);
+        const saved = localStorage.getItem("selectedPreset") || "";
+        if (saved && list.includes(saved)) {
+          setSelectedPreset(saved);
+          await applyLoadedPreset(saved);
+        } else {
+          setSelectedPreset("");
+        }
+      } catch (e) {
+        console.error("Failed to restore presets:", e);
+      }
+    })();
+  }, [engineRunning, applyLoadedPreset]);
+
+  const handlePresetChange = (name: string) => runCommand(async () => {
+    setSelectedPreset(name);
+    if (!name) return;
+    await applyLoadedPreset(name);
   });
 
   const loadPreset = () => runCommand(async () => {
     if (!selectedPreset) return;
-    const preset = await invoke<string>("load_preset", { name: selectedPreset });
-    const restored = graphToFlow(preset);
-
-    const nodesWithCallbacks = restored.nodes.map(node => node.data.type === "plugin" ? {
-      ...node,
-      data: {
-        ...node.data,
-        onToggleBypass: toggleBypass,
-        onDelete: deletePlugin,
-        onOpenEditor: openEditor,
-        onCloseEditor: closeEditor,
-        onToggleCollapse: toggleCollapse,
-        onPageChange: pageChange,
-        onToggleConfigure: toggleConfigure,
-        onUpdateParamGrid: updateParamGrid,
-        onSetParam: handleSetParam,
-      }
-    } : node);
-
-    setNodes(nodesWithCallbacks);
-    setEdges(restored.edges);
-    nodesWithCallbacks.forEach((node) => {
-      if (node.data.type === "plugin") {
-        invoke("get_plugin_params", { nodeId: node.id }).catch((err) => console.error("Rescan params failed:", err));
-      }
-    });
+    await applyLoadedPreset(selectedPreset);
   });
-
-  const applyGraph = () => runCommand(() => invoke("set_graph", { graphJson: serializeGraph(nodes, edges) }));
 
   const refreshPresets = () => invoke<string[]>("list_presets").then((list) => {
     setPresets(list);
-    setSelectedPreset((current) => current || list[0] || "");
   });
 
   const savePreset = () => runCommand(async () => {
@@ -995,18 +1226,83 @@ function App() {
       showToast("saving presets requires patchtray pro.", { type: "warning" });
       return;
     }
-    const name = await showDialogPrompt({
-      title: "system // preset",
-      message: "preset name",
-      defaultValue: selectedPreset || "Default",
-      confirmLabel: "save",
-      cancelLabel: "cancel"
+
+    // Selected preset → overwrite in place. "no preset" → prompt for a new name.
+    let name = selectedPreset.trim();
+    if (!name) {
+      const prompted = await showDialogPrompt({
+        title: "system // preset",
+        message: "preset name",
+        defaultValue: "Default",
+        confirmLabel: "save",
+        cancelLabel: "cancel",
+      });
+      if (!prompted) return;
+      name = prompted.trim();
+      if (!name) return;
+    }
+
+    // Ensure last knob moves reach the engine before state capture.
+    await flushPendingParams();
+    const uiGraph = serializeGraph(nodes, edges);
+
+    // Graph is already live — do not set_graph before save (empty state rebuild
+    // stalled the control thread and raced param polling). save_preset is
+    // fire-and-forget; completion arrives on "preset-saved".
+    // Subscribe BEFORE invoke so we cannot miss a fast completion event.
+    let settled = false;
+    let resolveSaved!: (v: { ok: boolean; name: string; error?: string }) => void;
+    let rejectSaved!: (e: Error) => void;
+    const saved = new Promise<{ ok: boolean; name: string; error?: string }>((resolve, reject) => {
+      resolveSaved = resolve;
+      rejectSaved = reject;
     });
-    if (!name) return;
-    await applyGraph();
-    await invoke("save_preset", { name, currentUiGraph: serializeGraph(nodes, edges) });
+
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      unlisten();
+      rejectSaved(new Error("preset save timed out"));
+    }, 10000);
+
+    const unlisten = await listen<{ ok: boolean; name: string; error?: string }>(
+      "preset-saved",
+      (event) => {
+        if (settled) return;
+        if (event.payload.name !== name) return;
+        settled = true;
+        window.clearTimeout(timer);
+        unlisten();
+        resolveSaved(event.payload);
+      },
+    );
+
+    await invoke("save_preset", { name, currentUiGraph: uiGraph });
+    const result = await saved;
+    if (!result.ok) {
+      throw new Error(result.error || "preset save failed");
+    }
     await refreshPresets();
     setSelectedPreset(name);
+    showToast(`preset saved: ${name.toLowerCase()}`, { type: "success" });
+  });
+
+  const renamePreset = () => runCommand(async () => {
+    if (!selectedPreset) return;
+    const prompted = await showDialogPrompt({
+      title: "system // preset",
+      message: "rename preset",
+      defaultValue: selectedPreset,
+      confirmLabel: "rename",
+      cancelLabel: "cancel",
+    });
+    if (!prompted) return;
+    const newName = prompted.trim();
+    if (!newName || newName === selectedPreset) return;
+    await invoke("rename_preset", { oldName: selectedPreset, newName });
+    await refreshPresets();
+    setSelectedPreset(newName);
+    showToast(`preset renamed: ${newName.toLowerCase()}`, { type: "success" });
   });
 
   const deletePreset = () => runCommand(async () => {
@@ -1027,10 +1323,105 @@ function App() {
     setLicenseInfo(await invoke<LicenseInfo>("get_license_info"));
   });
 
+  /** Wizard-only activate: returns success without toast-blocking the flow. */
+  const activateLicenseFromWizard = useCallback(async (key: string): Promise<boolean> => {
+    try {
+      const info = await invoke<LicenseInfo>("activate_license", { licenseKey: key });
+      setLicenseInfo(info);
+      return info.is_pro === true;
+    } catch (e) {
+      console.error("Wizard license activation failed:", e);
+      return false;
+    }
+  }, []);
+
+  const handleSetupIntroComplete = useCallback(() => {
+    setShowSetupIntro(false);
+  }, []);
+
+  // Keep ref in sync for engine-event handlers.
+  useEffect(() => {
+    setupInProgressRef.current = showSetupWizard === true;
+  }, [showSetupWizard]);
+
+  /**
+   * Finish / skip-all: write full settings document + setup.completed, apply UI, dismiss.
+   * License activation already ran in-wizard if the user chose pro.
+   */
+  const handleSetupWizardComplete = useCallback(async (draft: SetupWizardDraft) => {
+    if (setupFinishing) return;
+    setSetupFinishing(true);
+
+    const selected = draft.selectedDevice.trim();
+    if (selected) setSelectedDevice(selected);
+    setUiScale(draft.uiScale);
+    setStartWithWindows(draft.startWithWindows);
+    setMinimizeToTray(draft.minimizeToTray);
+    setHardwareAcceleration(draft.hardwareAcceleration);
+
+    const completedAt = new Date().toISOString();
+    const next: AppSettings = {
+      ...settingsRef.current,
+      selected_device: selected || settingsRef.current.selected_device || "",
+      preferences: {
+        ...settingsRef.current.preferences,
+        ui_scale: draft.uiScale,
+        start_with_windows: draft.startWithWindows,
+        minimize_to_system_tray: draft.minimizeToTray,
+        hardware_acceleration: draft.hardwareAcceleration,
+      },
+      plugin_directories:
+        settingsRef.current.plugin_directories?.length > 0
+          ? settingsRef.current.plugin_directories
+          : DEFAULT_APP_SETTINGS.plugin_directories,
+      setup: {
+        completed: true,
+        completed_at: completedAt,
+        skipped: draft.skippedAny,
+      },
+    };
+
+    try {
+      if (!settingsHydrated.current) {
+        settingsHydrated.current = true;
+      }
+      const saved = await invoke<AppSettings>("update_settings", { next });
+      settingsRef.current = saved;
+      setSelectedDevice(saved.selected_device);
+      setUiScale(saved.preferences.ui_scale);
+      setStartWithWindows(saved.preferences.start_with_windows);
+      setMinimizeToTray(saved.preferences.minimize_to_system_tray);
+      setHardwareAcceleration(saved.preferences.hardware_acceleration);
+      setPluginDirs(saved.plugin_directories);
+    } catch (e) {
+      console.error("Failed to persist setup settings:", e);
+      showToast("failed to save setup: " + String(e).toLowerCase(), { type: "error" });
+      // Still dismiss so the user is not trapped; they can re-open settings.
+      settingsRef.current = next;
+    } finally {
+      setupInProgressRef.current = false;
+      setShowSetupIntro(false);
+      setShowSetupWizard(false);
+      setSetupFinishing(false);
+    }
+  }, [setupFinishing, showToast]);
+
   const handleMockProChange = (checked: boolean) => {
     setMockPro(checked);
     localStorage.setItem("mockPro", String(checked));
+    invoke("set_mock_pro", { enabled: checked }).catch((e) =>
+      console.error("Failed to sync mock pro:", e)
+    );
   };
+
+  // Sync persisted mock-pro toggle to backend on mount (localStorage alone does not unlock Rust gates).
+  useEffect(() => {
+    if (localStorage.getItem("mockPro") === "true") {
+      invoke("set_mock_pro", { enabled: true }).catch((e) =>
+        console.error("Failed to restore mock pro:", e)
+      );
+    }
+  }, []);
 
   const nodesRef = useRef(nodes);
   const edgesRef = useRef(edges);
@@ -1058,7 +1449,7 @@ function App() {
         })
         .catch(() => {});
     }, 700);
-    return () => window.clearTimeout(handle);
+    return () => { window.clearTimeout(handle); };
   }, [graphSig, engineRunning]);
 
   const contextMenuItems = useMemo<ContextMenuItem[]>(() => {
@@ -1165,7 +1556,7 @@ function App() {
           },
           {
             label: showMiniMap ? "hide minimap" : "show minimap",
-            onClick: () => setShowMiniMap((val) => !val),
+            onClick: () => { setShowMiniMap((val) => !val); },
           },
           { isDivider: true },
           {
@@ -1265,9 +1656,10 @@ function App() {
         onPresetChange={handlePresetChange}
         onLoadPreset={loadPreset}
         onSavePreset={savePreset}
+        onRenamePreset={renamePreset}
         onDeletePreset={deletePreset}
-        onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onToggleTheme={() => { setTheme(theme === "dark" ? "light" : "dark"); }}
+        onOpenSettings={() => { setSettingsOpen(true); }}
         onMinimizeToTray={() => appWindow.hide()}
         onMinimize={() => appWindow.minimize()}
         onToggleMaximize={() => appWindow.toggleMaximize()}
@@ -1319,7 +1711,7 @@ function App() {
           >
             <FloatingToolbar
               showMiniMap={showMiniMap}
-              onToggleMiniMap={() => setShowMiniMap((value) => !value)}
+              onToggleMiniMap={() => { setShowMiniMap((value) => !value); }}
             />
             {showMiniMap && (
               <div className="absolute bottom-4 right-4 z-50 flex w-[180px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] font-mono text-[9px] lowercase tracking-[0.08em] text-[#b2b2b2]">
@@ -1369,25 +1761,66 @@ function App() {
         totalLatencySamples={totalLatencySamples}
         pluginLatencyMs={pluginLatencyMs}
         hardwareLatencyMs={hardwareLatencyMs}
+        onOpenSettings={() => { setSettingsOpen(true); }}
       />
 
-      {settingsOpen && (
+      {/* Carbon boot shield: hide the live canvas from first paint until first-run is
+          decided and (if needed) SetupIntro has taken over. Without this, settings IPC
+          + windowRevealed lag leaves a few frames of the regular app before the intro. */}
+      {(showSetupWizard === null ||
+        (showSetupWizard === true && showSetupIntro)) && (
+        <div
+          className="fixed inset-0 z-[190] bg-[#0f0e12]"
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Full-page boot intro — mount ONLY after window is shown so CSS starts on a
+          visible surface (never while visible:false). SetupIntro arms on its own mount. */}
+      {showSetupWizard === true && showSetupIntro && windowRevealed && (
+        <SetupIntro key="setup-intro-boot" onComplete={handleSetupIntroComplete} />
+      )}
+
+      {/* Wizard over dimmed live canvas (initial app state) after intro dismiss. */}
+      {showSetupWizard === true && !showSetupIntro && (
+        <SetupWizard
+          devices={devices}
+          initialDevice={selectedDevice}
+          initialUiScale={uiScale}
+          initialStartWithWindows={startWithWindows}
+          initialMinimizeToTray={minimizeToTray}
+          initialHardwareAcceleration={hardwareAcceleration}
+          licenseInfo={licenseInfo}
+          onSoftToast={(message) => {
+            showToast(message, { type: "warning" });
+          }}
+          onUiScalePreview={(scale) => {
+            setUiScale(scale);
+          }}
+          onActivateLicense={activateLicenseFromWizard}
+          onComplete={(draft) => {
+            void handleSetupWizardComplete(draft);
+          }}
+        />
+      )}
+
+      {settingsOpen && showSetupWizard !== true && (
         <SettingsDialog
           activeTab={activeTab}
           onActiveTabChange={setActiveTab}
           isProActive={isProActive}
           devices={devices}
           selectedDevice={selectedDevice}
-          onSelectedDeviceChange={setSelectedDevice}
+          onSelectedDeviceChange={handleSelectedDeviceChange}
           deviceState={deviceState}
           startWithWindows={startWithWindows}
-          onStartWithWindowsChange={setStartWithWindows}
+          onStartWithWindowsChange={handleStartWithWindowsChange}
           minimizeToTray={minimizeToTray}
-          onMinimizeToTrayChange={setMinimizeToTray}
+          onMinimizeToTrayChange={handleMinimizeToTrayChange}
           hardwareAcceleration={hardwareAcceleration}
-          onHardwareAccelerationChange={setHardwareAcceleration}
+          onHardwareAccelerationChange={handleHardwareAccelerationChange}
           uiScale={uiScale}
-          onUiScaleChange={setUiScale}
+          onUiScaleChange={handleUiScaleChange}
           licenseInfo={licenseInfo}
           licenseKey={licenseKey}
           onLicenseKeyChange={setLicenseKey}
@@ -1395,7 +1828,7 @@ function App() {
           onMockProChange={handleMockProChange}
           onActivateLicense={activateLicense}
           onDeactivateLicense={deactivateLicense}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => { setSettingsOpen(false); }}
           libraryPlugins={libraryPlugins}
           pluginDirs={pluginDirs}
           onAddPluginDir={handleAddPluginDir}
@@ -1408,7 +1841,7 @@ function App() {
       {configNode && (
         <PortConfigDialog
           node={configNode}
-          onClose={() => setPortConfigNodeId(null)}
+          onClose={() => { setPortConfigNodeId(null); }}
           onSave={(portType, selectedChannels) => handleSavePortConfig(configNode.id, portType, selectedChannels)}
         />
       )}
@@ -1418,7 +1851,7 @@ function App() {
           x={contextMenu.x}
           y={contextMenu.y}
           items={contextMenuItems}
-          onClose={() => setContextMenu(null)}
+          onClose={() => { setContextMenu(null); }}
         />
       )}
     </main>
@@ -1507,7 +1940,7 @@ function PortConfigDialog({
             <div className="flex gap-6">
               <button
                 type="button"
-                onClick={() => handlePortTypeChange("mono")}
+                onClick={() => { handlePortTypeChange("mono"); }}
                 className={`relative pb-1.5 text-[11px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
                   portType === "mono" ? "text-[#ff6600] font-normal" : "text-[#b2b2b2] hover:text-white"
                 }`}
@@ -1519,7 +1952,7 @@ function PortConfigDialog({
               </button>
               <button
                 type="button"
-                onClick={() => handlePortTypeChange("stereo")}
+                onClick={() => { handlePortTypeChange("stereo"); }}
                 className={`relative pb-1.5 text-[11px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
                   portType === "stereo" ? "text-[#ff6600] font-normal" : "text-[#b2b2b2] hover:text-white"
                 }`}
@@ -1553,7 +1986,7 @@ function PortConfigDialog({
                     >
                       <button
                         type="button"
-                        onClick={() => handleToggleChannel(chL)}
+                        onClick={() => { handleToggleChannel(chL); }}
                         title={nameL}
                         className="w-10 h-10 rounded-none border border-neutral-700 hover:border-neutral-200 flex items-center justify-center transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                         style={{
@@ -1584,7 +2017,7 @@ function PortConfigDialog({
                     >
                       <button
                         type="button"
-                        onClick={() => handleToggleChannel(chR)}
+                        onClick={() => { handleToggleChannel(chR); }}
                         title={nameR}
                         className="w-10 h-10 rounded-none border border-neutral-700 hover:border-neutral-200 flex items-center justify-center transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                         style={{

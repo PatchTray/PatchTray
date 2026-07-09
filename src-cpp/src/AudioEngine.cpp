@@ -342,6 +342,11 @@ struct AudioEngine::Impl {
     // matches session_generation and it no-ops (stale lambda). This makes the
     // non-blocking (fire-and-forget) open/close safe against reuse of the engine.
     std::atomic<std::uint64_t> session_generation{0};
+    // While GET_GRAPH is capturing plugin state, skip 30Hz param polling so the
+    // message thread is not flooded with callAsync work that can stall capture.
+    std::atomic<bool> graph_capture_pending{false};
+    // Bumps each poll_plugin_parameters invocation; stale fire-and-forget lambdas no-op.
+    std::atomic<std::uint64_t> param_poll_generation{0};
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
     std::thread control_thread;
 
@@ -1923,6 +1928,12 @@ struct AudioEngine::Impl {
     }
 
     void get_graph() {
+        // Pause 30Hz param polling for the duration of capture so callAsync work
+        // does not compete with getStateInformation on the message thread.
+        graph_capture_pending.store(true, std::memory_order_release);
+        // Invalidate any in-flight fire-and-forget param poll lambdas.
+        param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
+
         auto build_graph_json = [this]() -> juce::String {
             std::lock_guard<std::mutex> lock(plugin_mutex);
             juce::String graph_json;
@@ -1964,38 +1975,40 @@ struct AudioEngine::Impl {
             return graph_json;
         };
 
+        // Capture on the message thread via callAsync (getStateInformation is safest
+        // there for hosted VST3). Do NOT use MessageManagerLock here: locking from the
+        // control thread while the UI/message thread is busy freezes the app.
         auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-        if (mm != nullptr && !mm->isThisTheMessageThread()) {
+        juce::String graph_json_out;
+        if (mm == nullptr) {
+            dbg_log("get_graph: WARNING MessageManager is null, skipping get_graph.");
+            graph_json_out = "{}";
+        } else if (mm->isThisTheMessageThread()) {
+            graph_json_out = build_graph_json();
+        } else {
             auto graph_json = std::make_shared<juce::String>();
             auto done = std::make_shared<juce::WaitableEvent>();
             auto completed = std::make_shared<std::atomic<bool>>(false);
 
             safe_call_async_blocking(mm, [alive = this->alive, build_graph_json, graph_json] {
-                // D3: build_graph_json captures `this` and reads Impl members
-                // (plugin_mutex, active_graph). If the engine is being destroyed
-                // this lambda must not run against a partially-destroyed object.
                 if (!*alive) return;
                 *graph_json = build_graph_json();
             }, done, completed);
 
-            const bool signaled = done->wait(2000);
+            const bool signaled = done->wait(3000);
             if (!signaled && !completed->load(std::memory_order_acquire)) {
-                dbg_log("get_graph: WARNING wait(2000) TIMED OUT — callAsync never executed!");
-                push_event(Event{EVENT_GRAPH_STATE, 0, "{}"});
+                dbg_log("get_graph: WARNING wait(3000) TIMED OUT — callAsync never executed!");
+                graph_json_out = "{}";
             } else {
                 if (!signaled) {
                     dbg_log("get_graph: wait timed out but lambda reports completed (race)");
                 }
-                push_event(Event{EVENT_GRAPH_STATE, 0, graph_json->toStdString()});
-            }
-        } else {
-            if (mm != nullptr) {
-                push_event(Event{EVENT_GRAPH_STATE, 0, build_graph_json().toStdString()});
-            } else {
-                dbg_log("get_graph: WARNING MessageManager is null, skipping get_graph.");
-                push_event(Event{EVENT_GRAPH_STATE, 0, "{}"});
+                graph_json_out = *graph_json;
             }
         }
+
+        push_event(Event{EVENT_GRAPH_STATE, 0, graph_json_out.toStdString()});
+        graph_capture_pending.store(false, std::memory_order_release);
     }
 
     // -----------------------------------------------------------------------
@@ -2161,19 +2174,28 @@ struct AudioEngine::Impl {
     // rescans ALL parameters for changes (performEdit fallback), emitting
     // EVENT_METER_UPDATE and EVENT_PARAMETER_CHANGED respectively.
     //
+    // Fire-and-forget on the message thread: the control thread must never
+    // wait(500) per plugin (that stalled GET_GRAPH and caused UI freezes).
+    // Captures are by value; a generation token drops superseded lambdas.
+    //
     // MVP NOTE: The proper performEdit capture requires implementing
     // IComponentHandler and passing it to IEditController::setComponentHandler.
     // That is deferred (TODO Phase 7+). This polling fallback rescans all
     // params at 30 Hz and diffs against lastParamValues. It is less efficient
     // but correct, and avoids COM handler implementation complexity.
     void poll_plugin_parameters() {
-        // Snapshot the cache entries we need to poll under the lock, then
-        // release the lock before marshalling to the message thread.
+        if (graph_capture_pending.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        // Snapshot under lock, then release before posting to the message thread.
+        // Descriptors are copied so the lambda never holds pointers into cache
+        // that set_graph may relocate. lastValues is written back under the lock.
         struct PollEntry {
             std::string node_id;
-            juce::AudioPluginInstance* plugin;
-            juce::Array<ParamDescriptor>* descriptors;
-            std::vector<double>* lastValues;
+            juce::AudioPluginInstance* plugin = nullptr;
+            juce::Array<ParamDescriptor> descriptors;
+            std::vector<double> lastValuesSnapshot;
         };
         std::vector<PollEntry> entries;
         {
@@ -2181,8 +2203,12 @@ struct AudioEngine::Impl {
             entries.reserve(plugin_cache.size());
             for (auto& kv : plugin_cache) {
                 if (kv.second.instance != nullptr && !kv.second.paramDescriptors.isEmpty()) {
-                    entries.push_back({kv.first, kv.second.instance.get(),
-                                       &kv.second.paramDescriptors, &kv.second.lastParamValues});
+                    PollEntry e;
+                    e.node_id = kv.first;
+                    e.plugin = kv.second.instance.get();
+                    e.descriptors = kv.second.paramDescriptors;
+                    e.lastValuesSnapshot = kv.second.lastParamValues;
+                    entries.push_back(std::move(e));
                 }
             }
         }
@@ -2195,30 +2221,30 @@ struct AudioEngine::Impl {
             return;
         }
 
-        for (auto& e : entries) {
-            // Build the meter + changed-param JSON on the message thread (reads
-            // must happen there). Use a blocking-safe wrapper so the values are
-            // consistent within one poll tick.
-            auto meters_json = std::make_shared<juce::String>();
-            auto changed_json = std::make_shared<juce::StringArray>();
-            auto done = std::make_shared<juce::WaitableEvent>();
-            auto completed = std::make_shared<std::atomic<bool>>(false);
+        const auto poll_gen = param_poll_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
 
-            safe_call_async_blocking(mm, [alive = this->alive, &e, meters_json, changed_json] {
-                if (!*alive) return;
+        // Fire-and-forget: control thread must not wait. Capture entries by value
+        // (no stack refs). Generation + graph_capture_pending drop superseded work.
+        safe_call_async(mm, [alive = this->alive, this, poll_gen, entries = std::move(entries)]() mutable {
+            if (!*alive) return;
+            if (param_poll_generation.load(std::memory_order_acquire) != poll_gen) return;
+            if (graph_capture_pending.load(std::memory_order_acquire)) return;
+
+            for (auto& e : entries) {
+                if (e.plugin == nullptr) continue;
+
                 auto& params = e.plugin->getParameters();
                 juce::String meters;
                 meters << "{\"node_id\":\"" << juce::String(e.node_id) << "\",\"meters\":[";
                 bool first_meter = true;
-                changed_json->clear();
+                juce::StringArray changed;
 
-                for (int i = 0; i < e.descriptors->size() && i < static_cast<int>(params.size()); ++i) {
-                    const auto& d = (*e.descriptors)[i];
+                for (int i = 0; i < e.descriptors.size() && i < static_cast<int>(params.size()); ++i) {
+                    const auto& d = e.descriptors.getReference(i);
                     auto* p = params[i];
                     if (p == nullptr) continue;
                     const double current = static_cast<double>(p->getValue());
 
-                    // Meter polling: read-only params.
                     if (d.widgetType == WidgetType::Meter) {
                         if (!first_meter) meters << ",";
                         first_meter = false;
@@ -2228,38 +2254,49 @@ struct AudioEngine::Impl {
                                << "\"}";
                     }
 
-                    // performEdit polling fallback: diff ALL params against lastValues.
-                    if (i < static_cast<int>(e.lastValues->size())) {
-                        const double prev = (*e.lastValues)[static_cast<std::size_t>(i)];
+                    if (i < static_cast<int>(e.lastValuesSnapshot.size())) {
+                        const double prev = e.lastValuesSnapshot[static_cast<std::size_t>(i)];
                         if (std::abs(current - prev) > 1e-6) {
-                            (*e.lastValues)[static_cast<std::size_t>(i)] = current;
+                            e.lastValuesSnapshot[static_cast<std::size_t>(i)] = current;
                             juce::String c;
                             c << "{\"node_id\":\"" << juce::String(e.node_id)
                               << "\",\"param_id\":" << static_cast<juce::int64>(d.id)
                               << ",\"value_norm\":" << juce::String(current, 6)
                               << ",\"plain\":\"" << p->getText(static_cast<float>(current), 1024).replace("\"", "\\\"")
                               << "\"}";
-                            changed_json->add(c);
+                            changed.add(c);
                         }
                     }
                 }
                 meters << "]}";
-                *meters_json = meters;
-            }, done, completed);
 
-            const bool signaled = done->wait(500);
-            if (!signaled && !completed->load(std::memory_order_acquire)) {
-                dbg_logf("poll_plugin_parameters: timed out for node %s", e.node_id.c_str());
-                continue;
-            }
+                // Write lastValues back under the cache lock (control thread may mutate cache).
+                {
+                    std::lock_guard<std::mutex> lock(plugin_mutex);
+                    auto it = plugin_cache.find(e.node_id);
+                    if (it != plugin_cache.end()) {
+                        auto& stored = it->second.lastParamValues;
+                        if (stored.size() < e.lastValuesSnapshot.size()) {
+                            stored.resize(e.lastValuesSnapshot.size(), 0.0);
+                        }
+                        for (std::size_t i = 0; i < e.lastValuesSnapshot.size() && i < stored.size(); ++i) {
+                            stored[i] = e.lastValuesSnapshot[i];
+                        }
+                    }
+                }
 
-            if (meters_json->isNotEmpty()) {
-                push_event(Event{EVENT_METER_UPDATE, 0, meters_json->toStdString()});
+                if (!*alive) return;
+                if (param_poll_generation.load(std::memory_order_acquire) != poll_gen) return;
+                if (graph_capture_pending.load(std::memory_order_acquire)) return;
+
+                if (meters.isNotEmpty()) {
+                    push_event(Event{EVENT_METER_UPDATE, 0, meters.toStdString()});
+                }
+                for (const auto& c : changed) {
+                    push_event(Event{EVENT_PARAMETER_CHANGED, 0, c.toStdString()});
+                }
             }
-            for (const auto& c : *changed_json) {
-                push_event(Event{EVENT_PARAMETER_CHANGED, 0, c.toStdString()});
-            }
-        }
+        });
     }
 
     void publish_telemetry() {

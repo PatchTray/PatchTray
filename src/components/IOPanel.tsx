@@ -195,7 +195,7 @@ export function IOPanel({
     };
 
     animFrameId = requestAnimationFrame(updateMeters);
-    return () => cancelAnimationFrame(animFrameId);
+    return () => { cancelAnimationFrame(animFrameId); };
   }, []);
 
   const formatDb = (db: number) => {
@@ -244,7 +244,7 @@ export function IOPanel({
           <div className="flex items-center justify-between w-full">
             <span className="text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2]">input</span>
             <button
-              onClick={() => setInClipped(false)}
+              onClick={() => { setInClipped(false); }}
               className={`w-3 h-3 rounded-none cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
                 inClipped
                   ? "bg-[#ef4444]"
@@ -375,7 +375,7 @@ export function IOPanel({
           <div className="flex items-center justify-between w-full">
             <span className="text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2]">output</span>
             <button
-              onClick={() => setOutClipped(false)}
+              onClick={() => { setOutClipped(false); }}
               className={`w-3 h-3 rounded-none cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
                 outClipped
                   ? "bg-[#ef4444]"

@@ -2,16 +2,22 @@ mod bridge;
 mod license_manager;
 mod state;
 mod presets;
+mod settings;
 mod utils;
 mod commands;
 mod event_pump;
+#[cfg(windows)]
+mod tray_dismiss;
 
 use std::fs;
 use std::sync::{Mutex, RwLock};
 use std::thread;
-use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
+use tauri::Emitter;
+
+#[derive(Default)]
+struct TrayMenuAnchor(std::sync::Mutex<Option<(tauri::Rect, tauri::PhysicalPosition<f64>)>>);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -35,6 +41,10 @@ pub fn run() {
                             let _ = window.hide();
                         }
                         // If should_minimize is false, do nothing — the window closes normally
+                    } else if label == "tray-menu" {
+                        // Tray menu closing — uninstall the outside-click hook.
+                        #[cfg(windows)]
+                        tray_dismiss::uninstall();
                     } else if label.starts_with("editor-") {
                         // Editor window: never close directly (Alt+F4 / OS close).
                         // Intercept close requests, enqueuing C++ CLOSE_PLUGIN_EDITOR; event pump handles destruction.
@@ -104,12 +114,15 @@ pub fn run() {
             utils::install_panic_hook(crash_dir);
             let _has_updater_config = utils::updater_config_exists(app.handle());
 
-            let presets_dir = app
+            let app_data_dir = app
                 .path()
                 .app_data_dir()
-                .map_err(|e| e.to_string())?
-                .join("presets");
+                .map_err(|e| e.to_string())?;
+            fs::create_dir_all(&app_data_dir).map_err(|e| e.to_string())?;
+            let presets_dir = app_data_dir.join("presets");
             fs::create_dir_all(&presets_dir).map_err(|e| e.to_string())?;
+            let settings_path = settings::settings_path(&app_data_dir);
+            let loaded_settings = settings::load_settings(&settings_path);
             let license_path = app
                 .path()
                 .app_local_data_dir()
@@ -129,10 +142,16 @@ pub fn run() {
             app.manage(state::AppLicenseState {
                 state: RwLock::new(loaded_license.clone()),
                 license_path: license_path.clone(),
+                mock_pro: std::sync::atomic::AtomicBool::new(false),
             });
             app.manage(state::MinimizeToTrayState {
-                enabled: RwLock::new(true),  // default: minimize to tray
+                enabled: RwLock::new(loaded_settings.preferences.minimize_to_system_tray),
             });
+            app.manage(state::AppSettingsState {
+                path: settings_path,
+                settings: RwLock::new(loaded_settings),
+            });
+            app.manage(TrayMenuAnchor::default());
 
             if let Some(local) = loaded_license {
                 let handle = app.handle().clone();
@@ -157,59 +176,34 @@ pub fn run() {
                     }
                 });
             }
-            let show_item = MenuItem::with_id(app, "show", "Show Main Window", true, None::<&str>)?;
-            let hide_item = MenuItem::with_id(app, "hide", "Hide to Tray", true, None::<&str>)?;
-            let separator = tauri::menu::PredefinedMenuItem::separator(app)?;
-            let exit_item = MenuItem::with_id(app, "exit", "Exit PatchTray", true, None::<&str>)?;
-
-            let tray_menu = Menu::with_items(
-                app,
-                &[
-                    &show_item,
-                    &hide_item,
-                    &separator,
-                    &exit_item,
-                ],
-            )?;
-
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
-                .menu(&tray_menu)
-                .on_menu_event(|app, event| {
-                    match event.id.as_ref() {
-                        "show" => {
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                            }
-                        }
-                        "hide" => {
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.hide();
-                            }
-                        }
-                        "exit" => {
-                            app.exit(0);
-                        }
-                        _ => {}
-                    }
-                })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
-                        button: tauri::tray::MouseButton::Left,
-                        button_state: tauri::tray::MouseButtonState::Up,
+                        rect,
+                        position,
+                        button,
+                        button_state,
                         ..
                     } = event
                     {
                         let app = tray.app_handle();
-                        if let Some(window) = app.get_webview_window("main") {
-                            let is_visible = window.is_visible().unwrap_or(false);
-                            if is_visible {
-                                let _ = window.hide();
-                            } else {
-                                let _ = window.show();
-                                let _ = window.set_focus();
+                        match (button, button_state) {
+                            (tauri::tray::MouseButton::Left, tauri::tray::MouseButtonState::Up) => {
+                                if let Some(window) = app.get_webview_window("main") {
+                                    let is_visible = window.is_visible().unwrap_or(false);
+                                    if is_visible {
+                                        let _ = window.hide();
+                                    } else {
+                                        let _ = window.show();
+                                        let _ = window.set_focus();
+                                    }
+                                }
                             }
+                            (tauri::tray::MouseButton::Right, tauri::tray::MouseButtonState::Up) => {
+                                let _ = spawn_tray_menu(app.clone(), rect, position);
+                            }
+                            _ => {}
                         }
                     }
                 })
@@ -224,6 +218,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            finalize_tray_menu,
+            tray_action,
             commands::start_engine,
             commands::stop_engine,
             commands::engine_running,
@@ -231,7 +227,10 @@ pub fn run() {
             commands::get_license_info,
             commands::activate_license,
             commands::deactivate_license,
+            commands::set_mock_pro,
             commands::set_minimize_to_tray,
+            commands::get_settings,
+            commands::update_settings,
             commands::enumerate_devices,
             commands::open_device,
             commands::close_device,
@@ -247,6 +246,7 @@ pub fn run() {
             commands::load_preset,
             commands::list_presets,
             commands::delete_preset,
+            commands::rename_preset,
             commands::scan_vst3_plugins,
             commands::pick_folder,
         ])
@@ -269,6 +269,153 @@ pub fn run() {
                 }
             }
         });
+}
+
+fn spawn_tray_menu(
+    app: tauri::AppHandle,
+    rect: tauri::Rect,
+    position: tauri::PhysicalPosition<f64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tauri::Manager;
+    const LABEL: &str = "tray-menu";
+    // Toggle: if already open, close it.
+    if let Some(existing) = app.get_webview_window(LABEL) {
+        let _ = existing.close();
+        return Ok(());
+    }
+    // Debounce: if the hook just dismissed the menu, don't re-open it.
+    // This prevents the double-toggle bug where clicking the tray icon
+    // while the menu is open causes: hook closes menu → tray click reopens it.
+    #[cfg(windows)]
+    if tray_dismiss::recently_dismissed() {
+        return Ok(());
+    }
+    if let Some(state) = app.try_state::<TrayMenuAnchor>() {
+        *state.0.lock().unwrap() = Some((rect, position));
+    }
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+    // Initial position at the cursor (logical px) to avoid flashing in the
+    // wrong spot before finalize_tray_menu repositions. The cursor position is
+    // the actual click point and is reliable across all tray implementations.
+    let init_x = (position.x / scale).max(0.0);
+    let init_y = (position.y / scale).max(0.0);
+    let win = tauri::WebviewWindowBuilder::new(
+        &app,
+        LABEL,
+        tauri::WebviewUrl::App("index.html?view=tray-menu".into()),
+    )
+    .decorations(false)
+    .resizable(false)
+    .always_on_top(true)
+    .visible(false)
+    .inner_size(160.0, 1.0)
+    .position(init_x, init_y)
+    .background_color(tauri::utils::config::Color(0x0a, 0x09, 0x0d, 0xff))
+    .build()?;
+
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        set_square_corners(hwnd.0 as usize);
+    }
+
+    // Install the outside-click dismissal hook now that the menu window exists.
+    #[cfg(windows)]
+    tray_dismiss::install(&app);
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_square_corners(hwnd: usize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    let preference = DWMWCP_DONOTROUND;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &preference as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    };
+}
+
+#[tauri::command]
+fn finalize_tray_menu(width: f64, height: f64, app: tauri::AppHandle, state: tauri::State<TrayMenuAnchor>) {
+    use tauri::Manager;
+    let Some(win) = app.get_webview_window("tray-menu") else { return; };
+    let anchor = state.0.lock().unwrap().clone();
+    let (_rect, cursor) = match anchor { Some(a) => a, None => return };
+    let scale = win.scale_factor().unwrap_or(1.0);
+
+    // Cursor position in physical pixels — the actual click point. This is
+    // reliable across all tray implementations (standard taskbar, YASB, etc.),
+    // unlike the tray icon `rect` whose coordinates can be wrong for custom bars.
+    let (cx, cy) = (cursor.x, cursor.y);
+
+    // Frontend reports CSS/logical px; convert to physical.
+    let menu_w = width * scale;
+    let menu_h = height * scale;
+
+    // Work area of the monitor containing the cursor (physical px).
+    let (wx, wy, ww, wh) = match app.monitor_from_point(cx, cy) {
+        Ok(Some(mon)) => {
+            let wa = mon.work_area();
+            (wa.position.x as f64, wa.position.y as f64, wa.size.width as f64, wa.size.height as f64)
+        }
+        _ => match app.primary_monitor() {
+            Ok(Some(mon)) => {
+                let wa = mon.work_area();
+                (wa.position.x as f64, wa.position.y as f64, wa.size.width as f64, wa.size.height as f64)
+            }
+            _ => (cx, cy, 10000.0, 10000.0),
+        },
+    };
+
+    const PAD: f64 = 4.0;
+    let pad = PAD * scale;
+
+    // Anchor the menu's top-left at the cursor, then clamp fully inside the
+    // work area. This mirrors how native context menus behave (open at cursor)
+    // and works regardless of where the tray icon lives.
+    let mut x = cx;
+    let mut y = cy;
+
+    // If the menu would overflow the right edge, open it to the left of the cursor.
+    if x + menu_w > wx + ww - pad {
+        x = (cx - menu_w).max(wx + pad);
+    }
+    // If the menu would overflow the bottom edge, open it above the cursor.
+    if y + menu_h > wy + wh - pad {
+        y = (cy - menu_h).max(wy + pad);
+    }
+
+    // Final clamp to stay inside the work area.
+    x = x.clamp(wx + pad, (wx + ww - menu_w - pad).max(wx + pad));
+    y = y.clamp(wy + pad, (wy + wh - menu_h - pad).max(wy + pad));
+
+    let _ = win.set_size(tauri::PhysicalSize::new(menu_w as u32, menu_h as u32));
+    let _ = win.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+#[tauri::command]
+fn tray_action(action: String, app: tauri::AppHandle) {
+    use tauri::Manager;
+    match action.as_str() {
+        "show" => { if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.set_focus(); } }
+        "hide" => { if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); } }
+        "settings" => { if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.set_focus(); let _ = w.emit("open-settings", ()); } }
+        "exit" => { app.exit(0); }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

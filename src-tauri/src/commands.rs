@@ -1,7 +1,8 @@
 use std::fs;
 use crate::bridge::ffi;
-use crate::state::{self, EngineState, AppLicenseState, PendingSave, cmd_kind};
+use crate::state::{self, EngineState, AppLicenseState, AppSettingsState, PendingSave, cmd_kind};
 use crate::presets;
+use crate::settings::{self, AppSettings};
 use crate::utils;
 use crate::license_manager;
 
@@ -81,6 +82,39 @@ pub fn deactivate_license(license: tauri::State<'_, AppLicenseState>) -> Result<
         let _ = license_manager::deactivate_license(&state);
     }
     license_manager::delete_local_license(&license.license_path)
+}
+
+/// Dev-only: mirrors the frontend "mock pro" toggle so backend pro gates unlock.
+#[tauri::command]
+pub fn set_mock_pro(enabled: bool, license: tauri::State<'_, AppLicenseState>) -> Result<(), String> {
+    license
+        .mock_pro
+        .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// Returns persisted app settings from `%APPDATA%/<identifier>/settings.json`.
+#[tauri::command]
+pub fn get_settings(settings: tauri::State<'_, AppSettingsState>) -> Result<AppSettings, String> {
+    settings
+        .settings
+        .read()
+        .map(|guard| guard.clone())
+        .map_err(|e| e.to_string())
+}
+
+/// Validates, normalizes, and writes the full settings document.
+/// Also syncs `preferences.minimize_to_system_tray` into runtime tray state.
+#[tauri::command]
+pub fn update_settings(
+    next: AppSettings,
+    settings: tauri::State<'_, AppSettingsState>,
+    tray: tauri::State<'_, state::MinimizeToTrayState>,
+) -> Result<AppSettings, String> {
+    let saved = settings::save_settings(&settings.path, &next)?;
+    *settings.settings.write().map_err(|e| e.to_string())? = saved.clone();
+    *tray.enabled.write().map_err(|e| e.to_string())? = saved.preferences.minimize_to_system_tray;
+    Ok(saved)
 }
 
 /// Requests an ASIO device scan on the C++ control thread. The result is
@@ -273,6 +307,9 @@ pub fn set_graph(
     state::enqueue_engine_command(&state, cmd_kind::SET_GRAPH, graph_json)
 }
 
+/// Starts an async preset save. Returns immediately after enqueueing GET_GRAPH.
+/// Completion is delivered via the `preset-saved` Tauri event:
+/// `{ "ok": true, "name": "..." }` or `{ "ok": false, "name": "...", "error": "..." }`.
 #[tauri::command]
 pub fn save_preset(
     name: String,
@@ -284,6 +321,7 @@ pub fn save_preset(
         return Err("Saving presets requires PatchTray Pro.".into());
     }
     presets::validate_preset_name(&name)?;
+
     *state.pending_save.lock().map_err(|e| e.to_string())? = Some(PendingSave {
         name,
         ui_graph: current_ui_graph,
@@ -307,7 +345,8 @@ pub fn list_presets(state: tauri::State<'_, EngineState>) -> Result<Vec<String>,
         let entry = entry.map_err(|e| e.to_string())?;
         if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
             if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {
-                names.push(stem.to_string());
+                // Decode filesystem stem → display name (e.g. g%7Cnc%7Cc → g|nc|c).
+                names.push(presets::decode_preset_filename(stem));
             }
         }
     }
@@ -323,6 +362,28 @@ pub fn delete_preset(name: String, state: tauri::State<'_, EngineState>) -> Resu
         fs::remove_file(path).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn rename_preset(
+    old_name: String,
+    new_name: String,
+    state: tauri::State<'_, EngineState>,
+) -> Result<(), String> {
+    presets::validate_preset_name(&old_name)?;
+    presets::validate_preset_name(&new_name)?;
+    if old_name == new_name {
+        return Ok(());
+    }
+    let old_path = presets::preset_path(&state.presets_dir, &old_name);
+    let new_path = presets::preset_path(&state.presets_dir, &new_name);
+    if !old_path.exists() {
+        return Err(format!("preset not found: {old_name}"));
+    }
+    if new_path.exists() {
+        return Err(format!("preset already exists: {new_name}"));
+    }
+    fs::rename(old_path, new_path).map_err(|e| e.to_string())
 }
 
 /// Updates the minimize-to-tray preference. When enabled, closing the window

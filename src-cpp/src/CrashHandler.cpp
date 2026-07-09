@@ -50,7 +50,7 @@ std::wstring widen(const std::string& text) {
 
 std::wstring crash_directory() {
     if (const char* local = std::getenv("LOCALAPPDATA")) {
-        return widen(local) + L"\\app.patchtray.desktop\\crashes";
+        return widen(local) + L"\\io.patchtray.desktop\\crashes";
     }
     return L".\\crashes";
 }

@@ -98,7 +98,7 @@ export function Dropdown({ nodeId, param, onCommit }: DropdownProps) {
         aria-activedescendant={activeDescendant}
         aria-label={param.title}
         tabIndex={0}
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => { setOpen((o) => !o); }}
         onKeyDown={onKeyDown}
         className="flex items-center justify-between w-full rounded-none px-2 py-1 cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] transition-colors"
         style={{
@@ -143,7 +143,7 @@ export function Dropdown({ nodeId, param, onCommit }: DropdownProps) {
                 role="option"
                 aria-selected={isActive}
                 data-idx={i}
-                onClick={() => select(i)}
+                onClick={() => { select(i); }}
                 className="px-2 py-1 cursor-pointer transition-colors hover:bg-[#1a1a1a]"
                 style={{
                   background: isActive ? `rgba(255,102,0,0.15)` : "transparent",

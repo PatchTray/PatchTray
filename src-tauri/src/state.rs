@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use serde::Serialize;
 use crate::bridge::ffi;
@@ -72,13 +73,24 @@ pub struct PendingSave {
 pub struct AppLicenseState {
     pub state: RwLock<Option<license_manager::LocalLicenseState>>,
     pub license_path: PathBuf,
+    /// Dev-only UI toggle: when true, pro gates behave as licensed.
+    pub mock_pro: AtomicBool,
 }
 
 pub struct MinimizeToTrayState {
     pub enabled: RwLock<bool>,
 }
 
+/// Persisted app settings (`settings.json` under app data dir).
+pub struct AppSettingsState {
+    pub path: PathBuf,
+    pub settings: RwLock<crate::settings::AppSettings>,
+}
+
 pub fn has_pro_license(license: &AppLicenseState) -> bool {
+    if license.mock_pro.load(Ordering::Relaxed) {
+        return true;
+    }
     license.state.read().map(|guard| guard.is_some()).unwrap_or(false)
 }
 

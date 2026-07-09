@@ -89,12 +89,72 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                 if let Some(ref state) = state_opt {
                     if let Ok(mut pending) = state.pending_save.lock() {
                         if let Some(save) = pending.take() {
-                            match presets::merge_ui_graph(&payload.message, &save.ui_graph) {
-                                Ok(final_json) => {
-                                    let path = presets::preset_path(&state.presets_dir, &save.name);
-                                    let _ = fs::write(path, final_json);
+                            let write_ui_fallback = |presets_dir: &std::path::Path,
+                                                     preset_name: &str,
+                                                     ui_graph: &str|
+                             -> Result<(), String> {
+                                let path = presets::preset_path(presets_dir, preset_name);
+                                let body = match serde_json::from_str::<serde_json::Value>(ui_graph)
+                                {
+                                    Ok(v) => presets::format_preset_json(v)?,
+                                    Err(_) => ui_graph.to_string(),
+                                };
+                                fs::write(path, body).map_err(|e| e.to_string())
+                            };
+
+                            let result = if payload.message.trim().is_empty()
+                                || payload.message.trim() == "{}"
+                            {
+                                // Engine capture failed/empty — still persist UI layout/routing.
+                                write_ui_fallback(
+                                    &state.presets_dir,
+                                    &save.name,
+                                    &save.ui_graph,
+                                )
+                                .map(|_| {
+                                    // Mark as partial so UI can still treat as success.
+                                    "ui-fallback".to_string()
+                                })
+                            } else {
+                                match presets::merge_ui_graph(&payload.message, &save.ui_graph) {
+                                    Ok(final_json) => {
+                                        let path =
+                                            presets::preset_path(&state.presets_dir, &save.name);
+                                        fs::write(&path, final_json)
+                                            .map(|_| "merged".to_string())
+                                            .map_err(|e| e.to_string())
+                                    }
+                                    Err(err) => {
+                                        // Merge failed — fall back to UI graph write.
+                                        write_ui_fallback(
+                                            &state.presets_dir,
+                                            &save.name,
+                                            &save.ui_graph,
+                                        )
+                                        .map(|_| format!("ui-fallback-after-merge-error: {err}"))
+                                    }
+                                }
+                            };
+
+                            match result {
+                                Ok(_) => {
+                                    let _ = app.emit(
+                                        "preset-saved",
+                                        serde_json::json!({
+                                            "ok": true,
+                                            "name": save.name,
+                                        }),
+                                    );
                                 }
                                 Err(err) => {
+                                    let _ = app.emit(
+                                        "preset-saved",
+                                        serde_json::json!({
+                                            "ok": false,
+                                            "name": save.name,
+                                            "error": err,
+                                        }),
+                                    );
                                     let _ = app.emit(
                                         "engine-event",
                                         EngineEventPayload {

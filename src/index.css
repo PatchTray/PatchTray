@@ -412,6 +412,178 @@ header {
   }
 }
 
+/* ── Setup intro (first-run hardware self-test) ─────────────────────── */
+.setup-intro-grid {
+  background-image:
+    linear-gradient(to right, rgba(178, 178, 178, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(178, 178, 178, 0.05) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+@keyframes setup-intro-line-h {
+  0% { width: 0%; opacity: 0; }
+  20% { width: 0%; opacity: 1; }
+  60% { width: 100%; opacity: 1; }
+  100% { width: 100%; opacity: 0.15; }
+}
+@keyframes setup-intro-line-v {
+  0% { height: 0%; opacity: 0; }
+  20% { height: 0%; opacity: 1; }
+  60% { height: 100%; opacity: 1; }
+  100% { height: 100%; opacity: 0.15; }
+}
+@keyframes setup-intro-draw-path {
+  to { stroke-dashoffset: 0; }
+}
+@keyframes setup-intro-fade-socket {
+  from { opacity: 0; }
+  to { opacity: 0.65; }
+}
+@keyframes setup-intro-pop-plug {
+  0% { transform: scale(0); opacity: 0; }
+  70% { transform: scale(1.08); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+@keyframes setup-intro-draw-cable {
+  from { stroke-dashoffset: 35; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes setup-intro-pulse-led {
+  0%, 100% { opacity: 0.3; }
+  50% { opacity: 1; }
+}
+/* Keep carbon core (#0f0e12) — never recolor to orange (that was orange-on-orange). */
+@keyframes setup-intro-plug-led {
+  0%, 100% { fill: #0f0e12; opacity: 0.55; }
+  50% { fill: #0f0e12; opacity: 1; }
+}
+@keyframes setup-intro-reveal-diag {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes setup-intro-wordmark-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes setup-intro-actions-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/*
+ * Idle (pre-window-show): hold frame 0 — no animation.
+ * Play: only when root has .setup-intro-play (armed after isVisible()).
+ * This avoids the white-flash fix (visible:false) eating the whole sequence.
+ */
+.setup-intro-line-h {
+  width: 0;
+  opacity: 0;
+}
+.setup-intro-line-v {
+  height: 0;
+  opacity: 0;
+}
+.setup-intro-signal-path {
+  stroke-dashoffset: 800;
+}
+.setup-intro-socket-1,
+.setup-intro-socket-2,
+.setup-intro-socket-3,
+.setup-intro-plug {
+  opacity: 0;
+}
+.setup-intro-plug {
+  transform-origin: 65px 60px;
+}
+.setup-intro-cable {
+  stroke-dasharray: 35;
+  stroke-dashoffset: 35;
+}
+.setup-intro-wordmark {
+  opacity: 0;
+}
+.setup-intro-diag-1,
+.setup-intro-diag-2,
+.setup-intro-diag-3,
+.setup-intro-diag-4 {
+  opacity: 0;
+}
+.setup-intro-actions {
+  opacity: 0;
+}
+
+.setup-intro-play .setup-intro-line-h {
+  animation: setup-intro-line-h 2.2s var(--ease-out-expo) forwards;
+}
+.setup-intro-play .setup-intro-line-v {
+  animation: setup-intro-line-v 2.2s var(--ease-out-expo) forwards;
+}
+.setup-intro-play .setup-intro-signal-path {
+  animation: setup-intro-draw-path 2.2s var(--ease-out-expo) 0.3s forwards;
+}
+.setup-intro-play .setup-intro-socket-1 {
+  animation: setup-intro-fade-socket 0.4s ease-out 0.3s forwards;
+}
+.setup-intro-play .setup-intro-socket-2 {
+  animation: setup-intro-fade-socket 0.4s ease-out 0.5s forwards;
+}
+.setup-intro-play .setup-intro-socket-3 {
+  animation: setup-intro-fade-socket 0.4s ease-out 0.7s forwards;
+}
+.setup-intro-play .setup-intro-plug {
+  animation: setup-intro-pop-plug 0.55s var(--ease-out-expo) 0.9s forwards;
+}
+.setup-intro-play .setup-intro-cable {
+  animation: setup-intro-draw-cable 0.75s var(--ease-out-expo) 1.15s forwards;
+}
+.setup-intro-play .setup-intro-plug-led {
+  animation: setup-intro-plug-led 1.5s ease-in-out 1.4s infinite;
+}
+.setup-intro-play .setup-intro-led-pulse {
+  animation: setup-intro-pulse-led 1.2s var(--ease-out-expo) infinite;
+}
+.setup-intro-play .setup-intro-wordmark {
+  animation: setup-intro-wordmark-in 0.4s var(--ease-out-expo) 1.2s forwards;
+}
+.setup-intro-play .setup-intro-diag-1 {
+  animation: setup-intro-reveal-diag 0.2s ease-out 0.4s forwards;
+}
+.setup-intro-play .setup-intro-diag-2 {
+  animation: setup-intro-reveal-diag 0.2s ease-out 0.8s forwards;
+}
+.setup-intro-play .setup-intro-diag-3 {
+  animation: setup-intro-reveal-diag 0.2s ease-out 1.2s forwards;
+}
+.setup-intro-play .setup-intro-diag-4 {
+  animation: setup-intro-reveal-diag 0.2s ease-out 1.6s forwards;
+}
+.setup-intro-play .setup-intro-actions {
+  animation: setup-intro-actions-in 0.4s var(--ease-out-expo) 1.85s forwards;
+}
+
+/* Instant composed mark when reduced motion (class set by component). */
+.setup-intro-reduced .setup-intro-line-h,
+.setup-intro-reduced .setup-intro-line-v,
+.setup-intro-reduced .setup-intro-signal-path,
+.setup-intro-reduced .setup-intro-socket-1,
+.setup-intro-reduced .setup-intro-socket-2,
+.setup-intro-reduced .setup-intro-socket-3,
+.setup-intro-reduced .setup-intro-plug,
+.setup-intro-reduced .setup-intro-cable,
+.setup-intro-reduced .setup-intro-plug-led,
+.setup-intro-reduced .setup-intro-led-pulse,
+.setup-intro-reduced .setup-intro-wordmark,
+.setup-intro-reduced .setup-intro-diag-1,
+.setup-intro-reduced .setup-intro-diag-2,
+.setup-intro-reduced .setup-intro-diag-3,
+.setup-intro-reduced .setup-intro-diag-4,
+.setup-intro-reduced .setup-intro-actions {
+  animation: none !important;
+  opacity: 1 !important;
+  transform: none !important;
+  stroke-dashoffset: 0 !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .rail-tooltip,
   .accordion-content,
@@ -437,11 +609,22 @@ header {
     opacity: 1 !important;
     transform: none !important;
   }
-  * {
-    animation-delay: 0s !important;
-    animation-duration: 0s !important;
-    animation-iteration-count: 1 !important;
+  /*
+   * Do NOT force setup-intro elements to end-state here.
+   * SetupIntro uses .setup-intro-reduced for intentional reduced-motion.
+   * A global kill made the boot sequence look "already finished" on Windows
+   * when animation effects are off / prefers-reduced-motion is set.
+   */
+  .te-transition,
+  .te-led,
+  .te-seg-indicator,
+  .te-knob-needle,
+  .accordion-content,
+  .node-card,
+  .rail-tooltip {
     transition-duration: 0s !important;
+  }
+  html {
     scroll-behavior: auto !important;
   }
 }

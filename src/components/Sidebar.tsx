@@ -65,7 +65,7 @@ export function Sidebar({
       <aside className="w-[56px] bg-[#0f0e12] border-r border-[#e5e5e5]/20 flex flex-col relative shrink-0 min-h-0 select-none z-10 font-mono text-[10px] tracking-[0.08em] font-normal">
         <button
           id="sidebar-toggle-btn"
-          onClick={() => setIsCollapsed(false)}
+          onClick={() => { setIsCollapsed(false); }}
           className="absolute top-4 -right-3 h-6 w-6 rounded-none bg-[#0f0e12] border border-[#e5e5e5]/20 flex items-center justify-center text-[#f5f5f5] hover:text-[#ff6600] hover:border-[#ff6600] cursor-pointer transition-colors duration-150 z-30 text-[11px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Expand Sidebar"
         >
@@ -86,7 +86,7 @@ export function Sidebar({
           <div className="flex flex-col gap-4 w-full px-2 flex-1 items-center">
             <div className="rail-btn-group relative flex justify-center w-full">
               <button
-                onClick={() => expandAndFocusSection("telemetry")}
+                onClick={() => { expandAndFocusSection("telemetry"); }}
                 className="w-10 h-8 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-colors duration-150 cursor-pointer flex items-center justify-center relative font-mono text-[10px] tracking-[0.08em] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                 title="ASIO Telemetry"
               >
@@ -106,12 +106,12 @@ export function Sidebar({
               outputGain={outputGain}
               onGainChange={onGainChange}
               isCollapsed={true}
-              onExpandSection={() => expandAndFocusSection("io-panel")}
+              onExpandSection={() => { expandAndFocusSection("io-panel"); }}
             />
 
             <div className="rail-btn-group relative flex justify-center w-full">
               <button
-                onClick={() => expandAndFocusSection("plugins")}
+                onClick={() => { expandAndFocusSection("plugins"); }}
                 className="w-10 h-8 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-colors duration-150 cursor-pointer flex items-center justify-center shrink-0 font-mono text-[10px] tracking-[0.08em] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                 title="VST3 Plugins"
               >
@@ -125,7 +125,7 @@ export function Sidebar({
 
           <div className="mt-auto px-2 w-full flex flex-col items-center gap-4 shrink-0">
             <button
-              onClick={() => expandAndFocusSection("telemetry")}
+              onClick={() => { expandAndFocusSection("telemetry"); }}
               className="w-3.5 h-3.5 rounded-none bg-neutral-700 hover:bg-neutral-600 transition focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
               title="telemetry status area"
             />
@@ -139,7 +139,7 @@ export function Sidebar({
     <aside className="w-[320px] bg-[#0f0e12] border-r border-[#e5e5e5]/20 flex flex-col relative z-10 shrink-0 min-h-0 font-mono text-[10px] tracking-[0.08em] font-normal">
       <button
         id="sidebar-toggle-btn"
-        onClick={() => setIsCollapsed(true)}
+        onClick={() => { setIsCollapsed(true); }}
         className="absolute top-4 -right-3 h-6 w-6 rounded-none bg-[#0f0e12] border border-[#e5e5e5]/20 flex items-center justify-center text-[#f5f5f5] hover:text-[#ff6600] hover:border-[#ff6600] cursor-pointer transition-colors duration-150 z-30 text-[11px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Collapse Sidebar"
         >
@@ -150,7 +150,7 @@ export function Sidebar({
         {/* SECTION 1: ASIO DRIVER TELEMETRY (ACCORDION) */}
         <section id="sec-telemetry" className="border-b border-[#e5e5e5]/10 transition-colors duration-150">
           <div
-            onClick={() => setTelemetryExpanded(!telemetryExpanded)}
+            onClick={() => { setTelemetryExpanded(!telemetryExpanded); }}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
@@ -235,7 +235,7 @@ export function Sidebar({
         {/* SECTION 2: MASTER I/O & GAIN (ACCORDION) */}
         <section id="sec-io-panel" className="border-b border-[#e5e5e5]/10 transition-colors duration-150">
           <div
-            onClick={() => setIoExpanded(!ioExpanded)}
+            onClick={() => { setIoExpanded(!ioExpanded); }}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
@@ -272,7 +272,7 @@ export function Sidebar({
         {/* SECTION 3: VST3 PLUGIN LIBRARY (ACCORDION) */}
         <section id="sec-plugins" className="flex-1 flex flex-col min-h-0 min-w-0">
           <div
-            onClick={() => setPluginsExpanded(!pluginsExpanded)}
+            onClick={() => { setPluginsExpanded(!pluginsExpanded); }}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
@@ -315,13 +315,13 @@ export function Sidebar({
               <input
                 type="text"
                 value={searchQuery}
-                onChange={(e) => onSearchQueryChange(e.target.value)}
+                onChange={(e) => { onSearchQueryChange(e.target.value); }}
                 className="w-full bg-[#0f0e12] hover:bg-[#e5e5e5]/5 border border-[#e5e5e5]/20 rounded-none px-3 py-1.5 text-[10px] tracking-[0.08em] outline-none placeholder:text-[#a0a0a5] text-[#f5f5f5] focus:border-[#ff6600] focus-visible:ring-1 focus-visible:ring-[#ff6600] transition-colors duration-150"
                 placeholder="search..."
               />
               {searchQuery && (
                 <button
-                  onClick={() => onSearchQueryChange("")}
+                  onClick={() => { onSearchQueryChange(""); }}
                   className="absolute right-2 top-0 bottom-0 text-[#b2b2b2] hover:text-[#ff6600] font-mono text-[10px] cursor-pointer flex items-center focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                   title="clear search"
                 >

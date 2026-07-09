@@ -176,7 +176,7 @@ export function SettingsDialog({
                     aria-selected={isActive}
                     aria-controls={`settings-panel-${tab.id}`}
                     tabIndex={isActive ? 0 : -1}
-                    onClick={() => onActiveTabChange(tab.id)}
+                    onClick={() => { onActiveTabChange(tab.id); }}
                     onKeyDown={(event) => handleTabKeyDown(event, index)}
                     className={`group flex items-center gap-2 px-3 py-2 text-xs font-medium text-left transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] ${
                       isActive
@@ -350,7 +350,7 @@ function AudioSettings({
           <select
             id="settings-asio-driver"
             value={selectedDevice}
-            onChange={(event) => onSelectedDeviceChange(event.target.value)}
+            onChange={(event) => { onSelectedDeviceChange(event.target.value); }}
             className="w-full bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#f5f5f5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] focus:border-[#ff6600]/40 cursor-pointer"
           >
             {devices.length ? (
@@ -470,7 +470,7 @@ function PreferencesSettings({
           max={150}
           step={5}
           value={uiScale}
-          onChange={(event) => onUiScaleChange(Number(event.target.value))}
+          onChange={(event) => { onUiScaleChange(Number(event.target.value)); }}
           aria-label={`user interface scale, ${uiScale} percent`}
           className="w-full h-1 bg-[#0a090d] border border-[#e5e5e5]/10 outline-none cursor-pointer appearance-none rounded-none accent-[#ff6600] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
         />
@@ -562,7 +562,7 @@ function LicenseSettings({
                 id="settings-license-key"
                 type="text"
                 value={licenseKey}
-                onChange={(event) => onLicenseKeyChange(event.target.value)}
+                onChange={(event) => { onLicenseKeyChange(event.target.value); }}
                 disabled={mockPro}
                 placeholder={mockPro ? "licensed mock pro" : "pt-xxxx-xxxx-xxxx-xxxx"}
                 aria-describedby="settings-license-key-help"
@@ -638,7 +638,7 @@ function ToggleField({ id, title, description, checked, onChange }: ToggleFieldP
         role="switch"
         aria-checked={checked}
         aria-label={title}
-        onClick={() => onChange(!checked)}
+        onClick={() => { onChange(!checked); }}
         className={`shrink-0 w-9 h-4 border flex items-center px-0.5 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 bg-[#0a090d] ${
           checked ? "border-[#ff6600] justify-end" : "border-[#e5e5e5]/30 justify-start"
         }`}
@@ -770,7 +770,7 @@ function PluginsSettings({
                 </span>
                 <button
                   type="button"
-                  onClick={() => onRemovePluginDir(dir)}
+                  onClick={() => { onRemovePluginDir(dir); }}
                   aria-label={`remove ${dir}`}
                   className="text-[#b2b2b2] hover:text-[#ef4444] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ef4444] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer text-xs font-mono tracking-normal rounded-none lowercase"
                 >
@@ -785,7 +785,7 @@ function PluginsSettings({
           <input
             type="text"
             value={newDir}
-            onChange={(event) => setNewDir(event.target.value)}
+            onChange={(event) => { setNewDir(event.target.value); }}
             onKeyDown={(event) => {
               if (event.key === "Enter") {
                 event.preventDefault();
@@ -832,14 +832,14 @@ function PluginsSettings({
           <input
             type="search"
             value={searchQuery}
-            onChange={(event) => setSearchQuery(event.target.value)}
+            onChange={(event) => { setSearchQuery(event.target.value); }}
             placeholder="search plugins…"
             aria-label="search plugins"
             className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-sans text-xs tracking-tight text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] lowercase"
           />
           <select
             value={selectedDeveloper}
-            onChange={(event) => setSelectedDeveloper(event.target.value)}
+            onChange={(event) => { setSelectedDeveloper(event.target.value); }}
             aria-label="filter by developer"
             className="bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 max-w-[160px] font-sans text-xs tracking-tight text-[#f5f5f5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] cursor-pointer lowercase"
           >
@@ -911,7 +911,7 @@ function PluginsSettings({
                       role="switch"
                       aria-checked={!isDisabled}
                       aria-label={`${isDisabled ? "enable" : "disable"} ${plugin.name}`}
-                      onClick={() => onTogglePluginDisabled(plugin.path)}
+                      onClick={() => { onTogglePluginDisabled(plugin.path); }}
                       className={`shrink-0 w-9 h-4 border flex items-center px-0.5 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 bg-[#0a090d] ${
                         !isDisabled
                           ? "border-[#ff6600] justify-end"

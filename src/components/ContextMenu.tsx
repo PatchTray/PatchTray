@@ -107,8 +107,8 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
           <div
             key={index}
             className="relative"
-            onMouseEnter={() => setHoveredIndex(index)}
-            onMouseLeave={() => setHoveredIndex(null)}
+            onMouseEnter={() => { setHoveredIndex(index); }}
+            onMouseLeave={() => { setHoveredIndex(null); }}
           >
             <button
               disabled={item.disabled}
