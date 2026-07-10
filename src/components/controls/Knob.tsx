@@ -318,7 +318,10 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
           <circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229, 229, 229, 0.1)" strokeWidth="0.5" />
 
           {/* Needle — transitions only when NOT dragging (external automation updates).
-              During pointer drag the transition is disabled for 1:1 tracking. */}
+              During pointer drag the transition is disabled for 1:1 tracking.
+              Rotation is CSS-only with view-box origin so the pivot stays at the
+              knob center (24,24). Mixing SVG transform + fill-box origin made the
+              hand appear detached when idle. */}
           <line
             x1="24"
             y1="24"
@@ -327,9 +330,12 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
             stroke={NEEDLE_COLOR}
             strokeWidth="1.75"
             strokeLinecap="round"
-            transform={`rotate(${needleRotation} 24 24)`}
             className={!isDragging && !reducedMotion ? "te-knob-needle" : undefined}
-            style={!isDragging && !reducedMotion ? { transformBox: "fill-box", transformOrigin: "center" } : undefined}
+            style={{
+              transform: `rotate(${needleRotation}deg)`,
+              transformOrigin: "24px 24px",
+              transformBox: "view-box",
+            }}
           />
 
           {/* Center dot */}

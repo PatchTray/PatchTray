@@ -1,18 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
-     xmlns:util="http://schemas.microsoft.com/wix/2006/wi">
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
   <Fragment>
-    <DirectoryRef Id="INSTALLDIR">
-      <Component Id="CloseAppFragmentComponent" Guid="*">
-        <!-- Gracefully closes the app during install/upgrade/uninstall to release ASIO/VST resources. -->
-        <util:CloseApplication
-          Id="ClosePatchTray"
-          Target="patchtray.exe"
-          CloseMessage="yes"
-          ElevatedCloseMessage="yes"
-          RebootPrompt="no"
-          Timeout="30" />
-      </Component>
-    </DirectoryRef>
+    <!-- Gracefully closes the app during install/upgrade/uninstall to release ASIO/VST resources. -->
+    <util:CloseApplication
+      Id="ClosePatchTray"
+      Target="patchtray.exe"
+      CloseMessage="yes"
+      ElevatedCloseMessage="yes"
+      RebootPrompt="no"
+      Timeout="30" />
   </Fragment>
 </Wix>
