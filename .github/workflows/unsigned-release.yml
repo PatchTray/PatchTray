@@ -1,0 +1,127 @@
+name: Unsigned release
+
+# Temporary workflow for releases before Azure Artifact Signing is configured.
+# Skips Authenticode signing but still produces the Tauri updater signature
+# (.sig) so the installed app can verify and install the update.
+#
+# Required GitHub secrets:
+#   TAURI_SIGNING_PRIVATE_KEY          — Tauri updater private key content
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD — password for the key (empty if none)
+#
+# Required GitHub variables:
+#   TAURI_UPDATER_PUBLIC_KEY — base64 public key (must match the private key)
+#   TAURI_UPDATER_ENDPOINT   — https://github.com/CyR1en/PatchTray/releases/latest/download/latest.json
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable SemVer to release (e.g. 0.2.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unsigned-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build and publish unsigned Windows release
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # pinned stable snapshot
+        with:
+          toolchain: stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run release utility tests
+        run: node --test scripts/release/*.test.mjs
+
+      - name: Validate version and prepare updater config
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          TAURI_UPDATER_ENDPOINT: ${{ vars.TAURI_UPDATER_ENDPOINT }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = $env:INPUT_VERSION
+          $overlay = Join-Path $env:RUNNER_TEMP "tauri.unsigned.conf.json"
+          node scripts/release/prepare-release.mjs --channel production --version $version --output $overlay
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_TAG=v$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TAURI_CONFIG_OVERLAY=$overlay" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build frontend and unsigned MSI
+        run: npm run tauri -- build --bundles msi --config "$env:TAURI_CONFIG_OVERLAY" --ci --no-sign
+
+      - name: Generate updater signature over the MSI
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $msiFiles = @(Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/msi" -Filter "*.msi" -File -Recurse)
+          if ($msiFiles.Count -ne 1) {
+            throw "Expected exactly one MSI, found $($msiFiles.Count)."
+          }
+
+          $msiPath = $msiFiles[0].FullName
+          $updaterSignature = "$msiPath.sig"
+          Remove-Item -LiteralPath $updaterSignature -Force -ErrorAction SilentlyContinue
+          npm run tauri -- signer sign $msiPath
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $updaterSignature)) {
+            throw "Failed to create the updater signature for the MSI."
+          }
+
+      - name: Stage release assets and latest manifest
+        shell: pwsh
+        run: |
+          node scripts/release/stage-release.mjs `
+            --channel production `
+            --version $env:RELEASE_VERSION `
+            --tag $env:RELEASE_TAG `
+            --bundle-dir src-tauri/target/release/bundle/msi `
+            --output-dir release `
+            --server-url $env:GITHUB_SERVER_URL `
+            --repository $env:GITHUB_REPOSITORY
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets
+          path: release
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @(Get-ChildItem -LiteralPath "release" -File | ForEach-Object { $_.FullName })
+          gh release create $env:RELEASE_TAG @assets `
+            --verify-tag `
+            --title "PatchTray $env:RELEASE_TAG" `
+            --generate-notes `
+            --latest
