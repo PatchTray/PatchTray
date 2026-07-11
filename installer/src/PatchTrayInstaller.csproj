@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <OutputType>Library</OutputType>
+    <RootNamespace>PatchTrayInstaller</RootNamespace>
+    <AssemblyName>PatchTrayInstaller</AssemblyName>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <!--
+      Self-contained is NOT set here. It is a dotnet publish flag
+      (self-contained true) driven by installer/build.ps1 so the MBA
+      can be built normally during local development and published
+      self-contained only for the Burn bundle payload.
+    -->
+    <!--
+      This is a WPF library (loaded by the Burn host), not a standalone
+      application. ApplicationDefinition is disabled so App.xaml is
+      compiled as a regular Page (ResourceDictionary) instead of an
+      ApplicationDefinition, which is illegal in library projects.
+      EnableDefaultPageItems stays true so App.xaml and MainWindow.xaml
+      are auto-included as Pages.
+    -->
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="WixToolset.Mba.Core" Version="4.0.5" />
+  </ItemGroup>
+
+  <!-- Geist + Geist Mono fonts embedded as WPF resources (pack URI accessible). -->
+  <ItemGroup>
+    <Resource Include="Resources\Geist-Regular.ttf" />
+    <Resource Include="Resources\Geist-Bold.ttf" />
+    <Resource Include="Resources\GeistMono-Regular.ttf" />
+    <Resource Include="Resources\GeistMono-Bold.ttf" />
+  </ItemGroup>
+
+  <!-- Logo wordmark placeholder. -->
+  <ItemGroup>
+    <Resource Include="Resources\logo.svg" />
+  </ItemGroup>
+
+</Project>

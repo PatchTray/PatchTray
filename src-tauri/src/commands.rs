@@ -10,7 +10,9 @@ use crate::license_manager;
 /// Starts the C++ engine (control + simulated-audio threads).
 #[tauri::command]
 pub fn start_engine(state: tauri::State<'_, EngineState>) -> Result<bool, String> {
+    state.lifecycle.ensure_engine_work_allowed()?;
     let mut guard = state.engine.lock().map_err(|e| e.to_string())?;
+    state.lifecycle.ensure_engine_work_allowed()?;
     let engine = guard.as_mut().ok_or("engine not initialized")?;
     Ok(ffi::engine_start(engine))
 }
@@ -18,7 +20,9 @@ pub fn start_engine(state: tauri::State<'_, EngineState>) -> Result<bool, String
 /// Stops the C++ engine and joins its threads.
 #[tauri::command]
 pub fn stop_engine(state: tauri::State<'_, EngineState>) -> Result<(), String> {
+    state.lifecycle.ensure_engine_work_allowed()?;
     let mut guard = state.engine.lock().map_err(|e| e.to_string())?;
+    state.lifecycle.ensure_engine_work_allowed()?;
     let engine = guard.as_mut().ok_or("engine not initialized")?;
     ffi::engine_stop(engine);
     Ok(())
@@ -27,7 +31,9 @@ pub fn stop_engine(state: tauri::State<'_, EngineState>) -> Result<(), String> {
 /// Reports whether the engine threads are currently running.
 #[tauri::command]
 pub fn engine_running(state: tauri::State<'_, EngineState>) -> Result<bool, String> {
+    state.lifecycle.ensure_engine_work_allowed()?;
     let guard = state.engine.lock().map_err(|e| e.to_string())?;
+    state.lifecycle.ensure_engine_work_allowed()?;
     let engine = guard.as_ref().ok_or("engine not initialized")?;
     Ok(ffi::engine_is_running(engine))
 }
@@ -192,6 +198,8 @@ pub async fn open_plugin_editor(
 ) -> Result<(), String> {
     use tauri::Manager;
 
+    state.lifecycle.ensure_engine_work_allowed()?;
+
     let label = format!("editor-{node_id}");
     // Logical dimensions. The engine later emits EVENT_EDITOR_RESIZE to resize the window to fit.
     let strip_height = 32.0_f64;
@@ -271,7 +279,12 @@ pub async fn open_plugin_editor(
         "scale": editor_scale,
     })
     .to_string();
-    state::enqueue_engine_command(&state, cmd_kind::OPEN_PLUGIN_EDITOR, payload)
+    if let Err(error) = state::enqueue_engine_command(&state, cmd_kind::OPEN_PLUGIN_EDITOR, payload)
+    {
+        let _ = editor_win.destroy();
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Enqueues the C++ detach/destroy of the JUCE child. The Tauri window is only
@@ -367,6 +380,11 @@ pub fn save_preset(
     license: tauri::State<'_, AppLicenseState>,
     settings: tauri::State<'_, AppSettingsState>,
 ) -> Result<(), String> {
+    // Reject early if the engine is shutting down or in recovery mode, before
+    // mutating `pending_save` or persisting `active_preset`. Otherwise a
+    // shutdown race would leave dangling pending state and a settings write
+    // that the subsequently-rejected `enqueue_engine_command` cannot undo.
+    state.lifecycle.ensure_engine_work_allowed()?;
     presets::validate_preset_name(&name)?;
     let trimmed_name = name.trim().to_string();
 

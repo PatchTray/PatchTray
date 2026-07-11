@@ -23,8 +23,8 @@ test.describe('Port Config Dialog Capture', () => {
     await expect(configureButton).toBeVisible({ timeout: 5000 });
     await configureButton.click();
 
-    // Wait for the dialog to appear (modal overlay with class "fixed inset-0 z-50")
-    const dialogOverlay = page.locator('.fixed.inset-0.z-50');
+    // Wait for the dialog to appear (modal overlay with z-[130])
+    const dialogOverlay = page.locator('[data-tour="port-config-dialog"]');
     await expect(dialogOverlay).toBeVisible({ timeout: 5000 });
 
     // Wait a brief moment for transition animations to complete

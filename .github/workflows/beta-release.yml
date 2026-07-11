@@ -1,0 +1,83 @@
+name: Beta release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: SemVer for the beta build (for example, 0.2.0-beta.1)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: beta-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build unsigned Windows beta
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # pinned stable snapshot
+        with:
+          toolchain: stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run release utility tests
+        run: node --test scripts/release/*.test.mjs
+
+      - name: Validate version and prepare unsigned config
+        shell: pwsh
+        env:
+          RELEASE_VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          $overlay = Join-Path $env:RUNNER_TEMP "tauri.beta.conf.json"
+          node scripts/release/prepare-release.mjs --channel beta --version $env:RELEASE_VERSION_INPUT --output $overlay
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "RELEASE_VERSION=$env:RELEASE_VERSION_INPUT" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_TAG=beta-v$env:RELEASE_VERSION_INPUT" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TAURI_CONFIG_OVERLAY=$overlay" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build frontend and unsigned MSI
+        run: npm run tauri -- build --bundles msi --config "$env:TAURI_CONFIG_OVERLAY" --ci --no-sign
+
+      - name: Stage MSI and checksum
+        shell: pwsh
+        run: |
+          node scripts/release/stage-release.mjs `
+            --channel beta `
+            --version $env:RELEASE_VERSION `
+            --tag $env:RELEASE_TAG `
+            --bundle-dir src-tauri/target/release/bundle/msi `
+            --output-dir release
+
+      - name: Create GitHub prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @(Get-ChildItem -LiteralPath "release" -File | ForEach-Object { $_.FullName })
+          gh release create $env:RELEASE_TAG @assets `
+            --target $env:GITHUB_SHA `
+            --title "PatchTray $env:RELEASE_TAG" `
+            --notes "Unsigned beta build for testing. This prerelease does not contain updater artifacts." `
+            --prerelease

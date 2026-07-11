@@ -6,6 +6,8 @@ mod settings;
 mod utils;
 mod commands;
 mod event_pump;
+mod shutdown;
+mod updater;
 #[cfg(windows)]
 mod tray_dismiss;
 
@@ -22,7 +24,18 @@ struct TrayMenuAnchor(std::sync::Mutex<Option<(tauri::Rect, tauri::PhysicalPosit
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Single-instance must be the FIRST plugin so a second launch exits
+        // before any other plugin/setup runs. On a second launch, show and
+        // focus the existing main window (it may be hidden to tray).
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -80,7 +93,13 @@ pub fn run() {
                             let w_phys = physical_size.width as i32;
                             let h_phys = physical_size.height as i32;
                             if let Some(state) = app.try_state::<state::EngineState>() {
+                                if state.lifecycle.ensure_engine_work_allowed().is_err() {
+                                    return;
+                                }
                                 if let Ok(guard) = state.engine.lock() {
+                                    if state.lifecycle.ensure_engine_work_allowed().is_err() {
+                                        return;
+                                    }
                                     if let Some(engine) = guard.as_ref() {
                                         let engine_ref: &crate::bridge::ffi::AudioEngine = engine;
                                         let engine_ptr = engine_ref as *const _ as *mut _;
@@ -106,13 +125,28 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            let crash_dir = app
+            let app_local_data_dir = app
                 .path()
                 .app_local_data_dir()
-                .map_err(|e| e.to_string())?
-                .join("crashes");
+                .map_err(|e| e.to_string())?;
+            fs::create_dir_all(&app_local_data_dir).map_err(|e| e.to_string())?;
+            let crash_dir = app_local_data_dir.join("crashes");
             utils::install_panic_hook(crash_dir);
-            let _has_updater_config = utils::updater_config_exists(app.handle());
+
+            let sentinel_store = updater::SentinelStore::new(&app_local_data_dir);
+            let running_version = app.package_info().version.to_string();
+            let startup_status = match sentinel_store
+                .evaluate_startup(&running_version, updater::unix_timestamp())
+            {
+                Ok(status) => status,
+                Err(_) => {
+                    // A corrupt/inaccessible sentinel must not brick startup or
+                    // create a false recovery gate.
+                    let _ = sentinel_store.clear();
+                    updater::StartupStatus::normal(running_version)
+                }
+            };
+            let lifecycle = updater::lifecycle_for_status(&startup_status);
 
             let app_data_dir = app
                 .path()
@@ -123,11 +157,7 @@ pub fn run() {
             fs::create_dir_all(&presets_dir).map_err(|e| e.to_string())?;
             let settings_path = settings::settings_path(&app_data_dir);
             let loaded_settings = settings::load_settings(&settings_path);
-            let license_path = app
-                .path()
-                .app_local_data_dir()
-                .map_err(|e| e.to_string())?
-                .join("license.dat");
+            let license_path = app_local_data_dir.join("license.dat");
             let loaded_license = match license_manager::load_local_license(&license_path) {
                 Ok(Some(state)) if license_manager::is_fresh(&state) => Some(state),
                 _ => None,
@@ -138,7 +168,12 @@ pub fn run() {
                 pending_save: Mutex::new(None),
                 event_pump: Mutex::new(None),
                 open_editors: Mutex::new(std::collections::HashSet::new()),
+                lifecycle: lifecycle.clone(),
             });
+            app.manage(updater::UpdateRuntimeState::new(
+                sentinel_store,
+                startup_status,
+            ));
             app.manage(state::AppLicenseState {
                 state: RwLock::new(loaded_license.clone()),
                 license_path: license_path.clone(),
@@ -215,6 +250,7 @@ pub fn run() {
                     *guard = Some(event_pump_handle);
                 }
             }
+            updater::spawn_health_check(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -249,24 +285,16 @@ pub fn run() {
             commands::rename_preset,
             commands::scan_vst3_plugins,
             commands::pick_folder,
+            updater::check_for_update,
+            updater::install_update,
+            updater::get_startup_status,
+            updater::retry_after_update_recovery,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
-                if let Some(state) = app_handle.try_state::<state::EngineState>() {
-                    // Explicitly stop and join the engine control thread before exit.
-                    if let Ok(mut guard) = state.engine.lock() {
-                        if let Some(mut engine) = guard.as_mut() {
-                            bridge::ffi::engine_stop(engine.as_mut());
-                        }
-                    }
-                    if let Ok(mut guard) = state.event_pump.lock() {
-                        if let Some(handle) = guard.take() {
-                            handle.shutdown();
-                        }
-                    }
-                }
+                shutdown::shutdown_on_main_thread(app_handle);
             }
         });
 }

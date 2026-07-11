@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  PatchTray Burn bootstrapper bundle (WiX v4).
+
+  Wraps the Tauri-generated MSI with a branded WPF managed bootstrapper
+  application (MBA). Built by installer/build.ps1 after the MSI is signed.
+
+  Build:
+    wix build installer/bundle.wxs \
+      -ext WixToolset.Bal.wixext \
+      -d Version=<semver> \
+      -d MsiPath=<path-to-signed.msi> \
+      -d BAPublishDir=installer/publish \
+      -o installer/PatchTraySetup.exe
+
+  Signing (CI):
+    wix burn detach -engine installer/PatchTraySetup.exe.engine.exe -input installer/PatchTraySetup.exe
+    # sign the detached engine via Azure Artifact Signing
+    wix burn reattach -engine installer/PatchTraySetup.exe.engine.exe -input installer/PatchTraySetup.exe -output installer/PatchTraySetup.signed.exe
+    # sign the reattached bundle via Azure Artifact Signing
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+
+  <Bundle Name="PatchTray"
+          Version="$(var.Version)"
+          Manufacturer="CyR1en"
+          UpgradeCode="7A3F2E1B-9C4D-4E8A-B5F6-1D2E3F4A5B6C"
+          IconSourceFile="src/Resources/logo.svg">
+
+    <BootstrapperApplication>
+      <!-- Hosts the .NET runtime so the managed BA DLL can load. -->
+      <bal:WixDotNetCoreBootstrapperApplicationHost />
+
+      <!-- Explicit payloads: BAFactoryAssembly cannot be set on harvested entries. -->
+      <Payload SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.dll"
+               bal:BAFactoryAssembly="yes" />
+      <Payload SourceFile="$(var.BAPublishDir)/mbanative.dll" />
+      <Payload SourceFile="$(var.BAPublishDir)/WixToolset.Mba.Core.dll" />
+      <Payload SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.deps.json" />
+      <Payload SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.runtimeconfig.json" />
+
+      <!-- Harvest the rest of the publish directory, excluding the explicit payloads above. -->
+      <Payloads Include="$(var.BAPublishDir)/**">
+        <Exclude SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.dll" />
+        <Exclude SourceFile="$(var.BAPublishDir)/mbanative.dll" />
+        <Exclude SourceFile="$(var.BAPublishDir)/WixToolset.Mba.Core.dll" />
+        <Exclude SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.deps.json" />
+        <Exclude SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.runtimeconfig.json" />
+      </Payloads>
+    </BootstrapperApplication>
+
+    <Chain>
+      <!--
+        Compressed: embed the MSI inside the bundle exe.
+        DisplayInternalUICondition="0": suppress the MSI's internal UI;
+        the MBA renders all UI. (WiX v4 removed DisplayInternalUI="no".)
+        Vital="yes": abort the chain if this package fails.
+      -->
+      <MsiPackage SourceFile="$(var.MsiPath)"
+                  Compressed="yes"
+                  bal:DisplayInternalUICondition="0"
+                  Vital="yes" />
+    </Chain>
+
+  </Bundle>
+
+</Wix>

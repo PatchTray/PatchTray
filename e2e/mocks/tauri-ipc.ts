@@ -97,7 +97,31 @@ export const setupTauriMocks = `(function setupTauriMocks() {
       { name: "ReaComp", developer: "Cockos", category: "Fx|Dynamics", path: "C:\\\\VST3\\\\ReaComp.vst3" },
     ],
     pick_folder: () => "C:\\\\VST3",
+    // --- Updater / recovery mocks (Phase 5 E2E) ---
+    get_startup_status: () => ({
+      running_version: "0.1.0",
+      recovery_mode: false,
+      recovery_required: false,
+      attempt_count: 0,
+    }),
+    check_for_update: () => ({
+      available: false,
+      current_version: "0.1.0",
+    }),
+    install_update: () => null,
+    retry_after_update_recovery: () => ({
+      running_version: "0.1.0",
+      recovery_mode: false,
+      recovery_required: false,
+      attempt_count: 0,
+    }),
   };
+
+  // Per-test override map. Tests may set window.__TAURI_MOCK_OVERRIDE__[cmd] = value
+  // (or a function (args) => value) to replace the default MOCK_RESPONSES entry.
+  // This is checked BEFORE MOCK_RESPONSES so tests can inject recovery mode, update
+  // availability, errors, etc. without touching the base script.
+  window.__TAURI_MOCK_OVERRIDE__ = window.__TAURI_MOCK_OVERRIDE__ || {};
 
   window.__TAURI_INTERNALS__ = window.__TAURI_INTERNALS__ || {};
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = window.__TAURI_EVENT_PLUGIN_INTERNALS__ || {};
@@ -174,6 +198,12 @@ export const setupTauriMocks = `(function setupTauriMocks() {
       return null;
     }
 
+    // Per-test overrides take precedence over defaults.
+    const override = window.__TAURI_MOCK_OVERRIDE__[cmd];
+    if (override !== undefined) {
+      return typeof override === "function" ? override(args) : override;
+    }
+
     const handler = MOCK_RESPONSES[cmd];
     if (handler) {
       return handler(args);
@@ -220,4 +250,40 @@ export async function emitMockEvent(
     },
     { eventName, payload }
   );
+}
+
+/**
+ * Override a mocked Tauri IPC command response for a specific test.
+ *
+ * This must be called BEFORE the page navigates (i.e. before the browser fixture's
+ * `page.goto('/')`) so the override is in place when the app's init effects fire.
+ * The helper installs an init script that sets `window.__TAURI_MOCK_OVERRIDE__[cmd]`,
+ * which the mock `invoke` checks before falling back to `MOCK_RESPONSES`.
+ *
+ * Pass a plain value (object, null, etc.) or a function `(args) => value`.
+ */
+export async function overrideMockResponse(
+  page: Page,
+  cmd: string,
+  value: any
+): Promise<void> {
+  await page.addInitScript(({ cmd, value }) => {
+    (window as any).__TAURI_MOCK_OVERRIDE__ = (window as any).__TAURI_MOCK_OVERRIDE__ || {};
+    (window as any).__TAURI_MOCK_OVERRIDE__[cmd] = value;
+  }, { cmd, value });
+}
+
+/**
+ * Override multiple mocked Tauri IPC command responses at once, before navigation.
+ */
+export async function overrideMockResponses(
+  page: Page,
+  overrides: Record<string, any>
+): Promise<void> {
+  await page.addInitScript(({ overrides }) => {
+    (window as any).__TAURI_MOCK_OVERRIDE__ = (window as any).__TAURI_MOCK_OVERRIDE__ || {};
+    for (const [cmd, value] of Object.entries(overrides)) {
+      (window as any).__TAURI_MOCK_OVERRIDE__[cmd] = value;
+    }
+  }, { overrides });
 }

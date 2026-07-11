@@ -18,9 +18,9 @@ To proceed:
 1. Click **More info**
 2. Click **Run anyway**
 
-Phase B of the installer roadmap will sign the bootstrapper via Azure Artifact
-Signing (Authenticode + RFC 3161 timestamp), which will resolve this for
-production releases. See `local_doc/installer_spec.md` §9.
+The production release will be signed via Azure Artifact Signing (Authenticode
++ RFC 3161 timestamp), which will resolve this. See `local_doc/installer_spec.md`
+§9.
 
 #### What the installer does
 

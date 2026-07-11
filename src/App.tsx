@@ -28,6 +28,7 @@ import { SetupWizard, type SetupWizardDraft } from "./components/SetupWizard";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar, type TutorialMode } from "./components/StatusBar";
 import { ContextMenu, type ContextMenuItem } from "./components/ContextMenu";
+import { UpdateNotice, UpdateRecoveryScreen } from "./components/UpdateUi";
 import { useAppDialog } from "./components/AppDialog";
 import { useAppToast } from "./components/AppToast";
 import { eventLabels, channelNames } from "./constants";
@@ -66,6 +67,43 @@ type GraphContextMenuState =
   | { type: "sidebar-plugin"; x: number; y: number; plugin: PluginLibraryItem };
 
 type GraphContextMenuEvent = ReactMouseEvent | globalThis.MouseEvent;
+
+type StartupStatus = {
+  running_version: string;
+  recovery_mode: boolean;
+  recovery_required: boolean;
+  source_version?: string;
+  target_version?: string;
+  phase?: "awaiting_updated_boot" | "booting_target" | "interrupted";
+  attempt_count: number;
+  message?: string;
+};
+
+type UpdateCheckResult = {
+  available: boolean;
+  current_version: string;
+  version?: string;
+  notes?: string;
+  published_at?: string;
+};
+
+type UpdateStatusPayload = {
+  phase: "checking" | "available" | "up_to_date" | "downloading" | "verifying" | "preparing" | "installing" | "error";
+  version?: string;
+  downloaded_bytes?: number;
+  total_bytes?: number;
+  error?: string;
+};
+
+type UpdateUiState = {
+  phase: UpdateStatusPayload["phase"] | "idle";
+  version?: string;
+  notes?: string;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  error?: string;
+  dismissed: boolean;
+};
 
 function isEditableContextTarget(target: EventTarget | null) {
   if (!(target instanceof HTMLElement)) return false;
@@ -153,6 +191,15 @@ function App() {
   }, []);
 
   const [engineRunning, setEngineRunning] = useState(false);
+  const [startupStatus, setStartupStatus] = useState<StartupStatus | null>(null);
+  const [bootAttempt, setBootAttempt] = useState(0);
+  const [recoveryRetrying, setRecoveryRetrying] = useState(false);
+  const [updateUi, setUpdateUi] = useState<UpdateUiState>({ phase: "idle", dismissed: false });
+  /** Hide interrupted-update banner after user dismiss; reset on new startup status with interruption. */
+  const [interruptedDismissed, setInterruptedDismissed] = useState(false);
+  /** Background boot checks must not open a persistent error panel (offline/dev/unconfigured). */
+  const quietUpdateCheckRef = useRef(false);
+
   const [devices, setDevices] = useState<string[]>([]);
   // Restored from settings.json via get_settings on init (not localStorage).
   const [selectedDevice, setSelectedDevice] = useState("");
@@ -231,6 +278,145 @@ function App() {
       unlistenPromise.then((unlisten) => unlisten());
     };
   }, []);
+
+  const checkForUpdate = useCallback(async (options?: { userInitiated?: boolean }) => {
+    const userInitiated = options?.userInitiated === true;
+    quietUpdateCheckRef.current = !userInitiated;
+    setUpdateUi((current) => ({
+      ...current,
+      phase: "checking",
+      error: undefined,
+      // User-initiated recheck should re-open the notice path; background stays non-intrusive.
+      dismissed: userInitiated ? false : current.dismissed,
+    }));
+    try {
+      const result = await invoke<UpdateCheckResult>("check_for_update");
+      quietUpdateCheckRef.current = false;
+      if (result.available && result.version) {
+        setUpdateUi({
+          phase: "available",
+          version: result.version,
+          notes: result.notes,
+          dismissed: false,
+        });
+      } else {
+        setUpdateUi({ phase: "up_to_date", dismissed: true });
+        if (userInitiated) {
+          showToast("already on the latest version", { type: "success", duration: 2500 });
+        }
+      }
+    } catch (error) {
+      const message = String(error).toLowerCase();
+      if (userInitiated) {
+        quietUpdateCheckRef.current = false;
+        setUpdateUi({
+          phase: "error",
+          error: message,
+          dismissed: false,
+        });
+      } else {
+        // Offline / unconfigured endpoint / dev builds: stay quiet; recheck chip remains available.
+        quietUpdateCheckRef.current = false;
+        console.warn("background update check failed:", error);
+        setUpdateUi((current) => ({
+          ...current,
+          phase: "idle",
+          error: undefined,
+          dismissed: true,
+        }));
+      }
+    }
+  }, [showToast]);
+
+  const installUpdate = useCallback(() => {
+    quietUpdateCheckRef.current = false;
+    setUpdateUi((current) => ({ ...current, phase: "downloading", error: undefined, dismissed: false }));
+    void invoke("install_update").catch((error) => {
+      setUpdateUi((current) => ({
+        ...current,
+        phase: "error",
+        error: String(error).toLowerCase(),
+        dismissed: false,
+      }));
+    });
+  }, []);
+
+  const retryRecovery = useCallback(async () => {
+    setRecoveryRetrying(true);
+    try {
+      const next = await invoke<StartupStatus>("retry_after_update_recovery");
+      setStartupStatus(next);
+      if (!next.recovery_mode) setBootAttempt((attempt) => attempt + 1);
+    } catch (error) {
+      showToast(`could not retry startup: ${String(error).toLowerCase()}`, { type: "error" });
+    } finally {
+      setRecoveryRetrying(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    const unlistenPromise = listen<UpdateStatusPayload>("update-status", ({ payload }) => {
+      // Backend emits error on failed check; suppress when this was a quiet background probe.
+      if (payload.phase === "error" && quietUpdateCheckRef.current) {
+        quietUpdateCheckRef.current = false;
+        setUpdateUi((current) => ({
+          ...current,
+          phase: "idle",
+          error: undefined,
+          dismissed: true,
+        }));
+        return;
+      }
+      if (payload.phase !== "checking") {
+        quietUpdateCheckRef.current = false;
+      }
+      setUpdateUi((current) => ({
+        ...current,
+        phase: payload.phase,
+        version: payload.version ?? current.version,
+        downloadedBytes: payload.downloaded_bytes ?? current.downloadedBytes,
+        totalBytes: payload.total_bytes ?? current.totalBytes,
+        error: payload.error,
+        dismissed:
+          payload.phase === "up_to_date"
+            ? true
+            : payload.phase === "checking"
+              ? current.dismissed
+              : false,
+      }));
+    });
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  // Healthy post-update health check cleared recovery — resume normal initialization.
+  useEffect(() => {
+    const unlistenPromise = listen("update-recovery-complete", () => {
+      setStartupStatus((current) =>
+        current
+          ? {
+              ...current,
+              recovery_mode: false,
+              recovery_required: false,
+              phase: undefined,
+              message: undefined,
+              attempt_count: 0,
+            }
+          : {
+              running_version: "",
+              recovery_mode: false,
+              recovery_required: false,
+              attempt_count: 0,
+            },
+      );
+      setBootAttempt((attempt) => attempt + 1);
+    });
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
+
 
   const scanPlugins = useCallback(async (dirs: string[] | any = pluginDirs) => {
     const dirsArray = Array.isArray(dirs) ? dirs : pluginDirs;
@@ -909,6 +1095,17 @@ function App() {
   useEffect(() => {
     const initApp = async () => {
       try {
+        // This is intentionally the first engine-adjacent call. Recovery mode is
+        // backend-authoritative and must keep ASIO, presets, and the graph asleep.
+        const status = await invoke<StartupStatus>("get_startup_status");
+        setStartupStatus(status);
+        // Interrupted installer transition (source still running) carries a message without recovery_mode.
+        if (status.phase === "interrupted" || (status.message && !status.recovery_mode)) {
+          setInterruptedDismissed(false);
+        }
+        if (status.recovery_mode) return;
+
+
         // Load settings before device enum so the saved driver wins over "first device".
         try {
           const settings = await invoke<AppSettings>("get_settings");
@@ -970,6 +1167,8 @@ function App() {
         }
         setEngineRunning(true);
         await invoke("enumerate_devices");
+        void checkForUpdate({ userInitiated: false });
+
       } catch (e) {
         console.error("Failed to start audio engine:", e);
         showToast("failed to start audio engine: " + String(e), { type: "error" });
@@ -980,7 +1179,7 @@ function App() {
     initApp();
     // tutorial.offerIfEligible is stable enough for one-shot hydrate; omit from deps to avoid re-init.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showToast]);
+  }, [bootAttempt, checkForUpdate, showToast]);
 
   const runCommand = async (fn: () => Promise<unknown>) => {
     try {
@@ -1871,7 +2070,7 @@ function App() {
       {/* Carbon boot shield: hide the live canvas from first paint until first-run is
           decided and (if needed) SetupIntro has taken over. Without this, settings IPC
           + windowRevealed lag leaves a few frames of the regular app before the intro. */}
-      {(showSetupWizard === null ||
+      {(startupStatus === null || showSetupWizard === null ||
         (showSetupWizard === true && showSetupIntro)) && (
         <div
           className="fixed inset-0 z-[190] bg-[#0f0e12]"
@@ -1957,6 +2156,40 @@ function App() {
           y={contextMenu.y}
           items={contextMenuItems}
           onClose={() => { setContextMenu(null); }}
+        />
+      )}
+
+      <UpdateNotice
+        state={updateUi}
+        interruptedMessage={
+          !interruptedDismissed &&
+          startupStatus &&
+          !startupStatus.recovery_mode &&
+          (startupStatus.phase === "interrupted" ||
+            // Source-binary interruption: message present, still on prior build.
+            (Boolean(startupStatus.message) &&
+              Boolean(startupStatus.source_version || startupStatus.target_version)))
+            ? (startupStatus.message ?? "the previous update did not finish.")
+            : null
+        }
+        onInstall={installUpdate}
+        onRetryCheck={() => {
+          void checkForUpdate({ userInitiated: true });
+        }}
+        onDismiss={() => {
+          setUpdateUi((current) => ({ ...current, dismissed: true }));
+        }}
+        onDismissInterrupted={() => {
+          setInterruptedDismissed(true);
+        }}
+      />
+      {startupStatus?.recovery_mode && (
+        <UpdateRecoveryScreen
+          status={startupStatus}
+          retrying={recoveryRetrying}
+          onRetry={() => {
+            void retryRecovery();
+          }}
         />
       )}
 

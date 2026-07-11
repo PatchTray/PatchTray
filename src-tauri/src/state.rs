@@ -1,11 +1,9 @@
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
-use serde::Serialize;
 use crate::bridge::ffi;
 use crate::license_manager;
-
-pub const UPDATER_CONFIG_PATH: &str = "updater.json";
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Command-kind discriminants shared (by value) with the C++ control thread.
 pub mod cmd_kind {
@@ -34,19 +32,23 @@ pub struct EngineState {
     pub event_pump: Mutex<Option<crate::event_pump::EventPumpHandle>>,
     /// Confirmed open editor node IDs, guarding against open/close races.
     pub open_editors: Mutex<std::collections::HashSet<String>>,
+    /// Shared authoritative gate for recovery and deterministic shutdown.
+    pub lifecycle: Arc<ApplicationLifecycle>,
 }
 
 impl Drop for EngineState {
     fn drop(&mut self) {
-        // Stop the engine before shutting down the event pump to prevent trailing event issues.
-        if let Ok(mut guard) = self.engine.lock() {
-            if let Some(mut engine) = guard.as_mut() {
-                ffi::engine_stop(engine.as_mut());
-            }
-        }
+        // The updater may already have taken both resources. The fallback must
+        // remain idempotent and stop the pump before touching the engine.
+        self.lifecycle.begin_shutdown();
         if let Ok(mut guard) = self.event_pump.lock() {
             if let Some(handle) = guard.take() {
                 handle.shutdown();
+            }
+        }
+        if let Ok(mut guard) = self.engine.lock() {
+            if let Some(engine) = guard.as_mut() {
+                ffi::engine_stop(engine);
             }
         }
     }
@@ -55,6 +57,52 @@ impl Drop for EngineState {
 // SAFETY: AudioEngine is internally synchronized and all Rust access is serialized via Mutex.
 unsafe impl Send for EngineState {}
 unsafe impl Sync for EngineState {}
+
+pub struct ApplicationLifecycle {
+    shutting_down: AtomicBool,
+    recovery_mode: AtomicBool,
+}
+
+impl ApplicationLifecycle {
+    pub fn new(recovery_mode: bool) -> Self {
+        Self {
+            shutting_down: AtomicBool::new(false),
+            recovery_mode: AtomicBool::new(recovery_mode),
+        }
+    }
+
+    /// Returns true only for the caller that initiated shutdown.
+    pub fn begin_shutdown(&self) -> bool {
+        self.shutting_down
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub fn is_recovery_mode(&self) -> bool {
+        self.recovery_mode.load(Ordering::Acquire)
+    }
+
+    pub fn set_recovery_mode(&self, enabled: bool) {
+        self.recovery_mode.store(enabled, Ordering::Release);
+    }
+
+    pub fn ensure_engine_work_allowed(&self) -> Result<(), String> {
+        if self.is_shutting_down() {
+            return Err("PatchTray is shutting down; engine work is no longer accepted".into());
+        }
+        if self.is_recovery_mode() {
+            return Err(
+                "PatchTray is in post-update recovery mode; engine work is temporarily disabled"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
 
 /// Serializable engine event forwarded to the frontend over the Tauri event
 /// channel (`"engine-event"`).
@@ -91,7 +139,11 @@ pub fn has_pro_license(license: &AppLicenseState) -> bool {
     if license.mock_pro.load(Ordering::Relaxed) {
         return true;
     }
-    license.state.read().map(|guard| guard.is_some()).unwrap_or(false)
+    license
+        .state
+        .read()
+        .map(|guard| guard.is_some())
+        .unwrap_or(false)
 }
 
 pub fn enqueue_engine_command(
@@ -99,13 +151,39 @@ pub fn enqueue_engine_command(
     kind: u32,
     payload: String,
 ) -> Result<(), String> {
+    state.lifecycle.ensure_engine_work_allowed()?;
     let cmd = ffi::EngineCommand {
         kind,
         id: 0,
         payload,
     };
     let mut guard = state.engine.lock().map_err(|e| e.to_string())?;
+    // Recheck under the engine mutex so a command that raced shutdown cannot
+    // use the pointer after the teardown caller has established exclusivity.
+    state.lifecycle.ensure_engine_work_allowed()?;
     let engine = guard.as_mut().ok_or("engine not initialized")?;
     ffi::engine_send_command(engine, cmd);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_recovery_gate_is_authoritative_and_retryable() {
+        let lifecycle = ApplicationLifecycle::new(true);
+        assert!(lifecycle.ensure_engine_work_allowed().is_err());
+        lifecycle.set_recovery_mode(false);
+        assert!(lifecycle.ensure_engine_work_allowed().is_ok());
+    }
+
+    #[test]
+    fn shutdown_can_only_be_started_once_and_cannot_be_reopened() {
+        let lifecycle = ApplicationLifecycle::new(false);
+        assert!(lifecycle.begin_shutdown());
+        assert!(!lifecycle.begin_shutdown());
+        lifecycle.set_recovery_mode(false);
+        assert!(lifecycle.ensure_engine_work_allowed().is_err());
+    }
 }

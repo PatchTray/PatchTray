@@ -2,7 +2,6 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Manager;
 
 pub fn install_panic_hook(crash_dir: PathBuf) {
     let _ = fs::create_dir_all(&crash_dir);
@@ -31,13 +30,6 @@ pub fn install_panic_hook(crash_dir: PathBuf) {
             let _ = writeln!(file, "\nBacktrace:\n{backtrace}");
         }
     }));
-}
-
-pub fn updater_config_exists(app: &tauri::AppHandle) -> bool {
-    app.path()
-        .resource_dir()
-        .map(|dir| dir.join(crate::state::UPDATER_CONFIG_PATH).exists())
-        .unwrap_or(false)
 }
 
 // Fallback helper for raw HWND, currently unused.

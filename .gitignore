@@ -6,6 +6,17 @@ dist/
 dist-ssr/
 *.local
 
+# Local release/signing secrets. Keep private keys in this dedicated directory.
+.signing/**/*.key
+.signing/**/*.pem
+.signing/**/*.p12
+.signing/**/*.pfx
+.signing/**/*.pvk
+.signing/**/*.snk
+.signing/**/*.jks
+.signing/**/*.keystore
+.signing/**/*.pk8
+
 # Logs
 logs/
 *.log

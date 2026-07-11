@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 48" fill="none">
+  <!--
+    PatchTray flat monochrome wordmark placeholder.
+    A simple lowercase "patchtray" set in a geometric monospace style.
+    The designer will replace this with the final TE-style wordmark.
+  -->
+  <text x="0" y="36"
+        font-family="Geist Mono, monospace"
+        font-size="32"
+        font-weight="bold"
+        fill="#F5F5F5"
+        letter-spacing="-1">patchtray</text>
+</svg>

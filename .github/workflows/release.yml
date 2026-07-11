@@ -1,0 +1,347 @@
+name: Production release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: production-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Windows application
+    runs-on: windows-2022
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # pinned stable snapshot
+        with:
+          toolchain: stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run release utility tests
+        run: node --test scripts/release/*.test.mjs
+
+      - name: Validate tag and prepare updater config
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          TAURI_UPDATER_ENDPOINT: ${{ vars.TAURI_UPDATER_ENDPOINT }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $overlay = Join-Path $env:RUNNER_TEMP "tauri.production.conf.json"
+          node scripts/release/prepare-release.mjs --channel production --version $version --output $overlay
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "TAURI_CONFIG_OVERLAY=$overlay" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build frontend and Windows executable
+        run: npm run tauri -- build --no-bundle --config "$env:TAURI_CONFIG_OVERLAY" --ci --no-sign
+
+      - name: Upload unsigned application
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-windows-application
+          path: src-tauri/target/release/patchtray.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    name: Sign and stage Windows release
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 45
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # pinned stable snapshot
+        with:
+          toolchain: stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run release utility tests
+        run: node --test scripts/release/*.test.mjs
+
+      - name: Validate tag and prepare updater config
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          TAURI_UPDATER_ENDPOINT: ${{ vars.TAURI_UPDATER_ENDPOINT }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $overlay = Join-Path $env:RUNNER_TEMP "tauri.production.conf.json"
+          node scripts/release/prepare-release.mjs --channel production --version $version --output $overlay
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TAURI_CONFIG_OVERLAY=$overlay" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Download unsigned application
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-windows-application
+          path: src-tauri/target/release
+
+      - name: Log in to Azure with OIDC
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign application executable with Azure Artifact Signing
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\src-tauri\target\release\patchtray.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: PatchTray
+          description-url: https://github.com/CyR1en/PatchTray
+
+      - name: Verify executable signature
+        shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath "src-tauri/target/release/patchtray.exe"
+          if ($signature.Status -ne "Valid") {
+            throw "Executable Authenticode signature is $($signature.Status): $($signature.StatusMessage)"
+          }
+
+      - name: Bundle MSI from signed executable
+        run: npm run tauri -- bundle --bundles msi --config "$env:TAURI_CONFIG_OVERLAY" --ci --no-sign
+
+      - name: Assert bundling did not create updater artifacts
+        shell: pwsh
+        run: |
+          $unexpected = @(Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/msi" -Filter "*.sig" -File -Recurse)
+          if ($unexpected.Count -ne 0) {
+            throw "Bundling unexpectedly created updater signatures before final MSI signing."
+          }
+
+      - name: Sign MSI with Azure Artifact Signing
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files-folder: ${{ github.workspace }}\src-tauri\target\release\bundle\msi
+          files-folder-filter: msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: PatchTray
+          description-url: https://github.com/CyR1en/PatchTray
+
+      - name: Verify MSI and generate updater signature over final bytes
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $msiFiles = @(Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/msi" -Filter "*.msi" -File -Recurse)
+          if ($msiFiles.Count -ne 1) {
+            throw "Expected exactly one MSI, found $($msiFiles.Count)."
+          }
+
+          $authenticode = Get-AuthenticodeSignature -LiteralPath $msiFiles[0].FullName
+          if ($authenticode.Status -ne "Valid") {
+            throw "MSI Authenticode signature is $($authenticode.Status): $($authenticode.StatusMessage)"
+          }
+
+          $msiPath = $msiFiles[0].FullName
+          $updaterSignature = "$msiPath.sig"
+          Remove-Item -LiteralPath $updaterSignature -Force -ErrorAction SilentlyContinue
+          npm run tauri -- signer sign $msiPath
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $updaterSignature)) {
+            throw "Failed to create the updater signature for the signed MSI."
+          }
+
+      - name: Install pinned minisign verifier
+        shell: pwsh
+        run: choco install minisign --version=0.8.0 --yes --no-progress
+
+      - name: Cryptographically verify updater signature
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+        run: |
+          $msiFiles = @(Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/msi" -Filter "*.msi" -File -Recurse)
+          if ($msiFiles.Count -ne 1) {
+            throw "Expected exactly one MSI, found $($msiFiles.Count)."
+          }
+
+          & "scripts/release/verify-updater-signature.ps1" `
+            -MsiPath $msiFiles[0].FullName `
+            -SignaturePath "$($msiFiles[0].FullName).sig" `
+            -OutputDirectory (Join-Path $env:RUNNER_TEMP "updater-verification")
+
+      - name: Install WiX v4 CLI
+        shell: pwsh
+        run: |
+          dotnet tool install -g wix --version 4.0.5
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install WiX v4 CLI." }
+
+          # Add dotnet global tools to PATH for this and subsequent steps.
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Verify WiX CLI is on PATH
+        shell: pwsh
+        run: |
+          $wix = Get-Command wix -ErrorAction Stop
+          Write-Host "WiX CLI found at: $($wix.Source)"
+          wix --version
+
+      - name: Build Burn bootstrapper
+        shell: pwsh
+        run: |
+          $msiFiles = @(Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/msi" -Filter "*.msi" -File -Recurse)
+          if ($msiFiles.Count -ne 1) {
+            throw "Expected exactly one MSI, found $($msiFiles.Count)."
+          }
+
+          & "installer/build.ps1" `
+            -Version $env:RELEASE_VERSION `
+            -MsiPath $msiFiles[0].FullName `
+            -OutputPath "installer/PatchTraySetup.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Burn bootstrapper build failed." }
+
+      - name: Detach Burn engine for signing
+        shell: pwsh
+        run: |
+          wix burn detach `
+            -engine "installer/PatchTraySetup.exe.engine.exe" `
+            -input "installer/PatchTraySetup.exe"
+          if ($LASTEXITCODE -ne 0) { throw "wix burn detach failed." }
+
+      - name: Sign detached Burn engine with Azure Artifact Signing
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\installer\PatchTraySetup.exe.engine.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: PatchTray Bootstrapper Engine
+          description-url: https://github.com/CyR1en/PatchTray
+
+      - name: Reattach signed Burn engine
+        shell: pwsh
+        run: |
+          wix burn reattach `
+            -engine "installer/PatchTraySetup.exe.engine.exe" `
+            -input "installer/PatchTraySetup.exe" `
+            -output "installer/PatchTraySetup.signed.exe"
+          if ($LASTEXITCODE -ne 0) { throw "wix burn reattach failed." }
+
+          # Replace the unsigned bundle with the reattached signed one.
+          Move-Item -LiteralPath "installer/PatchTraySetup.signed.exe" `
+            -Destination "installer/PatchTraySetup.exe" -Force
+
+      - name: Sign Burn bootstrapper bundle with Azure Artifact Signing
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\installer\PatchTraySetup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: PatchTray Setup
+          description-url: https://github.com/CyR1en/PatchTray
+
+      - name: Verify bootstrapper signature
+        shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath "installer/PatchTraySetup.exe"
+          if ($signature.Status -ne "Valid") {
+            throw "Bootstrapper Authenticode signature is $($signature.Status): $($signature.StatusMessage)"
+          }
+
+      - name: Stage release assets and latest manifest
+        shell: pwsh
+        run: |
+          node scripts/release/stage-release.mjs `
+            --channel production `
+            --version $env:RELEASE_VERSION `
+            --tag $env:GITHUB_REF_NAME `
+            --bundle-dir src-tauri/target/release/bundle/msi `
+            --output-dir release `
+            --server-url $env:GITHUB_SERVER_URL `
+            --repository $env:GITHUB_REPOSITORY `
+            --bootstrapper installer/PatchTraySetup.exe
+
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verified-release-assets
+          path: release
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub release
+    needs: sign
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: verified-release-assets
+          path: release
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @(Get-ChildItem -LiteralPath "release" -File | ForEach-Object { $_.FullName })
+          gh release create $env:GITHUB_REF_NAME @assets `
+            --verify-tag `
+            --title "PatchTray $env:GITHUB_REF_NAME" `
+            --generate-notes `
+            --latest
