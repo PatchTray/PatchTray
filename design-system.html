@@ -1,0 +1,918 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>PatchTray — Design System</title>
+  <meta name="description" content="The shared PatchTray design system for product and web.">
+  <style>
+    @import url("https://fonts.googleapis.com/css2?family=Geist+Mono:wght@300;400;500;600&family=Geist:wght@300;400;500;600;700&display=swap");
+
+    :root {
+      --carbon: #0f0e12;
+      --card: #131217;
+      --popover: #0a090d;
+      --orange: #ff6600;
+      --green: #00ff66;
+      --red: #ef4444;
+      --red-strong: #9e2424;
+      --graphite: #b2b2b2;
+      --steel: #e5e5e5;
+      --muted: #73737a;
+      --led-off: #27272a;
+      --border: #2e2e34;
+      --border-strong: #3a3a41;
+      --border-input: #232328;
+      --sans: "Geist", system-ui, sans-serif;
+      --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --ease-out: cubic-bezier(.16, 1, .3, 1);
+      --ease-soft: cubic-bezier(.25, 1, .5, 1);
+      --space-1: 4px;
+      --space-2: 6px;
+      --space-3: 8px;
+      --space-4: 12px;
+      --space-5: 16px;
+      --space-6: 24px;
+      --space-7: 32px;
+      --space-8: 48px;
+      --rail: 224px;
+      --measure: 1180px;
+    }
+
+    * { box-sizing: border-box; }
+    html { background: var(--carbon); scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--carbon);
+      color: var(--graphite);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    button, input, select { font: inherit; }
+    button, select, input[type="checkbox"], input[type="range"] { cursor: pointer; }
+    button { border: 0; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 1px solid var(--orange);
+      outline-offset: 3px;
+    }
+    a { color: inherit; text-decoration: none; }
+    ::selection { background: var(--orange); color: #000; }
+
+    .skip-link {
+      position: fixed; top: -60px; left: var(--space-4); z-index: 100;
+      background: var(--orange); color: #000; padding: var(--space-2) var(--space-3);
+      font: 500 12px/1.4 var(--mono);
+    }
+    .skip-link:focus { top: var(--space-3); }
+    .shell { max-width: calc(var(--measure) + var(--rail)); margin: 0 auto; display: grid; grid-template-columns: var(--rail) minmax(0, 1fr); }
+
+    .sidebar {
+      position: sticky; top: 0; height: 100vh; border-right: 1px solid var(--border);
+      padding: var(--space-5); display: flex; flex-direction: column; background: var(--carbon);
+    }
+    .wordmark { color: var(--steel); font: 500 13px/1.2 var(--mono); letter-spacing: .08em; }
+    .wordmark span { color: var(--orange); }
+    .version { color: var(--muted); font: 10px/1.4 var(--mono); margin-top: var(--space-1); }
+    .nav-label, .eyebrow, .section-no, .mini-label, .code-label {
+      color: var(--muted); font: 500 10px/1.3 var(--mono); letter-spacing: .08em; text-transform: uppercase;
+    }
+    .nav-label { margin: var(--space-8) 0 var(--space-2); }
+    .nav a {
+      display: flex; align-items: baseline; gap: var(--space-2); color: var(--graphite); padding: 7px 0;
+      font: 12px/1.3 var(--mono); border-left: 1px solid transparent; transition: color 120ms var(--ease-out), border-color 120ms var(--ease-out), padding-left 120ms var(--ease-out);
+    }
+    .nav a:hover, .nav a[aria-current="true"] { color: var(--steel); border-color: var(--orange); padding-left: var(--space-2); }
+    .nav-index { color: var(--muted); width: 20px; }
+    .side-foot { margin-top: auto; border-top: 1px solid var(--border); padding-top: var(--space-4); }
+    .motion-control { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); color: var(--graphite); font: 11px/1.4 var(--mono); }
+
+    main { min-width: 0; }
+    .chapter { padding: clamp(40px, 7vw, 88px) clamp(20px, 6vw, 72px); border-bottom: 1px solid var(--border); scroll-margin-top: 16px; }
+    .chapter-inner { max-width: var(--measure); margin: 0 auto; }
+    .chapter-head { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: var(--space-5); margin-bottom: var(--space-7); }
+    .section-no { color: var(--orange); padding-top: 7px; }
+    h1, h2, h3, p { margin: 0; }
+    h1, h2, h3 { color: var(--steel); font-weight: 400; }
+    h1 { max-width: 850px; font: 400 clamp(31px, 5vw, 56px)/1.05 var(--mono); letter-spacing: -.05em; }
+    h2 { font: 400 clamp(25px, 3vw, 36px)/1.1 var(--mono); letter-spacing: -.04em; }
+    h3 { font: 500 12px/1.3 var(--mono); letter-spacing: .02em; }
+    .lede { max-width: 680px; margin-top: var(--space-5); color: var(--graphite); font-size: 16px; }
+    .rule { max-width: 760px; color: var(--graphite); }
+    .rule strong { color: var(--steel); font-weight: 500; }
+    .chapter-body { padding-left: 88px; }
+    .subsection + .subsection { margin-top: var(--space-7); }
+    .sub-head { display: flex; gap: var(--space-3); align-items: baseline; margin-bottom: var(--space-4); }
+    .sub-head .eyebrow { color: var(--orange); }
+
+    .hero-meta { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-6); }
+    .flag, .chip, .status {
+      display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 4px 7px;
+      border: 1px solid var(--border); color: var(--graphite); font: 11px/1.2 var(--mono);
+    }
+    .flag.primary { color: #000; background: var(--orange); border-color: var(--orange); }
+    .flag.signal { color: var(--green); }
+    .flag.danger { color: var(--red); }
+    .led { width: 7px; height: 7px; flex: none; background: var(--led-off); }
+    .led.green { background: var(--green); } .led.orange { background: var(--orange); } .led.red { background: var(--red); }
+
+    .principles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--border); margin-top: var(--space-7); }
+    .principle { min-height: 164px; padding: var(--space-4); border-right: 1px solid var(--border); }
+    .principle:last-child { border-right: 0; }
+    .principle p { margin-top: var(--space-4); color: var(--muted); font-size: 13px; }
+    .principle-index { color: var(--orange); font: 11px var(--mono); }
+
+    .token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; background: var(--border); border: 1px solid var(--border); }
+    .token { min-height: 136px; padding: var(--space-3); background: var(--card); display: flex; flex-direction: column; }
+    .swatch { height: 44px; margin-bottom: var(--space-3); background: var(--led-off); }
+    .swatch.orange { background: var(--orange); } .swatch.green { background: var(--green); } .swatch.red { background: var(--red); }
+    .swatch.carbon { background: var(--carbon); border: 1px solid var(--border-strong); } .swatch.card { background: var(--card); border: 1px solid var(--border-strong); }
+    .swatch.popover { background: var(--popover); border: 1px solid var(--border-strong); } .swatch.graphite { background: var(--graphite); } .swatch.steel { background: var(--steel); }
+    .token-name { color: var(--steel); font: 11px/1.3 var(--mono); }
+    .token-value { color: var(--muted); font: 10px/1.3 var(--mono); margin-top: 2px; }
+    .copy-token { margin-top: auto; align-self: flex-start; padding: 0; color: var(--orange); background: transparent; font: 10px/1.4 var(--mono); }
+    .copy-token:hover { color: var(--steel); }
+
+    .type-specimen { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: var(--space-5); border-top: 1px solid var(--border); }
+    .type-label { padding-top: var(--space-4); color: var(--muted); font: 11px/1.4 var(--mono); }
+    .type-sample { padding: var(--space-4) 0; color: var(--steel); border-bottom: 1px solid var(--border); }
+    .type-sample.display { font: 13px/1.4 var(--mono); letter-spacing: .02em; }
+    .type-sample.body { font: 14px/1.5 var(--sans); }
+    .type-sample.label { font: 11px/1.4 var(--mono); letter-spacing: .04em; }
+    .type-sample.tiny { font: 500 9px/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+    .type-sample.code { font: 12px/1.4 var(--mono); }
+
+    .scale { display: flex; align-items: end; gap: var(--space-3); border: 1px solid var(--border); padding: var(--space-4); }
+    .canvas-bg { background-color: #0c0b0e; background-image: radial-gradient(circle at 50% 50%, #000000 22%, transparent 26%), radial-gradient(circle at 50% 55%, rgba(255,255,255,.04) 24%, transparent 28%); background-size: 12px 12px; }
+    .scale-step { background: var(--orange); min-width: 1px; }
+    .scale-label { color: var(--muted); font: 10px var(--mono); margin-top: var(--space-2); }
+    .rules { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--border); border: 1px solid var(--border); }
+    .rule-card { background: var(--card); padding: var(--space-4); }
+    .rule-card p { color: var(--muted); font-size: 13px; margin-top: var(--space-3); }
+    .do { color: var(--green); } .dont { color: var(--red); }
+
+    .component-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
+    .demo { background: var(--card); border: 1px solid var(--border); min-width: 0; }
+    .demo.full { grid-column: 1 / -1; }
+    .demo-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3); border-bottom: 1px solid var(--border); }
+    .demo-title { color: var(--steel); font: 11px/1.4 var(--mono); }
+    .demo-note { color: var(--muted); font: 10px/1.4 var(--mono); }
+    .demo-body { padding: var(--space-5); }
+    .demo-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+
+    .button {
+      min-height: 32px; padding: 6px 10px; background: transparent; border: 1px solid transparent;
+      color: var(--graphite); font: 11px/1.2 var(--mono); transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out), border-color 120ms var(--ease-out);
+    }
+    .button:hover { color: var(--steel); background: var(--led-off); }
+    .button.primary { background: var(--orange); border-color: var(--orange); color: #000; }
+    .button.primary:hover { background: #ff7928; color: #000; }
+    .button.outline { border-color: var(--border-strong); }
+    .button.danger { color: var(--red); border-color: var(--red-strong); }
+    .button:disabled { opacity: .45; cursor: not-allowed; }
+    .button-flag { min-height: auto; padding: 0; color: var(--orange); font: 11px/1.3 var(--mono); background: transparent; }
+    .button-flag:hover { color: var(--steel); }
+    .button-bracket { padding: 0; background: transparent; border: 0; color: var(--graphite); font: 9px/1.2 var(--mono); letter-spacing: .08em; cursor: pointer; transition: color .12s var(--ease-out); }
+    .button-bracket:hover { color: var(--steel); }
+    .button-bracket.signal { color: var(--orange); }
+    .button-bracket.active { color: var(--green); }
+    .button-bracket.danger:hover { color: var(--red); }
+
+    .state-line { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: var(--space-3); align-items: center; padding: 9px 0; border-bottom: 1px solid var(--border); }
+    .state-line:last-child { border-bottom: 0; }
+    .state-name { color: var(--muted); font: 10px var(--mono); }
+    .meter { display: grid; grid-template-columns: repeat(16, minmax(3px, 1fr)); gap: 2px; width: min(100%, 280px); }
+    .meter i { display: block; height: 6px; background: var(--led-off); }
+    .meter i.live { background: var(--green); } .meter i.peak { background: var(--orange); }
+
+    .field { display: grid; gap: 6px; max-width: 320px; }
+    .field label { color: var(--graphite); font: 9px var(--mono); letter-spacing: .08em; text-transform: lowercase; }
+    .input, .select {
+      width: 100%; min-height: 32px; padding: 6px 8px; appearance: none; border: 1px solid rgba(229,229,229,.15);
+      background: var(--carbon); color: var(--steel); font: 9px var(--mono); letter-spacing: .08em;
+    }
+    .input::placeholder { color: var(--muted); }
+    .input:focus-visible, .select:focus-visible { outline: 2px solid var(--orange); outline-offset: 0; }
+    .input[aria-invalid="true"] { border-color: var(--red); }
+    .field-note { color: var(--red); font: 10px/1.3 var(--mono); }
+    .select-wrap { position: relative; }
+    .select-wrap::after { content: "⮟"; position: absolute; right: 8px; top: 6px; color: var(--graphite); pointer-events: none; font: 9px var(--mono); }
+
+    .toggle { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; }
+    .toggle-box { width: 56px; height: 24px; display: flex; align-items: center; justify-content: center; border: 1px solid rgba(229,229,229,.25); background: transparent; transition: background-color .15s ease, border-color .15s ease; cursor: pointer; }
+    .toggle-box.on { border-color: var(--orange); background: rgba(255,102,0,.35); }
+    .toggle-box span { font: 600 9px/1.2 var(--mono); letter-spacing: .08em; text-transform: lowercase; color: var(--graphite); }
+    .toggle-box.on span { color: var(--orange); }
+    .toggle-label { color: var(--graphite); font: 9px/1.3 var(--mono); letter-spacing: .08em; text-transform: lowercase; max-width: 64px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .toggle-value { color: var(--graphite); font: 9px/1.3 var(--mono); max-width: 64px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+    .switch { width: 28px; height: 14px; border: 1px solid var(--border-strong); background: var(--led-off); position: relative; transition: background-color 120ms var(--ease-out), border-color 120ms var(--ease-out); flex-shrink: 0; }
+    .switch::after { content: ""; position: absolute; width: 6px; height: 6px; left: 3px; top: 3px; background: var(--graphite); transition: transform 120ms var(--ease-out), background-color 120ms var(--ease-out); }
+    input:checked + .switch { background: var(--green); border-color: var(--green); }
+    input:checked + .switch::after { transform: translateX(12px); background: #000; }
+    input:focus-visible + .switch { outline: 1px solid var(--orange); outline-offset: 3px; }
+
+    .segmented { position: relative; display: inline-flex; border: 1px solid rgba(229,229,229,.15); overflow: hidden; }
+    .seg-indicator { position: absolute; top: 0; bottom: 0; background: var(--orange); transition: transform 160ms var(--ease-out); pointer-events: none; }
+    .segmented button { position: relative; flex: 1; min-height: 28px; padding: 4px 8px; color: var(--graphite); background: transparent; border-right: 1px solid rgba(229,229,229,.15); font: 9px/1.2 var(--mono); letter-spacing: .08em; text-transform: lowercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .segmented button:last-child { border-right: 0; }
+    .segmented button[aria-pressed="true"] { color: #000; }
+    .segmented button:focus-visible { outline: 2px solid var(--orange); outline-offset: -2px; }
+
+    .knob-cluster { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-5); }
+    .knob-group { display: flex; flex-direction: column; align-items: center; gap: 2px; width: 48px; }
+    .knob-svg { display: block; }
+    .knob-label { color: var(--graphite); font: 500 9px/1.3 var(--mono); letter-spacing: .08em; text-transform: lowercase; max-width: 56px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .knob-readout { color: var(--graphite); font: 9px/1.3 var(--mono); max-width: 56px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .knob-mod-dot { display: inline-block; width: 4px; height: 4px; background: var(--green); }
+
+    .menu-demo { position: relative; display: inline-block; }
+    .menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 5; width: 178px; background: var(--popover); border: 1px solid rgba(229,229,229,.15); }
+    .menu[hidden] { display: none; }
+    .menu button { display: flex; justify-content: space-between; width: 100%; padding: 6px 8px; color: var(--graphite); background: transparent; text-align: left; font: 9px var(--mono); letter-spacing: .08em; text-transform: lowercase; border: 0; }
+    .menu button:hover { color: var(--steel); background: var(--card); }
+    .menu hr { border: 0; border-top: 1px solid rgba(229,229,229,.1); margin: 4px 0; }
+    .menu .menu-danger { color: var(--red); }
+
+    .combobox { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 4px 8px; border: 1px solid rgba(229,229,229,.15); background: var(--popover); color: var(--steel); font: 9px var(--mono); letter-spacing: .08em; text-transform: lowercase; cursor: pointer; }
+    .combobox-chevron { color: var(--graphite); font: 9px var(--mono); transition: transform .15s var(--ease-out); }
+    .combobox.open .combobox-chevron { transform: rotate(180deg); }
+    .combobox-list { position: absolute; top: 100%; left: 0; right: 0; z-index: 10; background: var(--popover); border: 1px solid rgba(229,229,229,.15); }
+    .combobox-list button { display: block; width: 100%; padding: 4px 8px; color: var(--graphite); background: transparent; text-align: left; font: 9px var(--mono); letter-spacing: .08em; text-transform: lowercase; border: 0; cursor: pointer; }
+    .combobox-list button:hover { background: #1a1a1a; color: var(--steel); }
+    .combobox-list button.active { background: rgba(255,102,0,.15); color: var(--orange); }
+
+    .node-stage { overflow: auto; min-height: 280px; padding: 32px 32px 32px 68px; background: var(--carbon); scrollbar-width: none; }
+    .node-row { display: flex; align-items: flex-start; justify-content: flex-start; gap: 40px; min-width: 760px; }
+    .node { position: relative; flex-shrink: 0; }
+    .node.io { width: 192px; }
+    .node.plugin { width: 340px; }
+    .node-card { background: var(--carbon); border: 1px solid rgba(229,229,229,.15); transition: border-color .15s var(--ease-out); }
+    .node-card:hover { border-color: rgba(229,229,229,.3); }
+    .node-card.selected { border-color: var(--orange); }
+    .node-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 36px; padding: 0 12px; border-bottom: 1px solid rgba(229,229,229,.1); background: var(--popover); }
+    .node-header-title { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+    .node-header-actions { display: flex; align-items: center; gap: 10px; }
+    .node-body { padding: 12px; }
+    .node-body.io-body { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+    .node-footer { position: relative; height: 32px; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; border-top: 1px solid rgba(229,229,229,.1); background: var(--popover); overflow: visible; }
+    .io-footer { position: relative; height: 32px; display: flex; align-items: center; padding: 0 12px; border-top: 1px solid rgba(229,229,229,.1); background: var(--popover); overflow: visible; }
+    .io-footer-label { color: var(--steel); font: 12px var(--mono); }
+    .io-footer-label span { color: var(--graphite); }
+    .io-meta { font: 7px/1.4 var(--mono); color: var(--graphite); text-transform: lowercase; letter-spacing: .1em; }
+    .io-value { font-size: 12px; color: var(--steel); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .io-status { font-size: 12px; font-weight: 500; display: flex; align-items: center; gap: 4px; }
+    .io-status.active { color: var(--green); }
+    .io-status.idle { color: var(--graphite); }
+    .io-status.error { color: var(--red); }
+    .io-divider { border: 0; border-top: 1px solid rgba(229,229,229,.1); margin: 0; }
+    .node-label { color: var(--steel); font: 10px var(--mono); letter-spacing: .08em; text-transform: lowercase; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .node-led { width: 6px; height: 6px; flex-shrink: 0; background: var(--led-off); }
+    .node-led.plugin { width: 12px; height: 12px; }
+    .node-led.green { background: var(--green); }
+    .node-led.orange { background: var(--orange); }
+    .node-btn { font: 9px/1.2 var(--mono); letter-spacing: .08em; color: var(--graphite); background: transparent; border: 0; cursor: pointer; padding: 0; transition: color .12s var(--ease-out); }
+    .node-btn:hover { color: var(--steel); }
+    .node-btn.bypass { color: var(--orange); }
+    .node-btn.gui { color: var(--green); }
+    .node-btn.danger:hover { color: var(--red); }
+    .node-meta { font: 7px/1.4 var(--mono); color: var(--graphite); text-transform: lowercase; letter-spacing: .1em; }
+    .node-meta-value { font-size: 12px; color: var(--steel); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .node-meta-status { font-size: 12px; font-weight: 500; display: flex; align-items: center; gap: 4px; }
+    .node-meta-status.active { color: var(--green); }
+    .node-meta-status.idle { color: var(--graphite); }
+    .node-divider { border: 0; border-top: 1px solid rgba(229,229,229,.1); margin: 0; }
+    .node-param-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px 16px; padding: 16px; place-items: center; }
+    .node-param-slot { width: 100%; height: 84px; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+    .node-param-slot.empty { border: 1px dashed var(--orange); background: rgba(255,102,0,.05); }
+    .jack { position: absolute; width: 12px; height: 12px; background: #f5f5f5; border: 1px solid rgba(229,229,229,.3); z-index: 2; }
+    .jack::after { content: ""; position: absolute; inset: 3px; background: var(--carbon); }
+    .jack.io-footer-source { right: -6px; top: 50%; transform: translateY(-50%); left: auto; bottom: auto; }
+    .jack.io-footer-target { left: -6px; top: 50%; transform: translateY(-50%); right: auto; bottom: auto; }
+    .jack.plugin-footer-in { left: -6px; top: 50%; transform: translateY(-50%); right: auto; bottom: auto; }
+    .jack.plugin-footer-out { right: -6px; top: 50%; transform: translateY(-50%); left: auto; bottom: auto; }
+    .jack-label { position: absolute; font: 7px var(--mono); color: var(--muted); text-transform: lowercase; letter-spacing: .1em; pointer-events: none; }
+    .jack-label.plugin-footer-in { left: 16px; top: 50%; transform: translateY(-50%); right: auto; bottom: auto; }
+    .jack-label.plugin-footer-out { right: 16px; top: 50%; transform: translateY(-50%); left: auto; bottom: auto; }
+    .cable { width: 90px; height: 2px; position: relative; align-self: center; }
+    .edge-line { height: 2px; border: 0; position: relative; flex-shrink: 0; }
+    .edge-green { background: var(--green); }
+    .edge-orange { background: var(--orange); }
+    .edge-dashed { background: repeating-linear-gradient(90deg, currentColor 0px, currentColor 6px, transparent 6px, transparent 10px); }
+    .edge-animated { position: relative; overflow: hidden; }
+    .edge-animated::after { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(90deg, rgba(0,0,0,.5) 0px, rgba(0,0,0,.5) 4px, transparent 4px, transparent 10px); animation: edge-flow 600ms linear infinite; }
+    .edge-label { position: absolute; top: -16px; left: 50%; transform: translateX(-50%); font: 8px var(--mono); letter-spacing: .08em; white-space: nowrap; pointer-events: none; }
+    @keyframes edge-flow { from { transform: translateX(0); } to { transform: translateX(10px); } }
+    @keyframes cable-pulse {
+      0% { opacity: 1; transform: scaleY(1); }
+      40% { opacity: .5; transform: scaleY(2.5); }
+      100% { opacity: 1; transform: scaleY(1); }
+    }
+    .cable-pulse { animation: cable-pulse 320ms cubic-bezier(.25,1,.5,1); }
+
+    .app-shell { display: grid; grid-template-columns: 56px 240px minmax(280px, 1fr); min-height: 250px; border: 1px solid var(--border); background: var(--carbon); overflow: hidden; }
+    .mini-rail { display: flex; flex-direction: column; padding: 8px 0; border-right: 1px solid var(--border); align-items: center; gap: 4px; }
+    .mini-icon { width: 40px; height: 40px; display: grid; place-items: center; color: var(--muted); font: 10px var(--mono); }
+    .mini-icon.active { color: #000; background: var(--orange); }
+    .mini-side { padding: 8px 12px; border-right: 1px solid var(--border); background: var(--card); display: flex; flex-direction: column; }
+    .mini-side .mini-label { margin-bottom: 8px; }
+    .mini-side-item { color: var(--graphite); font: 10px var(--mono); padding: 4px 0; }
+    .mini-side-item:first-of-type { color: var(--steel); }
+    .mini-canvas { padding: 8px 12px; min-width: 0; position: relative; }
+    .mini-canvas .grid-bg-mini { position: absolute; inset: 0; background-image: radial-gradient(circle, rgba(255,255,255,.04) 1px, transparent 1px); background-size: 20px 20px; pointer-events: none; }
+    .mini-bar { display: flex; justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid var(--border); color: var(--muted); font: 10px var(--mono); }
+    .mini-empty { display: grid; place-items: center; min-height: 175px; color: var(--muted); font: 11px var(--mono); }
+
+    .state-patterns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; border: 1px solid var(--border); background: var(--border); }
+    .state-pattern { min-height: 160px; padding: var(--space-4); background: var(--card); }
+    .state-pattern p { margin-top: var(--space-3); color: var(--muted); font-size: 12px; }
+    .loader { display: flex; gap: 3px; margin-top: var(--space-5); }
+    .loader i { width: 5px; height: 5px; background: var(--orange); animation: blink 900ms var(--ease-out) infinite; }
+    .loader i:nth-child(2) { animation-delay: 150ms; } .loader i:nth-child(3) { animation-delay: 300ms; }
+
+    .web-layout { display: grid; grid-template-columns: 1.5fr .9fr; border: 1px solid var(--border); background: var(--card); }
+    .web-copy { padding: clamp(24px, 4vw, 56px); }
+    .web-copy h3 { font-size: clamp(24px, 3vw, 40px); line-height: 1.08; letter-spacing: -.04em; }
+    .web-copy p { max-width: 470px; margin-top: var(--space-4); color: var(--graphite); }
+    .web-signal { min-height: 280px; border-left: 1px solid var(--border); padding: var(--space-5); display: flex; flex-direction: column; justify-content: end; background: var(--carbon); }
+    .signal-grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 3px; align-items: end; height: 110px; }
+    .signal-grid i { background: var(--green); min-height: 8px; }
+    .site-rules { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-5); }
+
+    .motion-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-4); }
+    .motion-card { min-height: 172px; padding: var(--space-4); background: var(--card); border: 1px solid var(--border); }
+    .motion-box { width: 18px; height: 18px; margin-top: var(--space-6); background: var(--orange); animation: travel 1200ms var(--ease-out) infinite alternate; }
+    .motion-card:nth-child(2) .motion-box { background: var(--green); animation-duration: 700ms; }
+    .motion-card:nth-child(3) .motion-box { animation-name: fade; animation-duration: 1000ms; }
+    .motion-card p { margin-top: var(--space-4); color: var(--muted); font-size: 12px; }
+    .motion-table { display: grid; grid-template-columns: 110px 100px minmax(0, 1fr); border: 1px solid var(--border); }
+    .motion-table > div { padding: 8px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); color: var(--graphite); font: 10px var(--mono); }
+    .motion-table > div:nth-child(3n) { border-right: 0; }
+    .motion-table > div:nth-last-child(-n + 3) { border-bottom: 0; }
+
+    .breakpoints { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid var(--border); }
+    .breakpoint { min-height: 150px; padding: var(--space-4); border-right: 1px solid var(--border); }
+    .breakpoint:last-child { border-right: 0; }
+    .breakpoint b { display: block; color: var(--orange); font: 12px var(--mono); margin-bottom: var(--space-3); }
+    .breakpoint p { color: var(--muted); font-size: 12px; }
+    .checklist { columns: 2; column-gap: var(--space-7); padding: 0; margin: 0; list-style: none; }
+    .checklist li { break-inside: avoid; padding: 8px 0; border-bottom: 1px solid var(--border); color: var(--graphite); }
+    .checklist li::before { content: "[ ]"; color: var(--orange); font: 11px var(--mono); margin-right: 8px; }
+
+    dialog { width: min(440px, calc(100vw - 32px)); padding: 0; color: var(--graphite); background: var(--card); border: 1px solid var(--border-strong); }
+    dialog::backdrop { background: rgba(0,0,0,.72); }
+    .dialog-head, .dialog-body, .dialog-foot { padding: var(--space-4); }
+    .dialog-head { border-bottom: 1px solid var(--border); color: var(--steel); font: 12px var(--mono); }
+    .dialog-body { color: var(--graphite); }
+    .dialog-foot { display: flex; justify-content: flex-end; gap: var(--space-3); border-top: 1px solid var(--border); }
+    .toast { position: fixed; right: var(--space-5); bottom: var(--space-5); z-index: 20; max-width: 340px; padding: var(--space-3); color: var(--steel); background: var(--popover); border: 1px solid var(--border-strong); font: 11px var(--mono); }
+    .toast[hidden] { display: none; }
+
+    .site-footer { padding: var(--space-5) clamp(20px, 6vw, 72px); display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); color: var(--muted); font: 10px var(--mono); }
+    .site-footer a { color: var(--orange); }
+
+    @keyframes travel { from { transform: translateX(0); } to { transform: translateX(130px); } }
+    @keyframes fade { from { opacity: .15; transform: scale(.8); } to { opacity: 1; transform: scale(1); } }
+    @keyframes blink { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+    }
+    body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after { animation: none !important; transition: none !important; }
+
+    @media (max-width: 980px) {
+      .shell { display: block; }
+      .sidebar { position: sticky; z-index: 10; top: 0; height: auto; padding: var(--space-3) clamp(20px, 4vw, 32px); border-right: 0; border-bottom: 1px solid var(--border); display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: var(--space-4); }
+      .version { display: none; } .nav-label { display: none; } .nav { display: flex; min-width: 0; overflow-x: auto; gap: var(--space-4); } .nav a { flex: none; padding: 2px 0; } .nav-index { display: none; } .side-foot { margin: 0; padding: 0; border: 0; }
+      .chapter-body { padding-left: 0; } .chapter-head { grid-template-columns: 1fr; gap: var(--space-2); } .section-no { padding: 0; }
+    }
+    @media (max-width: 700px) {
+      .principles, .token-grid, .breakpoints { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .principle:nth-child(2), .breakpoint:nth-child(2) { border-right: 0; } .principle:nth-child(-n + 2), .breakpoint:nth-child(-n + 2) { border-bottom: 1px solid var(--border); }
+      .component-grid, .motion-grid, .web-layout { grid-template-columns: 1fr; } .web-signal { min-height: 170px; border-left: 0; border-top: 1px solid var(--border); }
+      .state-patterns { grid-template-columns: 1fr; } .type-specimen { grid-template-columns: 1fr; gap: 0; } .type-label { padding-bottom: 0; }
+      .app-shell { grid-template-columns: 52px minmax(250px, 1fr); } .mini-side { display: none; } .node-stage { padding: 26px; }
+    }
+    @media (max-width: 460px) {
+      .sidebar { grid-template-columns: 1fr auto; } .nav { grid-column: 1 / -1; order: 3; } .principles, .token-grid, .breakpoints, .rules { grid-template-columns: 1fr; }
+      .principle, .breakpoint { border-right: 0; border-bottom: 1px solid var(--border); } .principle:last-child, .breakpoint:last-child { border-bottom: 0; }
+      .state-line { grid-template-columns: 1fr; gap: var(--space-2); } .motion-table { grid-template-columns: 74px 74px minmax(0, 1fr); } .checklist { columns: 1; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#content">Skip to content</a>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Design system navigation">
+      <div>
+        <div class="wordmark"><span>PATCH</span>TRAY / SYSTEM</div>
+        <div class="version">field manual · v1.0</div>
+      </div>
+      <nav class="nav" aria-label="Chapters">
+        <div class="nav-label">index</div>
+        <a href="#overview" aria-current="true"><span class="nav-index">00</span>overview</a>
+        <a href="#foundation"><span class="nav-index">01</span>foundation</a>
+        <a href="#components"><span class="nav-index">02</span>components</a>
+        <a href="#patterns"><span class="nav-index">03</span>patterns</a>
+        <a href="#motion"><span class="nav-index">04</span>motion</a>
+        <a href="#responsive"><span class="nav-index">05</span>responsive</a>
+        <a href="#quality"><span class="nav-index">06</span>quality bar</a>
+      </nav>
+      <div class="side-foot">
+        <label class="motion-control">
+          <span>reduce motion</span>
+          <input id="motion-toggle" type="checkbox" role="switch" aria-label="Reduce motion demos">
+          <span class="switch" aria-hidden="true"></span>
+        </label>
+      </div>
+    </aside>
+
+    <main id="content">
+      <section class="chapter" id="overview">
+        <div class="chapter-inner">
+          <div class="chapter-head">
+            <div class="section-no">00</div>
+            <div>
+              <div class="eyebrow">PatchTray design system</div>
+              <h1>one signal language.<br>every surface.</h1>
+              <p class="lede">The single visual reference for PatchTray’s low-latency audio host and the website that introduces it. Built as a practical field manual: tokens first, proof in live components, and rules clear enough to ship without interpretation.</p>
+              <div class="hero-meta">
+                <span class="flag primary">[ field kit ]</span>
+                <span class="flag"><i class="led green"></i> [ system running ]</span>
+                <span class="flag">dark-only / zero radius / no shadow</span>
+              </div>
+            </div>
+          </div>
+          <div class="chapter-body">
+            <div class="principles">
+              <article class="principle"><div class="principle-index">01</div><h3>signal is scarce</h3><p>Orange and green are functional, not decorative. Their rarity keeps a routed path readable at a glance.</p></article>
+              <article class="principle"><div class="principle-index">02</div><h3>state is legible</h3><p>Every colour signal has a bracket label, text treatment, or shape change alongside it.</p></article>
+              <article class="principle"><div class="principle-index">03</div><h3>hardware is honest</h3><p>Square edges, 1px hairlines, tonal layers, and no visual effects that pretend a screen is a physical object.</p></article>
+              <article class="principle"><div class="principle-index">04</div><h3>motion confirms</h3><p>Motion explains a change or a relationship. It never delays a command, rearranges layout, or competes with audio telemetry.</p></article>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="chapter" id="foundation">
+        <div class="chapter-inner">
+          <div class="chapter-head"><div class="section-no">01</div><div><div class="eyebrow">foundation</div><h2>the controlled signal palette</h2><p class="lede">The system is deliberately narrow: two operational signals, one destructive exception, and a carbon/steel working range.</p></div></div>
+          <div class="chapter-body">
+            <div class="subsection">
+              <div class="sub-head"><span class="eyebrow">01.1</span><h3>semantic colour tokens</h3></div>
+              <div class="token-grid" aria-label="Colour tokens">
+                <article class="token"><div class="swatch orange"></div><div class="token-name">hardware orange</div><div class="token-value">--orange · #ff6600</div><button class="copy-token" data-copy="--orange: #ff6600;">copy token</button></article>
+                <article class="token"><div class="swatch green"></div><div class="token-name">signal green</div><div class="token-value">--green · #00ff66</div><button class="copy-token" data-copy="--green: #00ff66;">copy token</button></article>
+                <article class="token"><div class="swatch red"></div><div class="token-name">destructive red</div><div class="token-value">--red · #ef4444</div><button class="copy-token" data-copy="--red: #ef4444;">copy token</button></article>
+                <article class="token"><div class="swatch carbon"></div><div class="token-name">carbon</div><div class="token-value">--carbon · #0f0e12</div><button class="copy-token" data-copy="--carbon: #0f0e12;">copy token</button></article>
+                <article class="token"><div class="swatch card"></div><div class="token-name">surface card</div><div class="token-value">--card · #131217</div><button class="copy-token" data-copy="--card: #131217;">copy token</button></article>
+                <article class="token"><div class="swatch popover"></div><div class="token-name">surface popover</div><div class="token-value">--popover · #0a090d</div><button class="copy-token" data-copy="--popover: #0a090d;">copy token</button></article>
+                <article class="token"><div class="swatch graphite"></div><div class="token-name">graphite</div><div class="token-value">--graphite · #b2b2b2</div><button class="copy-token" data-copy="--graphite: #b2b2b2;">copy token</button></article>
+                <article class="token"><div class="swatch steel"></div><div class="token-name">steel</div><div class="token-value">--steel · #e5e5e5</div><button class="copy-token" data-copy="--steel: #e5e5e5;">copy token</button></article>
+              </div>
+              <p class="rule" style="margin-top:12px"><strong>The two-colour rule.</strong> Orange means primary action, input, focus, or bypass. Green means routed, active, or output. Red is destructive/error only. If an interface needs another colour to explain itself, make the state clearer with language and shape instead.</p>
+            </div>
+
+            <div class="subsection">
+              <div class="sub-head"><span class="eyebrow">01.2</span><h3>type communicates intent</h3></div>
+              <div class="type-specimen"><div class="type-label">display / state<br>13px · mono</div><div class="type-sample display">engine status: [ running ] / latency: 2.7 ms</div></div>
+              <div class="type-specimen"><div class="type-label">body / explanation<br>14px · sans</div><div class="type-sample body">Use prose when the interface asks someone to understand a sentence rather than parse a parameter, command, or readout.</div></div>
+              <div class="type-specimen"><div class="type-label">label mono<br>11px · mono</div><div class="type-sample label">input gain · output bus · plugin scan</div></div>
+              <div class="type-specimen"><div class="type-label">hardware plate<br>9px · mono</div><div class="type-sample tiny">SYSTEM TELEMETRY / PATCHTRAY</div></div>
+              <div class="type-specimen"><div class="type-label">code / values<br>12px · mono</div><div class="type-sample code">C:\VST3\PatchTray.vst3 · 48 000 Hz</div></div>
+            </div>
+
+            <div class="subsection">
+              <div class="sub-head"><span class="eyebrow">01.3</span><h3>space, edges, and depth</h3></div>
+              <div class="scale" aria-label="Spacing scale">
+                <div><div class="scale-step" style="height:4px"></div><div class="scale-label">4</div></div><div><div class="scale-step" style="height:6px"></div><div class="scale-label">6</div></div><div><div class="scale-step" style="height:8px"></div><div class="scale-label">8</div></div><div><div class="scale-step" style="height:12px"></div><div class="scale-label">12</div></div><div><div class="scale-step" style="height:16px"></div><div class="scale-label">16</div></div><div><div class="scale-step" style="height:24px"></div><div class="scale-label">24</div></div><div><div class="scale-step" style="height:32px"></div><div class="scale-label">32</div></div><div><div class="scale-step" style="height:48px"></div><div class="scale-label">48</div></div>
+              </div>
+              <div class="rules" style="margin-top:12px">
+                <article class="rule-card"><h3><span class="do">do</span> use tonal layers</h3><p>Carbon is the floor, card is the chrome, and popover recedes. A 1px border is the only separator required.</p></article>
+                <article class="rule-card"><h3><span class="dont">don’t</span> simulate elevation</h3><p>No shadow, blur, gradient, bevel, or non-zero radius. The system stays precise by staying flat.</p></article>
+              </div>
+            </div>
+
+            <div class="subsection">
+              <div class="sub-head"><span class="eyebrow">01.4</span><h3>canvas background</h3></div>
+              <div class="canvas-bg" style="height:160px;border:1px solid var(--border);display:flex;align-items:center;justify-content:center" aria-label="Dot-grid canvas background">
+                <span style="font:10px var(--mono);color:var(--muted);letter-spacing:.08em">[ node graph canvas ]</span>
+              </div>
+              <p class="rule" style="margin-top:12px"><strong>Speaker-grill texture.</strong> The infinite canvas uses a perforated-metal pattern — a 12×12px repeating tile of black holes (<code>#000000</code> at 22%) with a faint white edge highlight (<code>rgba(255,255,255,.04)</code> at 24%) on a near-black base (<code>#0c0b0e</code>). The React Flow pane sits transparent on top. No animation, no decoration — just spatial reference.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="chapter" id="components">
+        <div class="chapter-inner">
+          <div class="chapter-head"><div class="section-no">02</div><div><div class="eyebrow">components</div><h2>controls made for signal flow</h2><p class="lede">Each component has one job, a clear state model, a keyboard-visible focus ring, and an implementation that avoids hidden meaning.</p></div></div>
+          <div class="chapter-body">
+            <div class="component-grid">
+              <article class="demo"><div class="demo-head"><span class="demo-title">buttons</span><span class="demo-note">primary / surface / bracket</span></div><div class="demo-body"><div class="demo-row"><button class="button primary">start engine</button><button class="button outline">scan plugins</button><button class="button-flag">[ add node ]</button><button class="button-bracket">[ on ]</button><button class="button-bracket signal">[ byp ]</button><button class="button-bracket active">[ gui ]</button><button class="button-bracket danger">[ × ]</button><button class="button" disabled>disabled</button></div></div></article>
+              <article class="demo"><div class="demo-head"><span class="demo-title">LEDs + meters</span><span class="demo-note">colour + label</span></div><div class="demo-body">
+                <div class="state-line"><span class="state-name">running</span><span class="status"><i class="led green"></i> [ active ]</span></div>
+                <div class="state-line"><span class="state-name">bypassed</span><span class="status"><i class="led orange"></i> [ bypass ]</span></div>
+                <div class="state-line"><span class="state-name">input level</span><span class="meter" aria-label="Input level at 75 percent"><i class="live"></i><i class="live"></i><i class="live"></i><i class="live"></i><i class="live"></i><i class="live"></i><i class="live"></i><i class="live"></i><i class="live"></i><i class="live"></i><i class="live"></i><i class="live"></i><i class="peak"></i><i></i><i></i><i></i></span></div>
+              </div></article>
+              <article class="demo"><div class="demo-head"><span class="demo-title">fields</span><span class="demo-note">square / labeled</span></div><div class="demo-body"><div class="demo-row">
+                <div class="field"><label for="plugin-search">search plugins</label><input class="input" id="plugin-search" type="search" placeholder="type to filter…"><span id="search-status" class="demo-note" aria-live="polite">all plugins visible</span></div>
+                <div class="field"><label for="host-select">audio host</label><div class="select-wrap"><select class="select" id="host-select"><option>Voicemeeter ASIO</option><option>ASIO4ALL</option><option>Windows Audio</option></select></div></div>
+              </div></div></article>
+              <article class="demo"><div class="demo-head"><span class="demo-title">toggle + segmented</span><span class="demo-note">label-box / sliding indicator</span></div><div class="demo-body"><div class="demo-row">
+                <div class="toggle"><div class="toggle-box on"><span>on</span></div><div class="toggle-label">limiter</div></div>
+                <div class="toggle"><div class="toggle-box"><span>off</span></div><div class="toggle-label">compressor</div></div>
+                <div class="segmented" aria-label="Channel selection" style="width:172px"><div class="seg-indicator" style="width:33.33%;transform:translateX(0%)"></div><button type="button" aria-pressed="true">stereo</button><button type="button" aria-pressed="false">mono</button><button type="button" aria-pressed="false">mid/side</button></div>
+              </div></div></article>
+              <article class="demo"><div class="demo-head"><span class="demo-title">parameter knob</span><span class="demo-note">svg 270° arc · drag</span></div><div class="demo-body"><div class="knob-cluster">
+                <div class="knob-group" id="demo-knob-group" style="cursor:ns-resize;touch-action:none" tabindex="0" role="slider" aria-label="Input gain" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0.625" aria-valuetext="+6 dB">
+                  <svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48">
+                    <circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/>
+                    <circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="58.91 125.66" transform="rotate(135 24 24)" stroke-linecap="butt" id="demo-knob-arc"/>
+                    <circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/>
+                    <line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(33.75deg);transform-origin:24px 24px;transform-box:view-box;transition:transform .12s cubic-bezier(.25,1,.5,1)" id="demo-knob-needle"/>
+                    <circle cx="24" cy="24" r="1.5" fill="#ff6600"/>
+                  </svg>
+                  <span class="knob-mod-dot" style="opacity:0" id="demo-knob-mod"></span>
+                  <span class="knob-label">gain</span>
+                  <span class="knob-readout" id="demo-knob-readout">+6.0 dB</span>
+                </div>
+                <div class="knob-group" style="cursor:ns-resize;touch-action:none" tabindex="0" role="slider" aria-label="Frequency" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0.35" aria-valuetext="420 Hz">
+                  <svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48">
+                    <circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/>
+                    <circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="32.99 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/>
+                    <circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/>
+                    <line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(-40.5deg);transform-origin:24px 24px;transform-box:view-box;transition:transform .12s cubic-bezier(.25,1,.5,1)"/>
+                    <circle cx="24" cy="24" r="1.5" fill="#ff6600"/>
+                  </svg>
+                  <span class="knob-label">freq</span>
+                  <span class="knob-readout">420 Hz</span>
+                </div>
+              </div></div></article>
+              <article class="demo"><div class="demo-head"><span class="demo-title">menu + feedback</span><span class="demo-note">command surfaces</span></div><div class="demo-body"><div class="demo-row">
+                <div class="menu-demo"><button class="button outline" id="menu-trigger" aria-haspopup="menu" aria-expanded="false">node actions ↓</button><div class="menu" id="node-menu" role="menu" hidden><button role="menuitem">open editor <span>↵</span></button><button role="menuitem">duplicate <span>⌘D</span></button><hr><button class="menu-danger" role="menuitem">remove node <span>⌫</span></button></div></div>
+                <button class="button-flag" id="toast-trigger">[ show toast ]</button>
+                <button class="button-flag" id="dialog-trigger">[ open dialog ]</button>
+              </div></div></article>
+              <article class="demo full"><div class="demo-head"><span class="demo-title">asio driver nodes</span><span class="demo-note">header · body · footer · states: active / idle / error</span></div><div class="node-stage" style="padding:24px 32px;overflow:hidden;display:flex;align-items:center;justify-content:center"><div class="node-row" style="justify-content:center;align-items:center;flex-wrap:wrap;gap:24px;min-width:0">
+                <!-- Active Input ASIO -->
+                <div class="node io node-card">
+                  <div class="node-header"><div class="node-header-title"><div class="node-led green"></div><span class="node-label">asio input</span></div></div>
+                  <div class="node-body io-body">
+                    <div><div class="io-meta">source</div><div class="io-value">Voicemeeter ASIO</div></div>
+                    <div><div class="io-meta">status</div><div class="io-status active">[ active ]</div></div>
+                  </div>
+                  <div class="io-footer"><span class="io-footer-label">stereo <span>· ch 1+2</span></span><div class="jack io-footer-source"></div></div>
+                </div>
+
+                <!-- Active Output ASIO -->
+                <div class="node io node-card">
+                  <div class="node-header"><div class="node-header-title"><div class="node-led green"></div><span class="node-label">asio output</span></div></div>
+                  <div class="node-body io-body">
+                    <div><div class="io-meta">destination</div><div class="io-value">Voicemeeter ASIO</div></div>
+                    <div><div class="io-meta">status</div><div class="io-status active">[ active ]</div></div>
+                  </div>
+                  <div class="io-footer"><span class="io-footer-label">stereo <span>· ch 1+2</span></span><div class="jack io-footer-target"></div></div>
+                </div>
+
+                <!-- Idle Input ASIO (state variant) -->
+                <div class="node io node-card" style="opacity:.7">
+                  <div class="node-header"><div class="node-header-title"><div class="node-led" style="background:var(--led-off)"></div><span class="node-label">asio input</span></div></div>
+                  <div class="node-body io-body">
+                    <div><div class="io-meta">source</div><div class="io-value">No device open</div></div>
+                    <div><div class="io-meta">status</div><div class="io-status idle">[ idle ]</div></div>
+                  </div>
+                  <div class="io-footer"><span class="io-footer-label">stereo <span>· ch 1+2</span></span><div class="jack io-footer-source"></div></div>
+                </div>
+
+                <!-- Error Input ASIO (state variant) -->
+                <div class="node io node-card" style="opacity:.85">
+                  <div class="node-header"><div class="node-header-title"><div class="node-led" style="background:var(--red)"></div><span class="node-label">asio input</span></div></div>
+                  <div class="node-body io-body">
+                    <div><div class="io-meta">source</div><div class="io-value">Voicemeeter ASIO</div></div>
+                    <div><div class="io-meta">status</div><div class="io-status error">[ error ]</div></div>
+                  </div>
+                  <div class="io-footer"><span class="io-footer-label">stereo <span>· ch 1+2</span></span><div class="jack io-footer-source"></div></div>
+                </div>
+              </div></div></article>
+
+              <article class="demo full"><div class="demo-head"><span class="demo-title">plugin node</span><span class="demo-note">340px · active / bypassed / minimal</span></div><div class="node-stage" style="padding:32px;overflow:hidden;display:flex;align-items:center;justify-content:center"><div class="node-row" style="justify-content:center;flex-wrap:wrap;gap:24px;min-width:0">
+                <!-- Plugin Node (active/routed) -->
+                <div class="node plugin node-card">
+                  <div class="node-header">
+                    <div class="node-header-title"><div class="node-led plugin green"></div><span class="node-label">pro-q 3</span></div>
+                    <div class="node-header-actions"><button class="node-btn">[ on ]</button><button class="node-btn gui">[ gui ]</button><button class="node-btn danger">[ × ]</button></div>
+                  </div>
+                  <div class="node-param-grid">
+                    <div class="node-param-slot">
+                      <div class="knob-group" style="cursor:ns-resize"><svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="32.99 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/><line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(-40.5deg);transform-origin:24px 24px;transform-box:view-box"/><circle cx="24" cy="24" r="1.5" fill="#ff6600"/></svg><span class="knob-label">freq</span><span class="knob-readout">420 Hz</span></div>
+                    </div>
+                    <div class="node-param-slot">
+                      <div class="knob-group" style="cursor:ns-resize"><svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="58.91 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/><line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(33.75deg);transform-origin:24px 24px;transform-box:view-box"/><circle cx="24" cy="24" r="1.5" fill="#ff6600"/></svg><span class="knob-label">gain</span><span class="knob-readout">+2.4 dB</span></div>
+                    </div>
+                    <div class="node-param-slot">
+                      <div class="knob-group" style="cursor:ns-resize"><svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="18.85 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/><line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(-81deg);transform-origin:24px 24px;transform-box:view-box"/><circle cx="24" cy="24" r="1.5" fill="#ff6600"/></svg><span class="knob-label">q</span><span class="knob-readout">1.2</span></div>
+                    </div>
+                    <div class="node-param-slot">
+                      <div class="segmented" aria-label="Filter type" style="width:120px"><div class="seg-indicator" style="width:50%;transform:translateX(0%)"></div><button type="button" aria-pressed="true">low</button><button type="button" aria-pressed="false">high</button></div>
+                      <span class="knob-label">filter</span>
+                    </div>
+                  </div>
+                  <div class="node-footer">
+                    <div style="display:flex;align-items:center;gap:6px;font:9px var(--mono);color:var(--graphite);letter-spacing:.08em"><button class="node-btn" disabled style="opacity:.3">◀</button><span><span style="color:#ff6600;font-weight:600">1</span>/2</span><button class="node-btn">▶</button></div>
+                    <button class="node-btn">[ cfg ]</button>
+                    <span style="font:8px var(--mono);color:var(--graphite);letter-spacing:.08em">0 smp</span>
+                    <div class="jack plugin-footer-in"><span class="jack-label plugin-footer-in">in</span></div>
+                    <div class="jack plugin-footer-out"><span class="jack-label plugin-footer-out">out</span></div>
+                  </div>
+                </div>
+
+                <!-- Plugin Node (bypassed) -->
+                <div class="node plugin node-card" style="opacity:.85">
+                  <div class="node-header">
+                    <div class="node-header-title"><div class="node-led plugin orange"></div><span class="node-label">pro-c 2</span></div>
+                    <div class="node-header-actions"><button class="node-btn bypass">[ byp ]</button><button class="node-btn gui">[ gui ]</button><button class="node-btn danger">[ × ]</button></div>
+                  </div>
+                  <div class="node-param-grid">
+                    <div class="node-param-slot">
+                      <div class="knob-group" style="cursor:ns-resize"><svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="47.12 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/><line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(0deg);transform-origin:24px 24px;transform-box:view-box"/><circle cx="24" cy="24" r="1.5" fill="#ff6600"/></svg><span class="knob-label">thresh</span><span class="knob-readout">-18 dB</span></div>
+                    </div>
+                    <div class="node-param-slot">
+                      <div class="knob-group" style="cursor:ns-resize"><svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="28.27 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/><line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(-54deg);transform-origin:24px 24px;transform-box:view-box"/><circle cx="24" cy="24" r="1.5" fill="#ff6600"/></svg><span class="knob-label">ratio</span><span class="knob-readout">4:1</span></div>
+                    </div>
+                    <div class="node-param-slot">
+                      <div class="knob-group" style="cursor:ns-resize"><svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="14.14 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/><line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(-94.5deg);transform-origin:24px 24px;transform-box:view-box"/><circle cx="24" cy="24" r="1.5" fill="#ff6600"/></svg><span class="knob-label">attack</span><span class="knob-readout">10 ms</span></div>
+                    </div>
+                    <div class="node-param-slot">
+                      <div class="knob-group" style="cursor:ns-resize"><svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="56.55 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/><line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(27deg);transform-origin:24px 24px;transform-box:view-box"/><circle cx="24" cy="24" r="1.5" fill="#ff6600"/></svg><span class="knob-label">release</span><span class="knob-readout">100 ms</span></div>
+                    </div>
+                  </div>
+                  <div class="node-footer">
+                    <div style="display:flex;align-items:center;gap:6px;font:9px var(--mono);color:var(--graphite);letter-spacing:.08em"><button class="node-btn" disabled style="opacity:.3">◀</button><span><span style="color:#ff6600;font-weight:600">1</span>/2</span><button class="node-btn">▶</button></div>
+                    <button class="node-btn">[ cfg ]</button>
+                    <span style="font:8px var(--mono);color:var(--graphite);letter-spacing:.08em">0 smp</span>
+                    <div class="jack plugin-footer-in"><span class="jack-label plugin-footer-in">in</span></div>
+                    <div class="jack plugin-footer-out"><span class="jack-label plugin-footer-out">out</span></div>
+                  </div>
+                </div>
+
+                <!-- Plugin Node (minimal: no pagination, no latency) -->
+                <div class="node plugin node-card">
+                  <div class="node-header">
+                    <div class="node-header-title"><div class="node-led plugin green"></div><span class="node-label">valhalla room</span></div>
+                    <div class="node-header-actions"><button class="node-btn">[ on ]</button><button class="node-btn gui">[ gui ]</button><button class="node-btn danger">[ × ]</button></div>
+                  </div>
+                  <div class="node-param-grid">
+                    <div class="node-param-slot">
+                      <div class="knob-group" style="cursor:ns-resize"><svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="37.70 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/><line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(-27deg);transform-origin:24px 24px;transform-box:view-box"/><circle cx="24" cy="24" r="1.5" fill="#ff6600"/></svg><span class="knob-label">mix</span><span class="knob-readout">35%</span></div>
+                    </div>
+                    <div class="node-param-slot">
+                      <div class="knob-group" style="cursor:ns-resize"><svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="66.00 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/><line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(54deg);transform-origin:24px 24px;transform-box:view-box"/><circle cx="24" cy="24" r="1.5" fill="#ff6600"/></svg><span class="knob-label">decay</span><span class="knob-readout">1.8 s</span></div>
+                    </div>
+                    <div class="node-param-slot">
+                      <div class="knob-group" style="cursor:ns-resize"><svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="23.56 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/><line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(-67.5deg);transform-origin:24px 24px;transform-box:view-box"/><circle cx="24" cy="24" r="1.5" fill="#ff6600"/></svg><span class="knob-label">pre-dly</span><span class="knob-readout">20 ms</span></div>
+                    </div>
+                    <div class="node-param-slot">
+                      <div class="knob-group" style="cursor:ns-resize"><svg class="knob-svg" width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="20" fill="none" stroke="#1a1a1a" stroke-width="3.5" stroke-dasharray="94.25 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="20" fill="none" stroke="#ff6600" stroke-width="3.5" stroke-dasharray="75.40 125.66" transform="rotate(135 24 24)" stroke-linecap="butt"/><circle cx="24" cy="24" r="16" fill="#0f0e12" stroke="rgba(229,229,229,.1)" stroke-width="0.5"/><line x1="24" y1="24" x2="24" y2="8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" style="transform:rotate(81deg);transform-origin:24px 24px;transform-box:view-box"/><circle cx="24" cy="24" r="1.5" fill="#ff6600"/></svg><span class="knob-label">depth</span><span class="knob-readout">80%</span></div>
+                    </div>
+                  </div>
+                  <div class="node-footer">
+                    <div></div>
+                    <button class="node-btn">[ cfg ]</button>
+                    <span></span>
+                    <div class="jack plugin-footer-in"><span class="jack-label plugin-footer-in">in</span></div>
+                    <div class="jack plugin-footer-out"><span class="jack-label plugin-footer-out">out</span></div>
+                  </div>
+                </div>
+              </div></div></article>
+
+              <article class="demo full"><div class="demo-head"><span class="demo-title">signal edges</span><span class="demo-note">dashed · animated · no arrowheads · pulse</span></div><div class="demo-body" style="background:var(--carbon)">
+                <div style="display:flex;align-items:center;gap:12px;margin-bottom:24px">
+                  <span class="state-name" style="width:100px">active route</span>
+                  <div class="edge-line edge-green edge-animated" style="width:120px;color:#00ff66"></div>
+                  <span class="edge-label" style="position:static;transform:none;color:var(--green)">#00ff66 · 2px · 6,4 dash</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:12px;margin-bottom:24px">
+                  <span class="state-name" style="width:100px">bypass / asio src</span>
+                  <div class="edge-line edge-orange edge-animated" style="width:120px;color:#ff6600"></div>
+                  <span class="edge-label" style="position:static;transform:none;color:var(--orange)">#ff6600 · 2px · 6,4 dash</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:12px;margin-bottom:24px">
+                  <span class="state-name" style="width:100px">connection pulse</span>
+                  <div class="edge-line edge-green" style="width:120px;background:#00ff66" id="edge-pulse-demo"></div>
+                  <span class="edge-label" style="position:static;transform:none;color:var(--green)">320ms · swell 2→5→2px</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:12px">
+                  <span class="state-name" style="width:100px">selected / hover</span>
+                  <div class="edge-line edge-orange" style="width:120px;background:#ff6600;height:3px"></div>
+                  <span class="edge-label" style="position:static;transform:none;color:var(--orange)">#ff6600 · 3px</span>
+                </div>
+              </div></article>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="chapter" id="patterns">
+        <div class="chapter-inner">
+          <div class="chapter-head"><div class="section-no">03</div><div><div class="eyebrow">patterns</div><h2>the product and the proof</h2><p class="lede">Patterns make components useful together. Product patterns prioritize rapid signal comprehension; site patterns translate the same discipline into an argument for the product.</p></div></div>
+          <div class="chapter-body">
+            <div class="subsection"><div class="sub-head"><span class="eyebrow">03.1</span><h3>desktop app shell</h3></div>
+              <div class="app-shell" aria-label="PatchTray desktop shell pattern"><aside class="mini-rail"><div class="mini-icon active">01</div><div class="mini-icon">02</div><div class="mini-icon">03</div></aside><aside class="mini-side"><span class="mini-label">patches</span><span class="mini-side-item">default chain</span><span class="mini-side-item">voice</span><span class="mini-side-item">streaming</span></aside><div class="mini-canvas"><div class="grid-bg-mini"></div><div class="mini-bar"><span>default chain</span><span style="color:var(--green)">[ 2.7 ms ]</span></div><div class="mini-empty">[ add a plugin to start routing ]</div></div></div>
+            </div>
+            <div class="subsection"><div class="sub-head"><span class="eyebrow">03.2</span><h3>system states</h3></div>
+              <div class="state-patterns"><article class="state-pattern"><span class="flag">[ empty ]</span><p>Tell the user what belongs here, then give one obvious next action.</p><button class="button-flag" style="margin-top:12px">[ scan plugins ]</button></article><article class="state-pattern"><span class="flag"><i class="led orange"></i> [ scanning ]</span><div class="loader" aria-label="Scanning"><i></i><i></i><i></i></div><p>Activity is visible but never blocks the surrounding shell.</p></article><article class="state-pattern"><span class="flag danger"><i class="led red"></i> [ error ]</span><p>Explain what failed and name the recovery path in the action label.</p><button class="button-flag" style="margin-top:12px">[ retry scan ]</button></article></div>
+            </div>
+            <div class="subsection"><div class="sub-head"><span class="eyebrow">03.3</span><h3>website translation</h3></div>
+              <div class="web-layout"><div class="web-copy"><div class="eyebrow">low-latency VST3 routing</div><h3>the clean path between your plugins and your voice.</h3><p>Website copy may breathe more than the app, but it uses the same quiet surfaces, operational labels, and restrained signal colours. Evidence, not decoration, carries the page.</p><div class="site-rules"><span class="flag primary">get PatchTray</span><span class="flag">[ 2.7 ms route ]</span></div></div><div class="web-signal"><span class="mini-label">signal path / 48 khz</span><div class="signal-grid" aria-hidden="true"><i style="height:18%"></i><i style="height:31%"></i><i style="height:49%"></i><i style="height:76%"></i><i style="height:60%"></i><i style="height:94%"></i><i style="height:67%"></i><i style="height:41%"></i><i style="height:83%"></i><i style="height:56%"></i><i style="height:29%"></i><i style="height:47%"></i></div></div></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="chapter" id="motion">
+        <div class="chapter-inner">
+          <div class="chapter-head"><div class="section-no">04</div><div><div class="eyebrow">motion</div><h2>confirmation, not choreography</h2><p class="lede">Use motion to acknowledge a command, establish a connection, or introduce a transient surface. Use transform and opacity only; never animate layout.</p></div></div>
+          <div class="chapter-body">
+            <div class="motion-grid"><article class="motion-card"><h3>entry / 200ms</h3><div class="motion-box"></div><p>Nodes and dialogs use a compact fade and scale/translate entrance.</p></article><article class="motion-card"><h3>feedback / 120ms</h3><div class="motion-box"></div><p>LEDs, controls, and value updates respond immediately to input.</p></article><article class="motion-card"><h3>exit / 110–180ms</h3><div class="motion-box"></div><p>Transient UI departs faster than it arrives. Never hold up the next action.</p></article></div>
+            <div class="subsection"><div class="sub-head"><span class="eyebrow">04.1</span><h3>motion tokens</h3></div>
+              <div class="motion-table" role="table" aria-label="Motion tokens"><div role="columnheader">intent</div><div role="columnheader">duration</div><div role="columnheader">rule</div><div>instant feedback</div><div>120ms</div><div>stateful controls, LEDs, knob automation</div><div>surface entry</div><div>150–200ms</div><div>popover, dialog, node; opacity + transform</div><div>surface exit</div><div>110–180ms</div><div>shorter than entry; opacity + transform</div><div>connection</div><div>320ms</div><div>one cable pulse to confirm a successful route</div></div>
+            </div>
+            <p class="rule" style="margin-top:16px"><strong>Reduced motion is a feature, not a fallback.</strong> Respect the operating system preference and the manual switch in the chapter rail. The final visual state must communicate the same outcome with motion disabled.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="chapter" id="responsive">
+        <div class="chapter-inner">
+          <div class="chapter-head"><div class="section-no">05</div><div><div class="eyebrow">responsive</div><h2>fixed where work requires it. fluid where reading benefits.</h2><p class="lede">The desktop application has deliberate structural dimensions; the reference and website remain robust down to a 320px viewport.</p></div></div>
+          <div class="chapter-body">
+            <div class="breakpoints"><article class="breakpoint"><b>320–459</b><h3>compact</h3><p>One-column content. Keep controls at least 44px when touch is expected. Chapter rail scrolls horizontally.</p></article><article class="breakpoint"><b>460–699</b><h3>narrow</h3><p>Two-column tokens where useful. App side panel may collapse; never shrink the signal canvas into ambiguity.</p></article><article class="breakpoint"><b>700–979</b><h3>medium</h3><p>Website feature pairs return. Reference rail remains a horizontal index to protect reading width.</p></article><article class="breakpoint"><b>980+</b><h3>full field manual</h3><p>Sticky 224px chapter rail, dense component comparisons, full desktop app chrome.</p></article></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="chapter" id="quality">
+        <div class="chapter-inner">
+          <div class="chapter-head"><div class="section-no">06</div><div><div class="eyebrow">quality bar</div><h2>ready to route, ready to read</h2><p class="lede">Use this pass before shipping a new PatchTray surface in the desktop app or on the website.</p></div></div>
+          <div class="chapter-body"><ul class="checklist"><li>Uses semantic tokens, not ad-hoc hexadecimal values.</li><li>Has square corners, 1px borders, and no visual elevation effect.</li><li>Uses orange and green sparingly and never as colour-only state.</li><li>Labels data and commands in mono; explains concepts in sans.</li><li>Preserves visible keyboard focus and a logical tab order.</li><li>Uses a named empty, loading, error, and disabled state where needed.</li><li>Uses transform/opacity motion only and respects reduced motion.</li><li>Works at 320px, 768px, 1024px, and 1440px.</li><li>Keeps body text at 4.5:1 contrast or better against its surface.</li><li>Gives each surface one primary action, not a field of competing orange.</li></ul></div>
+        </div>
+      </section>
+      <footer class="site-footer"><span>PatchTray / Field Manual / v1.0</span><a href="#overview">↑ back to index</a></footer>
+    </main>
+  </div>
+
+  <dialog id="demo-dialog" aria-labelledby="dialog-title"><div class="dialog-head" id="dialog-title">save preset</div><div class="dialog-body">Save the current routing graph to a named preset. This dialog has one clear primary action and a visible dismissal path.</div><div class="dialog-foot"><button class="button" id="dialog-cancel">cancel</button><button class="button primary" id="dialog-save">save preset</button></div></dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden>[ saved ] preset stored in slot 01</div>
+
+  <script>
+    const toast = document.getElementById("toast");
+    let toastTimer;
+    function showToast(message) {
+      toast.textContent = message;
+      toast.hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.hidden = true; }, 3200);
+    }
+
+    document.querySelectorAll(".copy-token").forEach((button) => {
+      button.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(button.dataset.copy);
+          showToast("[ copied ] " + button.dataset.copy);
+        } catch {
+          showToast("[ copy unavailable ] " + button.dataset.copy);
+        }
+      });
+    });
+
+    document.getElementById("motion-toggle").addEventListener("change", (event) => {
+      document.body.classList.toggle("reduce-motion", event.target.checked);
+      showToast(event.target.checked ? "[ motion reduced ]" : "[ motion enabled ]");
+    });
+
+    document.querySelectorAll(".segmented button").forEach((button) => {
+      button.addEventListener("click", () => {
+        const group = button.parentElement;
+        const btns = [...group.querySelectorAll("button")];
+        const idx = btns.indexOf(button);
+        const indicator = group.querySelector(".seg-indicator");
+        group.querySelectorAll("button").forEach((item, i) => item.setAttribute("aria-pressed", String(i === idx)));
+        if (indicator) {
+          indicator.style.transform = "translateX(" + (idx * 100) + "%)";
+        }
+      });
+    });
+
+    // --- SVG Knob drag (all .knob-group elements) ---
+    document.querySelectorAll(".knob-group").forEach((group) => {
+      const svg = group.querySelector("svg");
+      if (!svg) return;
+      const arc = svg.querySelectorAll("circle")[1]; // second circle = value arc
+      const needle = svg.querySelector("line");
+      const readout = group.querySelector(".knob-readout");
+      let value = 0.5, dragStartY = 0, dragStartValue = 0, dragging = false;
+
+      function render(val) {
+        value = Math.max(0, Math.min(1, val));
+        const arcLen = value * 94.25;
+        const rotation = value * 270 - 135;
+        if (arc) arc.setAttribute("stroke-dasharray", arcLen + " 125.66");
+        if (needle) {
+          needle.style.transition = dragging ? "none" : "transform .12s cubic-bezier(.25,1,.5,1)";
+          needle.style.transform = "rotate(" + rotation + "deg)";
+        }
+        if (readout) {
+          const label = group.querySelector(".knob-label");
+          const labelText = label ? label.textContent.trim() : "";
+          if (labelText === "gain" || labelText === "thresh") {
+            const db = Math.round(((value * 48) - 24) * 10) / 10;
+            readout.textContent = (db > 0 ? "+" : "") + db.toFixed(1) + " dB";
+          } else {
+            readout.textContent = readout.textContent;
+          }
+        }
+      }
+
+      group.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        group.setPointerCapture(e.pointerId);
+        dragStartY = e.clientY;
+        dragStartValue = value;
+        dragging = true;
+      });
+      group.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        const delta = dragStartY - e.clientY;
+        const range = e.shiftKey ? 1500 : 150;
+        render(dragStartValue + delta / range);
+      });
+      const endDrag = () => {
+        dragging = false;
+        if (needle) needle.style.transition = "transform .12s cubic-bezier(.25,1,.5,1)";
+      };
+      group.addEventListener("pointerup", endDrag);
+      group.addEventListener("pointercancel", endDrag);
+      group.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const step = e.shiftKey ? 0.002 : 0.01;
+        render(value + (e.deltaY < 0 ? step : -step));
+      });
+      group.addEventListener("dblclick", () => { render(0.5); });
+    });
+
+    // Drop shadow demo knob drag (knobs inside the plugin card — just visual, static)
+
+    // --- Cable pulse demo --------------------------------------------------
+    const pulseEdge = document.getElementById("edge-pulse-demo");
+    if (pulseEdge) {
+      pulseEdge.addEventListener("click", () => {
+        pulseEdge.classList.remove("cable-pulse");
+        void pulseEdge.offsetWidth; // force reflow
+        pulseEdge.classList.add("cable-pulse");
+      });
+    }
+
+    const menuTrigger = document.getElementById("menu-trigger");
+    const menu = document.getElementById("node-menu");
+    menuTrigger.addEventListener("click", () => {
+      const open = menu.hidden;
+      menu.hidden = !open;
+      menuTrigger.setAttribute("aria-expanded", String(open));
+    });
+    document.addEventListener("click", (event) => {
+      if (!event.target.closest(".menu-demo")) {
+        menu.hidden = true;
+        menuTrigger.setAttribute("aria-expanded", "false");
+      }
+    });
+    menu.querySelectorAll("button").forEach((button) => button.addEventListener("click", () => {
+      menu.hidden = true;
+      menuTrigger.setAttribute("aria-expanded", "false");
+      showToast("[ command ] " + button.textContent.trim().replace(/\s+/g, " "));
+    }));
+
+    const dialog = document.getElementById("demo-dialog");
+    document.getElementById("dialog-trigger").addEventListener("click", () => dialog.showModal());
+    document.getElementById("dialog-cancel").addEventListener("click", () => dialog.close());
+    document.getElementById("dialog-save").addEventListener("click", () => { dialog.close(); showToast("[ saved ] preset stored in slot 01"); });
+    document.getElementById("toast-trigger").addEventListener("click", () => showToast("[ routed ] output bus A1 active"));
+
+    const search = document.getElementById("plugin-search");
+    const searchStatus = document.getElementById("search-status");
+    search.addEventListener("input", () => {
+      searchStatus.textContent = search.value ? "filter: " + search.value : "all plugins visible";
+    });
+
+    const links = [...document.querySelectorAll(".nav a")];
+    const sections = links.map((link) => document.querySelector(link.getAttribute("href")));
+    const observer = new IntersectionObserver((entries) => {
+      const visible = entries.filter((entry) => entry.isIntersecting).sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
+      if (!visible) return;
+      links.forEach((link) => link.setAttribute("aria-current", String(link.getAttribute("href") === "#" + visible.target.id)));
+    }, { rootMargin: "-25% 0px -65% 0px", threshold: [0.01, .2, .5] });
+    sections.forEach((section) => observer.observe(section));
+  </script>
+</body>
+</html>
