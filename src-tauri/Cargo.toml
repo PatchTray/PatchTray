@@ -1,6 +1,6 @@
 [package]
 name = "patchtray"
-version = "0.2.0"
+version = "0.3.0"
 description = "A low-latency, system-tray VST3 host for Voicemeeter ASIO inserts."
 authors = ["CyR1en"]
 edition = "2021"
@@ -27,6 +27,8 @@ tauri-plugin-updater = "2"
 # Desktop-only: prevents multiple PatchTray instances. The second launch
 # shows/focuses the existing main window and exits.
 tauri-plugin-single-instance = "2"
+# Per-user Windows auto-start (HKCU Run entry). Rust-side only; no frontend IPC.
+tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 fs2 = "0.4"
