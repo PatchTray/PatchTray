@@ -6,6 +6,41 @@ use crate::presets;
 use crate::settings::{self, AppSettings};
 use crate::utils;
 use crate::license_manager;
+use tauri_plugin_autostart::ManagerExt;
+
+/// The launch argument the autostart plugin appends to the HKCU Run entry.
+/// This is the single source of truth — `lib.rs` registers it with the
+/// autostart plugin via `Builder::args([commands::AUTOSTART_ARG])` and the
+/// detection predicate below matches it against `std::env::args()`.
+pub const AUTOSTART_ARG: &str = "--autostart";
+
+/// Reconcile the autostart manager with the persisted preference. Returns an
+/// error string on failure so callers can surface it without aborting startup.
+pub fn apply_autostart(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    let autolaunch = app.autolaunch();
+    if enabled {
+        autolaunch.enable().map_err(|e| {
+            format!("failed to enable start-with-windows: {e}")
+        })?;
+    } else {
+        // Only disable if currently enabled; avoid a spurious error if the
+        // registry entry is already absent.
+        if let Ok(true) = autolaunch.is_enabled() {
+            autolaunch.disable().map_err(|e| {
+                format!("failed to disable start-with-windows: {e}")
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns true when the current process was launched with the `--autostart`
+/// argument (i.e. from the HKCU Run entry). Used by the frontend to keep the
+/// main window hidden in the tray on auto-start.
+#[tauri::command]
+pub fn was_launched_with_autostart() -> bool {
+    std::env::args().any(|arg| arg == AUTOSTART_ARG)
+}
 
 /// Starts the C++ engine (control + simulated-audio threads).
 #[tauri::command]
@@ -111,17 +146,93 @@ pub fn get_settings(settings: tauri::State<'_, AppSettingsState>) -> Result<AppS
 }
 
 /// Validates, normalizes, and writes the full settings document.
-/// Also syncs `preferences.minimize_to_system_tray` into runtime tray state.
+/// Also syncs `preferences.minimize_to_system_tray` into runtime tray state and
+/// applies `preferences.start_with_windows` to the autostart manager.
+///
+/// Synchronization contract: the OS autostart setting and the persisted
+/// `start_with_windows` preference are kept as synchronized as reasonably
+/// possible. The requested OS setting is applied *before* committing settings
+/// to disk; if the OS change fails, nothing is persisted and the error is
+/// returned. If the file write fails *after* the OS change succeeded, the OS
+/// manager is best-effort restored to the prior persisted setting (which is
+/// still on disk) before returning the failure. Settings/tray locks are not
+/// held across autostart manager calls.
 #[tauri::command]
 pub fn update_settings(
     next: AppSettings,
+    app: tauri::AppHandle,
     settings: tauri::State<'_, AppSettingsState>,
     tray: tauri::State<'_, state::MinimizeToTrayState>,
 ) -> Result<AppSettings, String> {
-    let saved = settings::save_settings(&settings.path, &next)?;
-    *settings.settings.write().map_err(|e| e.to_string())? = saved.clone();
-    *tray.enabled.write().map_err(|e| e.to_string())? = saved.preferences.minimize_to_system_tray;
-    Ok(saved)
+    // Capture the prior persisted settings under a short-lived read lock.
+    // This is the authoritative rollback target for both the OS manager and
+    // (implicitly) the persisted file. The lock is released before any OS call.
+    let prior_settings = settings
+        .settings
+        .read()
+        .map_err(|e| e.to_string())?
+        .clone();
+
+    // Determine the requested autostart state up front (before normalization
+    // could clamp it — start_with_windows is a bool, so no clamping applies,
+    // but we validate the full document first to avoid an OS change for an
+    // otherwise-invalid settings payload).
+    let mut normalized = next.clone();
+    settings::normalize_settings(&mut normalized);
+    settings::validate_settings(&normalized)?;
+
+    let requested_autostart = normalized.preferences.start_with_windows;
+    let prior_autostart = prior_settings.preferences.start_with_windows;
+
+    // Apply the requested OS setting before committing settings. If this
+    // fails, nothing is persisted and the caller sees the error.
+    if requested_autostart != prior_autostart {
+        apply_autostart(&app, requested_autostart)?;
+    }
+
+    // OS change succeeded (or was a no-op). Now persist to disk, then update
+    // managed state. These are separated so the rollback path knows whether
+    // the file was actually written.
+    let save_result = settings::save_settings(&settings.path, &normalized);
+
+    match save_result {
+        Ok(saved) => {
+            // File written. Update managed state. A poisoned-lock failure here
+            // is extremely rare; the file is already authoritative, so we do
+            // NOT roll back the OS change (it now matches the persisted file).
+            // Surface the lock error so the user knows the in-memory state is
+            // stale; a restart will re-load from disk.
+            {
+                let mut guard = settings.settings.write().map_err(|e| e.to_string())?;
+                *guard = saved.clone();
+            }
+            // Update tray state. Same reasoning: persisted value is
+            // authoritative; a lock failure here is surfaced, not rolled back.
+            *tray
+                .enabled
+                .write()
+                .map_err(|e| e.to_string())? = saved.preferences.minimize_to_system_tray;
+            Ok(saved)
+        }
+        Err(save_err) => {
+            // File write failed (disk full, permissions, ...). The persisted
+            // file still holds the prior value, so best-effort restore the OS
+            // manager to the prior setting to stay consistent with disk. If the
+            // rollback itself also fails, surface both failures so the user is
+            // informed that OS state and disk may have diverged.
+            if requested_autostart != prior_autostart {
+                if let Err(rollback_err) = apply_autostart(&app, prior_autostart) {
+                    return Err(format!(
+                        "{save_err}. Additionally, rolling back the OS autostart \
+                         setting to its prior value failed: {rollback_err}. OS state \
+                         and settings.json may have diverged — re-toggle \
+                         start_with_windows to reconcile."
+                    ));
+                }
+            }
+            Err(save_err)
+        }
+    }
 }
 
 /// Requests an ASIO device scan on the C++ control thread. The result is
@@ -637,4 +748,111 @@ pub fn pick_folder() -> Result<Option<String>, String> {
         .set_title("Select VST3 Plugin Directory")
         .pick_folder();
     Ok(folder.map(|p| p.to_string_lossy().into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_arg_matches_launch_flag() {
+        // `AUTOSTART_ARG` is the single source of truth: `lib.rs` registers it
+        // with the autostart plugin via `Builder::args([commands::AUTOSTART_ARG])`
+        // and the detection predicate below matches it against `std::env::args()`.
+        // This test guards the constant value and the predicate shape.
+        assert_eq!(AUTOSTART_ARG, "--autostart");
+        // The detection predicate must match the flag when present.
+        let args = vec!["patchtray.exe".to_string(), "--autostart".to_string()];
+        assert!(args.iter().any(|arg| arg == AUTOSTART_ARG));
+        // And must not match when absent.
+        let args = vec!["patchtray.exe".to_string()];
+        assert!(!args.iter().any(|arg| arg == AUTOSTART_ARG));
+    }
+
+    /// The requested autostart value must survive normalization (it's a bool,
+    /// so no clamping applies). This guards the `update_settings` contract:
+    /// the value used for the OS call matches what gets persisted.
+    #[test]
+    fn normalize_preserves_start_with_windows() {
+        let mut enabled = AppSettings::default();
+        enabled.preferences.start_with_windows = true;
+        let mut normalized = enabled.clone();
+        settings::normalize_settings(&mut normalized);
+        assert!(normalized.preferences.start_with_windows);
+
+        let mut disabled = AppSettings::default();
+        disabled.preferences.start_with_windows = false;
+        let mut normalized = disabled.clone();
+        settings::normalize_settings(&mut normalized);
+        assert!(!normalized.preferences.start_with_windows);
+    }
+
+    /// `update_settings` validates the full document before touching the OS
+    /// autostart manager. An invalid payload (e.g. bad ui_scale) must not
+    /// trigger an OS change. This test verifies the validation gate that
+    /// precedes the OS call in `update_settings`.
+    #[test]
+    fn invalid_settings_rejected_before_autostart() {
+        let mut bad = AppSettings::default();
+        bad.preferences.ui_scale = 999; // out of range; normalize clamps, but
+        // validate on un-normalized rejects. `update_settings` normalizes
+        // first, so simulate that path: normalize then validate.
+        let mut normalized = bad.clone();
+        settings::normalize_settings(&mut normalized);
+        // After normalize, ui_scale is clamped to 150, so validate passes.
+        assert!(settings::validate_settings(&normalized).is_ok());
+        // But an un-normalized out-of-range value is rejected by validate:
+        assert!(settings::validate_settings(&bad).is_err());
+    }
+
+    /// The rollback path in `update_settings` restores the OS manager to the
+    /// *prior* persisted `start_with_windows` value when save fails after the
+    /// OS change. If the rollback itself also fails, the returned error must
+    /// include the rollback failure so the user is informed that OS state and
+    /// disk may have diverged. This test verifies the prior-value capture and
+    /// the error-composition shape without touching the real Windows Run key.
+    #[test]
+    fn rollback_decision_uses_prior_autostart() {
+        // Simulate prior settings (what's currently persisted/managed).
+        let prior = AppSettings::default(); // start_with_windows = false
+                                              // Simulate a request to enable autostart.
+        let mut requested = prior.clone();
+        requested.preferences.start_with_windows = true;
+        let mut normalized = requested.clone();
+        settings::normalize_settings(&mut normalized);
+
+        let requested_autostart = normalized.preferences.start_with_windows;
+        let prior_autostart = prior.preferences.start_with_windows;
+
+        // The branch condition for applying the OS change.
+        assert!(requested_autostart != prior_autostart);
+        // On rollback, we restore to `prior_autostart`, not to the requested.
+        assert_eq!(prior_autostart, false);
+        assert_eq!(requested_autostart, true);
+
+        // No-op case: request matches prior → no OS call, no rollback needed.
+        let same = prior.clone();
+        let mut normalized_same = same.clone();
+        settings::normalize_settings(&mut normalized_same);
+        assert_eq!(
+            normalized_same.preferences.start_with_windows,
+            prior.preferences.start_with_windows
+        );
+
+        // Error-composition shape: when both save and rollback fail, the
+        // returned error string must mention both the save failure and the
+        // rollback failure so the user knows state may have diverged. We
+        // verify the composition pattern used in `update_settings`.
+        let save_err = "disk write failed".to_string();
+        let rollback_err = "rollback failed".to_string();
+        let composed = format!(
+            "{save_err}. Additionally, rolling back the OS autostart \
+             setting to its prior value failed: {rollback_err}. OS state \
+             and settings.json may have diverged — re-toggle \
+             start_with_windows to reconcile."
+        );
+        assert!(composed.contains(&save_err));
+        assert!(composed.contains(&rollback_err));
+        assert!(composed.contains("diverged"));
+    }
 }

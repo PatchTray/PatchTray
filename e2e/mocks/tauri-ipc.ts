@@ -9,6 +9,7 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     start_engine: () => true,
     stop_engine: () => null,
     engine_running: () => false,
+    was_launched_with_autostart: () => false,
     send_command: () => null,
     get_license_info: () => ({
       edition: "Pro",

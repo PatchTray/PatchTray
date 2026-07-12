@@ -17,6 +17,7 @@ use std::thread;
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
 use tauri::Emitter;
+use tauri_plugin_autostart::ManagerExt;
 
 #[derive(Default)]
 struct TrayMenuAnchor(std::sync::Mutex<Option<(tauri::Rect, tauri::PhysicalPosition<f64>)>>);
@@ -36,6 +37,17 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        // Per-user auto-start (HKCU Run entry). Registered after single-instance
+        // so a second launch still exits before any autostart logic runs. The
+        // `--autostart` arg is appended to the Run entry so the launched process
+        // can keep the main window hidden in the tray. The arg constant is the
+        // single source of truth defined in `commands::AUTOSTART_ARG`.
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .args([commands::AUTOSTART_ARG])
+                .app_name("PatchTray")
+                .build(),
+        )
         .on_window_event(|window, event| {
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -182,6 +194,44 @@ pub fn run() {
             app.manage(state::MinimizeToTrayState {
                 enabled: RwLock::new(loaded_settings.preferences.minimize_to_system_tray),
             });
+
+            // Respect the user's Windows-level Startup enable/disable. Query the
+            // OS autostart manager once and treat a successful OS result as
+            // authoritative: if it differs from the persisted
+            // `start_with_windows`, update the loaded settings value to match
+            // the OS before managing it, and persist the corrected value back
+            // to settings.json best-effort. We do NOT call enable()/disable()
+            // during setup — only `update_settings` mutates the OS state, so
+            // the user's OS-level choice is never overridden silently.
+            //
+            // If `is_enabled()` itself fails (e.g. registry inaccessible), log
+            // the error and retain the persisted setting as-is.
+            let mut loaded_settings = loaded_settings;
+            match app.autolaunch().is_enabled() {
+                Ok(os_enabled) => {
+                    if os_enabled != loaded_settings.preferences.start_with_windows {
+                        loaded_settings.preferences.start_with_windows = os_enabled;
+                        // Best-effort persist of the corrected value. A failure
+                        // here is non-fatal — the in-memory state is already
+                        // authoritative for this session; the next successful
+                        // save will reconcile disk.
+                        if let Err(e) = settings::save_settings(&settings_path, &loaded_settings) {
+                            eprintln!(
+                                "autostart: OS reported start_with_windows={os_enabled} \
+                                 but persisting the corrected value failed: {e}"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "autostart: failed to query OS startup state, retaining persisted \
+                         start_with_windows={}: {e}",
+                        loaded_settings.preferences.start_with_windows
+                    );
+                }
+            }
+
             app.manage(state::AppSettingsState {
                 path: settings_path,
                 settings: RwLock::new(loaded_settings),
@@ -251,6 +301,24 @@ pub fn run() {
                 }
             }
             updater::spawn_health_check(app.handle().clone());
+
+            if let (Ok(Some(monitor)), Some(window)) = (
+                app.primary_monitor(),
+                app.get_webview_window("main"),
+            ) {
+                let work_area = monitor.work_area();
+                let width = ((u64::from(work_area.size.width) * 7 + 5) / 10)
+                    .max(1) as u32;
+                let height = ((u64::from(work_area.size.height) * 7 + 5) / 10)
+                    .max(1) as u32;
+                let x = work_area.position.x
+                    + ((i64::from(work_area.size.width) - i64::from(width)) / 2) as i32;
+                let y = work_area.position.y
+                    + ((i64::from(work_area.size.height) - i64::from(height)) / 2) as i32;
+                let _ = window.set_size(tauri::PhysicalSize { width, height });
+                let _ = window.set_position(tauri::PhysicalPosition { x, y });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -267,6 +335,7 @@ pub fn run() {
             commands::set_minimize_to_tray,
             commands::get_settings,
             commands::update_settings,
+            commands::was_launched_with_autostart,
             commands::enumerate_devices,
             commands::open_device,
             commands::close_device,
