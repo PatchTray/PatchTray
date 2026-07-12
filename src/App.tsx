@@ -45,7 +45,8 @@ type SettingsPatch = {
   tutorial?: AppSettings["tutorial"];
   active_preset?: string;
 };
-import { graphToFlow, parseJson, serializeGraph, graphSignature } from "./utils/graphUtils";
+import { graphToFlow, parseJson, serializeGraph, graphSignature, normalizeParamPages, setParamPageGrid, appendEmptyParamPage, filterEligibleNodeParams, clampParamPage, resolveTotalParamPages } from "./utils/graphUtils";
+
 import { parameterStore } from "./stores/parameterStore";
 import { meterStore } from "./stores/meterStore";
 
@@ -148,38 +149,51 @@ function App() {
   // and must not be a dependency (that re-ran show/setFocus every update and stole focus).
   // No setFocus: close-to-tray + continuous focus would fight the user.
   // SetupIntro is mounted only after windowRevealed so boot CSS never runs while hidden.
+  // On auto-start (--autostart from HKCU Run), keep the window hidden in the tray but
+  // still mark initialization/reveal state ready so background setup proceeds normally.
   useEffect(() => {
     let cancelled = false;
     let revealTimer: number | undefined;
     const frame = requestAnimationFrame(() => {
-      void getCurrentWindow()
-        .show()
-        .then(async () => {
+      void invoke<boolean>("was_launched_with_autostart")
+        .then(async (autostarted) => {
           if (cancelled) return;
-          // Wait until the OS reports visible, then settle so the first frame is carbon.
-          try {
-            const win = getCurrentWindow();
-            for (let i = 0; i < 60; i++) {
-              if (cancelled) return;
-              if (await win.isVisible()) break;
-              await new Promise((r) => {
-                window.setTimeout(r, 16);
-              });
-            }
-          } catch {
-            /* browser / e2e */
+          if (autostarted) {
+            // Auto-start: stay hidden in the tray. Mark reveal-ready so
+            // background init (engine, presets, update check) proceeds.
+            setWindowRevealed(true);
+            return;
           }
-          if (cancelled) return;
-          requestAnimationFrame(() => {
-            if (cancelled) return;
-            // Longer settle: WebView2 can report visible before the user sees the surface.
-            revealTimer = window.setTimeout(() => {
-              if (!cancelled) setWindowRevealed(true);
-            }, 200);
-          });
+          // Manual launch: show the window after first paint.
+          return getCurrentWindow()
+            .show()
+            .then(async () => {
+              if (cancelled) return;
+              // Wait until the OS reports visible, then settle so the first frame is carbon.
+              try {
+                const win = getCurrentWindow();
+                for (let i = 0; i < 60; i++) {
+                  if (cancelled) return;
+                  if (await win.isVisible()) break;
+                  await new Promise((r) => {
+                    window.setTimeout(r, 16);
+                  });
+                }
+              } catch {
+                /* browser / e2e */
+              }
+              if (cancelled) return;
+              requestAnimationFrame(() => {
+                if (cancelled) return;
+                // Longer settle: WebView2 can report visible before the user sees the surface.
+                revealTimer = window.setTimeout(() => {
+                  if (!cancelled) setWindowRevealed(true);
+                }, 200);
+              });
+            });
         })
         .catch((err) => {
-          console.error("Failed to show main window:", err);
+          console.error("Failed to check autostart / show main window:", err);
           if (!cancelled) setWindowRevealed(true);
         });
     });
@@ -237,6 +251,8 @@ function App() {
   const [libraryPlugins, setLibraryPlugins] = useState<PluginLibraryItem[]>([]);
   const [isScanning, setIsScanning] = useState(false);
   const [reactFlowInstance, setReactFlowInstance] = useState<ReactFlowInstance<Node<PatchNodeData>, Edge> | null>(null);
+  const [presetLoadedEpoch, setPresetLoadedEpoch] = useState(0);
+  const initialGraphFitDone = useRef(false);
 
   // Restored from settings.json `plugin_directories` on init.
   const [pluginDirs, setPluginDirs] = useState<string[]>(() => [
@@ -461,7 +477,18 @@ function App() {
   }, []);
 
   const deletePlugin = useCallback((id: string) => {
-    setNodes((nds) => nds.filter((node) => node.id !== id));
+    setNodes((nds) => {
+      const node = nds.find((candidate) => candidate.id === id);
+      // Drop UI-side subscriptions/state for the node being removed. The meter
+      // store exposes explicit unsubscribe; parameterStore cleanup also emits
+      // to any still-mounted widget before React removes the node.
+      for (const param of node?.data.params ?? []) {
+        const key = `${id}:${param.id}`;
+        parameterStore.remove(key);
+        meterStore.unsubscribe(key);
+      }
+      return nds.filter((candidate) => candidate.id !== id);
+    });
     setEdges((eds) => eds.filter((edge) => edge.source !== id && edge.target !== id));
   }, []);
 
@@ -482,16 +509,61 @@ function App() {
   }, []);
 
   const pageChange = useCallback((id: string, page: number) => {
-    setNodes((nds) => nds.map((node) => node.id === id ? { ...node, data: { ...node.data, currentPage: page } } : node));
+    setNodes((nds) => nds.map((node) => {
+      if (node.id !== id) return node;
+      // Defensive clamp against out-of-range navigation (params may lag pageCount).
+      const eligibleCount = filterEligibleNodeParams(node.data.params).length;
+      const totalPages = resolveTotalParamPages(eligibleCount, node.data.pageCount);
+      const currentPage = clampParamPage(page, totalPages);
+      return { ...node, data: { ...node.data, currentPage } };
+    }));
   }, []);
 
   const toggleConfigure = useCallback((id: string) => {
     setNodes((nds) => nds.map((node) => node.id === id ? { ...node, data: { ...node.data, configureMode: !node.data.configureMode } } : node));
   }, []);
 
-  const updateParamGrid = useCallback((id: string, grid: number[]) => {
-    setNodes((nds) => nds.map((node) => node.id === id ? { ...node, data: { ...node.data, paramGrid: grid } } : node));
+  const updateParamGrid = useCallback((id: string, page: number, grid: number[]) => {
+    setNodes((nds) => nds.map((node) => {
+      if (node.id !== id) return node;
+      // Merge page-aware update; drop legacy flat paramGrid once customized.
+      const existing = normalizeParamPages(node.data.paramPages, node.data.paramGrid);
+      const paramPages = setParamPageGrid(existing, page, grid);
+      const { paramGrid: _legacy, ...rest } = node.data;
+      return {
+        ...node,
+        data: {
+          ...rest,
+          paramPages,
+        },
+      };
+    }));
   }, []);
+
+  const addParamPage = useCallback((id: string) => {
+    setNodes((nds) => nds.map((node) => {
+      if (node.id !== id) return node;
+      const existing = normalizeParamPages(node.data.paramPages, node.data.paramGrid);
+      // Shared eligible filter with PatchNode so totalPages cannot drift.
+      const eligibleCount = filterEligibleNodeParams(node.data.params).length;
+      const { paramPages, pageCount, newPageIndex } = appendEmptyParamPage(
+        existing,
+        eligibleCount,
+        node.data.pageCount,
+      );
+      const { paramGrid: _legacy, ...rest } = node.data;
+      return {
+        ...node,
+        data: {
+          ...rest,
+          paramPages,
+          pageCount,
+          currentPage: newPageIndex,
+        },
+      };
+    }));
+  }, []);
+
 
   const lastSentParams = useRef<Map<string, { value: number; time: number }>>(new Map());
   const pendingParamTimeouts = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -701,14 +773,16 @@ function App() {
             onPageChange: pageChange,
             onToggleConfigure: toggleConfigure,
             onUpdateParamGrid: updateParamGrid,
+            onAddParamPage: addParamPage,
             onSetParam: handleSetParam,
           }
         }
       : node));
-  }, [closeEditor, deletePlugin, openEditor, setNodes, toggleBypass, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, handleSetParam]);
+  }, [closeEditor, deletePlugin, openEditor, setNodes, toggleBypass, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, addParamPage, handleSetParam]);
 
   const onConnect = useCallback((connection: Connection) => {
     if (connection.source === connection.target) return;
+    if (!connection.sourceHandle || !connection.targetHandle) return;
     const sourceNode = nodes.find((n) => n.id === connection.source);
     const isSourceInput = sourceNode?.data.type === "input";
     const isBypassed = sourceNode?.data.bypassed;
@@ -726,7 +800,7 @@ function App() {
     setEdges((eds) => addEdge({
       ...connection,
       animated,
-      style: { stroke, strokeWidth: 3, strokeDasharray: "6, 4" }
+      style: { stroke, strokeWidth: 2, strokeDasharray: "6, 4" }
     }, eds));
   }, [nodes, setEdges]);
 
@@ -1027,7 +1101,19 @@ function App() {
 
   const handleStartWithWindowsChange = useCallback((checked: boolean) => {
     setStartWithWindows(checked);
-    void persistSettings({ preferences: { start_with_windows: checked } });
+    void persistSettings({ preferences: { start_with_windows: checked } }).then(() => {
+      // persistSettings already updates settingsRef.current on success, but
+      // does not restore the toggle on failure. On a failed save, the
+      // authoritative value is settingsRef.current.preferences.start_with_windows
+      // (unchanged by the failed call), so snap the toggle back to it.
+      // The generic error toast is already surfaced by persistSettings.
+      // We detect failure by comparing: if settingsRef wasn't updated to the
+      // requested value, the save failed.
+      const authoritative = settingsRef.current.preferences.start_with_windows;
+      if (authoritative !== checked) {
+        setStartWithWindows(authoritative);
+      }
+    });
   }, [persistSettings]);
 
   const handleMinimizeToTrayChange = useCallback((checked: boolean) => {
@@ -1290,6 +1376,7 @@ function App() {
       deletable: true,
       data: {
         label: name,
+        pluginLabel: name,
         type: "plugin",
         path,
         channels: 2,
@@ -1302,11 +1389,12 @@ function App() {
         onPageChange: pageChange,
         onToggleConfigure: toggleConfigure,
         onUpdateParamGrid: updateParamGrid,
+        onAddParamPage: addParamPage,
         onSetParam: handleSetParam,
       },
     }]);
     tutorial.notifyPluginAdded(id);
-  }, [isProActive, nodes, toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, handleSetParam, setNodes, showDialogAlert, tutorial]);
+  }, [isProActive, nodes, toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, addParamPage, handleSetParam, setNodes, showDialogAlert, tutorial]);
 
   const handleAddPluginDir = useCallback((dir: string) => {
     if (pluginDirs.includes(dir)) return;
@@ -1395,6 +1483,7 @@ function App() {
               onPageChange: pageChange,
               onToggleConfigure: toggleConfigure,
               onUpdateParamGrid: updateParamGrid,
+              onAddParamPage: addParamPage,
               onSetParam: handleSetParam,
             },
           }
@@ -1409,6 +1498,7 @@ function App() {
     pageChange,
     toggleConfigure,
     updateParamGrid,
+    addParamPage,
     handleSetParam,
   ]);
 
@@ -1419,6 +1509,9 @@ function App() {
     const nodesWithCallbacks = withLiveDriverName(attachPluginCallbacks(restored.nodes));
     setNodes(nodesWithCallbacks);
     setEdges(restored.edges);
+    // Trigger fitting from an effect after React Flow has rendered and measured
+    // the asynchronously restored nodes.
+    setPresetLoadedEpoch((epoch) => epoch + 1);
     nodesWithCallbacks.forEach((node) => {
       if (node.data.type === "plugin") {
         invoke("get_plugin_params", { nodeId: node.id }).catch((err) =>
@@ -1427,6 +1520,37 @@ function App() {
       }
     });
   }, [attachPluginCallbacks, withLiveDriverName, setNodes, setEdges]);
+
+  useEffect(() => {
+    if (initialGraphFitDone.current || !windowRevealed || !reactFlowInstance) return;
+
+    let frameId: number | undefined;
+    let framesRemaining = 3;
+    const fitInitialGraph = () => {
+      frameId = requestAnimationFrame(() => {
+        if (--framesRemaining > 0) {
+          fitInitialGraph();
+          return;
+        }
+        initialGraphFitDone.current = true;
+        reactFlowInstance.fitView({ padding: 0.2, duration: 0 });
+      });
+    };
+    fitInitialGraph();
+
+    return () => {
+      if (frameId !== undefined) cancelAnimationFrame(frameId);
+    };
+  }, [reactFlowInstance, windowRevealed]);
+
+  useEffect(() => {
+    if (presetLoadedEpoch === 0 || !windowRevealed || !reactFlowInstance) return;
+
+    const frameId = requestAnimationFrame(() => {
+      reactFlowInstance.fitView({ duration: 200 });
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [presetLoadedEpoch, reactFlowInstance, windowRevealed]);
 
   // Persist active_preset to settings.json when selection changes (authoritative source).
   // Skip no-ops so boot hydration cannot wipe a saved active_preset with "".
@@ -2001,7 +2125,6 @@ function App() {
             reconnectRadius={8}
             nodeTypes={nodeTypes}
             onInit={setReactFlowInstance}
-            fitView
             panOnDrag={tutorial.flowInteraction.panOnDrag}
             zoomOnScroll={tutorial.flowInteraction.zoomOnScroll}
             zoomOnPinch={tutorial.flowInteraction.zoomOnPinch}
