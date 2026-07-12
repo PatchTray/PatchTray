@@ -24,7 +24,7 @@
       --border: #2e2e34;
       --border-strong: #3a3a41;
       --border-input: #232328;
-      --sans: "Geist", system-ui, sans-serif;
+      --sans: "Geist", Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       --ease-out: cubic-bezier(.16, 1, .3, 1);
       --ease-soft: cubic-bezier(.25, 1, .5, 1);
@@ -47,8 +47,8 @@
       background: var(--carbon);
       color: var(--graphite);
       font-family: var(--sans);
-      font-size: 14px;
-      line-height: 1.5;
+      font-size: 13px;
+      line-height: 1.4;
     }
     button, input, select { font: inherit; }
     button, select, input[type="checkbox"], input[type="range"] { cursor: pointer; }
@@ -138,10 +138,23 @@
     .type-label { padding-top: var(--space-4); color: var(--muted); font: 11px/1.4 var(--mono); }
     .type-sample { padding: var(--space-4) 0; color: var(--steel); border-bottom: 1px solid var(--border); }
     .type-sample.display { font: 13px/1.4 var(--mono); letter-spacing: .02em; }
-    .type-sample.body { font: 14px/1.5 var(--sans); }
+    .type-sample.body { font: 13px/1.4 var(--sans); }
     .type-sample.label { font: 11px/1.4 var(--mono); letter-spacing: .04em; }
     .type-sample.tiny { font: 500 9px/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; }
     .type-sample.code { font: 12px/1.4 var(--mono); }
+
+    .type-cards { display: flex; flex-direction: column; gap: var(--space-3); }
+    .type-card { background: var(--card); border: 1px solid var(--border); padding: var(--space-4) var(--space-5); }
+    .type-card-head { display: flex; align-items: baseline; gap: var(--space-3); margin-bottom: var(--space-3); flex-wrap: wrap; }
+    .type-card-badge { color: var(--steel); font: 500 11px/1.3 var(--mono); letter-spacing: .08em; text-transform: lowercase; border: 1px solid var(--border-strong); padding: 2px 6px; }
+    .type-card-meta { color: var(--muted); font: 10px/1.3 var(--mono); display: flex; flex-wrap: wrap; gap: var(--space-2); }
+    .type-card-meta .type-card-font { color: var(--orange); }
+    .type-card-preview { color: var(--steel); white-space: nowrap; overflow: hidden; mask-image: linear-gradient(to right, black 80%, transparent 95%); -webkit-mask-image: linear-gradient(to right, black 80%, transparent 95%); }
+    .type-card-preview.display { font: 400 13px/1.4 var(--mono); letter-spacing: .02em; }
+    .type-card-preview.body { font: 400 13px/1.4 var(--sans); }
+    .type-card-preview.label { font: 400 11px/1.4 var(--mono); letter-spacing: .04em; }
+    .type-card-preview.tiny { font: 500 9px/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+    .type-card-preview.code { font: 400 12px/1.4 var(--mono); }
 
     .scale { display: flex; align-items: end; gap: var(--space-3); border: 1px solid var(--border); padding: var(--space-4); }
     .canvas-bg { background-color: #0c0b0e; background-image: radial-gradient(circle at 50% 50%, #000000 22%, transparent 26%), radial-gradient(circle at 50% 55%, rgba(255,255,255,.04) 24%, transparent 28%); background-size: 12px 12px; }
@@ -189,7 +202,7 @@
     .field { display: grid; gap: 6px; max-width: 320px; }
     .field label { color: var(--graphite); font: 9px var(--mono); letter-spacing: .08em; text-transform: lowercase; }
     .input, .select {
-      width: 100%; min-height: 32px; padding: 6px 8px; appearance: none; border: 1px solid rgba(229,229,229,.15);
+      width: 100%; min-height: 32px; padding: 6px 8px; appearance: none;       border: 1px solid var(--border-input);
       background: var(--carbon); color: var(--steel); font: 9px var(--mono); letter-spacing: .08em;
     }
     .input::placeholder { color: var(--muted); }
@@ -200,7 +213,7 @@
     .select-wrap::after { content: "⮟"; position: absolute; right: 8px; top: 6px; color: var(--graphite); pointer-events: none; font: 9px var(--mono); }
 
     .toggle { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; }
-    .toggle-box { width: 56px; height: 24px; display: flex; align-items: center; justify-content: center; border: 1px solid rgba(229,229,229,.25); background: transparent; transition: background-color .15s ease, border-color .15s ease; cursor: pointer; }
+    .toggle-box { width: 56px; height: 24px; display: flex; align-items: center; justify-content: center; border: 1px solid var(--border-strong); background: transparent; transition: background-color .15s ease, border-color .15s ease; cursor: pointer; }
     .toggle-box.on { border-color: var(--orange); background: rgba(255,102,0,.35); }
     .toggle-box span { font: 600 9px/1.2 var(--mono); letter-spacing: .08em; text-transform: lowercase; color: var(--graphite); }
     .toggle-box.on span { color: var(--orange); }
@@ -213,9 +226,9 @@
     input:checked + .switch::after { transform: translateX(12px); background: #000; }
     input:focus-visible + .switch { outline: 1px solid var(--orange); outline-offset: 3px; }
 
-    .segmented { position: relative; display: inline-flex; border: 1px solid rgba(229,229,229,.15); overflow: hidden; }
+    .segmented { position: relative; display: inline-flex; border: 1px solid var(--border-input); overflow: hidden; }
     .seg-indicator { position: absolute; top: 0; bottom: 0; background: var(--orange); transition: transform 160ms var(--ease-out); pointer-events: none; }
-    .segmented button { position: relative; flex: 1; min-height: 28px; padding: 4px 8px; color: var(--graphite); background: transparent; border-right: 1px solid rgba(229,229,229,.15); font: 9px/1.2 var(--mono); letter-spacing: .08em; text-transform: lowercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .segmented button { position: relative; flex: 1; min-height: 28px; padding: 4px 8px; color: var(--graphite); background: transparent; border-right: 1px solid var(--border-input); font: 9px/1.2 var(--mono); letter-spacing: .08em; text-transform: lowercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .segmented button:last-child { border-right: 0; }
     .segmented button[aria-pressed="true"] { color: #000; }
     .segmented button:focus-visible { outline: 2px solid var(--orange); outline-offset: -2px; }
@@ -227,18 +240,22 @@
     .knob-readout { color: var(--graphite); font: 9px/1.3 var(--mono); max-width: 56px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .knob-mod-dot { display: inline-block; width: 4px; height: 4px; background: var(--green); }
 
-    .menu-demo { position: relative; display: inline-block; }
-    .menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 5; width: 178px; background: var(--popover); border: 1px solid rgba(229,229,229,.15); }
-    .menu[hidden] { display: none; }
-    .menu button { display: flex; justify-content: space-between; width: 100%; padding: 6px 8px; color: var(--graphite); background: transparent; text-align: left; font: 9px var(--mono); letter-spacing: .08em; text-transform: lowercase; border: 0; }
-    .menu button:hover { color: var(--steel); background: var(--card); }
-    .menu hr { border: 0; border-top: 1px solid rgba(229,229,229,.1); margin: 4px 0; }
-    .menu .menu-danger { color: var(--red); }
+    .ctx-menu { min-width: 160px; background: var(--popover); border: 1px solid var(--border-input); padding: 4px 0; font: 9px/1.2 var(--mono); letter-spacing: .08em; text-transform: lowercase; color: var(--graphite); }
+    .ctx-header { padding: 4px 12px 4px; margin-bottom: 4px; border-bottom: 1px solid var(--border); background: var(--carbon); color: var(--orange); font-size: 8px; letter-spacing: .1em; }
+    .ctx-divider { height: 1px; background: var(--border); margin: 4px 0; }
+    .ctx-item { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 6px 12px; background: transparent; border: 0; text-align: left; color: var(--graphite); font: inherit; cursor: pointer; transition: color .12s var(--ease-out), background-color .12s var(--ease-out); }
+    .ctx-item:hover { color: #000; background: var(--orange); }
+    .ctx-item.danger { color: var(--red); }
+    .ctx-item.danger:hover { color: #000; background: var(--orange); }
+    .ctx-item.disabled { color: #444; opacity: .6; cursor: not-allowed; }
+    .ctx-item.disabled:hover { color: #444; background: transparent; }
+    .ctx-shortcut { margin-left: 16px; font-size: 8px; opacity: .5; }
+    .ctx-submenu-arrow { margin-left: 8px; font-family: var(--sans); font-weight: 600; }
 
-    .combobox { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 4px 8px; border: 1px solid rgba(229,229,229,.15); background: var(--popover); color: var(--steel); font: 9px var(--mono); letter-spacing: .08em; text-transform: lowercase; cursor: pointer; }
+    .combobox { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 4px 8px; border: 1px solid var(--border-input); background: var(--popover); color: var(--steel); font: 9px var(--mono); letter-spacing: .08em; text-transform: lowercase; cursor: pointer; }
     .combobox-chevron { color: var(--graphite); font: 9px var(--mono); transition: transform .15s var(--ease-out); }
     .combobox.open .combobox-chevron { transform: rotate(180deg); }
-    .combobox-list { position: absolute; top: 100%; left: 0; right: 0; z-index: 10; background: var(--popover); border: 1px solid rgba(229,229,229,.15); }
+    .combobox-list { position: absolute; top: 100%; left: 0; right: 0; z-index: 10; background: var(--popover); border: 1px solid var(--border-input); }
     .combobox-list button { display: block; width: 100%; padding: 4px 8px; color: var(--graphite); background: transparent; text-align: left; font: 9px var(--mono); letter-spacing: .08em; text-transform: lowercase; border: 0; cursor: pointer; }
     .combobox-list button:hover { background: #1a1a1a; color: var(--steel); }
     .combobox-list button.active { background: rgba(255,102,0,.15); color: var(--orange); }
@@ -248,16 +265,16 @@
     .node { position: relative; flex-shrink: 0; }
     .node.io { width: 192px; }
     .node.plugin { width: 340px; }
-    .node-card { background: var(--carbon); border: 1px solid rgba(229,229,229,.15); transition: border-color .15s var(--ease-out); }
-    .node-card:hover { border-color: rgba(229,229,229,.3); }
+    .node-card { background: var(--carbon); border: 1px solid var(--border); transition: border-color .15s var(--ease-out); }
+    .node-card:hover { border-color: var(--border-strong); }
     .node-card.selected { border-color: var(--orange); }
-    .node-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 36px; padding: 0 12px; border-bottom: 1px solid rgba(229,229,229,.1); background: var(--popover); }
+    .node-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 36px; padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--popover); }
     .node-header-title { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
     .node-header-actions { display: flex; align-items: center; gap: 10px; }
     .node-body { padding: 12px; }
     .node-body.io-body { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
-    .node-footer { position: relative; height: 32px; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; border-top: 1px solid rgba(229,229,229,.1); background: var(--popover); overflow: visible; }
-    .io-footer { position: relative; height: 32px; display: flex; align-items: center; padding: 0 12px; border-top: 1px solid rgba(229,229,229,.1); background: var(--popover); overflow: visible; }
+    .node-footer { position: relative; height: 32px; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; border-top: 1px solid var(--border); background: var(--popover); overflow: visible; }
+    .io-footer { position: relative; height: 32px; display: flex; align-items: center; padding: 0 12px; border-top: 1px solid var(--border); background: var(--popover); overflow: visible; }
     .io-footer-label { color: var(--steel); font: 12px var(--mono); }
     .io-footer-label span { color: var(--graphite); }
     .io-meta { font: 7px/1.4 var(--mono); color: var(--graphite); text-transform: lowercase; letter-spacing: .1em; }
@@ -266,7 +283,7 @@
     .io-status.active { color: var(--green); }
     .io-status.idle { color: var(--graphite); }
     .io-status.error { color: var(--red); }
-    .io-divider { border: 0; border-top: 1px solid rgba(229,229,229,.1); margin: 0; }
+    .io-divider { border: 0; border-top: 1px solid var(--border); margin: 0; }
     .node-label { color: var(--steel); font: 10px var(--mono); letter-spacing: .08em; text-transform: lowercase; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .node-led { width: 6px; height: 6px; flex-shrink: 0; background: var(--led-off); }
     .node-led.plugin { width: 12px; height: 12px; }
@@ -282,11 +299,11 @@
     .node-meta-status { font-size: 12px; font-weight: 500; display: flex; align-items: center; gap: 4px; }
     .node-meta-status.active { color: var(--green); }
     .node-meta-status.idle { color: var(--graphite); }
-    .node-divider { border: 0; border-top: 1px solid rgba(229,229,229,.1); margin: 0; }
+    .node-divider { border: 0; border-top: 1px solid var(--border); margin: 0; }
     .node-param-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px 16px; padding: 16px; place-items: center; }
     .node-param-slot { width: 100%; height: 84px; display: flex; flex-direction: column; align-items: center; justify-content: center; }
     .node-param-slot.empty { border: 1px dashed var(--orange); background: rgba(255,102,0,.05); }
-    .jack { position: absolute; width: 12px; height: 12px; background: #f5f5f5; border: 1px solid rgba(229,229,229,.3); z-index: 2; }
+    .jack { position: absolute; width: 12px; height: 12px; background: #f5f5f5; border: 1px solid var(--border-strong); z-index: 2; }
     .jack::after { content: ""; position: absolute; inset: 3px; background: var(--carbon); }
     .jack.io-footer-source { right: -6px; top: 50%; transform: translateY(-50%); left: auto; bottom: auto; }
     .jack.io-footer-target { left: -6px; top: 50%; transform: translateY(-50%); right: auto; bottom: auto; }
@@ -366,7 +383,37 @@
     .dialog-head { border-bottom: 1px solid var(--border); color: var(--steel); font: 12px var(--mono); }
     .dialog-body { color: var(--graphite); }
     .dialog-foot { display: flex; justify-content: flex-end; gap: var(--space-3); border-top: 1px solid var(--border); }
-    .toast { position: fixed; right: var(--space-5); bottom: var(--space-5); z-index: 20; max-width: 340px; padding: var(--space-3); color: var(--steel); background: var(--popover); border: 1px solid var(--border-strong); font: 11px var(--mono); }
+
+    .dlg-stack { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
+    .dlg-card { max-width: 380px; background: var(--carbon); border: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+    .dlg-head { display: flex; height: 40px; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); background: var(--popover); padding: 0 16px; }
+    .dlg-title { color: var(--steel); font: 500 12px/1.2 var(--mono); letter-spacing: -.01em; text-transform: lowercase; }
+    .dlg-title em { font-style: normal; color: var(--muted); letter-spacing: 0; }
+    .dlg-close { color: var(--graphite); font: 12px var(--mono); background: transparent; border: 0; cursor: pointer; transition: color .12s var(--ease-out); }
+    .dlg-close:hover { color: var(--steel); }
+    .dlg-body { padding: 20px; font: 13px/1.6 var(--sans); color: var(--graphite); text-transform: lowercase; display: flex; flex-direction: column; gap: 16px; }
+    .dlg-input { height: 32px; width: 100%; border: 1px solid var(--border-input); background: var(--popover); padding: 0 12px; color: var(--steel); font: 12px var(--mono); outline: none; }
+    .dlg-input:focus { border-color: var(--orange); }
+    .dlg-foot { display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 0 20px 20px; }
+    .dlg-btn { height: 32px; padding: 0 16px; border: 1px solid; background: transparent; font: 11px var(--mono); text-transform: lowercase; cursor: pointer; transition: color .12s var(--ease-out), border-color .12s var(--ease-out); }
+    .dlg-btn.cancel { border-color: var(--border-input); color: var(--graphite); }
+    .dlg-btn.cancel:hover { color: var(--steel); border-color: var(--border-strong); }
+    .dlg-btn.confirm { border-color: rgba(255,102,0,.3); color: var(--orange); background: rgba(255,102,0,.05); }
+    .dlg-btn.confirm:hover { color: #ff8833; border-color: rgba(255,102,0,.5); }
+    .dlg-btn.danger { border-color: rgba(239,68,68,.3); color: var(--red); background: rgba(239,68,68,.05); }
+    .dlg-btn.danger:hover { color: #ff6666; border-color: rgba(239,68,68,.5); }
+    .toast-stack { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
+    .toast-card { width: 320px; max-width: 100%; background: var(--carbon); border: 1px solid var(--border); display: flex; flex-direction: column; }
+    .toast-head { display: flex; height: 28px; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); background: var(--popover); padding: 0 12px; }
+    .toast-type { color: var(--graphite); font: 9px/1.2 var(--mono); letter-spacing: .08em; text-transform: lowercase; display: flex; align-items: center; gap: 6px; }
+    .toast-led { width: 6px; height: 6px; flex: none; background: var(--led-off); }
+    .toast-led.info { background: var(--led-off); }
+    .toast-led.warning { background: var(--orange); }
+    .toast-led.error { background: var(--red); }
+    .toast-led.success { background: var(--green); }
+    .toast-dismiss { color: var(--graphite); font: 10px/1.2 var(--mono); letter-spacing: .08em; text-transform: lowercase; background: transparent; border: 0; cursor: pointer; padding: 0; transition: color .12s var(--ease-out); }
+    .toast-dismiss:hover { color: var(--steel); }
+    .toast-body { padding: 12px; font: 12px/1.5 var(--sans); color: var(--steel); text-transform: lowercase; word-break: break-word; }
     .toast[hidden] { display: none; }
 
     .site-footer { padding: var(--space-5) clamp(20px, 6vw, 72px); display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); color: var(--muted); font: 10px var(--mono); }
@@ -375,6 +422,8 @@
     @keyframes travel { from { transform: translateX(0); } to { transform: translateX(130px); } }
     @keyframes fade { from { opacity: .15; transform: scale(.8); } to { opacity: 1; transform: scale(1); } }
     @keyframes blink { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+    @keyframes toast-slide-in { from { transform: translateX(120%); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+    @keyframes te-toast-out { from { opacity: 1; transform: translateX(0); } to { opacity: 0; transform: translateX(120%); } }
     @media (prefers-reduced-motion: reduce) {
       html { scroll-behavior: auto; }
       *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
@@ -392,6 +441,7 @@
       .principle:nth-child(2), .breakpoint:nth-child(2) { border-right: 0; } .principle:nth-child(-n + 2), .breakpoint:nth-child(-n + 2) { border-bottom: 1px solid var(--border); }
       .component-grid, .motion-grid, .web-layout { grid-template-columns: 1fr; } .web-signal { min-height: 170px; border-left: 0; border-top: 1px solid var(--border); }
       .state-patterns { grid-template-columns: 1fr; } .type-specimen { grid-template-columns: 1fr; gap: 0; } .type-label { padding-bottom: 0; }
+      .toast-stack, .dlg-stack { grid-template-columns: 1fr; }
       .app-shell { grid-template-columns: 52px minmax(250px, 1fr); } .mini-side { display: none; } .node-stage { padding: 26px; }
     }
     @media (max-width: 460px) {
@@ -476,11 +526,34 @@
 
             <div class="subsection">
               <div class="sub-head"><span class="eyebrow">01.2</span><h3>type communicates intent</h3></div>
-              <div class="type-specimen"><div class="type-label">display / state<br>13px · mono</div><div class="type-sample display">engine status: [ running ] / latency: 2.7 ms</div></div>
-              <div class="type-specimen"><div class="type-label">body / explanation<br>14px · sans</div><div class="type-sample body">Use prose when the interface asks someone to understand a sentence rather than parse a parameter, command, or readout.</div></div>
-              <div class="type-specimen"><div class="type-label">label mono<br>11px · mono</div><div class="type-sample label">input gain · output bus · plugin scan</div></div>
-              <div class="type-specimen"><div class="type-label">hardware plate<br>9px · mono</div><div class="type-sample tiny">SYSTEM TELEMETRY / PATCHTRAY</div></div>
-              <div class="type-specimen"><div class="type-label">code / values<br>12px · mono</div><div class="type-sample code">C:\VST3\PatchTray.vst3 · 48 000 Hz</div></div>
+              <div class="type-cards">
+                <article class="type-card">
+                  <div class="type-card-head"><span class="type-card-badge">display</span><div class="type-card-meta"><span class="type-card-font">geist mono</span><span>·</span><span>13px</span><span>·</span><span>weight 400</span><span>·</span><span>ls .02em</span></div></div>
+                  <div class="type-card-preview display">engine status: [ running ] / latency: 2.7 ms / input gain: +6.0 dB / output bus: ch 1+2</div>
+                </article>
+                <article class="type-card">
+                  <div class="type-card-head"><span class="type-card-badge">body</span><div class="type-card-meta"><span class="type-card-font">geist sans</span><span>·</span><span>13px</span><span>·</span><span>weight 400</span><span>·</span><span>lh 1.4</span></div></div>
+                  <div class="type-card-preview body">Use prose when the interface asks someone to understand a sentence rather than parse a parameter, command, or readout.</div>
+                </article>
+                <article class="type-card">
+                  <div class="type-card-head"><span class="type-card-badge">label mono</span><div class="type-card-meta"><span class="type-card-font">geist mono</span><span>·</span><span>11px</span><span>·</span><span>weight 400</span><span>·</span><span>ls .04em</span></div></div>
+                  <div class="type-card-preview label">input gain · output bus · plugin scan · channel strip · preset slot · bypass</div>
+                </article>
+                <article class="type-card">
+                  <div class="type-card-head"><span class="type-card-badge">hardware plate</span><div class="type-card-meta"><span class="type-card-font">geist mono</span><span>·</span><span>9px</span><span>·</span><span>weight 500</span><span>·</span><span>ls .08em</span><span>·</span><span>uppercase</span></div></div>
+                  <div class="type-card-preview tiny">SYSTEM TELEMETRY / PATCHTRAY / ASIO DRIVER / 48 000 HZ / SAMPLE RATE</div>
+                </article>
+                <article class="type-card">
+                  <div class="type-card-head"><span class="type-card-badge">code</span><div class="type-card-meta"><span class="type-card-font">geist mono</span><span>·</span><span>12px</span><span>·</span><span>weight 400</span></div></div>
+                  <div class="type-card-preview code">C:\VST3\PatchTray.vst3 · 48 000 Hz · 2.7 ms · 128 smp · 0x7fff</div>
+                </article>
+              </div>
+
+              <div class="rules" style="margin-top:12px">
+                <article class="rule-card"><h3><span class="do">do</span> mono for state</h3><p>Anything that describes a value — CPU load, latency, bypass flag, channel count — is monospace. Anything that describes a thing — a sentence, a dialog, an empty state — is sans.</p></article>
+                <article class="rule-card"><h3><span class="dont">don’t</span> invert the split</h3><p>Body text in monospace is a tell that the design forgot it was reading the user, not routing audio. Never use mono for prose.</p></article>
+              </div>
+              <p class="rule" style="margin-top:12px"><strong>The lowercase rule.</strong> Labels, button text, and section headers are lowercase. Always. The system tells the user when a word needs uppercase — license keys, file paths, and hardware label plates. Telemetry reads cleaner as <code>[ active ]</code> than as <code>[ Active ]</code>.</p>
             </div>
 
             <div class="subsection">
@@ -550,11 +623,75 @@
                   <span class="knob-readout">420 Hz</span>
                 </div>
               </div></div></article>
-              <article class="demo"><div class="demo-head"><span class="demo-title">menu + feedback</span><span class="demo-note">command surfaces</span></div><div class="demo-body"><div class="demo-row">
-                <div class="menu-demo"><button class="button outline" id="menu-trigger" aria-haspopup="menu" aria-expanded="false">node actions ↓</button><div class="menu" id="node-menu" role="menu" hidden><button role="menuitem">open editor <span>↵</span></button><button role="menuitem">duplicate <span>⌘D</span></button><hr><button class="menu-danger" role="menuitem">remove node <span>⌫</span></button></div></div>
-                <button class="button-flag" id="toast-trigger">[ show toast ]</button>
-                <button class="button-flag" id="dialog-trigger">[ open dialog ]</button>
+              <article class="demo"><div class="demo-head"><span class="demo-title">context menu</span><span class="demo-note">right-click · header · divider · danger · submenu</span></div><div class="demo-body"><div class="demo-row" style="align-items:flex-start">
+                <div class="ctx-menu">
+                  <div class="ctx-header">pro-q 3</div>
+                  <button class="ctx-item">open editor</button>
+                  <button class="ctx-item">configure params</button>
+                  <button class="ctx-item">bypass plugin</button>
+                  <div class="ctx-divider"></div>
+                  <button class="ctx-item danger">delete node <span class="ctx-shortcut">del</span></button>
+                </div>
+                <div class="ctx-menu">
+                  <div class="ctx-header">canvas controls</div>
+                  <button class="ctx-item">add plugin <span class="ctx-submenu-arrow">▶</span></button>
+                  <div class="ctx-divider"></div>
+                  <button class="ctx-item">fit view</button>
+                  <button class="ctx-item">reset zoom</button>
+                  <button class="ctx-item">show minimap</button>
+                  <div class="ctx-divider"></div>
+                  <button class="ctx-item danger">clear routing graph</button>
+                </div>
+                <div class="ctx-menu">
+                  <div class="ctx-header">device status</div>
+                  <button class="ctx-item">open settings (asio)</button>
+                  <button class="ctx-item disabled">no device connected</button>
+                </div>
               </div></div></article>
+              <article class="demo full"><div class="demo-head"><span class="demo-title">toast variants</span><span class="demo-note">info · success · warning · error · auto-dismiss 4s</span></div><div class="demo-body">
+                <div class="toast-stack">
+                  <div class="toast-card">
+                    <div class="toast-head"><span class="toast-type"><i class="toast-led info"></i> system // info</span><button class="toast-dismiss">[ dismiss ]</button></div>
+                    <div class="toast-body">already on the latest version</div>
+                  </div>
+                  <div class="toast-card">
+                    <div class="toast-head"><span class="toast-type"><i class="toast-led success"></i> system // success</span><button class="toast-dismiss">[ dismiss ]</button></div>
+                    <div class="toast-body">preset saved: default chain</div>
+                  </div>
+                  <div class="toast-card">
+                    <div class="toast-head"><span class="toast-type"><i class="toast-led warning"></i> system // warning</span><button class="toast-dismiss">[ dismiss ]</button></div>
+                    <div class="toast-body">free tier is limited to 1 preset.</div>
+                  </div>
+                  <div class="toast-card">
+                    <div class="toast-head"><span class="toast-type"><i class="toast-led error"></i> system // error</span><button class="toast-dismiss">[ dismiss ]</button></div>
+                    <div class="toast-body">failed to scan plugins: vst3 directory not found</div>
+                  </div>
+                </div>
+              </div></article>
+              <article class="demo full"><div class="demo-head"><span class="demo-title">dialog variants</span><span class="demo-note">alert · confirm · prompt · danger confirm</span></div><div class="demo-body">
+                <div class="dlg-stack">
+                  <div class="dlg-card">
+                    <div class="dlg-head"><span class="dlg-title">system // alert <em>————————</em></span><button class="dlg-close">[ × ]</button></div>
+                    <div class="dlg-body">the audio engine is already running. stop it first to change the sample rate.</div>
+                    <div class="dlg-foot"><button class="dlg-btn confirm">[ ok ]</button></div>
+                  </div>
+                  <div class="dlg-card">
+                    <div class="dlg-head"><span class="dlg-title">system // confirm <em>————————</em></span><button class="dlg-close">[ × ]</button></div>
+                    <div class="dlg-body">rename this preset from "default chain" to "streaming chain"?</div>
+                    <div class="dlg-foot"><button class="dlg-btn cancel">[ no ]</button><button class="dlg-btn confirm">[ yes ]</button></div>
+                  </div>
+                  <div class="dlg-card">
+                    <div class="dlg-head"><span class="dlg-title">system // prompt <em>————————</em></span><button class="dlg-close">[ × ]</button></div>
+                    <div class="dlg-body">enter a name for this preset:<input class="dlg-input" type="text" value="default chain"></div>
+                    <div class="dlg-foot"><button class="dlg-btn cancel">[ cancel ]</button><button class="dlg-btn confirm">[ ok ]</button></div>
+                  </div>
+                  <div class="dlg-card">
+                    <div class="dlg-head"><span class="dlg-title">system // warning <em>————————</em></span><button class="dlg-close">[ × ]</button></div>
+                    <div class="dlg-body">are you sure you want to clear the routing graph? this will delete all plugin instances and connections.</div>
+                    <div class="dlg-foot"><button class="dlg-btn cancel">[ cancel ]</button><button class="dlg-btn danger">[ clear graph ]</button></div>
+                  </div>
+                </div>
+              </div></article>
               <article class="demo full"><div class="demo-head"><span class="demo-title">asio driver nodes</span><span class="demo-note">header · body · footer · states: active / idle / error</span></div><div class="node-stage" style="padding:24px 32px;overflow:hidden;display:flex;align-items:center;justify-content:center"><div class="node-row" style="justify-content:center;align-items:center;flex-wrap:wrap;gap:24px;min-width:0">
                 <!-- Active Input ASIO -->
                 <div class="node io node-card">
@@ -763,33 +900,47 @@
     </main>
   </div>
 
-  <dialog id="demo-dialog" aria-labelledby="dialog-title"><div class="dialog-head" id="dialog-title">save preset</div><div class="dialog-body">Save the current routing graph to a named preset. This dialog has one clear primary action and a visible dismissal path.</div><div class="dialog-foot"><button class="button" id="dialog-cancel">cancel</button><button class="button primary" id="dialog-save">save preset</button></div></dialog>
-  <div class="toast" id="toast" role="status" aria-live="polite" hidden>[ saved ] preset stored in slot 01</div>
+  <div class="fixed top-14 right-4 z-[9999] flex flex-col gap-2.5 pointer-events-none select-none" id="toast-container"></div>
 
   <script>
-    const toast = document.getElementById("toast");
-    let toastTimer;
-    function showToast(message) {
-      toast.textContent = message;
-      toast.hidden = false;
-      clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => { toast.hidden = true; }, 3200);
+    const toastContainer = document.getElementById("toast-container");
+    const toastMessages = {
+      info: "already on the latest version",
+      success: "preset saved: default chain",
+      warning: "free tier is limited to 1 preset.",
+      error: "failed to scan plugins: vst3 directory not found"
+    };
+    function showToast(message, type = "info") {
+      const ledClass = type === "error" ? "error" : type === "warning" ? "warning" : type === "success" ? "success" : "info";
+      const card = document.createElement("div");
+      card.className = "toast-card pointer-events-auto";
+      card.setAttribute("role", "alert");
+      card.style.animation = "toast-slide-in 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards";
+      card.innerHTML = '<div class="toast-head"><span class="toast-type"><i class="toast-led ' + ledClass + '"></i> system // ' + type + '</span><button class="toast-dismiss">[ dismiss ]</button></div><div class="toast-body">' + message + '</div>';
+      const dismiss = () => {
+        card.style.animation = "te-toast-out 180ms cubic-bezier(.25,1,.5,1) forwards";
+        const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        setTimeout(() => card.remove(), reduced ? 0 : 180);
+      };
+      card.querySelector(".toast-dismiss").addEventListener("click", dismiss);
+      toastContainer.appendChild(card);
+      setTimeout(dismiss, 4000);
     }
 
     document.querySelectorAll(".copy-token").forEach((button) => {
       button.addEventListener("click", async () => {
         try {
           await navigator.clipboard.writeText(button.dataset.copy);
-          showToast("[ copied ] " + button.dataset.copy);
+          showToast("copied: " + button.dataset.copy, "success");
         } catch {
-          showToast("[ copy unavailable ] " + button.dataset.copy);
+          showToast("copy unavailable: " + button.dataset.copy, "error");
         }
       });
     });
 
     document.getElementById("motion-toggle").addEventListener("change", (event) => {
       document.body.classList.toggle("reduce-motion", event.target.checked);
-      showToast(event.target.checked ? "[ motion reduced ]" : "[ motion enabled ]");
+      showToast(event.target.checked ? "motion reduced" : "motion enabled", "info");
     });
 
     document.querySelectorAll(".segmented button").forEach((button) => {
@@ -874,30 +1025,33 @@
       });
     }
 
-    const menuTrigger = document.getElementById("menu-trigger");
-    const menu = document.getElementById("node-menu");
-    menuTrigger.addEventListener("click", () => {
-      const open = menu.hidden;
-      menu.hidden = !open;
-      menuTrigger.setAttribute("aria-expanded", String(open));
+    // --- Context menu demo: hover state on items ---
+    document.querySelectorAll(".ctx-item").forEach((item) => {
+      item.addEventListener("click", () => {
+        const label = item.textContent.trim().replace(/\s+/g, " ");
+        showToast("command: " + label, "info");
+      });
     });
-    document.addEventListener("click", (event) => {
-      if (!event.target.closest(".menu-demo")) {
-        menu.hidden = true;
-        menuTrigger.setAttribute("aria-expanded", "false");
-      }
-    });
-    menu.querySelectorAll("button").forEach((button) => button.addEventListener("click", () => {
-      menu.hidden = true;
-      menuTrigger.setAttribute("aria-expanded", "false");
-      showToast("[ command ] " + button.textContent.trim().replace(/\s+/g, " "));
-    }));
 
-    const dialog = document.getElementById("demo-dialog");
-    document.getElementById("dialog-trigger").addEventListener("click", () => dialog.showModal());
-    document.getElementById("dialog-cancel").addEventListener("click", () => dialog.close());
-    document.getElementById("dialog-save").addEventListener("click", () => { dialog.close(); showToast("[ saved ] preset stored in slot 01"); });
-    document.getElementById("toast-trigger").addEventListener("click", () => showToast("[ routed ] output bus A1 active"));
+    // --- Dialog demo: close buttons ---
+    document.querySelectorAll(".dlg-close").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const card = btn.closest(".dlg-card");
+        if (card) {
+          card.style.transition = "opacity 110ms, transform 110ms";
+          card.style.opacity = "0";
+          card.style.transform = "translateY(4px) scale(0.98)";
+          setTimeout(() => { card.style.opacity = "1"; card.style.transform = "none"; }, 600);
+        }
+      });
+    });
+    document.querySelectorAll(".dlg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const isConfirm = btn.classList.contains("confirm") || btn.classList.contains("danger");
+        const label = btn.textContent.trim();
+        showToast(isConfirm ? "confirmed: " + label : "cancelled", isConfirm ? "info" : "info");
+      });
+    });
 
     const search = document.getElementById("plugin-search");
     const searchStatus = document.getElementById("search-status");
