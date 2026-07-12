@@ -14,12 +14,12 @@ async function main() {
   const channel = requiredArg(args, "channel");
   const output = path.resolve(requiredArg(args, "output"));
 
-  if (channel !== "beta" && channel !== "production") {
-    throw new Error("--channel must be either 'beta' or 'production'.");
+  if (channel !== "beta" && channel !== "production" && channel !== "release") {
+    throw new Error("--channel must be 'beta', 'production', or 'release'.");
   }
 
   const version = normalizeVersion(requiredArg(args, "version"), {
-    stableOnly: channel === "production",
+    stableOnly: channel === "production" || channel === "release",
     prereleaseOnly: channel === "beta",
   });
   const committedVersion = await assertCommittedVersionsAligned();

@@ -1,18 +1,15 @@
 name: Beta release
 
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: SemVer for the beta build (for example, 0.2.0-beta.1)
-        required: true
-        type: string
+  push:
+    tags:
+      - "v*"
 
 permissions:
   contents: write
 
 concurrency:
-  group: beta-release-${{ github.ref }}
+  group: beta-release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -44,40 +41,54 @@ jobs:
       - name: Run release utility tests
         run: node --test scripts/release/*.test.mjs
 
-      - name: Validate version and prepare unsigned config
+      - name: Validate tag and prepare release config
         shell: pwsh
-        env:
-          RELEASE_VERSION_INPUT: ${{ inputs.version }}
         run: |
-          $overlay = Join-Path $env:RUNNER_TEMP "tauri.beta.conf.json"
-          node scripts/release/prepare-release.mjs --channel beta --version $env:RELEASE_VERSION_INPUT --output $overlay
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $overlay = Join-Path $env:RUNNER_TEMP "tauri.release.conf.json"
+          node scripts/release/prepare-release.mjs --channel release --version $version --output $overlay
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          "RELEASE_VERSION=$env:RELEASE_VERSION_INPUT" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_TAG=beta-v$env:RELEASE_VERSION_INPUT" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
           "TAURI_CONFIG_OVERLAY=$overlay" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Build frontend and unsigned MSI
         run: npm run tauri -- build --bundles msi --config "$env:TAURI_CONFIG_OVERLAY" --ci --no-sign
 
-      - name: Stage MSI and checksum
+      - name: Sign MSI for Tauri updates
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $msiFiles = @(Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/msi" -Filter "*.msi" -File -Recurse)
+          if ($msiFiles.Count -ne 1) {
+            throw "Expected exactly one MSI, found $($msiFiles.Count)."
+          }
+          npm run tauri -- signer sign $msiFiles[0].FullName
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$($msiFiles[0].FullName).sig")) {
+            throw "Failed to create the Tauri updater signature."
+          }
+
+      - name: Stage release assets
         shell: pwsh
         run: |
           node scripts/release/stage-release.mjs `
-            --channel beta `
+            --channel production `
             --version $env:RELEASE_VERSION `
-            --tag $env:RELEASE_TAG `
+            --tag $env:GITHUB_REF_NAME `
             --bundle-dir src-tauri/target/release/bundle/msi `
-            --output-dir release
+            --output-dir release `
+            --server-url $env:GITHUB_SERVER_URL `
+            --repository $env:GITHUB_REPOSITORY
 
-      - name: Create GitHub prerelease
+      - name: Create GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $assets = @(Get-ChildItem -LiteralPath "release" -File | ForEach-Object { $_.FullName })
-          gh release create $env:RELEASE_TAG @assets `
+          gh release create $env:GITHUB_REF_NAME @assets `
             --target $env:GITHUB_SHA `
-            --title "PatchTray $env:RELEASE_TAG" `
-            --notes "Unsigned beta build for testing. This prerelease does not contain updater artifacts." `
-            --prerelease
+            --title "PatchTray $env:GITHUB_REF_NAME (Beta)" `
+            --notes "Unsigned beta build. Windows may show an Unknown Publisher warning."
