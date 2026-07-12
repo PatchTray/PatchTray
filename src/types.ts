@@ -159,10 +159,39 @@ export interface ParamDescriptor {
   modDepth: number;
 }
 
+/** Number of parameter slots on each node page (2×3 grid). */
+export const PARAM_GRID_SLOTS = 6;
+
+/**
+ * One page of grid slot assignments: param IDs in fixed 6-slot order.
+ * Sentinel `-1` means empty slot. Length is always `PARAM_GRID_SLOTS` after normalize.
+ */
+export type ParamPageGrid = number[];
+
+/**
+ * Sparse page-aware customization map.
+ * Index = 0-based page.
+ * - `null` / missing entry = auto-populate that page from ordered eligible params.
+ * - Explicit grid (including all `-1`) = user-configured page; all `-1` is cleared
+ *   (empty slots), not the same as auto.
+ */
+export type ParamPages = Array<ParamPageGrid | null | undefined>;
+
+
 export type PatchNodeData = {
+  /**
+   * Display title on the node. For plugins this is the library/product name
+   * (or path-stem / "VST3 Plugin" fallback after restore).
+   */
   label: string;
   type: "input" | "output" | "plugin";
   path?: string;
+  /**
+   * Phase D: persisted plugin display name (UI-only, merged into presets).
+   * Initialized from the plugin library name when the node is created.
+   * When absent on load, `label` is derived from path stem or "VST3 Plugin".
+   */
+  pluginLabel?: string;
   bypassed?: boolean;
   isRouted?: boolean;
   state?: string;
@@ -180,11 +209,33 @@ export type PatchNodeData = {
   onSetParam?: (id: string, paramId: number, valueNorm: number) => void;
   onPageChange?: (id: string, page: number) => void;
   onToggleConfigure?: (id: string) => void;
-  onUpdateParamGrid?: (id: string, grid: number[]) => void;
+  /**
+   * Update the 6-slot customization for a specific page (page-aware).
+   * `page` is 0-based; `grid` is length-6 param IDs (`-1` = empty).
+   */
+  onUpdateParamGrid?: (id: string, page: number, grid: ParamPageGrid) => void;
+  /**
+   * Append a user page: empty 6-slot grid + persisted `pageCount`.
+   * Navigates to the new page after add.
+   */
+  onAddParamPage?: (id: string) => void;
   /** Parameter descriptors for this plugin (Phase 7). */
   params?: ParamDescriptor[];
-  /** Param IDs assigned to the 6 grid slots; 0 or missing = empty slot. */
+  /**
+   * Page-aware param slot customizations.
+   * Prefer this over legacy flat `paramGrid`.
+   */
+  paramPages?: ParamPages;
+  /**
+   * @deprecated Legacy flat 6-slot grid (page 0 only). Accepted on load and
+   * normalized into `paramPages[0]`; not written on new saves.
+   */
   paramGrid?: number[];
+  /**
+   * User-defined minimum page count (persisted). When set, total pages is
+   * max(derived-from-params, pageCount). Absent → pure derived pagination.
+   */
+  pageCount?: number;
   /** Current parameter page (0-based) when params exceed grid capacity. */
   currentPage?: number;
   /** Whether the parameter grid is collapsed to a single summary row. */

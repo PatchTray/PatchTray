@@ -140,8 +140,17 @@ pub fn merge_ui_graph(engine_graph: &str, ui_graph: &str) -> Result<String, Stri
                 if let Some(selected_channels) = ui_node.get("selectedChannels").cloned() {
                     node["selectedChannels"] = selected_channels;
                 }
+                if let Some(param_pages) = ui_node.get("paramPages").cloned() {
+                    node["paramPages"] = param_pages;
+                }
                 if let Some(param_grid) = ui_node.get("paramGrid").cloned() {
                     node["paramGrid"] = param_grid;
+                }
+                if let Some(page_count) = ui_node.get("pageCount").cloned() {
+                    node["pageCount"] = page_count;
+                }
+                if let Some(plugin_label) = ui_node.get("pluginLabel").cloned() {
+                    node["pluginLabel"] = plugin_label;
                 }
                 if let Some(current_page) = ui_node.get("currentPage").cloned() {
                     node["currentPage"] = current_page;
@@ -173,6 +182,17 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["nodes"][0]["x"], 10.0);
         assert_eq!(v["latency_samples"], 64);
+    }
+
+    #[test]
+    fn merge_ui_graph_merges_plugin_label() {
+        let engine = r#"{"nodes":[{"id":"plugin-1","type":"plugin","path":"C:/x/MyPlugin.vst3"}],"connections":[],"latency_samples":0}"#;
+        let ui = r#"{"nodes":[{"id":"plugin-1","type":"plugin","x":10,"y":20,"pluginLabel":"My Cool Plugin"}],"connections":[]}"#;
+        let out = merge_ui_graph(engine, ui).expect("merge");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["nodes"][0]["pluginLabel"], "My Cool Plugin");
+        assert_eq!(v["nodes"][0]["x"], 10.0);
+        assert_eq!(v["nodes"][0]["path"], "C:/x/MyPlugin.vst3");
     }
 
     #[test]

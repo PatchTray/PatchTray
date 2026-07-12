@@ -101,14 +101,43 @@
           },
           "examples": [[0, 1]]
         },
+        "paramPages": {
+          "type": "array",
+          "description": "Phase 7 page-aware parameter slot customizations. Index = page; each entry is a 6-slot array of param IDs (-1 = empty), or null for auto-populate.",
+          "items": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "minItems": 6,
+                "maxItems": 6
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "examples": [[[101, 202, -1, -1, -1, -1], null, [303, -1, -1, -1, -1, -1]]]
+        },
         "paramGrid": {
           "type": "array",
-          "description": "Phase 7 in-graph parameter slot IDs (0 = empty). Typically length 6.",
+          "description": "Deprecated: legacy flat page-0 slot IDs (0/-1 = empty). Accepted on load; new saves use paramPages.",
           "items": {
-            "type": "integer",
-            "minimum": 0
+            "type": "integer"
           },
           "examples": [[101, 202, 0, 0, 0, 0]]
+        },
+        "pageCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Phase C user-defined minimum parameter page count. totalPages = max(ceil(eligibleParams/6), pageCount). Absent → pure derived pagination."
+        },
+        "pluginLabel": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Phase D plugin display name (UI-only). Initialized from the plugin library name on create; merged from the frontend UI graph. Absent on older presets → frontend falls back to path stem or \"VST3 Plugin\"."
         },
         "currentPage": {
           "type": "integer",
@@ -183,7 +212,9 @@
           "x": 380,
           "y": 180,
           "portType": "stereo",
-          "paramGrid": [101, 202, 0, 0, 0, 0],
+          "pluginLabel": "My Plugin",
+          "paramPages": [[101, 202, -1, -1, -1, -1]],
+          "pageCount": 2,
           "currentPage": 0,
           "collapsed": false,
           "configureMode": false
