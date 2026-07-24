@@ -39,6 +39,13 @@ add_library(patchtray_engine STATIC
   src/AudioEngine.cpp
   src/AudioEngineCallback.cpp
   src/CrashHandler.cpp
+  src/engine/AudioEngineDevice.cpp
+  src/engine/AudioEngineEditor.cpp
+  src/engine/AudioEngineGraph.cpp
+  src/engine/AudioEngineParameters.cpp
+  src/engine/AudioEnginePlugin.cpp
+  src/engine/AudioEngineTelemetry.cpp
+  src/engine/Diagnostics.cpp
   src/JsonUtils.cpp
   src/ParameterDiscovery.cpp
   src/PluginEditorWindow.cpp

@@ -1,0 +1,66 @@
+#pragma once
+
+#include "Diagnostics.h"
+
+#include <atomic>
+#include <exception>
+#include <memory>
+#include <utility>
+
+#include <juce_core/juce_core.h>
+#include <juce_events/juce_events.h>
+
+namespace patchtray::engine_detail {
+
+// --- Exception-safe callAsync wrapper --------------------------------------
+// Every callAsync lambda executes on the JUCE message thread, which IS the
+// Tauri main thread (Thread 0). A C++ exception unwinding from a lambda
+// propagates: callAsync -> JUCE MessageManager::deliverMessage -> Windows
+// DispatchMessage -> Tauri Rust event loop -> "Rust cannot catch foreign
+// exceptions" -> abort (0xc0000409). The bridge.cpp FFI try/catch guards do
+// NOT cover this path. This helper ensures no callAsync throw reaches Rust.
+//
+// For fire-and-forget posts: safe_call_async(mm, callable).
+// For blocking posts (with done-event + completed flag): the caller still
+// builds the done/completed shared_ptrs, but passes a callable that does the
+// work; the helper wraps it in try/catch AND guarantees the done-event is
+// signaled even on throw (so the control thread's wait(2000) never stalls).
+//
+// Under /EHsc, catch(...) catches C++ exceptions but NOT SEH access
+// violations. The ASIO initialise path is separately guarded by seh_initialise
+// (__try/__except). This helper covers the remaining C++ throw surface
+// (JUCE String/JSON, createDevice probe, bad_alloc, VST3 view teardown, etc).
+
+template <typename F>
+void safe_call_async(juce::MessageManager* mm, F&& f) {
+    mm->callAsync([f = std::forward<F>(f)]() mutable {
+        try {
+            f();
+        } catch (const std::exception& e) {
+            dbg_logf("callAsync lambda threw: %s", e.what());
+        } catch (...) {
+            dbg_log("callAsync lambda threw unknown exception");
+        }
+    });
+}
+
+// Blocking variant: guarantees `done` is signaled and `completed` is set even
+// if the body throws, so the control thread's wait(2000) never stalls.
+template <typename F>
+void safe_call_async_blocking(juce::MessageManager* mm, F&& f,
+                              std::shared_ptr<juce::WaitableEvent> done,
+                              std::shared_ptr<std::atomic<bool>> completed) {
+    mm->callAsync([f = std::forward<F>(f), done, completed]() mutable {
+        try {
+            f();
+        } catch (const std::exception& e) {
+            dbg_logf("callAsync (blocking) lambda threw: %s", e.what());
+        } catch (...) {
+            dbg_log("callAsync (blocking) lambda threw unknown exception");
+        }
+        completed->store(true, std::memory_order_release);
+        done->signal();
+    });
+}
+
+}  // namespace patchtray::engine_detail

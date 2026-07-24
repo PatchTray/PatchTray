@@ -71,6 +71,46 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
+        cpp_root.join("src").join("engine").join("AudioEngineDevice.cpp").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("src").join("engine").join("AudioEngineEditor.cpp").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("src").join("engine").join("AudioEngineGraph.cpp").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("src").join("engine").join("AudioEngineParameters.cpp").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("src").join("engine").join("AudioEnginePlugin.cpp").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("src").join("engine").join("AudioEngineTelemetry.cpp").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("src").join("engine").join("AudioEngineImpl.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("src").join("engine").join("Diagnostics.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("src").join("engine").join("Diagnostics.cpp").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cpp_root.join("src").join("engine").join("MessageThreadHelpers.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         cpp_root.join("include").join("AudioEngine.h").display()
     );
     println!(
