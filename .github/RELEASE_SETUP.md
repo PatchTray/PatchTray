@@ -47,8 +47,8 @@ It never exposes the updater private key or release token as an artifact.
 Commit matching application versions, then push the stable tag:
 
 ```text
-git tag v0.3.1
-git push origin v0.3.1
+git tag v0.3.2
+git push origin v0.3.2
 ```
 
 The workflow fails before the expensive build if the public repository is
