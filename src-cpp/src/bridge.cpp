@@ -41,14 +41,15 @@ void engine_stop(AudioEngine& engine) {
     }
 }
 
-void engine_send_command(AudioEngine& engine, EngineCommand cmd) {
+bool engine_send_command(AudioEngine& engine, EngineCommand cmd) {
     try {
         Command native;
         native.kind = cmd.kind;
         native.id = cmd.id;
         native.payload = std::string(cmd.payload);
-        engine.send_command(std::move(native));
+        return engine.send_command(std::move(native));
     } catch (...) {
+        return false;
     }
 }
 

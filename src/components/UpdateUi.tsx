@@ -3,11 +3,13 @@ import { createPortal } from "react-dom";
 
 export type UpdateUiState = {
   phase: "checking" | "available" | "up_to_date" | "downloading" | "verifying" | "preparing" | "installing" | "error" | "idle";
+  currentVersion?: string;
   version?: string;
   notes?: string;
   downloadedBytes?: number;
   totalBytes?: number;
   error?: string;
+  operation?: "check" | "install";
   dismissed: boolean;
 };
 
@@ -25,11 +27,10 @@ export type StartupStatus = {
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-/** Full update notice + compact recheck chip. Anchored bottom-right so it never stacks on top-right toasts. */
+/** Installation, error, and interrupted-update notice. Manual checks live in Settings. */
 export function UpdateNotice({
   state,
   interruptedMessage,
-  onInstall,
   onRetryCheck,
   onDismiss,
   onDismissInterrupted,
@@ -37,20 +38,14 @@ export function UpdateNotice({
   state: UpdateUiState;
   /** Interrupted installer transition while still on the previous binary. */
   interruptedMessage?: string | null;
-  onInstall: () => void;
   onRetryCheck: () => void;
   onDismiss: () => void;
   onDismissInterrupted?: () => void;
 }) {
   const isInstalling = ["downloading", "verifying", "preparing", "installing"].includes(state.phase);
   const showPanel =
-    (!state.dismissed && (state.phase === "available" || state.phase === "error" || isInstalling)) ||
+    (!state.dismissed && ((state.phase === "error" && state.operation === "install") || isInstalling)) ||
     Boolean(interruptedMessage);
-
-  const showRecheckChip =
-    !showPanel &&
-    !isInstalling &&
-    (state.dismissed || state.phase === "idle" || state.phase === "up_to_date" || state.phase === "checking");
 
   const progress =
     state.totalBytes && state.totalBytes > 0 && state.downloadedBytes !== undefined
@@ -73,22 +68,6 @@ export function UpdateNotice({
   // Bottom-right, above status bar (~28px). Below dialogs (9999) but clear of top-right toasts.
   const anchorClass =
     "fixed bottom-10 right-4 z-[200] font-mono text-[10px] lowercase tracking-[0.06em] text-[#b2b2b2]";
-
-  if (showRecheckChip) {
-    return (
-      <div className={anchorClass}>
-        <button
-          type="button"
-          onClick={onRetryCheck}
-          disabled={state.phase === "checking"}
-          className="cursor-pointer border border-[#e5e5e5]/15 bg-[#0f0e12] px-3 py-1.5 text-[#b2b2b2] transition-colors hover:border-[#e5e5e5]/30 hover:text-white disabled:cursor-wait disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-          aria-label={state.phase === "checking" ? "checking for updates" : "check for updates"}
-        >
-          [ {state.phase === "checking" ? "checking…" : "check for updates"} ]
-        </button>
-      </div>
-    );
-  }
 
   if (!showPanel) return null;
 
@@ -126,7 +105,7 @@ export function UpdateNotice({
       </div>
 
       <div className="space-y-3 p-3 leading-relaxed">
-        {interruptedMessage && !isInstalling && state.phase !== "available" && (
+        {interruptedMessage && !isInstalling && (
           <>
             <p className="text-[#ef6666]">update was interrupted</p>
             <p>{interruptedMessage.toLowerCase()}</p>
@@ -148,36 +127,6 @@ export function UpdateNotice({
                 className="cursor-pointer text-[#ff6600] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
               >
                 [ check again ]
-              </button>
-            </div>
-          </>
-        )}
-
-        {state.phase === "available" && (
-          <>
-            <p className="text-[#f5f5f5]">patchtray {state.version ?? "update"} is ready</p>
-            <p>
-              install when you are ready. patchtray will shut down safely, then the installer will open.
-            </p>
-            {state.notes && (
-              <p className="max-h-16 overflow-y-auto border-l border-[#ff6600]/40 pl-2 text-[#8f8f8f]">
-                {state.notes}
-              </p>
-            )}
-            <div className="flex justify-end gap-3 pt-1">
-              <button
-                type="button"
-                onClick={onDismiss}
-                className="cursor-pointer text-[#b2b2b2] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-              >
-                [ later ]
-              </button>
-              <button
-                type="button"
-                onClick={onInstall}
-                className="cursor-pointer text-[#ff6600] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-              >
-                [ install update ]
               </button>
             </div>
           </>

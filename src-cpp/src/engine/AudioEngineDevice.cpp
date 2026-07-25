@@ -181,15 +181,13 @@ void AudioEngine::Impl::enumerate_asio_devices() {
 
     type->scanForDevices();
     const auto names = type->getDeviceNames(false);
-    juce::String json("[");
-    for (int i = 0; i < names.size(); ++i) {
-        if (i > 0) {
-            json << ",";
-        }
-        json << "\"" << json_escape(names[i]) << "\"";
+    juce::Array<juce::var> devices;
+    devices.ensureStorageAllocated(names.size());
+    for (const auto& name : names) {
+        devices.add(name);
     }
-    json << "]";
-    push_event(Event{EVENT_DEVICES_LIST, 0, json.toStdString()});
+    push_event(Event{EVENT_DEVICES_LIST, 0,
+                     json_to_string(juce::var(std::move(devices)))});
 }
 
 void AudioEngine::Impl::open_device(const juce::String& requested_name) {
@@ -255,7 +253,7 @@ void AudioEngine::Impl::open_device(const juce::String& requested_name) {
                  "(non-blocking, fire-and-forget) gen=%llu",
                  static_cast<unsigned long long>(gen));
         safe_call_async(mm, [alive = this->alive, this, params, gen] {
-            if (!*alive) return;
+            if (!alive->load(std::memory_order_acquire)) return;
             const std::uint64_t current = session_generation.load(std::memory_order_acquire);
             if (current != gen) {
                 dbg_logf("open_device: stale open lambda (gen=%llu current=%llu), no-op",
@@ -296,10 +294,18 @@ void AudioEngine::Impl::open_device_on_message_thread(const DeviceOpenParams& pa
         dbg_log("open_device_on_message_thread: first open, calling close_device_on_message_thread(false)");
         close_device_on_message_thread(false);
     } else {
-        if (audio_callback_registered.load(std::memory_order_acquire)) {
-            dbg_log("open_device_on_message_thread: removing audio callback before switch");
-            device_manager.removeAudioCallback(&audio_callback);
-            audio_callback_registered.store(false, std::memory_order_release);
+        bool removed_callback = false;
+        {
+            std::lock_guard<std::mutex> callback_lock(audio_callback_mutex);
+            if (audio_callback_registered.load(std::memory_order_acquire)) {
+                dbg_log("open_device_on_message_thread: removing audio callback before switch");
+                device_manager.removeAudioCallback(&audio_callback);
+                audio_callback_registered.store(false, std::memory_order_release);
+                removed_callback = true;
+            }
+        }
+        if (removed_callback) {
+            drain_retired_graphs(true);
         }
     }
 
@@ -478,8 +484,27 @@ void AudioEngine::Impl::open_device_on_message_thread(const DeviceOpenParams& pa
              static_cast<void*>(device_before),
              (device_before != nullptr && device_before->isPlaying()) ? 1 : 0);
 
-    device_manager.addAudioCallback(&audio_callback);
-    audio_callback_registered.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> callback_lock(audio_callback_mutex);
+        // Publish the conservative state before JUCE can invoke the callback.
+        // Graph retirement must never interpret an in-progress registration as
+        // proof that old raw pointers are safe to destroy.
+        audio_callback_registered.store(true, std::memory_order_release);
+        try {
+            device_manager.addAudioCallback(&audio_callback);
+        } catch (...) {
+            // addAudioCallback has no transactional contract.  Prove
+            // quiescence with a removal before publishing false; if removal
+            // itself fails, keep the conservative true state.
+            try {
+                device_manager.removeAudioCallback(&audio_callback);
+                audio_callback_registered.store(false, std::memory_order_release);
+            } catch (...) {
+                audio_callback_registered.store(true, std::memory_order_release);
+            }
+            throw;
+        }
+    }
     dbg_log("open_device_on_message_thread: added main audio callback");
 
     active_driver_name = requested_name;
@@ -550,7 +575,7 @@ void AudioEngine::Impl::close_device(bool emit_state) {
                  "(non-blocking, fire-and-forget) gen=%llu",
                  static_cast<unsigned long long>(gen));
         safe_call_async(mm, [alive = this->alive, this, emit_state, gen] {
-            if (!*alive) return;
+            if (!alive->load(std::memory_order_acquire)) return;
             const std::uint64_t current = session_generation.load(std::memory_order_acquire);
             if (current != gen) {
                 dbg_logf("close_device: stale close lambda (gen=%llu current=%llu), no-op",
@@ -573,11 +598,17 @@ void AudioEngine::Impl::close_device(bool emit_state) {
 void AudioEngine::Impl::close_device_on_message_thread(bool emit_state) {
     dbg_logf("close_device_on_message_thread: ENTER cb_registered=%d",
              audio_callback_registered.load(std::memory_order_acquire) ? 1 : 0);
-    if (audio_callback_registered.load(std::memory_order_acquire)) {
-        dbg_log("close_device_on_message_thread: removeAudioCallback(audio_callback)");
-        device_manager.removeAudioCallback(&audio_callback);
-        audio_callback_registered.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> callback_lock(audio_callback_mutex);
+        if (audio_callback_registered.load(std::memory_order_acquire)) {
+            dbg_log("close_device_on_message_thread: removeAudioCallback(audio_callback)");
+            device_manager.removeAudioCallback(&audio_callback);
+            audio_callback_registered.store(false, std::memory_order_release);
+        }
     }
+    // removeAudioCallback is synchronous: after it returns, no callback can
+    // still reference any retired graph generation.
+    drain_retired_graphs(true);
     dbg_log("close_device_on_message_thread: calling closeAudioDevice");
     const bool close_ok = seh_close_audio_device(&device_manager);
     if (!close_ok) {

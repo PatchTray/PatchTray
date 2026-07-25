@@ -1,0 +1,397 @@
+---
+title: Cloudflare Licensing Service Plan
+description: Architecture and rollout plan for PatchTray Pro licensing with Cloudflare Workers, D1, Stripe Managed Payments, and Resend.
+---
+
+# Cloudflare Licensing Service Plan
+
+## Summary
+
+PatchTray can operate its licensing service on Cloudflare's free tier for initial development and likely for a substantial production launch. The architecture uses a Cloudflare Worker for the API, Cloudflare D1 for license records, Stripe Managed Payments for checkout and payment lifecycle events, and Resend for transactional email.
+
+The limiting factor is API traffic rather than the total number of customers. With 100,000 customers, two activated computers per customer, and one validation per device every seven days, the service would receive approximately 28,600 validation requests per day. This remains below the Workers Free allowance of 100,000 requests per day.
+
+The expected starting infrastructure cost is $0 per month, excluding Stripe transaction fees and the existing annual domain-registration cost.
+
+## Proposed Product Rules
+
+- PatchTray Pro is initially a one-time perpetual purchase.
+- Each license permits two active devices.
+- Each device refreshes its license online once every seven days.
+- A device can continue operating offline for up to 30 days after its last successful validation.
+- Deactivating a device immediately frees its activation slot.
+- Refunded or disputed purchases are prevented from receiving future validations.
+- Expired or revoked licensing never deletes projects, presets, or plugin configuration. It only disables Pro-only actions.
+- Internally issued licenses may be permanent or have an explicit expiration date.
+
+These values should be configuration rather than hard-coded policy so they can be adjusted without changing the database format.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Stripe["Stripe Managed Payments"] -->|"Signed webhook"| Worker["Cloudflare Worker"]
+    Worker --> D1["Cloudflare D1"]
+    Worker --> Email["Resend"]
+    App["PatchTray desktop app"] -->|"Activate, validate, deactivate"| Worker
+    Worker -->|"Signed Pro lease"| App
+    App -->|"Offline verification"| PublicKey["Embedded public key"]
+```
+
+### Components
+
+| Component | Responsibility |
+| --- | --- |
+| Cloudflare Worker | License API, Stripe webhook handling, policy enforcement, and lease signing |
+| Cloudflare D1 | Licenses, device activations, processed Stripe events, and audit records |
+| Stripe Managed Payments | Checkout, payment collection, tax handling, refunds, and disputes |
+| Resend | Purchase receipt, license delivery, and recovery email |
+| PatchTray | Local signature verification, offline grace handling, and encrypted license storage |
+
+The production API should use a custom domain such as `license.patchtray.com`. Development, staging, and production should use separate Workers, D1 databases, Stripe modes, and signing keys.
+
+## Cost Model
+
+At the time this plan was written, the relevant free allowances are:
+
+- Cloudflare Workers Free: 100,000 requests per day and 10 milliseconds of CPU time per invocation.
+- Cloudflare D1 Free: 5 million rows read per day, 100,000 rows written per day, and 5 GB of total storage.
+- Resend Free: 3,000 transactional emails per month, with a maximum of 100 per day.
+
+### Illustrative Traffic
+
+| Active customers | Devices per customer | Weekly validations | Average validations per day |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 2 | 2,000 | 286 |
+| 10,000 | 2 | 20,000 | 2,857 |
+| 100,000 | 2 | 200,000 | 28,571 |
+
+Purchases, first-time activations, deactivations, recovery requests, and webhook retries add traffic, but the 100,000-customer scenario still leaves substantial capacity if normal app launches rely on the local signed lease.
+
+The Workers CPU limit is more likely to become relevant before the request count. Keep the Worker lightweight: use Web Crypto, direct Stripe webhook verification, small request handlers, indexed database queries, and avoid loading a large server SDK where a small HTTP implementation is sufficient. If necessary, the first infrastructure upgrade is the Workers paid plan rather than an architectural rewrite.
+
+## License Keys and Signed Leases
+
+### License Key
+
+Generate at least 192 bits of cryptographically secure randomness and encode it in a readable form, for example:
+
+```text
+PT-4J7Q-X8NM-D2KW-9R6C-V5HF
+```
+
+The database stores a cryptographic hash of the key rather than the complete key. Complete keys must never appear in logs, analytics, error reports, or audit records.
+
+If a customer loses a key, the recovery process should rotate it and invalidate the previous key rather than requiring the server to store recoverable plaintext.
+
+### Signed Offline Lease
+
+After activation or validation, the Worker returns an asymmetrically signed lease containing:
+
+- License ID
+- Entitlement, such as `pro`
+- Hash of the activated device identifier
+- Issue time
+- Recommended refresh time
+- Final offline expiration time
+- License schema version
+
+The Worker stores the private signing key as an encrypted Cloudflare secret. PatchTray embeds only the public verification key. Prefer Ed25519 if it is supported cleanly by both the Worker runtime and the selected Rust verification library; otherwise use ECDSA P-256.
+
+PatchTray verifies the signature locally and stores the lease using its existing Windows DPAPI-backed storage. Stripe credentials and signing secrets must never be shipped in the desktop application.
+
+## API Design
+
+Use a versioned API from the beginning:
+
+```text
+POST /webhooks/stripe
+POST /v1/licenses/activate
+POST /v1/licenses/validate
+POST /v1/licenses/deactivate
+POST /v1/licenses/recover
+GET  /health
+```
+
+The PatchTray React webview should not call the licensing API directly. Its commands should continue through the Rust backend, which owns networking, device identification, encrypted storage, and lease verification.
+
+Do not expose a public license-creation or administrative endpoint.
+
+### Activation
+
+1. PatchTray sends the license key, a hashed device identifier, an optional device label, and the application version.
+2. The Worker validates the key format and hashes it for lookup.
+3. It confirms the license is active and has the PatchTray Pro entitlement.
+4. It checks whether the device is already active or an activation slot remains.
+5. It inserts or updates the activation atomically.
+6. It returns a signed lease.
+
+### Validation
+
+1. PatchTray first verifies the stored lease locally.
+2. Before `refresh_after`, no request is needed.
+3. After `refresh_after`, PatchTray requests a refreshed lease.
+4. If the network is unavailable, the existing lease remains usable until `valid_until`.
+5. After the 30-day grace period, PatchTray falls back to Free and presents a clear recovery message.
+
+### Deactivation
+
+PatchTray sends the license credentials and activation ID. The Worker marks the activation inactive and frees the slot. The local Pro lease is then removed.
+
+### Recovery
+
+The recovery endpoint accepts the purchaser's email but always returns the same response whether or not an account exists. If a matching license exists, it sends a time-limited recovery link that rotates the key. Apply rate limits and use Cloudflare Turnstile on a browser-based recovery form if abuse becomes a concern.
+
+## D1 Data Model
+
+### `licenses`
+
+- `id`
+- `key_hash`
+- `customer_email`
+- `status`
+- `entitlement`
+- `max_activations`
+- `expires_at`, nullable for perpetual licenses
+- `stripe_customer_id`
+- `stripe_checkout_session_id`
+- `stripe_payment_intent_id`
+- `stripe_price_id`
+- `source`, such as `stripe`, `lemonsqueezy_migration`, or `admin`
+- `created_at`
+- `updated_at`
+
+### `activations`
+
+- `id`
+- `license_id`
+- `device_hash`
+- `device_label`
+- `status`
+- `created_at`
+- `last_seen_at`
+- `deactivated_at`
+
+### `stripe_events`
+
+- `event_id`, unique
+- `event_type`
+- `processed_at`
+- `result`
+
+This table makes Stripe webhook processing idempotent.
+
+### `audit_log`
+
+- `id`
+- `license_id`
+- `action`
+- `actor`
+- `metadata`
+- `created_at`
+
+Use unique constraints and a D1 transaction to prevent concurrent requests from exceeding the activation limit. Index the license key hash, active device lookup, Stripe session ID, and customer email.
+
+Store the minimum necessary personal data. Hash machine identifiers with a service-specific salt and redact email addresses from routine logs.
+
+## Stripe Fulfillment
+
+Start with one Stripe Payment Link for the PatchTray Pro price. A server-created Checkout Session can be added later if the application needs coupon logic, upgrade paths, or more customized checkout behavior.
+
+1. The customer completes Stripe checkout.
+2. Stripe sends a signed event to `/webhooks/stripe`.
+3. The Worker verifies the signature against the raw request body.
+4. It verifies that the Stripe price ID is on the PatchTray allowlist.
+5. It records the event ID so retries cannot create duplicate licenses.
+6. It confirms that payment is complete, including asynchronous payment success where applicable.
+7. It creates exactly one license for the Checkout Session.
+8. It emails the license and provides it on a secure post-purchase claim page.
+
+The webhook is authoritative. The browser success redirect alone must never grant a license because a customer may close the page and some payment methods complete asynchronously.
+
+Refund and dispute events update the license status. A revoked license continues to work only until its current signed lease reaches the end of its offline grace period, unless a future release adds a shorter emergency revocation window.
+
+If email delivery fails, license creation must still succeed. The customer can retrieve it from the claim page or recovery flow.
+
+## Internal and Temporary Licenses
+
+Provide an authenticated local administration command rather than a hidden endpoint or mock Pro flag:
+
+```powershell
+npm run license:issue -- --email owner@example.com --days 90 --devices 2
+```
+
+The command uses the authenticated Cloudflare CLI to write through an administrative script or directly to D1. It supports:
+
+- Permanent owner licenses
+- Expiring development licenses
+- Complimentary reviewer or support licenses
+- Explicit revocation
+
+The command should print the complete key only once. The database records `source = admin` and stores only its hash.
+
+## Lemon Squeezy Migration
+
+Use a gradual exchange process rather than invalidating existing customers.
+
+1. Deploy the Cloudflare service while Lemon Squeezy remains active.
+2. Route new purchases to Stripe.
+3. Release a PatchTray version that understands both legacy Lemon state and the new signed lease format.
+4. When a legacy user validates, send the legacy key to the Worker over TLS.
+5. The Worker validates the key directly with Lemon Squeezy and checks the exact PatchTray product and variant IDs.
+6. It creates an internal license with `source = lemonsqueezy_migration` and preserves the customer's entitlement.
+7. PatchTray replaces its legacy state with the new signed lease.
+8. Maintain the Lemon fallback for 90 to 180 days before removing the legacy integration.
+
+Never trust a client-provided claim that a Lemon key represents PatchTray Pro. The server must perform the product and variant verification.
+
+The local license-state format should gain a provider and schema version with backwards-compatible deserialization so installed releases can migrate safely.
+
+## Security Controls
+
+- Verify every Stripe webhook signature using the raw request body.
+- Allowlist the production Stripe product and price IDs.
+- Make webhook handling and license creation idempotent.
+- Keep all private keys and API credentials in Cloudflare secrets.
+- Use high-entropy license keys and store only their hashes.
+- Sign leases asymmetrically and verify them locally.
+- Hash device identifiers before storage.
+- Reject malformed requests before performing database work.
+- Rate-limit activation and recovery attempts by IP and key fingerprint where practical.
+- Avoid logging full keys, complete device identifiers, webhook payloads, or unnecessary personal data.
+- Use database constraints and transactions for activation limits.
+- Document signing-key rotation and emergency revocation procedures.
+- Keep development, staging, and production secrets isolated.
+
+## Implementation Phases
+
+### Phase 1: Service Foundation
+
+- Create a dedicated `PatchTray-License-Service` repository or an isolated service directory.
+- Scaffold a TypeScript Cloudflare Worker with Wrangler.
+- Add local and remote D1 configurations.
+- Create database migrations and typed data access.
+- Add development, staging, and production environments.
+- Configure `license.patchtray.com` after staging is stable.
+
+### Phase 2: Core Licensing
+
+- Implement license generation and hashing.
+- Implement activation, validation, and deactivation.
+- Implement signed leases and public-key verification test vectors.
+- Add transactional activation limits.
+- Add audit records and structured, redacted logging.
+- Add the private administrative license command.
+
+### Phase 3: Stripe and Email
+
+- Create the PatchTray Pro product and price in Stripe test mode.
+- Add and verify the Stripe webhook.
+- Implement idempotent fulfillment.
+- Add Resend purchase and recovery emails.
+- Implement the secure claim and recovery flow.
+- Add refund and dispute handling.
+
+### Phase 4: PatchTray Integration
+
+- Remove any mock Pro behavior.
+- Add the new provider and schema version to local license state.
+- Verify signed leases in Rust.
+- Use the seven-day refresh and 30-day offline grace policy.
+- Update activation, deactivation, status, and error UI.
+- Ensure downgrade behavior preserves user data.
+
+### Phase 5: Lemon Migration
+
+- Add the server-side Lemon validation and exchange endpoint.
+- Enforce the PatchTray Lemon product and variant IDs.
+- Test migration from the currently released local state.
+- Ship dual-provider support.
+- Route new purchases to Stripe.
+- Monitor migrations and retire the Lemon fallback after the transition window.
+
+### Phase 6: Production Hardening
+
+- Run concurrency and replay tests.
+- Exercise Worker, D1, Stripe, and Resend failure scenarios.
+- Configure logs and alert thresholds.
+- Document support, recovery, refund, and manual revocation procedures.
+- Export encrypted D1 backups on a regular schedule.
+- Confirm the privacy policy covers stored email, payment identifiers, and device hashes.
+
+## Test Plan
+
+Automated and manual testing should cover:
+
+- First and second device activation
+- Rejection of a third active device
+- Idempotent reactivation of the same device
+- Deactivation followed by replacement-device activation
+- Local validation before refresh time
+- Online refresh after seven days
+- Offline operation through the 30-day grace period
+- Downgrade after grace expiration
+- Corrupted, altered, expired, and incorrectly signed leases
+- Duplicate and out-of-order Stripe events
+- Asynchronous payment success
+- Refunds and disputes
+- Concurrent activation attempts
+- Stripe, Resend, D1, and Worker outages
+- Email failure with successful claim-page recovery
+- Lost-key recovery and key rotation
+- Legacy Lemon migration
+- Upgrade from an existing PatchTray installation
+
+Use Wrangler and local D1 for unit and integration tests, Stripe test mode or the Stripe CLI for webhook tests, and a non-production PatchTray build for end-to-end activation.
+
+## Monitoring, Backup, and Recovery
+
+- Monitor Worker error rate, CPU duration, request volume, and latency.
+- Record aggregate activation and validation outcomes without including license keys.
+- Alert on repeated webhook failures, fulfillment failures, and unusual invalid-key volume.
+- Use D1 Time Travel for short-term recovery.
+- Schedule encrypted D1 exports to storage controlled by PatchTray; do not place customer data in a public or ordinary source repository.
+- Test restoration before relying on the backup procedure.
+
+The signed 30-day offline lease is also an operational safety mechanism: a temporary licensing outage should not interrupt existing customers.
+
+## Rollout and Rollback
+
+Roll out in this order:
+
+1. Internal development licenses
+2. Stripe test purchases
+3. A small private production purchase test
+4. New Stripe purchases for the public
+5. Lemon license exchanges
+6. Retirement of legacy validation
+
+Keep the checkout provider and licensing provider behind remotely controlled configuration during the transition. If the new fulfillment service has a serious issue, restore the Lemon checkout link, leave existing signed leases operational, and fix the Worker without forcing a PatchTray downgrade.
+
+## Launch Decisions
+
+Before implementation is finalized, record the following values:
+
+- Production license domain
+- Stripe product and price IDs
+- Number of permitted devices
+- Refresh interval
+- Offline grace duration
+- Refund and dispute policy
+- License email sender domain
+- Lemon product and variant IDs
+- Migration-window length
+- Privacy-policy retention period
+
+## References
+
+- [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/)
+- [Cloudflare D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/)
+- [Cloudflare D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
+- [Cloudflare Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
+- [Cloudflare custom domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
+- [Cloudflare local development](https://developers.cloudflare.com/workers/local-development/)
+- [Cloudflare Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
+- [Stripe Checkout fulfillment](https://docs.stripe.com/checkout/fulfillment)
+- [Stripe webhooks](https://docs.stripe.com/webhooks)
+- [Resend pricing](https://resend.com/pricing?product=transactional)

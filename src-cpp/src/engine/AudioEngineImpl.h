@@ -4,9 +4,11 @@
 #include "AudioEngineCallback.h"
 #include "GraphTypes.h"
 #include "PluginEditorChildWindow.h"
+#include "SafetyLimits.h"
 #include "TelemetryFIFO.h"
 
 #include <atomic>
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -23,6 +25,65 @@
 #include <juce_events/juce_events.h>
 
 namespace patchtray {
+
+struct HostedPlugin {
+    juce::String path;
+    int num_inputs{};
+    int num_outputs{};
+    std::unique_ptr<juce::AudioPluginInstance> instance;
+    std::atomic<int> latency_samples{0};
+    std::atomic<bool> editor_open{false};
+
+    // Access to the following discovery/polling metadata is serialized by
+    // AudioEngine::Impl::plugin_mutex. Keeping it on the shared handle means a
+    // transactional graph candidate cannot lose a delayed discovery result.
+    juce::Array<ParamDescriptor> param_descriptors;
+    std::vector<double> last_param_values;
+    std::vector<int> meter_parameter_indices;
+    std::vector<int> non_meter_parameter_indices;
+    std::size_t meter_poll_cursor{};
+    std::size_t non_meter_poll_cursor{};
+
+    ~HostedPlugin() noexcept;
+};
+
+struct PluginCacheEntry {
+    PluginHandle plugin;
+};
+
+struct EditorEntry {
+    // Member order is intentional: destruction is reverse declaration order,
+    // so the native window/editor is destroyed before the processor handle.
+    PluginHandle plugin;
+    std::unique_ptr<PluginEditorChildWindow> window;
+
+    EditorEntry() = default;
+    EditorEntry(PluginHandle plugin_in,
+                std::unique_ptr<PluginEditorChildWindow> window_in) noexcept
+        : plugin(std::move(plugin_in)), window(std::move(window_in)) {}
+    EditorEntry(EditorEntry&&) noexcept = default;
+    EditorEntry& operator=(EditorEntry&& other) noexcept {
+        if (this != &other) {
+            window.reset();
+            plugin.reset();
+            plugin = std::move(other.plugin);
+            window = std::move(other.window);
+        }
+        return *this;
+    }
+    EditorEntry(const EditorEntry&) = delete;
+    EditorEntry& operator=(const EditorEntry&) = delete;
+};
+
+struct RetiredGraph {
+    std::uint64_t safe_after_generation{};
+    std::unique_ptr<GraphSnapshot> graph;
+};
+
+struct EditorCloseRequest {
+    std::string key;
+    PluginHandle plugin;
+};
 
 struct AudioEngine::Impl {
     // JUCE/COM initialisation is owned by the engine lifetime. The engine object
@@ -57,51 +118,64 @@ struct AudioEngine::Impl {
     std::atomic<bool> graph_capture_pending{false};
     // Bumps each poll_plugin_parameters invocation; stale fire-and-forget lambdas no-op.
     std::atomic<std::uint64_t> param_poll_generation{0};
-    std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+    std::shared_ptr<std::atomic_bool> alive = std::make_shared<std::atomic_bool>(true);
     std::thread control_thread;
 
     std::mutex cmd_mutex;
     std::condition_variable cmd_cv;
     std::deque<Command> cmd_queue;
+    std::size_t outstanding_command_count{};
+    std::size_t queued_command_bytes{};
 
     std::mutex evt_mutex;
     std::deque<Event> evt_queue;
+    std::size_t queued_event_bytes{};
+    std::size_t queued_replaceable_events{};
+    std::uint64_t dropped_replaceable_events{};
+    std::uint64_t authoritative_overflow_events{};
+    bool overflow_error_pending{};
 
     TelemetryFIFO<4096> telemetry_fifo;
     std::atomic<double>& input_gain;
     std::atomic<double>& output_gain;
     AudioEngineCallback audio_callback;
     juce::AudioDeviceManager device_manager;
+    // Serializes callback registration with standalone raw-pointer
+    // publication.  The guard is held from synchronous removal through the
+    // owner/raw swap so an asynchronous device open cannot add the callback in
+    // the middle of that lifetime transition.
+    std::mutex audio_callback_mutex;
     std::atomic<bool> audio_callback_registered{false};
     std::atomic<bool> device_switch_in_progress{false};
     bool device_manager_initialised{false};
     juce::String active_driver_name;
 
     juce::AudioPluginFormatManager plugin_format_manager;
+    std::mutex plugin_factory_mutex;
     std::mutex plugin_mutex;
-    std::unique_ptr<juce::AudioPluginInstance> active_plugin;
+    PluginHandle active_plugin;
     juce::String active_plugin_path;
     std::unordered_map<std::string, PluginCacheEntry> plugin_cache;
-    // Plugins retired from a graph swap whose quiesce wait TIMED OUT. These cannot
-    // be safely released yet because a callback may still be inside processBlock
-    // with the old graph. They are drained on the next successful quiesce or on
-    // engine shutdown. See issue: plugin-audio-static.md (H6).
-    std::unordered_map<std::string, PluginCacheEntry> pending_retirement;
-    // Defer destruction of an old GraphSnapshot whose quiesce wait TIMED OUT.
-    // Its output_buffers/input_buffers may still be in use by the RT callback.
-    // Drained on the next successful quiesce or on engine shutdown.
-    std::unique_ptr<GraphSnapshot> pending_graph_retirement;
-    std::unordered_map<std::string, std::unique_ptr<PluginEditorChildWindow>> editor_windows;
+    std::unordered_map<std::string, EditorEntry> editor_windows;
     std::unique_ptr<GraphSnapshot> active_graph;
+    std::vector<RetiredGraph> retired_graphs;
+    std::uint64_t next_graph_generation{1};
     int last_latency_samples{0};
     int last_total_latency_samples{-1};
     std::unordered_map<std::string, int> last_plugin_latency_samples;
+    std::atomic<bool> latency_dirty{true};
+    std::atomic<bool> param_poll_pending{false};
+    std::size_t param_poll_plugin_cursor{};
 
     Impl(std::atomic<double>& input_gain_ref, std::atomic<double>& output_gain_ref);
 
     ~Impl();
 
-    void push_event(Event ev);
+    bool push_event(Event ev);
+
+    void drain_retired_graphs(bool force = false);
+
+    void shutdown_owners_on_message_thread();
 
     void control_loop();
 
@@ -127,24 +201,25 @@ struct AudioEngine::Impl {
 
     void get_plugin_state();
 
-    void set_plugin_state(const juce::String& base64_state);
+    void set_plugin_state(const std::string& base64_state);
 
     void open_plugin_editor(const juce::String& payload);
 
-    void close_plugin_editor(const juce::String& node_id = {}, bool emit = true);
+    void close_plugin_editor(const juce::String& node_id = {}, bool emit = true,
+                             PluginHandle expected = {});
 
-    void close_editors_for_nodes(const std::vector<std::string>& node_ids);
+    void close_editors_for_nodes(std::vector<EditorCloseRequest> requests);
 
     void resize_editor(const juce::String& payload);
 
-    std::unique_ptr<juce::AudioPluginInstance> create_plugin_instance(const juce::String& path,
-                                                                      int num_inputs,
-                                                                      int num_outputs,
-                                                                      double sr,
-                                                                      int bs,
-                                                                      juce::String& error);
+    PluginHandle create_plugin_instance(const juce::String& path,
+                                        int num_inputs,
+                                        int num_outputs,
+                                        double sr,
+                                        int bs,
+                                        juce::String& error);
 
-    void set_graph(const juce::String& graph_json);
+    void set_graph(const std::string& graph_json);
 
     void get_graph();
 

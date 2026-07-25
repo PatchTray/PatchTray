@@ -56,79 +56,19 @@ fn main() {
 
     // ---- 4. Rerun triggers ------------------------------------------------
     println!("cargo:rerun-if-changed=src/bridge.rs");
-    println!("cargo:rerun-if-changed={}", bridge_cpp.display());
     println!(
         "cargo:rerun-if-changed={}",
         cpp_root.join("CMakeLists.txt").display()
     );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("AudioEngine.cpp").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("AudioEngineCallback.cpp").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("engine").join("AudioEngineDevice.cpp").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("engine").join("AudioEngineEditor.cpp").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("engine").join("AudioEngineGraph.cpp").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("engine").join("AudioEngineParameters.cpp").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("engine").join("AudioEnginePlugin.cpp").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("engine").join("AudioEngineTelemetry.cpp").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("engine").join("AudioEngineImpl.h").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("engine").join("Diagnostics.h").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("engine").join("Diagnostics.cpp").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("engine").join("MessageThreadHelpers.h").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("include").join("AudioEngine.h").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("include").join("AudioEngineCallback.h").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("include").join("TelemetryFIFO.h").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("include").join("GraphTypes.h").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_root.join("src").join("JsonUtils.cpp").display()
-    );
+    // Cargo accepts directory paths here and recursively tracks their contents.
+    // This covers newly added native sources, private/public headers, and tests
+    // without relying on a fragile hand-maintained file list.
+    for native_input_dir in ["src", "include", "tests"] {
+        println!(
+            "cargo:rerun-if-changed={}",
+            cpp_root.join(native_input_dir).display()
+        );
+    }
 
     // ---- 5. Tauri build step (must run last) -----------------------------
     tauri_build::build();

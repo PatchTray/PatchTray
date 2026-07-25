@@ -9,8 +9,10 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 
 import type { DeviceState, LicenseInfo, PluginLibraryItem } from "../types";
+import { FREE_TIER_VST3_NODE_LIMIT } from "../constants";
+import type { UpdateUiState } from "./UpdateUi";
 
-type SettingsTab = "audio" | "preferences" | "plugins" | "license";
+export type SettingsTab = "audio" | "preferences" | "plugins" | "updates" | "license";
 
 type SettingsDialogProps = {
   activeTab: SettingsTab;
@@ -31,8 +33,6 @@ type SettingsDialogProps = {
   licenseInfo: LicenseInfo;
   licenseKey: string;
   onLicenseKeyChange: (licenseKey: string) => void;
-  mockPro: boolean;
-  onMockProChange: (checked: boolean) => void;
   onActivateLicense: () => void;
   onDeactivateLicense: () => void;
   onClose: () => void;
@@ -42,6 +42,10 @@ type SettingsDialogProps = {
   onRemovePluginDir: (dir: string) => void;
   disabledPlugins: string[];
   onTogglePluginDisabled: (path: string) => void;
+  currentVersion: string;
+  updateState: UpdateUiState;
+  onCheckForUpdates: () => void;
+  onInstallUpdate: () => void;
   onReplayGuide?: () => void;
 };
 
@@ -49,6 +53,7 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: "audio", label: "audio device (asio)" },
   { id: "preferences", label: "preferences" },
   { id: "plugins", label: "plugins" },
+  { id: "updates", label: "updates" },
   { id: "license", label: "license & pro tiers" },
 ];
 
@@ -71,8 +76,6 @@ export function SettingsDialog({
   licenseInfo,
   licenseKey,
   onLicenseKeyChange,
-  mockPro,
-  onMockProChange,
   onActivateLicense,
   onDeactivateLicense,
   onClose,
@@ -82,12 +85,17 @@ export function SettingsDialog({
   onRemovePluginDir,
   disabledPlugins,
   onTogglePluginDisabled,
+  currentVersion,
+  updateState,
+  onCheckForUpdates,
+  onInstallUpdate,
   onReplayGuide,
 }: SettingsDialogProps) {
   const tabRefs = useRef<Record<SettingsTab, HTMLButtonElement | null>>({
     audio: null,
     preferences: null,
     plugins: null,
+    updates: null,
     license: null,
   });
 
@@ -278,16 +286,123 @@ export function SettingsDialog({
                   licenseInfo={licenseInfo}
                   licenseKey={licenseKey}
                   onLicenseKeyChange={onLicenseKeyChange}
-                  mockPro={mockPro}
-                  onMockProChange={onMockProChange}
                   onActivateLicense={onActivateLicense}
                   onDeactivateLicense={onDeactivateLicense}
+                />
+              </div>
+            )}
+
+            {activeTab === "updates" && (
+              <div
+                role="tabpanel"
+                id="settings-panel-updates"
+                aria-labelledby="settings-tab-updates"
+              >
+                <UpdatesSettings
+                  currentVersion={currentVersion}
+                  state={updateState}
+                  onCheck={onCheckForUpdates}
+                  onInstall={onInstallUpdate}
                 />
               </div>
             )}
           </main>
         </div>
       </div>
+    </div>
+  );
+}
+
+type UpdatesSettingsProps = {
+  currentVersion: string;
+  state: UpdateUiState;
+  onCheck: () => void;
+  onInstall: () => void;
+};
+
+function UpdatesSettings({ currentVersion, state, onCheck, onInstall }: UpdatesSettingsProps) {
+  const isInstalling = ["downloading", "verifying", "preparing", "installing"].includes(state.phase);
+  const isChecking = state.phase === "checking";
+
+  return (
+    <div className="flex flex-col gap-6">
+      <SectionHeader
+        title="application updates"
+        description="check for new patchtray releases and install them when you are ready."
+      />
+
+      <SectionCard>
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex flex-col gap-0.5">
+            <span className="text-xs font-semibold text-[#f5f5f5] lowercase tracking-tight">
+              installed version
+            </span>
+            <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+              patchtray {currentVersion || "version unavailable"}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onCheck}
+            disabled={isChecking || isInstalling}
+            aria-label={isChecking ? "checking for updates" : "check for updates"}
+            className="shrink-0 border border-[#e5e5e5]/20 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/40 disabled:opacity-40 disabled:cursor-wait transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
+          >
+            [ {isChecking ? "checking…" : "check for updates"} ]
+          </button>
+        </div>
+
+        {state.phase === "up_to_date" && (
+          <p role="status" className="font-mono text-[10px] tracking-normal text-[#00ff66] lowercase">
+            // patchtray is up to date
+          </p>
+        )}
+
+        {state.phase === "error" && state.operation === "check" && (
+          <p role="alert" className="font-mono text-[10px] tracking-normal text-[#ef6666] lowercase">
+            // update check failed: {state.error ?? "unknown error"}
+          </p>
+        )}
+      </SectionCard>
+
+      {state.phase === "available" && state.version && (
+        <section
+          aria-label={`patchtray ${state.version} update available`}
+          className="border border-[#ff6600]/30 bg-[#0a090d] p-4 flex flex-col gap-3.5"
+        >
+          <div className="flex items-start justify-between gap-4">
+            <div className="flex flex-col gap-1">
+              <span className="font-mono text-[10px] tracking-normal text-[#ff6600] lowercase">
+                update available
+              </span>
+              <span className="text-sm font-semibold text-[#f5f5f5] lowercase tracking-tight">
+                patchtray {state.version}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onInstall}
+              className="shrink-0 border border-[#ff6600]/35 bg-[#ff6600]/5 text-[#ff6600] hover:text-[#f5f5f5] hover:border-[#ff6600]/60 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
+            >
+              [ install update ]
+            </button>
+          </div>
+          {state.notes && (
+            <p className="max-h-28 overflow-y-auto border-l border-[#ff6600]/40 pl-3 font-mono text-[10px] leading-relaxed tracking-normal text-[#b2b2b2]">
+              {state.notes}
+            </p>
+          )}
+          <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+            // patchtray will shut down safely, then open the installer
+          </p>
+        </section>
+      )}
+
+      {isInstalling && (
+        <p role="status" className="font-mono text-[10px] tracking-normal text-[#ff6600] lowercase">
+          // update installation is in progress
+        </p>
+      )}
     </div>
   );
 }
@@ -510,8 +625,6 @@ type LicenseSettingsProps = {
   licenseInfo: LicenseInfo;
   licenseKey: string;
   onLicenseKeyChange: (licenseKey: string) => void;
-  mockPro: boolean;
-  onMockProChange: (checked: boolean) => void;
   onActivateLicense: () => void;
   onDeactivateLicense: () => void;
 };
@@ -521,8 +634,6 @@ function LicenseSettings({
   licenseInfo,
   licenseKey,
   onLicenseKeyChange,
-  mockPro,
-  onMockProChange,
   onActivateLicense,
   onDeactivateLicense,
 }: LicenseSettingsProps) {
@@ -543,7 +654,7 @@ function LicenseSettings({
       <div className="flex items-start justify-between gap-4">
         <SectionHeader
           title="license management"
-          description="activate a license key to unlock the pro edition. the free tier is limited to two vst3 nodes."
+          description={`activate a license key to unlock the pro edition. the free tier is limited to ${FREE_TIER_VST3_NODE_LIMIT} vst3 nodes.`}
         />
         <span
           aria-label={isProActive ? "pro edition active" : "free edition"}
@@ -558,7 +669,7 @@ function LicenseSettings({
       </div>
 
       <SectionCard>
-        {isProActive && !mockPro ? (
+        {isProActive ? (
           <div className="flex flex-col gap-3.5">
             <div className="grid grid-cols-2 gap-x-6 gap-y-3">
               <LicenseField label="customer" value={licenseInfo.customer_name ?? "—"} />
@@ -586,8 +697,7 @@ function LicenseSettings({
                 type="text"
                 value={licenseKey}
                 onChange={(event) => { onLicenseKeyChange(event.target.value); }}
-                disabled={mockPro}
-                placeholder={mockPro ? "licensed mock pro" : "pt-xxxx-xxxx-xxxx-xxxx"}
+                placeholder="pt-xxxx-xxxx-xxxx-xxxx"
                 aria-describedby="settings-license-key-help"
                 autoComplete="off"
                 spellCheck={false}
@@ -595,7 +705,7 @@ function LicenseSettings({
               />
               <button
                 type="button"
-                disabled={!licenseKey || mockPro}
+                disabled={!licenseKey}
                 onClick={handleActivate}
                 aria-label="activate license"
                 className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
@@ -607,9 +717,9 @@ function LicenseSettings({
               id="settings-license-key-help"
               className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase"
             >
-              // paste the key from your lemonsqueezy receipt. mock pro above disables this field.
+              // paste the key from your lemonsqueezy receipt.
             </p>
-            {activatedOnce && !isProActive && !mockPro && (
+            {activatedOnce && !isProActive && (
               <p
                 role="status"
                 aria-live="polite"
@@ -621,15 +731,6 @@ function LicenseSettings({
           </div>
         )}
 
-        <Hairline />
-
-        <ToggleField
-          id="pref-mock-pro"
-          title="mock pro status"
-          description="simulate pro features for ui preview & development. clears on next launch."
-          checked={mockPro}
-          onChange={onMockProChange}
-        />
       </SectionCard>
     </div>
   );

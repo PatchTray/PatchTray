@@ -1,4 +1,5 @@
 #include "ParameterDiscovery.h"
+#include "JsonUtils.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -8,6 +9,7 @@
 // Raw VST3 SDK headers (the JUCE headless module adds the VST3_SDK
 // pluginterfaces directory to the include path).
 #include <pluginterfaces/base/funknown.h>
+#include <pluginterfaces/base/smartpointer.h>
 #include <pluginterfaces/vst/ivstcomponent.h>
 #include <pluginterfaces/vst/ivsteditcontroller.h>
 #include <pluginterfaces/vst/ivstunits.h>
@@ -34,10 +36,12 @@ juce::String fromString128(const Steinberg::Vst::String128& s) {
                          static_cast<size_t>(len));
 }
 
-// Returns the IEditController for a hosted VST3 plugin, or nullptr if the
-// plugin is not a VST3 (or the controller cannot be queried). Caller must NOT
-// release the returned pointer (the COM ref is owned by the IComponent).
-Steinberg::Vst::IEditController* getEditController(juce::AudioPluginInstance* plugin) {
+using EditControllerPtr = Steinberg::OPtr<Steinberg::Vst::IEditController>;
+
+// Returns a scoped IEditController reference for a hosted VST3 plugin. VST3's
+// queryInterface increments the reference count, so OPtr adopts that exact
+// reference and releases it on every return path, including exceptions.
+EditControllerPtr getEditController(juce::AudioPluginInstance* plugin) {
     auto* vst3Client = plugin->getVST3Client();
     if (vst3Client == nullptr) {
         return nullptr;
@@ -47,15 +51,10 @@ Steinberg::Vst::IEditController* getEditController(juce::AudioPluginInstance* pl
         return nullptr;
     }
     void* obj = nullptr;
-    // queryInterface adds a refcount; we intentionally do not release here —
-    // the controller's lifetime is tied to the component, which is owned by
-    // the JUCE wrapper. Releasing would require FUnknown::release and would
-    // race the wrapper's teardown. Discovery runs synchronously on the message
-    // thread while the plugin is alive, so the pointer is valid for the call.
     if (component->queryInterface(Steinberg::Vst::IEditController::iid, &obj) != Steinberg::kResultOk || obj == nullptr) {
-        return nullptr;
+        return {};
     }
-    return static_cast<Steinberg::Vst::IEditController*>(obj);
+    return EditControllerPtr(static_cast<Steinberg::Vst::IEditController*>(obj));
 }
 
 // Parses a parameter ID string (from HostedAudioProcessorParameter::getParameterID)
@@ -212,7 +211,7 @@ juce::Array<ParamDescriptor> discoverParameters(juce::AudioPluginInstance* plugi
     }
 
     auto& params = plugin->getParameters();
-    auto* controller = getEditController(plugin);
+    auto controller = getEditController(plugin);
     const int paramCount = controller != nullptr ? controller->getParameterCount() : params.size();
 
     for (int index = 0; index < paramCount; ++index) {
@@ -342,39 +341,45 @@ juce::Array<ParamDescriptor> discoverParameters(juce::AudioPluginInstance* plugi
 
 juce::String serializeParamDescriptors(const juce::String& nodeId,
                                        const juce::Array<ParamDescriptor>& descriptors) {
-    using namespace vst3_param_flags;
-    juce::String json;
-    json << "{\"node_id\":\"" << nodeId.replaceCharacter('\\', '/').replace("\"", "\\\"")
-         << "\",\"params\":[";
+    juce::var root(new juce::DynamicObject());
+    auto* root_object = root.getDynamicObject();
+    root_object->setProperty("node_id", nodeId);
+
+    juce::Array<juce::var> serialized_descriptors;
+    serialized_descriptors.ensureStorageAllocated(descriptors.size());
 
     for (int i = 0; i < descriptors.size(); ++i) {
         const auto& d = descriptors[i];
-        if (i > 0) json << ",";
-        json << "{\"id\":" << static_cast<juce::int64>(d.id)
-             << ",\"title\":\"" << d.title.replace("\"", "\\\"")
-             << "\",\"shortTitle\":\"" << d.shortTitle.replace("\"", "\\\"")
-             << "\",\"units\":\"" << d.units.replace("\"", "\\\"")
-             << "\",\"defaultValueNormalized\":" << juce::String(d.defaultValueNormalized, 6)
-             << ",\"currentValueNormalized\":" << juce::String(d.currentValueNormalized, 6)
-             << ",\"stepCount\":" << d.stepCount
-             << ",\"unitId\":" << static_cast<juce::int64>(d.unitId)
-             << ",\"unitName\":\"" << d.unitName.replace("\"", "\\\"")
-             << "\",\"flags\":" << static_cast<juce::int64>(d.flags)
-             << ",\"widgetType\":\"" << widgetTypeToString(d.widgetType)
-             << "\",\"taper\":\"" << taperTypeToString(d.taper)
-             << "\",\"discreteOptions\":[";
+        juce::var serialized(new juce::DynamicObject());
+        auto* object = serialized.getDynamicObject();
+        object->setProperty("id", static_cast<juce::int64>(d.id));
+        object->setProperty("title", d.title);
+        object->setProperty("shortTitle", d.shortTitle);
+        object->setProperty("units", d.units);
+        object->setProperty("defaultValueNormalized", d.defaultValueNormalized);
+        object->setProperty("currentValueNormalized", d.currentValueNormalized);
+        object->setProperty("stepCount", d.stepCount);
+        object->setProperty("unitId", static_cast<juce::int64>(d.unitId));
+        object->setProperty("unitName", d.unitName);
+        object->setProperty("flags", static_cast<juce::int64>(d.flags));
+        object->setProperty("widgetType", widgetTypeToString(d.widgetType));
+        object->setProperty("taper", taperTypeToString(d.taper));
+
+        juce::Array<juce::var> discrete_options;
+        discrete_options.ensureStorageAllocated(d.discreteOptions.size());
         for (int j = 0; j < d.discreteOptions.size(); ++j) {
-            if (j > 0) json << ",";
-            json << "\"" << d.discreteOptions[j].replace("\"", "\\\"") << "\"";
+            discrete_options.add(d.discreteOptions[j]);
         }
-        json << "],\"currentValuePlain\":\"" << d.currentValuePlain.replace("\"", "\\\"")
-             << "\",\"isModulated\":" << (d.isModulated ? "true" : "false")
-             << ",\"modDepth\":" << juce::String(d.modDepth, 6)
-             << "}";
+        object->setProperty("discreteOptions", juce::var(std::move(discrete_options)));
+        object->setProperty("currentValuePlain", d.currentValuePlain);
+        object->setProperty("isModulated", d.isModulated);
+        object->setProperty("modDepth", d.modDepth);
+
+        serialized_descriptors.add(std::move(serialized));
     }
 
-    json << "]}";
-    return json;
+    root_object->setProperty("params", juce::var(std::move(serialized_descriptors)));
+    return juce::String(json_to_string(root));
 }
 
 }  // namespace patchtray

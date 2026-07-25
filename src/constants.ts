@@ -1,5 +1,6 @@
 export const inputChannels = 8;
 export const outputChannels = 8;
+export const FREE_TIER_VST3_NODE_LIMIT = 4;
 
 export const channelNames = [
   "VM-Insert #1 L (Strip 1 Left)",

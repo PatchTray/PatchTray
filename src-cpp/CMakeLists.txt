@@ -11,8 +11,29 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Use /MD unconditionally to avoid LNK2038 CRT-mismatch errors with Rust.
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+option(PATCHTRAY_BUILD_TESTS "Build the native PatchTray audit test executable" OFF)
+option(PATCHTRAY_ENABLE_ASAN "Enable AddressSanitizer for PatchTray native targets" OFF)
+
+# MSVC's Debug defaults include /RTC1 and incremental linking, both of which
+# are incompatible with AddressSanitizer.  Remove the runtime-check option at
+# configure time and explicitly disable incremental linking on executables
+# below.  This keeps the normal (ASan-off) Debug configuration unchanged.
+if(PATCHTRAY_ENABLE_ASAN AND MSVC)
+  foreach(_patchtray_flag_var CMAKE_CXX_FLAGS_DEBUG)
+    string(REGEX REPLACE "(^|[ \\t])/RTC(1|s|u)([ \\t]|$)" " "
+      _patchtray_sanitized_flags "${${_patchtray_flag_var}}")
+    set(${_patchtray_flag_var} "${_patchtray_sanitized_flags}" CACHE STRING "" FORCE)
+  endforeach()
+endif()
+
+# Production archives use /MD to match Rust. A Debug CTest executable must use
+# the matching debug CRT because JUCE's _DEBUG paths call the debug allocation
+# APIs; this conditional applies only when the opt-in test target is present.
+if(MSVC AND PATCHTRAY_BUILD_TESTS)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+else()
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+endif()
 
 # ---------------------------------------------------------------------------
 # JUCE 8 (modules only, fetched from source and built as static libraries)
@@ -85,6 +106,74 @@ target_compile_definitions(patchtray_engine
     # as a standalone context for the modules that check it.
     JUCE_STANDALONE_APPLICATION=1
 )
+
+if(PATCHTRAY_ENABLE_ASAN)
+  if(MSVC)
+    target_compile_options(patchtray_engine PRIVATE /fsanitize=address /Zi)
+  else()
+    target_compile_options(patchtray_engine PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+  endif()
+endif()
+
+# Compile the substantial test translation unit into the engine archive.  It
+# therefore receives the exact same private JUCE include paths and compile
+# definitions as the production sources.  The tiny executable below links only
+# patchtray_engine, avoiding a second copy of JUCE's INTERFACE module sources.
+if(PATCHTRAY_BUILD_TESTS)
+  target_sources(patchtray_engine PRIVATE tests/NativeTests.cpp)
+  target_compile_definitions(patchtray_engine PRIVATE
+    PATCHTRAY_NATIVE_TESTS=1
+    PATCHTRAY_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+
+  add_executable(patchtray_engine_tests tests/TestMain.cpp)
+  target_compile_features(patchtray_engine_tests PRIVATE cxx_std_20)
+  target_link_libraries(patchtray_engine_tests PRIVATE patchtray_engine)
+
+  if(PATCHTRAY_ENABLE_ASAN)
+    if(MSVC)
+      target_compile_options(patchtray_engine_tests PRIVATE /fsanitize=address /Zi)
+      # MSVC records the ASan runtime dependency in instrumented objects;
+      # /fsanitize=address is a cl.exe option and link.exe warns if it is
+      # forwarded as a raw linker flag.  Only the required non-incremental
+      # link setting belongs here.
+      target_link_options(patchtray_engine_tests PRIVATE /INCREMENTAL:NO)
+
+      # The MSVC ASan runtime is not normally on PATH outside a Developer
+      # Command Prompt.  Keep the CTest executable directly runnable by
+      # placing the matching runtime DLL beside it.
+      get_filename_component(_patchtray_msvc_bin_dir
+        "${CMAKE_CXX_COMPILER}" DIRECTORY)
+      if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(_patchtray_asan_arch x86_64)
+      else()
+        set(_patchtray_asan_arch i386)
+      endif()
+      set(_patchtray_asan_runtime
+        "${_patchtray_msvc_bin_dir}/clang_rt.asan_dynamic-${_patchtray_asan_arch}.dll")
+      if(NOT EXISTS "${_patchtray_asan_runtime}")
+        message(FATAL_ERROR
+          "PATCHTRAY_ENABLE_ASAN requires the MSVC ASan runtime: ${_patchtray_asan_runtime}")
+      endif()
+      add_custom_command(TARGET patchtray_engine_tests POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+          "${_patchtray_asan_runtime}"
+          "$<TARGET_FILE_DIR:patchtray_engine_tests>"
+        VERBATIM)
+    else()
+      target_compile_options(patchtray_engine_tests PRIVATE
+        -fsanitize=address -fno-omit-frame-pointer)
+      target_link_options(patchtray_engine_tests PRIVATE -fsanitize=address)
+    endif()
+  endif()
+
+  include(CTest)
+  add_test(NAME patchtray_engine_tests COMMAND patchtray_engine_tests)
+  set_tests_properties(patchtray_engine_tests PROPERTIES
+    RUN_SERIAL TRUE
+    TIMEOUT 60
+  )
+endif()
 
 # Install the engine archive to <prefix>/lib so build.rs can link it. Because
 # JUCE modules compile into this target, this single archive is self-contained.

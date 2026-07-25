@@ -6,8 +6,11 @@
 
 namespace patchtray {
 
-std::string json_escape(const juce::String& input);
-std::string json_escape(const std::string& input);
+// Serializes a JUCE value as compact JSON after recursively rejecting every
+// non-finite floating-point value. juce::JSON::toString otherwise renders
+// NaN/Inf as invalid JSON tokens on some JUCE versions, so all native JSON
+// producers share this checked boundary.
+std::string json_to_string(const juce::var& value);
 
 std::string device_state_json(const char* status,
                               const juce::String& driver_name,

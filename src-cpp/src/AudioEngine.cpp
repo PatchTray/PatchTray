@@ -5,13 +5,16 @@
 #include "engine/AudioEngineImpl.h"
 #include "engine/Diagnostics.h"
 
+#include <algorithm>
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -58,6 +61,30 @@ double db_to_linear(double db) noexcept {
     return std::pow(10.0, db / 20.0);
 }
 
+bool is_replaceable_event(std::uint32_t kind) noexcept {
+    return kind == EVENT_TELEMETRY || kind == EVENT_METER_UPDATE ||
+           kind == EVENT_PARAMETER_CHANGED;
+}
+
+bool add_dropped_event_count(Event& event, std::uint64_t count) {
+    if (count == 0) {
+        return false;
+    }
+    if (event.kind == EVENT_TELEMETRY) {
+        auto parsed = juce::JSON::parse(juce::String::fromUTF8(
+            event.message.data(), static_cast<int>(event.message.size())));
+        if (auto* object = parsed.getDynamicObject()) {
+            object->setProperty("dropped_events", static_cast<juce::int64>(count));
+            event.message = json_to_string(parsed);
+            return true;
+        }
+    } else if (event.kind == EVENT_STATUS) {
+        event.message += " | dropped_events=" + std::to_string(count);
+        return true;
+    }
+    return false;
+}
+
 double gain_db_from_json_property(const juce::var& value, const char* key) {
     if (!(value.isDouble() || value.isInt() || value.isInt64())) {
         throw std::runtime_error(std::string(key) + " must be a number");
@@ -77,6 +104,7 @@ AudioEngine::Impl::Impl(std::atomic<double>& input_gain_ref, std::atomic<double>
     : input_gain(input_gain_ref),
       output_gain(output_gain_ref),
       audio_callback(telemetry_fifo, input_gain, output_gain) {
+    retired_graphs.reserve(safety_limits::kRetiredGraphs);
     plugin_format_manager.addFormat(std::make_unique<juce::VST3PluginFormat>());
 
     // Flush denormals to zero (FTZ + DAZ) for the whole process. Denormal floats
@@ -122,30 +150,148 @@ AudioEngine::Impl::Impl(std::atomic<double>& input_gain_ref, std::atomic<double>
 }
 
 AudioEngine::Impl::~Impl() {
-    *alive = false;
-    // Drain any pending retirements on shutdown. See issue: plugin-audio-static.md (H6).
-    for (auto& pending_entry : pending_retirement) {
-        if (pending_entry.second.instance) {
-            pending_entry.second.instance->suspendProcessing(true);
-            pending_entry.second.instance->releaseResources();
-        }
-    }
-    pending_retirement.clear();
-    // Drain a previously-deferred graph from a prior timed-out quiesce.
-    pending_graph_retirement.reset();
-    // H6: destroying editor_windows can fire per-window close callbacks that
-    // call editor_windows.erase(key). Erasing from the map while it is being
-    // destroyed is undefined behaviour. Detach the map first (move out), then
-    // clear the local copy so any re-entrant erase hits the now-empty member
-    // map, not the container mid-destruction. (*alive is already false above,
-    // so the erase lambdas early-out, but hardening this is cheap insurance.)
+    alive->store(false, std::memory_order_release);
+    audio_callback.set_graph_snapshot(nullptr);
+    audio_callback.set_active_plugin(nullptr);
     auto local_windows = std::move(editor_windows);
     local_windows.clear();
+    std::unique_ptr<GraphSnapshot> local_graph;
+    std::vector<RetiredGraph> local_retired;
+    std::unordered_map<std::string, PluginCacheEntry> local_cache;
+    PluginHandle local_plugin;
+    {
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        local_graph = std::move(active_graph);
+        local_retired = std::move(retired_graphs);
+        local_cache = std::move(plugin_cache);
+        local_plugin = std::move(active_plugin);
+    }
 }
 
-void AudioEngine::Impl::push_event(Event ev) {
+bool AudioEngine::Impl::push_event(Event ev) {
     std::lock_guard<std::mutex> lock(evt_mutex);
+
+    const bool replaceable = is_replaceable_event(ev.kind);
+    const auto reported_drop_count = dropped_replaceable_events;
+    bool reports_dropped_events = false;
+    if ((ev.kind == EVENT_TELEMETRY || ev.kind == EVENT_STATUS) &&
+        reported_drop_count != 0) {
+        try {
+            reports_dropped_events = add_dropped_event_count(ev, reported_drop_count);
+        } catch (...) {
+            // Keep the original event if decorating a diagnostic payload fails.
+        }
+    }
+
+    if (ev.message.size() > safety_limits::kEventPayloadBytes) {
+        if (replaceable) {
+            ++dropped_replaceable_events;
+        } else {
+            ++authoritative_overflow_events;
+            overflow_error_pending = true;
+        }
+        return false;
+    }
+
+    auto event_fits = [&] {
+        return evt_queue.size() < safety_limits::kQueuedEvents &&
+               ev.message.size() <= safety_limits::kEventPayloadBytes &&
+               queued_event_bytes <= safety_limits::kQueuedEventBytes - ev.message.size();
+    };
+
+    if (replaceable) {
+        // Coalesce telemetry to the newest sample before applying limits.
+        if (ev.kind == EVENT_TELEMETRY) {
+            const auto existing = std::find_if(evt_queue.begin(), evt_queue.end(),
+                [](const Event& queued) { return queued.kind == EVENT_TELEMETRY; });
+            if (existing != evt_queue.end()) {
+                queued_event_bytes -= existing->message.size();
+                --queued_replaceable_events;
+                evt_queue.erase(existing);
+                ++dropped_replaceable_events;
+            }
+        }
+
+        if (queued_replaceable_events >= safety_limits::kReplaceableEventSlots ||
+            !event_fits()) {
+            ++dropped_replaceable_events;
+            return false;
+        }
+    } else {
+        while (!event_fits()) {
+            const auto oldest_replaceable = std::find_if(
+                evt_queue.begin(), evt_queue.end(),
+                [](const Event& queued) { return is_replaceable_event(queued.kind); });
+            if (oldest_replaceable == evt_queue.end()) {
+                ++authoritative_overflow_events;
+                overflow_error_pending = true;
+                return false;
+            }
+            queued_event_bytes -= oldest_replaceable->message.size();
+            --queued_replaceable_events;
+            evt_queue.erase(oldest_replaceable);
+            ++dropped_replaceable_events;
+        }
+    }
+
     evt_queue.push_back(std::move(ev));
+    queued_event_bytes += evt_queue.back().message.size();
+    if (replaceable) {
+        ++queued_replaceable_events;
+    }
+    if (reports_dropped_events) {
+        dropped_replaceable_events -= reported_drop_count;
+    }
+    return true;
+}
+
+void AudioEngine::Impl::drain_retired_graphs(bool force) {
+    std::array<std::unique_ptr<GraphSnapshot>, safety_limits::kRetiredGraphs> safe;
+    std::size_t safe_count = 0;
+    {
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        const auto completed = audio_callback.completed_graph_generation();
+        std::size_t write = 0;
+        for (std::size_t read = 0; read < retired_graphs.size(); ++read) {
+            auto& entry = retired_graphs[read];
+            if (force || completed >= entry.safe_after_generation) {
+                safe[safe_count++] = std::move(entry.graph);
+            } else {
+                if (write != read) {
+                    retired_graphs[write] = std::move(entry);
+                }
+                ++write;
+            }
+        }
+        retired_graphs.resize(write);
+    }
+    // Destruction (and HostedPlugin::releaseResources) occurs outside the lock.
+}
+
+void AudioEngine::Impl::shutdown_owners_on_message_thread() {
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    jassert(mm != nullptr && mm->isThisTheMessageThread());
+
+    alive->store(false, std::memory_order_release);
+    param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
+    audio_callback.set_graph_snapshot(nullptr);
+    audio_callback.set_active_plugin(nullptr);
+
+    auto local_windows = std::move(editor_windows);
+    local_windows.clear();
+
+    std::unique_ptr<GraphSnapshot> local_graph;
+    std::vector<RetiredGraph> local_retired;
+    std::unordered_map<std::string, PluginCacheEntry> local_cache;
+    PluginHandle local_plugin;
+    {
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        local_graph = std::move(active_graph);
+        local_retired = std::move(retired_graphs);
+        local_cache = std::move(plugin_cache);
+        local_plugin = std::move(active_plugin);
+        active_plugin_path = {};
+    }
 }
 
 void AudioEngine::Impl::control_loop() {
@@ -154,28 +300,39 @@ void AudioEngine::Impl::control_loop() {
     auto next_telemetry = std::chrono::steady_clock::now() + std::chrono::milliseconds(33);
 
     while (running.load(std::memory_order_acquire)) {
-        std::deque<Command> drained;
+        std::optional<Command> next_command;
         {
             std::unique_lock<std::mutex> lock(cmd_mutex);
             cmd_cv.wait_until(lock, next_telemetry, [this] {
                 return !cmd_queue.empty() || !running.load(std::memory_order_acquire);
             });
-            drained.swap(cmd_queue);
+            if (!cmd_queue.empty()) {
+                next_command.emplace(std::move(cmd_queue.front()));
+                cmd_queue.pop_front();
+            }
         }
 
-        for (auto& c : drained) {
+        if (next_command) {
             try {
-                handle_command(c);
+                handle_command(*next_command);
             } catch (const std::exception& e) {
                 dbg_logf("control_loop: handle_command threw: %s", e.what());
             } catch (...) {
                 dbg_log("control_loop: handle_command threw unknown exception");
+            }
+            const auto processed_bytes = next_command->payload.size();
+            {
+                std::lock_guard<std::mutex> lock(cmd_mutex);
+                queued_command_bytes -= processed_bytes;
+                --outstanding_command_count;
             }
         }
 
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_telemetry) {
             publish_telemetry();
+            drain_retired_graphs(
+                !audio_callback_registered.load(std::memory_order_acquire));
             // Phase 7: piggyback parameter meter polling + performEdit
             // polling fallback on the 30 Hz telemetry drain.
             poll_plugin_parameters();
@@ -243,7 +400,7 @@ void AudioEngine::Impl::handle_command(const Command& c) {
             get_plugin_state();
             break;
         case cmd_kind::kSetPluginState:
-            set_plugin_state(juce::String(c.payload));
+            set_plugin_state(c.payload);
             break;
         case cmd_kind::kOpenPluginEditor:
             open_plugin_editor(juce::String(c.payload));
@@ -255,7 +412,7 @@ void AudioEngine::Impl::handle_command(const Command& c) {
             resize_editor(juce::String(c.payload));
             break;
         case cmd_kind::kSetGraph:
-            set_graph(juce::String(c.payload));
+            set_graph(c.payload);
             break;
         case cmd_kind::kGetGraph:
             get_graph();
@@ -371,6 +528,8 @@ AudioEngine::~AudioEngine() {
         } else {
             dbg_log("AudioEngine::~AudioEngine: device already closed, nothing to do");
         }
+
+        impl_->shutdown_owners_on_message_thread();
     }
 }
 
@@ -438,21 +597,60 @@ void AudioEngine::stop() {
     dbg_log("AudioEngine::stop: EXIT");
 }
 
-void AudioEngine::send_command(Command cmd) {
+bool AudioEngine::send_command(Command cmd) {
+    const auto payload_size = cmd.payload.size();
+    if (payload_size > safety_limits::kCommandPayloadBytes) {
+        return false;
+    }
     {
         std::lock_guard<std::mutex> lock(impl_->cmd_mutex);
+        if (impl_->outstanding_command_count >= safety_limits::kQueuedCommands ||
+            impl_->queued_command_bytes > safety_limits::kQueuedCommandBytes - payload_size) {
+            return false;
+        }
         impl_->cmd_queue.push_back(std::move(cmd));
+        ++impl_->outstanding_command_count;
+        impl_->queued_command_bytes += payload_size;
     }
     impl_->cmd_cv.notify_one();
+    return true;
 }
 
 bool AudioEngine::poll_event(Event& out) {
     std::lock_guard<std::mutex> lock(impl_->evt_mutex);
     if (impl_->evt_queue.empty()) {
+        if (impl_->overflow_error_pending) {
+            out = Event{EVENT_ERROR, 2,
+                "event queue overflow: rejected " +
+                    std::to_string(impl_->authoritative_overflow_events) +
+                    " authoritative event(s)"};
+            impl_->authoritative_overflow_events = 0;
+            impl_->overflow_error_pending = false;
+            return true;
+        }
         return false;
     }
     out = std::move(impl_->evt_queue.front());
+    impl_->queued_event_bytes -= out.message.size();
+    if (is_replaceable_event(out.kind)) {
+        --impl_->queued_replaceable_events;
+    }
     impl_->evt_queue.pop_front();
+
+    if (impl_->overflow_error_pending) {
+        Event overflow{EVENT_ERROR, 2,
+            "event queue overflow: rejected " +
+                std::to_string(impl_->authoritative_overflow_events) +
+                " authoritative event(s)"};
+        if (impl_->evt_queue.size() < safety_limits::kQueuedEvents &&
+            impl_->queued_event_bytes <=
+                safety_limits::kQueuedEventBytes - overflow.message.size()) {
+            impl_->evt_queue.push_front(std::move(overflow));
+            impl_->queued_event_bytes += impl_->evt_queue.front().message.size();
+            impl_->authoritative_overflow_events = 0;
+            impl_->overflow_error_pending = false;
+        }
+    }
     return true;
 }
 
@@ -467,8 +665,8 @@ void AudioEngine::resize_editor(const std::string& node_id, int width, int heigh
     // it synchronously.
     auto& impl = *impl_;
     auto it = impl.editor_windows.find(node_id);
-    if (it != impl.editor_windows.end() && it->second != nullptr) {
-        it->second->resize_to(width, height, strip_height_physical);
+    if (it != impl.editor_windows.end() && it->second.window != nullptr) {
+        it->second.window->resize_to(width, height, strip_height_physical);
     }
 }
 

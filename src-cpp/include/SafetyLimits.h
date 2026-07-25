@@ -1,0 +1,79 @@
+#pragma once
+
+#include <cstddef>
+#include <string_view>
+
+namespace patchtray::safety_limits {
+
+inline constexpr std::size_t kMiB = 1024u * 1024u;
+
+inline constexpr std::size_t kGraphJsonBytes = 16u * kMiB;
+inline constexpr std::size_t kGraphNodes = 128;
+inline constexpr std::size_t kGraphConnections = 512;
+inline constexpr std::size_t kNodeIdBytes = 128;
+inline constexpr std::size_t kPluginPathBytes = 4096;
+inline constexpr int kChannelsPerNode = 64;
+inline constexpr std::size_t kPluginStateBytes = 8u * kMiB;
+inline constexpr std::size_t kGraphStateBytes = 32u * kMiB;
+inline constexpr std::size_t kRetiredGraphs = 8;
+
+inline constexpr std::size_t kQueuedCommands = 128;
+inline constexpr std::size_t kQueuedCommandBytes = 32u * kMiB;
+inline constexpr std::size_t kCommandPayloadBytes = 16u * kMiB;
+
+inline constexpr std::size_t kQueuedEvents = 512;
+inline constexpr std::size_t kQueuedEventBytes = 32u * kMiB;
+inline constexpr std::size_t kEventPayloadBytes = 16u * kMiB;
+inline constexpr std::size_t kAuthoritativeEventReserve = 64;
+inline constexpr std::size_t kReplaceableEventSlots =
+    kQueuedEvents - kAuthoritativeEventReserve;
+
+inline constexpr std::size_t kParameterPollBudget = 64;
+
+// Validates the canonical padded base64 form emitted by JUCE and computes its
+// decoded byte size without allocating.  JUCE's decoder is intentionally
+// permissive, so callers must run this check before decoding untrusted state.
+inline bool canonical_base64_decoded_size(std::string_view text,
+                                          std::size_t& decoded_size) noexcept {
+    const auto value = [](unsigned char byte) noexcept {
+        if (byte >= 'A' && byte <= 'Z') return static_cast<int>(byte - 'A');
+        if (byte >= 'a' && byte <= 'z') return static_cast<int>(byte - 'a' + 26);
+        if (byte >= '0' && byte <= '9') return static_cast<int>(byte - '0' + 52);
+        if (byte == '+') return 62;
+        if (byte == '/') return 63;
+        return -1;
+    };
+
+    if (text.empty()) {
+        decoded_size = 0;
+        return true;
+    }
+    if ((text.size() % 4u) != 0u) {
+        return false;
+    }
+
+    std::size_t padding = 0;
+    if (text[text.size() - 1] == '=') ++padding;
+    if (text[text.size() - 2] == '=') ++padding;
+    for (std::size_t i = 0; i < text.size() - padding; ++i) {
+        if (value(static_cast<unsigned char>(text[i])) < 0) return false;
+    }
+    for (std::size_t i = text.size() - padding; i < text.size(); ++i) {
+        if (text[i] != '=') return false;
+    }
+
+    // Canonical padding leaves all unused low bits clear.
+    if (padding == 2u &&
+        (value(static_cast<unsigned char>(text[text.size() - 3])) & 0x0f) != 0) {
+        return false;
+    }
+    if (padding == 1u &&
+        (value(static_cast<unsigned char>(text[text.size() - 2])) & 0x03) != 0) {
+        return false;
+    }
+
+    decoded_size = (text.size() / 4u) * 3u - padding;
+    return true;
+}
+
+}  // namespace patchtray::safety_limits

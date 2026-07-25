@@ -25,11 +25,24 @@ namespace patchtray {
 
 using engine_detail::dbg_log;
 using engine_detail::safe_call_async;
-using engine_detail::safe_call_async_blocking;
+
+namespace {
+
+std::string editor_resize_json(const std::string& key, double width, double height) {
+    juce::var root(new juce::DynamicObject());
+    auto* object = root.getDynamicObject();
+    object->setProperty("node_id", juce::String(key));
+    object->setProperty("width", width);
+    object->setProperty("height", height);
+    return json_to_string(root);
+}
+
+}  // namespace
 
 void AudioEngine::Impl::open_plugin_editor(const juce::String& payload) {
     const auto parsed = juce::JSON::parse(payload);
     const auto node_id = json_string(parsed, "node_id");
+    const auto key = node_id.isNotEmpty() ? node_id.toStdString() : std::string("active");
     const auto parent_text = json_string(parsed, "parent_hwnd", "0").toStdString();
     const auto parent_hwnd = static_cast<std::size_t>(std::stoull(parent_text.empty() ? "0" : parent_text));
     // Spike: the Tauri editor window hosts a React title-bar strip at the top;
@@ -40,11 +53,41 @@ void AudioEngine::Impl::open_plugin_editor(const juce::String& payload) {
     const int strip_h = std::stoi(strip_height_text.empty() ? "50" : strip_height_text);
     const double scale = std::stod(scale_text.empty() ? "1.0" : scale_text);
     const int strip_height_physical = static_cast<int>(std::round(strip_h * scale));
-    auto run = [alive = this->alive, this, node_id, parent_hwnd, strip_height_physical, strip_h, scale] {
-        if (!*alive) return;
+
+    PluginHandle expected;
+    {
         std::lock_guard<std::mutex> lock(plugin_mutex);
-        auto it = plugin_cache.find(node_id.toStdString());
-        auto* plugin = it != plugin_cache.end() ? it->second.instance.get() : active_plugin.get();
+        if (node_id.isEmpty()) {
+            expected = active_plugin;
+        } else if (const auto it = plugin_cache.find(key); it != plugin_cache.end()) {
+            expected = it->second.plugin;
+        }
+    }
+    if (!expected || !expected->instance) {
+        push_event(Event{EVENT_WINDOW, 1, "no plugin loaded for node " + node_id.toStdString()});
+        return;
+    }
+
+    auto run = [alive = this->alive, this, node_id, key, expected,
+                parent_hwnd, strip_height_physical, strip_h, scale] {
+        if (!alive->load(std::memory_order_acquire)) return;
+
+        // A delayed open must never attach an editor to a processor which has
+        // since been replaced under the same node ID.
+        {
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            PluginHandle current;
+            if (node_id.isEmpty()) {
+                current = active_plugin;
+            } else if (const auto it = plugin_cache.find(key); it != plugin_cache.end()) {
+                current = it->second.plugin;
+            }
+            if (current != expected) {
+                return;
+            }
+        }
+
+        auto* plugin = expected->instance.get();
         if (plugin == nullptr) {
             push_event(Event{EVENT_WINDOW, 1, "no plugin loaded for node " + node_id.toStdString()});
             return;
@@ -53,37 +96,68 @@ void AudioEngine::Impl::open_plugin_editor(const juce::String& payload) {
             push_event(Event{EVENT_WINDOW, 1, "plugin does not provide an editor"});
             return;
         }
-        const auto key = node_id.isNotEmpty() ? node_id.toStdString() : std::string("active");
-        editor_windows.erase(key);
+
+        // Erase before emplacing. EditorEntry destruction tears down the
+        // window first and only then releases its processor handle.
+        if (const auto existing = editor_windows.find(key); existing != editor_windows.end()) {
+            if (existing->second.plugin) {
+                existing->second.plugin->editor_open.store(false, std::memory_order_release);
+            }
+            editor_windows.erase(existing);
+        }
+
         auto* editor = plugin->createEditorIfNeeded();
         if (editor == nullptr) {
+            expected->editor_open.store(false, std::memory_order_release);
             push_event(Event{EVENT_WINDOW, 1, "failed to create plugin editor"});
             return;
         }
-        editor_windows[key] = std::make_unique<PluginEditorChildWindow>(
+
+        auto window = std::make_unique<PluginEditorChildWindow>(
             editor, parent_hwnd, strip_height_physical,
-            [alive, this, key] {
-                if (!*alive) return;
-                editor_windows.erase(key);
+            [alive, this, key, expected] {
+                if (!alive->load(std::memory_order_acquire)) return;
+                const auto it = editor_windows.find(key);
+                if (it == editor_windows.end() || it->second.plugin != expected) {
+                    return;
+                }
+                expected->editor_open.store(false, std::memory_order_release);
+                editor_windows.erase(it);
                 // code=2 => closed (disambiguated from code=0 opened / code=1 error).
                 push_event(Event{EVENT_WINDOW, 2, "plugin editor closed:" + key});
             },
-            [alive, this, key, scale, strip_h](int w, int h) {
+            [alive, this, key, expected, scale, strip_h](int w, int h) {
                 // Plugin-driven resize: the VST3 editor changed its own size
                 // (e.g. Kilohearts expanding a preset panel). setContentOwned
                 // auto-resized the DocumentWindow to fit. Emit the new desired
                 // window size (editor + strip) in LOGICAL px so the event pump
                 // can grow the Tauri window.
-                if (!*alive) return;
+                if (!alive->load(std::memory_order_acquire)) return;
                 if (w <= 0 || h <= 0) return;
+                const auto it = editor_windows.find(key);
+                if (it == editor_windows.end() || it->second.plugin != expected) return;
                 const double logical_w = static_cast<double>(w) / scale;
                 const double logical_h = (static_cast<double>(h) / scale)
                                          + static_cast<double>(strip_h);
-                push_event(Event{EVENT_EDITOR_RESIZE, 0,
-                    "{\"node_id\":\"" + json_escape(key)
-                    + "\",\"width\":" + juce::String(logical_w, 1).toStdString()
-                    + ",\"height\":" + juce::String(logical_h, 1).toStdString() + "}"});
+                try {
+                    push_event(Event{EVENT_EDITOR_RESIZE, 0,
+                                     editor_resize_json(key, logical_w, logical_h)});
+                } catch (const std::exception& error) {
+                    dbg_log((std::string("plugin editor resize serialization failed: ")
+                             + error.what()).c_str());
+                } catch (...) {
+                    dbg_log("plugin editor resize serialization failed");
+                }
             });
+
+        const bool did_insert = editor_windows.emplace(
+            key, EditorEntry{expected, std::move(window)}).second;
+        if (!did_insert) {
+            expected->editor_open.store(false, std::memory_order_release);
+            return;
+        }
+        expected->editor_open.store(true, std::memory_order_release);
+
         // code=0 => opened.
         push_event(Event{EVENT_WINDOW, 0, "plugin editor opened:" + key});
 
@@ -99,32 +173,47 @@ void AudioEngine::Impl::open_plugin_editor(const juce::String& payload) {
             const double logical_h = (static_cast<double>(ed_h) / scale)
                                      + static_cast<double>(strip_h);
             push_event(Event{EVENT_EDITOR_RESIZE, 0,
-                "{\"node_id\":\"" + json_escape(key)
-                + "\",\"width\":" + juce::String(logical_w, 1).toStdString()
-                + ",\"height\":" + juce::String(logical_h, 1).toStdString() + "}"});
+                             editor_resize_json(key, logical_w, logical_h)});
         }
     };
 
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-    if (mm != nullptr && !mm->isThisTheMessageThread()) {
-        safe_call_async(mm, run);
-    } else {
-        if (mm != nullptr) {
-            run();
-        } else {
-            dbg_log("open_plugin_editor: WARNING MessageManager is null, skipping open_plugin_editor.");
+    if (mm == nullptr) {
+        dbg_log("open_plugin_editor: MessageManager is unavailable; skipping open");
+        push_event(Event{EVENT_WINDOW, 1,
+            "message manager unavailable for plugin editor node " + key});
+    } else if (!mm->isThisTheMessageThread()) {
+        if (!safe_call_async(mm, run)) {
+            push_event(Event{EVENT_WINDOW, 1,
+                "failed to post plugin editor open for node " + key});
         }
+    } else {
+        run();
     }
 }
 
-void AudioEngine::Impl::close_plugin_editor(const juce::String& node_id, bool emit) {
-    auto close_now = [this, node_id, emit] {
-        const auto key = node_id.isNotEmpty() ? node_id.toStdString() : std::string("active");
+void AudioEngine::Impl::close_plugin_editor(const juce::String& node_id, bool emit,
+                                            PluginHandle expected) {
+    const auto key = node_id.isNotEmpty() ? node_id.toStdString() : std::string("active");
+    if (!expected) {
+        std::lock_guard<std::mutex> lock(plugin_mutex);
         if (node_id.isEmpty()) {
-            editor_windows.clear();
-        } else {
-            editor_windows.erase(key);
+            expected = active_plugin;
+        } else if (const auto it = plugin_cache.find(key); it != plugin_cache.end()) {
+            expected = it->second.plugin;
         }
+    }
+
+    auto close_now = [alive = this->alive, this, key, emit, expected] {
+        if (!alive->load(std::memory_order_acquire)) return;
+        if (!expected) return;
+
+        const auto it = editor_windows.find(key);
+        if (it == editor_windows.end() || it->second.plugin != expected) {
+            return;
+        }
+        expected->editor_open.store(false, std::memory_order_release);
+        editor_windows.erase(it);
         if (emit) {
             // code=2 => closed (disambiguated from code=0 opened / code=1 error).
             push_event(Event{EVENT_WINDOW, 2, "plugin editor closed:" + key});
@@ -132,51 +221,59 @@ void AudioEngine::Impl::close_plugin_editor(const juce::String& node_id, bool em
     };
 
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-    if (mm != nullptr && !mm->isThisTheMessageThread()) {
+    if (mm == nullptr) {
+        // Retain the EditorEntry (and therefore the processor) rather than
+        // destroying a native editor on an arbitrary control thread.
+        dbg_log("close_plugin_editor: MessageManager is unavailable; retaining editor");
+    } else if (!mm->isThisTheMessageThread()) {
         // Fire-and-forget: the control thread does NOT block waiting for the
         // message thread. The event pump closes the Tauri editor window only
         // after C++ confirms the child is detached (EVENT_WINDOW code=2), so
         // there is no need for the control thread to wait. Blocking here
-        // (the old safe_call_async_blocking + wait(2000)) stalled the control
+        // (the old blocking dispatch and two-second wait) stalled the control
         // thread when the message thread was busy, causing the two-click Hide
         // bug: the first click's close command blocked the queue, and the
         // second click was needed to actually complete the close.
-        safe_call_async(mm, [alive = this->alive, close_now] {
-            if (!*alive) return;
-            close_now();
-        });
+        if (!safe_call_async(mm, std::move(close_now))) {
+            dbg_log(("close_plugin_editor: failed to post close for " + key).c_str());
+            push_event(Event{EVENT_ERROR, 1,
+                             "failed to post plugin editor close:" + key});
+        }
     } else {
-        // Already on the message thread, or no message manager.
+        // Already on the message thread.
         close_now();
     }
 }
 
-void AudioEngine::Impl::close_editors_for_nodes(const std::vector<std::string>& node_ids) {
-    if (node_ids.empty()) {
+void AudioEngine::Impl::close_editors_for_nodes(std::vector<EditorCloseRequest> requests) {
+    if (requests.empty()) {
         return;
     }
-    auto close_now = [this, node_ids] {
-        for (const auto& id : node_ids) {
-            editor_windows.erase(id);
+
+    auto close_now = [alive = this->alive, this, requests = std::move(requests)] {
+        if (!alive->load(std::memory_order_acquire)) return;
+        for (const auto& request : requests) {
+            if (!request.plugin) continue;
+            const auto it = editor_windows.find(request.key);
+            if (it == editor_windows.end() || it->second.plugin != request.plugin) {
+                continue;
+            }
+            request.plugin->editor_open.store(false, std::memory_order_release);
+            editor_windows.erase(it);
         }
     };
 
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-    if (mm != nullptr && !mm->isThisTheMessageThread()) {
-        auto done = std::make_shared<juce::WaitableEvent>();
-        auto completed = std::make_shared<std::atomic<bool>>(false);
-        safe_call_async_blocking(mm, [alive = this->alive, close_now] {
-            if (!*alive) return;
-            close_now();
-        }, done, completed);
-        const bool signaled = done->wait(2000);
-        if (!signaled && !completed->load(std::memory_order_acquire)) {
-            dbg_log("close_editors_for_nodes: WARNING wait(2000) TIMED OUT — callAsync never executed! The MSG thread may be blocked/dead. The lambda may execute later (dangling this).");
-        } else if (!signaled) {
-            dbg_log("close_editors_for_nodes: wait timed out but lambda reports completed (race)");
+    if (mm == nullptr) {
+        dbg_log("close_editors_for_nodes: MessageManager is unavailable; retaining editors");
+    } else if (!mm->isThisTheMessageThread()) {
+        if (!safe_call_async(mm, std::move(close_now))) {
+            dbg_log("close_editors_for_nodes: failed to post editor cleanup");
+            push_event(Event{EVENT_ERROR, 1,
+                             "failed to post graph editor cleanup"});
         }
     } else {
-        // Already on the message thread, or no message manager.
+        // Already on the message thread.
         close_now();
     }
 }
@@ -199,17 +296,21 @@ void AudioEngine::Impl::resize_editor(const juce::String& payload) {
     const int h_phys = static_cast<int>(std::round(logical_h * scale));
     const int strip_phys = static_cast<int>(std::round(strip_h * scale));
 
-    auto run = [alive = this->alive, this, key = node_id.toStdString(), w_phys, h_phys, strip_phys] {
-        if (!*alive) return;
+    const auto key = node_id.toStdString();
+    auto run = [alive = this->alive, this, key, w_phys, h_phys, strip_phys] {
+        if (!alive->load(std::memory_order_acquire)) return;
         auto it = editor_windows.find(key);
-        if (it != editor_windows.end() && it->second != nullptr) {
-            it->second->resize_to(w_phys, h_phys, strip_phys);
+        if (it != editor_windows.end() && it->second.window != nullptr) {
+            it->second.window->resize_to(w_phys, h_phys, strip_phys);
         }
     };
 
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     if (mm != nullptr && !mm->isThisTheMessageThread()) {
-        safe_call_async(mm, run);
+        if (!safe_call_async(mm, run)) {
+            push_event(Event{EVENT_WINDOW, 1,
+                "failed to post plugin editor resize for node " + key});
+        }
     } else if (mm != nullptr) {
         run();
     }

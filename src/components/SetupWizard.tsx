@@ -9,6 +9,7 @@ import {
 
 import type { LicenseInfo } from "../types";
 import { DEFAULT_APP_SETTINGS } from "../types";
+import { FREE_TIER_VST3_NODE_LIMIT } from "../constants";
 
 const TOTAL_STEPS = 5;
 
@@ -450,7 +451,7 @@ function stepHelp(step: number): string {
     case 3:
       return "configure startup, tray, and gpu rendering preferences.";
     case 4:
-      return "free tier allows basic routing with 2 vst3 nodes. pro unlocks unlimited nodes and presets.";
+      return `free tier allows basic routing with ${FREE_TIER_VST3_NODE_LIMIT} vst3 nodes. pro unlocks unlimited nodes and presets.`;
     case 5:
       return "review your choices, then open the routing canvas.";
     default:
@@ -764,7 +765,7 @@ function StepLicense({
             free
           </span>
           <span className="text-[12px] text-[#b2b2b2] lowercase">
-            stereo routing · 2 vst3 node slots
+            stereo routing · {FREE_TIER_VST3_NODE_LIMIT} vst3 node slots
           </span>
         </div>
         <span

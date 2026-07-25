@@ -73,7 +73,7 @@ public:
     void stop();
 
     // Enqueues a command for the control thread to drain.
-    void send_command(Command cmd);
+    bool send_command(Command cmd);
 
     // Pops the next pending event into `out`. Returns false if the queue is
     // empty (non-blocking).
@@ -112,7 +112,7 @@ struct EngineEvent;
 std::unique_ptr<AudioEngine> new_audio_engine();
 bool engine_start(AudioEngine& engine);
 void engine_stop(AudioEngine& engine);
-void engine_send_command(AudioEngine& engine, EngineCommand cmd);
+bool engine_send_command(AudioEngine& engine, EngineCommand cmd);
 bool engine_poll_event(AudioEngine& engine, EngineEvent& out);
 bool engine_is_running(const AudioEngine& engine);
 

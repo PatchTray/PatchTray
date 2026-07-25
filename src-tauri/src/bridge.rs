@@ -46,9 +46,10 @@ pub mod ffi {
         #[cxx_name = "engine_stop"]
         fn engine_stop(engine: Pin<&mut AudioEngine>);
 
-        /// Enqueues a command for the control thread to drain.
+        /// Enqueues a command for the control thread to drain. Returns false
+        /// when the native queue rejects the command.
         #[cxx_name = "engine_send_command"]
-        fn engine_send_command(engine: Pin<&mut AudioEngine>, cmd: EngineCommand);
+        fn engine_send_command(engine: Pin<&mut AudioEngine>, cmd: EngineCommand) -> bool;
 
         /// Pops the next pending event into `out`. Returns false if none.
         #[cxx_name = "engine_poll_event"]

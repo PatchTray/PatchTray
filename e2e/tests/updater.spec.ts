@@ -127,6 +127,17 @@ async function waitForUpdatePanel(page: Page) {
   return panel;
 }
 
+/** Open the update available action from the status bar into Settings. */
+async function openAvailableUpdateSettings(page: Page) {
+  const statusButton = page.getByRole('button', { name: 'update 0.2.0 available' });
+  await expect(statusButton).toBeVisible({ timeout: 15000 });
+  await statusButton.click();
+
+  const updatesPanel = page.locator('#settings-panel-updates');
+  await expect(updatesPanel).toBeVisible();
+  return updatesPanel;
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -140,34 +151,62 @@ test.describe('Updater / Recovery UI', () => {
     const updatePanel = page.locator('aside[aria-label="update status"]');
     await expect(updatePanel).not.toBeVisible();
 
-    // The "check for updates" chip should be present (bottom-right area).
-    const checkChip = page.locator('button', { hasText: 'check for updates' });
-    await expect(checkChip).toBeVisible({ timeout: 10000 });
+    // Update checks no longer occupy the canvas.
+    const checkButton = page.getByRole('button', { name: 'check for updates' });
+    await expect(checkButton).not.toBeVisible();
+
+    // Manual checks live in the dedicated Settings tab.
+    await page.locator('button[title="ASIO Settings"]').click();
+    await page.getByRole('tab', { name: 'updates' }).click();
+    await expect(checkButton).toBeVisible();
+    await expect(page.locator('#settings-panel-updates')).toContainText('patchtray 0.1.0');
+  });
+
+  test('manual check from settings reports an available update', async ({ page }) => {
+    await waitForBootShieldGone(page);
+
+    await page.locator('button[title="ASIO Settings"]').click();
+    await page.getByRole('tab', { name: 'updates' }).click();
+
+    // Change the mock after the quiet startup check so this click exercises the
+    // user-initiated Settings path rather than the automatic boot probe.
+    await page.evaluate((availableUpdate) => {
+      (window as any).__TAURI_MOCK_OVERRIDE__ = (window as any).__TAURI_MOCK_OVERRIDE__ || {};
+      (window as any).__TAURI_MOCK_OVERRIDE__['check_for_update'] = availableUpdate;
+    }, UPDATE_AVAILABLE);
+
+    await page.getByRole('button', { name: 'check for updates' }).click();
+
+    const updatesPanel = page.locator('#settings-panel-updates');
+    await expect(updatesPanel).toContainText('update available');
+    await expect(updatesPanel).toContainText('patchtray 0.2.0');
+    await expect(page.getByRole('button', { name: 'update 0.2.0 available' })).toBeVisible();
   });
 });
 
-// (b) Update available — user-initiated check shows notice
+// (b) Update available — status bar opens update settings
 test.describe('Update available', () => {
   test.use({ mockOverrides: { check_for_update: UPDATE_AVAILABLE } });
 
-  test('user-initiated check shows notice', async ({ page }) => {
+  test('status bar action opens update settings', async ({ page }) => {
     await waitForBootShieldGone(page);
 
-    // When check_for_update returns available:true, the background check during
-    // init automatically opens the update panel. Wait for it.
-    const updatePanel = await waitForUpdatePanel(page);
+    // Availability no longer opens a floating canvas notice.
+    await expect(page.locator('aside[aria-label="update status"]')).not.toBeVisible();
+
+    const updatesPanel = await openAvailableUpdateSettings(page);
 
     // Verify version 0.2.0 is shown.
-    await expect(updatePanel.locator('text=0.2.0')).toBeVisible();
+    await expect(updatesPanel.locator('text=0.2.0')).toBeVisible();
 
     // Verify the release notes are shown.
     await expect(
-      updatePanel.locator('text=Bug fixes and ASIO stability improvements.')
+      updatesPanel.locator('text=Bug fixes and ASIO stability improvements.')
     ).toBeVisible();
 
-    // Verify [ install update ] and [ later ] buttons are present.
-    await expect(updatePanel.locator('button', { hasText: 'install update' })).toBeVisible();
-    await expect(updatePanel.locator('button', { hasText: 'later' })).toBeVisible();
+    // Verify installation remains an explicit confirmation inside Settings.
+    await expect(updatesPanel.locator('button', { hasText: 'install update' })).toBeVisible();
+    await expect(updatesPanel.locator('button', { hasText: 'check for updates' })).toBeVisible();
 
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'update-available.png') });
   });
@@ -180,12 +219,14 @@ test.describe('Update install', () => {
   test('progress and installing state', async ({ page }) => {
     await waitForBootShieldGone(page);
 
-    // The background check already opened the update panel.
-    const updatePanel = await waitForUpdatePanel(page);
+    const updatesPanel = await openAvailableUpdateSettings(page);
 
-    const installButton = updatePanel.locator('button', { hasText: 'install update' });
+    const installButton = updatesPanel.locator('button', { hasText: 'install update' });
     await expect(installButton).toBeVisible();
     await installButton.click();
+
+    // Installation progress remains a high-visibility system notice.
+    const updatePanel = await waitForUpdatePanel(page);
 
     // Emit download progress events — 50%.
     await emitMockEvent(page, 'update-status', {
@@ -251,12 +292,13 @@ test.describe('Update error', () => {
   test('error panel shows', async ({ page }) => {
     await waitForBootShieldGone(page);
 
-    // The background check already opened the update panel.
-    const updatePanel = await waitForUpdatePanel(page);
+    const updatesPanel = await openAvailableUpdateSettings(page);
 
-    const installButton = updatePanel.locator('button', { hasText: 'install update' });
+    const installButton = updatesPanel.locator('button', { hasText: 'install update' });
     await expect(installButton).toBeVisible();
     await installButton.click();
+
+    const updatePanel = await waitForUpdatePanel(page);
 
     // Emit error event.
     await emitMockEvent(page, 'update-status', {

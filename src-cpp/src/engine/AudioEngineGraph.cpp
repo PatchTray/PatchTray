@@ -1,38 +1,231 @@
 #include "AudioEngineImpl.h"
 #include "Diagnostics.h"
-#include "MessageThreadHelpers.h"
 #include "JsonUtils.h"
+#include "MessageThreadHelpers.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_core/juce_core.h>
 #include <juce_events/juce_events.h>
+
 namespace patchtray {
 
 using engine_detail::dbg_log;
-using engine_detail::dbg_logf;
 using engine_detail::safe_call_async_blocking;
 
-std::unique_ptr<juce::AudioPluginInstance> AudioEngine::Impl::create_plugin_instance(const juce::String& path,
-                                                                  int num_inputs,
-                                                                  int num_outputs,
-                                                                  double sr,
-                                                                  int bs,
-                                                                  juce::String& error) {
+namespace {
+
+struct ValidatedNode {
+    NodeState node;
+    bool has_state{};
+    juce::MemoryBlock decoded_state;
+};
+
+class AtomicFlagReset final {
+public:
+    explicit AtomicFlagReset(std::atomic<bool>& flag) noexcept : flag_(flag) {}
+
+    AtomicFlagReset(const AtomicFlagReset&) = delete;
+    AtomicFlagReset& operator=(const AtomicFlagReset&) = delete;
+
+    ~AtomicFlagReset() noexcept { reset(); }
+
+    void reset() noexcept {
+        if (active_) {
+            flag_.store(false, std::memory_order_release);
+            active_ = false;
+        }
+    }
+
+private:
+    std::atomic<bool>& flag_;
+    bool active_{true};
+};
+
+std::size_t utf8_bytes(const juce::String& value) {
+    return static_cast<std::size_t>(value.getNumBytesAsUTF8());
+}
+
+bool contains_unescaped_json_nul(const std::string& text) {
+    for (std::size_t i = 0; i + 5 < text.size(); ++i) {
+        if (text[i] != '\\' || text[i + 1] != 'u' ||
+            text.compare(i + 2, 4, "0000") != 0) {
+            continue;
+        }
+        std::size_t preceding_backslashes = 0;
+        for (std::size_t cursor = i; cursor > 0 && text[cursor - 1] == '\\'; --cursor) {
+            ++preceding_backslashes;
+        }
+        if ((preceding_backslashes % 2) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+juce::var property(const juce::var& object, const char* name) {
+    auto* dynamic = object.getDynamicObject();
+    if (dynamic == nullptr) {
+        throw std::runtime_error("expected an object");
+    }
+    return dynamic->getProperty(name);
+}
+
+juce::String string_property(const juce::var& object, const char* name,
+                             bool required = false) {
+    const auto value = property(object, name);
+    if (value.isVoid()) {
+        if (required) {
+            throw std::runtime_error(std::string("missing string property: ") + name);
+        }
+        return {};
+    }
+    if (!value.isString()) {
+        throw std::runtime_error(std::string(name) + " must be a string");
+    }
+    return value.toString();
+}
+
+int int_property(const juce::var& object, const char* name, int fallback) {
+    const auto value = property(object, name);
+    if (value.isVoid()) {
+        return fallback;
+    }
+    if (!(value.isInt() || value.isInt64() || value.isDouble())) {
+        throw std::runtime_error(std::string(name) + " must be an integer");
+    }
+    const double number = static_cast<double>(value);
+    if (!std::isfinite(number) || std::trunc(number) != number ||
+        number < static_cast<double>(std::numeric_limits<int>::min()) ||
+        number > static_cast<double>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error(std::string(name) + " must be a finite integer");
+    }
+    return static_cast<int>(number);
+}
+
+double double_property(const juce::var& object, const char* name, double fallback) {
+    const auto value = property(object, name);
+    if (value.isVoid()) {
+        return fallback;
+    }
+    if (!(value.isInt() || value.isInt64() || value.isDouble())) {
+        throw std::runtime_error(std::string(name) + " must be a number");
+    }
+    const double number = static_cast<double>(value);
+    if (!std::isfinite(number)) {
+        throw std::runtime_error(std::string(name) + " must be finite");
+    }
+    return number;
+}
+
+bool bool_property(const juce::var& object, const char* name, bool fallback) {
+    const auto value = property(object, name);
+    if (value.isVoid()) {
+        return fallback;
+    }
+    if (!value.isBool()) {
+        throw std::runtime_error(std::string(name) + " must be a boolean");
+    }
+    return static_cast<bool>(value);
+}
+
+NodeKind parse_node_kind(const juce::String& type) {
+    if (type == "input") return NodeKind::Input;
+    if (type == "plugin") return NodeKind::Plugin;
+    if (type == "output") return NodeKind::Output;
+    throw std::runtime_error("unsupported node type: " + type.toStdString());
+}
+
+juce::var make_object() {
+    return juce::var(new juce::DynamicObject());
+}
+
+int saturated_latency_sum(int incoming, int own) noexcept {
+    incoming = std::max(0, incoming);
+    own = std::max(0, own);
+    if (incoming > std::numeric_limits<int>::max() - own) {
+        return std::numeric_limits<int>::max();
+    }
+    return incoming + own;
+}
+
+std::string latency_json(const GraphSnapshot& graph, double sample_rate) {
+    auto root = make_object();
+    auto* object = root.getDynamicObject();
+    object->setProperty("latency_samples", graph.total_latency_samples);
+    object->setProperty("sample_rate", sample_rate);
+
+    juce::Array<juce::var> plugins;
+    for (std::size_t i = 0; i < graph.nodes.size(); ++i) {
+        const auto& node = graph.nodes[i];
+        if (node.kind != NodeKind::Plugin) {
+            continue;
+        }
+        auto plugin = make_object();
+        auto* plugin_object = plugin.getDynamicObject();
+        plugin_object->setProperty("node_id", node.id);
+        const auto latency = graph.plugin_handles[i]
+            ? std::max(0, graph.plugin_handles[i]->latency_samples.load(
+                              std::memory_order_acquire))
+            : 0;
+        plugin_object->setProperty("latency_samples", latency);
+        plugins.add(std::move(plugin));
+    }
+    object->setProperty("plugins", juce::var(std::move(plugins)));
+    return json_to_string(root);
+}
+
+void apply_unpublished_state(const std::shared_ptr<std::atomic_bool>& alive,
+                             const PluginHandle& plugin,
+                             const juce::MemoryBlock& state) {
+    if (!plugin || !plugin->instance) {
+        throw std::runtime_error("plugin instance is unavailable");
+    }
+    auto apply = [&] {
+        plugin->instance->setStateInformation(
+            state.getData(), static_cast<int>(state.getSize()));
+    };
+
+    auto* message_manager = juce::MessageManager::getInstanceWithoutCreating();
+    if (message_manager == nullptr) {
+        throw std::runtime_error("MessageManager is unavailable for plugin state");
+    }
+    if (message_manager->isThisTheMessageThread()) {
+        apply();
+        return;
+    }
+
+    const juce::MessageManagerLock message_lock;
+    if (!message_lock.lockWasGained()) {
+        throw std::runtime_error("failed to acquire MessageManagerLock for plugin state");
+    }
+    if (!alive->load(std::memory_order_acquire)) {
+        throw std::runtime_error("engine stopped while applying plugin state");
+    }
+    apply();
+}
+
+}  // namespace
+
+PluginHandle AudioEngine::Impl::create_plugin_instance(const juce::String& path,
+                                                        int num_inputs,
+                                                        int num_outputs,
+                                                        double sample_rate,
+                                                        int block_size,
+                                                        juce::String& error) {
+    std::lock_guard<std::mutex> factory_lock(plugin_factory_mutex);
     juce::OwnedArray<juce::PluginDescription> descriptions;
     for (auto* format : plugin_format_manager.getFormats()) {
         if (format != nullptr) {
@@ -41,599 +234,632 @@ std::unique_ptr<juce::AudioPluginInstance> AudioEngine::Impl::create_plugin_inst
     }
     if (descriptions.isEmpty()) {
         error = "No VST3 plugin found at path";
-        return nullptr;
+        return {};
     }
 
-    auto plugin = plugin_format_manager.createPluginInstance(*descriptions[0], sr, bs, error);
-    if (plugin != nullptr) {
-        const int ins = std::max(1, num_inputs);
-        const int outs = std::max(1, num_outputs);
-        plugin->setPlayConfigDetails(ins, outs, sr, bs);
-        plugin->prepareToPlay(sr, bs);
-        plugin->suspendProcessing(false);
+    // Establish the no-throw cleanup owner before any operation that can
+    // prepare or activate the processor.  If configuration throws, the
+    // HostedPlugin destructor still performs the single suspend/release path.
+    auto hosted = std::make_shared<HostedPlugin>();
+    hosted->path = path;
+    hosted->num_inputs = num_inputs;
+    hosted->num_outputs = num_outputs;
+    hosted->instance = plugin_format_manager.createPluginInstance(
+        *descriptions[0], sample_rate, block_size, error);
+    if (!hosted->instance) {
+        return {};
     }
-    return plugin;
+
+    hosted->instance->setPlayConfigDetails(
+        std::max(1, num_inputs), std::max(1, num_outputs), sample_rate, block_size);
+    hosted->instance->prepareToPlay(sample_rate, block_size);
+    hosted->instance->suspendProcessing(false);
+    return hosted;
 }
 
-void AudioEngine::Impl::set_graph(const juce::String& graph_json) {
-    juce::var parsed = juce::JSON::parse(graph_json);
-    if (parsed.isVoid() || !parsed.isObject()) {
-        push_event(Event{EVENT_ERROR, 1, "SetGraph rejected: invalid JSON object"});
-        return;
-    }
-
-    auto* root = parsed.getDynamicObject();
-    auto* nodes_array = root->getProperty("nodes").getArray();
-    auto* conns_array = root->getProperty("connections").getArray();
-    if (nodes_array == nullptr || conns_array == nullptr) {
-        push_event(Event{EVENT_ERROR, 1, "SetGraph rejected: expected nodes[] and connections[]"});
-        return;
-    }
-
-    std::vector<NodeState> parsed_nodes;
-    std::vector<Connection> parsed_connections;
-    std::unordered_map<std::string, std::size_t> id_to_index;
-
-    for (const auto& node_var : *nodes_array) {
-        NodeState node;
-        node.id = json_string(node_var, "id");
-        node.type = json_string(node_var, "type");
-        node.path = json_string(node_var, "path");
-        node.state = json_string(node_var, "state");
-        node.x = static_cast<double>(json_int(node_var, "x", 0));
-        node.y = static_cast<double>(json_int(node_var, "y", 0));
-        node.bypassed = json_bool(node_var, "bypassed", false);
-        node.num_inputs = std::max(1, json_int(node_var, "num_inputs", node.type == "input" ? 0 : 2));
-        node.num_outputs = std::max(1, json_int(node_var, "num_outputs", node.type == "output" ? 0 : 2));
-
-        if (node.id.isEmpty() || node.type.isEmpty()) {
-            push_event(Event{EVENT_ERROR, 1, "SetGraph rejected: node missing id/type"});
-            return;
+void AudioEngine::Impl::set_graph(const std::string& graph_json) {
+    bool graph_published = false;
+    try {
+        if (graph_json.size() > safety_limits::kGraphJsonBytes) {
+            throw std::runtime_error("graph JSON exceeds 16 MiB");
         }
-        const auto key = node.id.toStdString();
-        if (id_to_index.contains(key)) {
-            push_event(Event{EVENT_ERROR, 1, "SetGraph rejected: duplicate node id " + key});
-            return;
+        if (graph_json.find('\0') != std::string::npos) {
+            throw std::runtime_error("graph JSON contains an embedded NUL byte");
         }
-        id_to_index[key] = parsed_nodes.size();
-        parsed_nodes.push_back(std::move(node));
-    }
-
-    for (const auto& conn_var : *conns_array) {
-        Connection c;
-        c.source_node_id = json_string(conn_var, "source");
-        c.source_node_id_str = c.source_node_id.toStdString();
-        c.source_channel = json_int(conn_var, "source_channel", 0);
-        c.target_node_id = json_string(conn_var, "target");
-        c.target_node_id_str = c.target_node_id.toStdString();
-        c.target_channel = json_int(conn_var, "target_channel", 0);
-        if (!id_to_index.contains(c.source_node_id_str) ||
-            !id_to_index.contains(c.target_node_id_str)) {
-            push_event(Event{EVENT_ERROR, 1, "SetGraph rejected: connection references unknown node"});
-            return;
+        if (contains_unescaped_json_nul(graph_json)) {
+            throw std::runtime_error("graph JSON contains an embedded U+0000 value");
         }
-        parsed_connections.push_back(std::move(c));
-    }
 
-    std::vector<std::vector<std::size_t>> adjacency(parsed_nodes.size());
-    for (const auto& c : parsed_connections) {
-        adjacency[id_to_index[c.source_node_id_str]].push_back(id_to_index[c.target_node_id_str]);
-    }
+        const auto text = juce::String::fromUTF8(
+            graph_json.data(), static_cast<int>(graph_json.size()));
+        const auto parsed = juce::JSON::parse(text);
+        if (!parsed.isObject()) {
+            throw std::runtime_error("graph root must be an object");
+        }
 
-    std::vector<int> colour(parsed_nodes.size(), 0);
-    std::vector<std::size_t> topo;
-    std::function<bool(std::size_t)> dfs = [&](std::size_t index) -> bool {
-        colour[index] = 1;
-        for (auto next : adjacency[index]) {
-            if (colour[next] == 1) {
-                return false;
+        const auto nodes_value = property(parsed, "nodes");
+        const auto connections_value = property(parsed, "connections");
+        auto* nodes_array = nodes_value.getArray();
+        auto* connections_array = connections_value.getArray();
+        if (nodes_array == nullptr || connections_array == nullptr) {
+            throw std::runtime_error("graph requires nodes and connections arrays");
+        }
+        if (static_cast<std::size_t>(nodes_array->size()) > safety_limits::kGraphNodes) {
+            throw std::runtime_error("graph node limit exceeded");
+        }
+        if (static_cast<std::size_t>(connections_array->size()) >
+            safety_limits::kGraphConnections) {
+            throw std::runtime_error("graph connection limit exceeded");
+        }
+
+        std::vector<ValidatedNode> validated_nodes;
+        validated_nodes.reserve(static_cast<std::size_t>(nodes_array->size()));
+        std::unordered_map<std::string, std::size_t> validated_index;
+        validated_index.reserve(static_cast<std::size_t>(nodes_array->size()));
+        std::size_t total_state_bytes = 0;
+
+        for (const auto& node_value : *nodes_array) {
+            if (!node_value.isObject()) {
+                throw std::runtime_error("every graph node must be an object");
             }
-            if (colour[next] == 0 && !dfs(next)) {
-                return false;
+            ValidatedNode validated;
+            auto& node = validated.node;
+            node.id = string_property(node_value, "id", true);
+            node.type = string_property(node_value, "type", true);
+            node.kind = parse_node_kind(node.type);
+            node.path = string_property(node_value, "path", false);
+            node.x = double_property(node_value, "x", 0.0);
+            node.y = double_property(node_value, "y", 0.0);
+            node.bypassed = bool_property(node_value, "bypassed", false);
+
+            const int default_inputs = node.kind == NodeKind::Input ? 0 : 2;
+            const int default_outputs = node.kind == NodeKind::Output ? 0 : 2;
+            node.num_inputs = int_property(node_value, "num_inputs", default_inputs);
+            node.num_outputs = int_property(node_value, "num_outputs", default_outputs);
+
+            if (node.id.isEmpty()) {
+                throw std::runtime_error("node id must not be empty");
             }
-        }
-        colour[index] = 2;
-        topo.push_back(index);
-        return true;
-    };
-    for (std::size_t i = 0; i < parsed_nodes.size(); ++i) {
-        if (colour[i] == 0 && !dfs(i)) {
-            push_event(Event{EVENT_ERROR, 1, "SetGraph rejected: cycle detected"});
-            return;
-        }
-    }
-    std::reverse(topo.begin(), topo.end());
+            if (utf8_bytes(node.id) > safety_limits::kNodeIdBytes) {
+                throw std::runtime_error("node id exceeds 128 UTF-8 bytes");
+            }
+            if (utf8_bytes(node.path) > safety_limits::kPluginPathBytes) {
+                throw std::runtime_error("plugin path exceeds 4096 UTF-8 bytes");
+            }
+            if (node.kind == NodeKind::Plugin && node.path.isEmpty()) {
+                throw std::runtime_error("plugin node requires a path");
+            }
+            if (node.num_inputs < 0 || node.num_outputs < 0 ||
+                node.num_inputs > safety_limits::kChannelsPerNode ||
+                node.num_outputs > safety_limits::kChannelsPerNode) {
+                throw std::runtime_error("node channel count is outside 0..64");
+            }
 
-    // Build the new graph off-callback, then atomically swap it in.
-    // The callback reads graph_snapshot_ with std::memory_order_acquire each
-    // invocation, so the atomic swap is safe without removing/re-adding the
-    // audio callback. The previous remove/re-add cycle caused JUCE to call
-    // audioDeviceAboutToStart (resetting the telemetry FIFO) and, on some
-    // ASIO drivers, failed to restart the callback — resulting in
-    // callback_count freezing and no telemetry flowing.
-    // Use cached atomics from audio_callback instead of querying the live
-    // device. device_manager.getCurrentAudioDevice() can UAF during a device
-    // switch (the control thread races the message-thread close+reopen).
-    const double sr = audio_callback.sample_rate() > 0.0 ? audio_callback.sample_rate() : 48000.0;
-    // Allocate graph buffers to the device's MAXIMUM buffer size, not the current
-    // size. This ensures setSize(avoidReallocating=true) in the real-time callback
-    // always succeeds (numSamples <= max). See issue: plugin-audio-static.md (H1).
-    // The callback only caches the current buffer size (not the max), so use a
-    // safe upper bound when the cached value is unavailable.
-    const int bs = [&] {
-        const int cached_bs = audio_callback.buffer_size();
-        if (cached_bs > 0) {
-            // Round up to a power-of-two ceiling to cover the driver's max buffer
-            // (JUCE reports available sizes as ascending powers of two; the cached
-            // current size is one of them, but the max may be larger). Use 4096 as
-            // the absolute ceiling — no common ASIO driver exposes a larger max.
-            return std::max(cached_bs, 4096);
-        }
-        return 4096;  // safe fallback when device is not yet open
-    }();
-
-    auto graph = std::make_unique<GraphSnapshot>();
-
-    graph->max_block_size = bs;
-    std::unordered_map<std::string, PluginCacheEntry> next_cache;
-
-    for (auto source_index : topo) {
-        auto node = parsed_nodes[source_index];
-        if (node.type == "plugin") {
             const auto key = node.id.toStdString();
-            auto existing = plugin_cache.find(key);
-            if (existing != plugin_cache.end() &&
-                existing->second.path == node.path &&
-                existing->second.num_inputs == node.num_inputs &&
-                existing->second.num_outputs == node.num_outputs) {
-                node.plugin = existing->second.instance.get();
-                next_cache.emplace(key, std::move(existing->second));
-            } else {
-                juce::String error;
-                PluginCacheEntry entry;
-                entry.path = node.path;
-                entry.num_inputs = node.num_inputs;
-                entry.num_outputs = node.num_outputs;
-                entry.instance = create_plugin_instance(node.path, node.num_inputs, node.num_outputs, sr, bs, error);
-                if (entry.instance == nullptr) {
-                    node.failed = true;
-                    push_event(Event{EVENT_ERROR, 1, "Plugin node failed: " + key + " - " + error.toStdString()});
-                } else {
-                    node.plugin = entry.instance.get();
+            if (validated_index.contains(key)) {
+                throw std::runtime_error("duplicate node id: " + key);
+            }
+
+            const auto state_value = property(node_value, "state");
+            if (!state_value.isVoid()) {
+                if (!state_value.isString()) {
+                    throw std::runtime_error("plugin state must be a base64 string");
                 }
-                next_cache.emplace(key, std::move(entry));
-            }
-
-            if (node.plugin != nullptr) {
-                node.reported_latency_samples.store(node.plugin->getLatencySamples());
-            }
-
-            if (node.plugin != nullptr && node.state.isNotEmpty()) {
-                juce::MemoryBlock state_block;
-                juce::MemoryOutputStream out(state_block, false);
-                if (juce::Base64::convertFromBase64(out, node.state)) {
-                    out.flush();
-                    // Restore plugin state on the message thread. setStateInformation for hosted
-                    // VST3 plugins asserts message-thread execution (JUCE_ASSERT_MESSAGE_THREAD +
-                    // MessageManagerLock), so we must not call it synchronously on this control
-                    // thread. Instead we acquire a MessageManagerLock, which blocks this (non-real-
-                    // time) control thread until the message thread is idle, then call
-                    // setStateInformation synchronously and safely. This eliminates the previous
-                    // callAsync + wait(2000) race where a deferred lambda could fire after the
-                    // graph was already published and the plugin was actively processing.
-                    // See issue: plugin-audio-static.md (H4).
-                    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-                    if (mm == nullptr) {
-                        dbg_log("set_graph: WARNING MessageManager is null, skipping setStateInformation.");
-                    } else if (mm->isThisTheMessageThread()) {
-                        node.plugin->setStateInformation(state_block.getData(), static_cast<int>(state_block.getSize()));
-                    } else {
-                        const juce::MessageManagerLock mml;
-                        if (mml.lockWasGained()) {
-                            if (!*alive) {
-                                dbg_log("set_graph: engine torn down during MessageManagerLock — skipping setStateInformation.");
-                            } else {
-                                node.plugin->setStateInformation(state_block.getData(), static_cast<int>(state_block.getSize()));
-                            }
-                        } else {
-                            dbg_log("set_graph: WARNING MessageManagerLock failed — skipping setStateInformation.");
-                        }
+                node.state = state_value.toString();
+                // Preserve compatibility with existing presets: an empty state
+                // string means no explicit state and therefore permits reuse.
+                validated.has_state = node.state.isNotEmpty();
+                if (validated.has_state && node.kind != NodeKind::Plugin) {
+                    throw std::runtime_error("only plugin nodes may contain state");
+                }
+                if (validated.has_state) {
+                    const auto encoded_state = node.state.toStdString();
+                    std::size_t decoded_size = 0;
+                    if (!safety_limits::canonical_base64_decoded_size(
+                            encoded_state, decoded_size)) {
+                        throw std::runtime_error("invalid base64 state for node: " + key);
                     }
+                    if (decoded_size > safety_limits::kPluginStateBytes) {
+                        throw std::runtime_error("decoded plugin state exceeds 8 MiB: " + key);
+                    }
+                    if (total_state_bytes > safety_limits::kGraphStateBytes - decoded_size) {
+                        throw std::runtime_error("decoded graph state exceeds 32 MiB");
+                    }
+                    juce::MemoryOutputStream output(validated.decoded_state, false);
+                    if (!juce::Base64::convertFromBase64(output, node.state)) {
+                        throw std::runtime_error("invalid base64 state for node: " + key);
+                    }
+                    output.flush();
+                    const auto state_size = validated.decoded_state.getSize();
+                    if (state_size != decoded_size) {
+                        throw std::runtime_error("invalid base64 state for node: " + key);
+                    }
+                    total_state_bytes += state_size;
+                }
+            }
+
+            validated_index.emplace(key, validated_nodes.size());
+            validated_nodes.push_back(std::move(validated));
+        }
+
+        std::vector<Connection> validated_connections;
+        validated_connections.reserve(static_cast<std::size_t>(connections_array->size()));
+        std::vector<std::vector<std::size_t>> adjacency(validated_nodes.size());
+        std::vector<std::size_t> indegree(validated_nodes.size(), 0);
+
+        for (const auto& connection_value : *connections_array) {
+            if (!connection_value.isObject()) {
+                throw std::runtime_error("every graph connection must be an object");
+            }
+            Connection connection;
+            connection.source_node_id = string_property(connection_value, "source", true);
+            connection.target_node_id = string_property(connection_value, "target", true);
+            if (connection.source_node_id.isEmpty() ||
+                connection.target_node_id.isEmpty()) {
+                throw std::runtime_error("connection endpoints must not be empty");
+            }
+            if (utf8_bytes(connection.source_node_id) > safety_limits::kNodeIdBytes ||
+                utf8_bytes(connection.target_node_id) > safety_limits::kNodeIdBytes) {
+                throw std::runtime_error("connection endpoint exceeds 128 UTF-8 bytes");
+            }
+            connection.source_node_id_str = connection.source_node_id.toStdString();
+            connection.target_node_id_str = connection.target_node_id.toStdString();
+            connection.source_channel = int_property(connection_value, "source_channel", 0);
+            connection.target_channel = int_property(connection_value, "target_channel", 0);
+
+            const auto source_it = validated_index.find(connection.source_node_id_str);
+            const auto target_it = validated_index.find(connection.target_node_id_str);
+            if (source_it == validated_index.end() || target_it == validated_index.end()) {
+                throw std::runtime_error("connection references an unknown node");
+            }
+            const auto& source = validated_nodes[source_it->second].node;
+            const auto& target = validated_nodes[target_it->second].node;
+            if (source.kind == NodeKind::Output) {
+                throw std::runtime_error("connections cannot originate from an output node");
+            }
+            if (target.kind == NodeKind::Input) {
+                throw std::runtime_error("connections cannot target an input node");
+            }
+            if (connection.source_channel < 0 ||
+                connection.source_channel >= source.num_outputs) {
+                throw std::runtime_error("connection source channel is out of range");
+            }
+            if (connection.target_channel < 0 ||
+                connection.target_channel >= target.num_inputs) {
+                throw std::runtime_error("connection target channel is out of range");
+            }
+
+            adjacency[source_it->second].push_back(target_it->second);
+            ++indegree[target_it->second];
+            validated_connections.push_back(std::move(connection));
+        }
+
+        std::vector<std::size_t> topo_queue;
+        topo_queue.reserve(validated_nodes.size());
+        for (std::size_t i = 0; i < indegree.size(); ++i) {
+            if (indegree[i] == 0) {
+                topo_queue.push_back(i);
+            }
+        }
+        std::vector<std::size_t> topological_order;
+        topological_order.reserve(validated_nodes.size());
+        for (std::size_t cursor = 0; cursor < topo_queue.size(); ++cursor) {
+            const auto current = topo_queue[cursor];
+            topological_order.push_back(current);
+            for (const auto next : adjacency[current]) {
+                if (--indegree[next] == 0) {
+                    topo_queue.push_back(next);
+                }
+            }
+        }
+        if (topological_order.size() != validated_nodes.size()) {
+            throw std::runtime_error("graph contains a cycle");
+        }
+
+        const bool callback_active =
+            audio_callback_registered.load(std::memory_order_acquire);
+        drain_retired_graphs(!callback_active);
+        {
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            if (callback_active && active_graph &&
+                retired_graphs.size() >= safety_limits::kRetiredGraphs) {
+                throw std::runtime_error(
+                    "retired graph limit reached; wait for the audio callback to advance");
+            }
+        }
+
+        const double sample_rate = audio_callback.sample_rate() > 0.0
+            ? audio_callback.sample_rate() : 48000.0;
+        const int block_size = std::max(audio_callback.buffer_size(), 4096);
+
+        auto candidate = std::make_unique<GraphSnapshot>();
+        candidate->max_block_size = block_size;
+        candidate->nodes.reserve(validated_nodes.size());
+        candidate->plugin_handles.reserve(validated_nodes.size());
+        candidate->output_buffers.reserve(validated_nodes.size());
+        candidate->input_buffers.reserve(validated_nodes.size());
+        candidate->node_index.reserve(validated_nodes.size());
+        candidate->connections = validated_connections;
+
+        std::unordered_map<std::string, PluginCacheEntry> candidate_cache;
+        candidate_cache.reserve(validated_nodes.size());
+
+        for (const auto source_index : topological_order) {
+            const auto& validated = validated_nodes[source_index];
+            auto node = validated.node;
+            PluginHandle handle;
+            if (node.kind == NodeKind::Plugin) {
+                const auto key = node.id.toStdString();
+                if (!validated.has_state) {
+                    std::lock_guard<std::mutex> lock(plugin_mutex);
+                    const auto existing = plugin_cache.find(key);
+                    if (existing != plugin_cache.end() && existing->second.plugin &&
+                        existing->second.plugin->path == node.path &&
+                        existing->second.plugin->num_inputs == node.num_inputs &&
+                        existing->second.plugin->num_outputs == node.num_outputs) {
+                        handle = existing->second.plugin;
+                    }
+                }
+
+                if (!handle) {
+                    juce::String error;
+                    handle = create_plugin_instance(node.path, node.num_inputs, node.num_outputs,
+                                                    sample_rate, block_size, error);
+                    if (!handle) {
+                        throw std::runtime_error(
+                            "plugin node failed: " + key + " - " + error.toStdString());
+                    }
+                    if (validated.has_state) {
+                        apply_unpublished_state(alive, handle, validated.decoded_state);
+                    }
+                }
+
+                node.plugin = handle->instance.get();
+                candidate_cache.emplace(key, PluginCacheEntry{handle});
+            }
+
+            // The live snapshot exports state directly from the processor; it
+            // does not retain a second encoded copy of the request payload.
+            node.state = {};
+
+            candidate->node_index.emplace(node.id.toStdString(), candidate->nodes.size());
+            int output_channels = std::max(1, node.num_outputs);
+            if (node.kind == NodeKind::Plugin && node.plugin != nullptr) {
+                output_channels = std::max({output_channels, node.num_inputs,
+                    node.plugin->getTotalNumInputChannels(),
+                    node.plugin->getTotalNumOutputChannels(), 1});
+            }
+            candidate->input_buffers.push_back(std::make_unique<juce::AudioBuffer<float>>(
+                std::max(1, node.num_inputs), block_size));
+            candidate->output_buffers.push_back(std::make_unique<juce::AudioBuffer<float>>(
+                output_channels, block_size));
+            candidate->plugin_handles.push_back(std::move(handle));
+            candidate->nodes.push_back(std::move(node));
+        }
+
+        candidate->incoming_routes.resize(candidate->nodes.size());
+        candidate->device_output_routes.reserve(candidate->connections.size());
+        for (const auto& connection : candidate->connections) {
+            const auto source = candidate->node_index.at(connection.source_node_id_str);
+            const auto target = candidate->node_index.at(connection.target_node_id_str);
+            const CompiledRoute route{source, connection.source_channel,
+                                      connection.target_channel};
+            candidate->incoming_routes[target].push_back(route);
+            if (candidate->nodes[target].kind == NodeKind::Output) {
+                candidate->device_output_routes.push_back(route);
+            }
+        }
+
+        std::vector<int> path_latency(candidate->nodes.size(), 0);
+        for (std::size_t i = 0; i < candidate->nodes.size(); ++i) {
+            int incoming = 0;
+            for (const auto& route : candidate->incoming_routes[i]) {
+                incoming = std::max(incoming, path_latency[route.source_node]);
+            }
+            const int own_latency = candidate->plugin_handles[i]
+                ? std::max(0, candidate->plugin_handles[i]->latency_samples.load(
+                                  std::memory_order_acquire))
+                : 0;
+            path_latency[i] = saturated_latency_sum(incoming, own_latency);
+            if (candidate->nodes[i].kind == NodeKind::Output) {
+                candidate->total_latency_samples =
+                    std::max(candidate->total_latency_samples, path_latency[i]);
+            }
+        }
+
+        // Allocate every post-commit payload and close request before entering
+        // the no-throw publication section.
+        auto initial_latency_json = latency_json(*candidate, sample_rate);
+        const int candidate_total_latency = candidate->total_latency_samples;
+        std::unordered_map<std::string, int> candidate_plugin_latencies;
+        candidate_plugin_latencies.reserve(candidate->nodes.size());
+        for (std::size_t i = 0; i < candidate->nodes.size(); ++i) {
+            if (candidate->nodes[i].kind == NodeKind::Plugin) {
+                const auto latency = candidate->plugin_handles[i]
+                    ? std::max(0, candidate->plugin_handles[i]->latency_samples.load(
+                                      std::memory_order_acquire))
+                    : 0;
+                candidate_plugin_latencies.emplace(
+                    candidate->nodes[i].id.toStdString(), latency);
+            }
+        }
+        std::vector<EditorCloseRequest> editor_closes;
+        {
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            editor_closes.reserve(plugin_cache.size());
+            for (const auto& [key, old_entry] : plugin_cache) {
+                const auto replacement = candidate_cache.find(key);
+                if (old_entry.plugin &&
+                    (replacement == candidate_cache.end() ||
+                     replacement->second.plugin != old_entry.plugin)) {
+                    editor_closes.push_back(EditorCloseRequest{key, old_entry.plugin});
+                }
+            }
+        }
+
+        if (next_graph_generation == 0 ||
+            next_graph_generation == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::runtime_error("graph generation counter exhausted");
+        }
+        const auto generation = next_graph_generation;
+        candidate->generation = generation;
+
+        std::unique_ptr<GraphSnapshot> immediately_safe_graph;
+        {
+            // Lock order is callback-registration -> plugin ownership (the
+            // same order used by standalone publication).  A false callback
+            // flag is proof of quiescence only while an asynchronous device
+            // open is excluded from registering a callback.
+            std::lock_guard<std::mutex> callback_lock(audio_callback_mutex);
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            const bool active_now =
+                audio_callback_registered.load(std::memory_order_acquire);
+            if (active_graph) {
+                if (active_now) {
+                    if (retired_graphs.size() >= safety_limits::kRetiredGraphs) {
+                        throw std::runtime_error(
+                            "retired graph limit reached before publication");
+                    }
+                    retired_graphs.push_back(
+                        RetiredGraph{generation, std::move(active_graph)});
                 } else {
-                    push_event(Event{EVENT_ERROR, 1, "Plugin node state invalid base64: " + key});
+                    immediately_safe_graph = std::move(active_graph);
                 }
             }
+            // Invalidate queued parameter/latency work while holding the same
+            // mutex it uses for its final exact-handle check.  No stale poll
+            // can update a reused handle between publication and invalidation.
+            param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
+            active_graph = std::move(candidate);
+            plugin_cache.swap(candidate_cache);
+            audio_callback.set_graph_snapshot(active_graph.get());
+            ++next_graph_generation;
+            graph_published = true;
         }
 
-        graph->node_index[node.id.toStdString()] = graph->nodes.size();
-        // LAYER 1: pre-allocate buffers using the SAME sizing formula as
-        // process_graph (AudioEngineCallback.cpp), which includes
-        // getTotalNumInputChannels()/getTotalNumOutputChannels(). This
-        // guarantees the pre-allocated buffer is always >= what the RT
-        // callback requests, so setSize(avoidReallocating=true) in the RT
-        // callback NEVER reallocates — eliminating the RT malloc/free that
-        // corrupted the Windows heap allocator metadata. See issue:
-        // plugin-audio-static.md (heap corruption).
-        int out_ch;
-        if (node.type == "plugin") {
-            out_ch = std::max({1, node.num_inputs, node.num_outputs});
-            if (node.plugin != nullptr) {
-                const int plugin_in = node.plugin->getTotalNumInputChannels();
-                const int plugin_out = node.plugin->getTotalNumOutputChannels();
-                if (plugin_in > 0) out_ch = std::max(out_ch, plugin_in);
-                if (plugin_out > 0) out_ch = std::max(out_ch, plugin_out);
-            }
+        // Recheck on the maintenance thread after publication.  A reusable
+        // handle's cached latency may have changed while the candidate was
+        // being built; the comparison below suppresses an unchanged event.
+        latency_dirty.store(true, std::memory_order_release);
+
+        try {
+            close_editors_for_nodes(std::move(editor_closes));
+        } catch (...) {
+            // EditorEntry still owns every old processor; a failed close post
+            // is a UI cleanup issue, never a processor-lifetime issue.
+        }
+        if (push_event(Event{EVENT_LATENCY_CHANGED, candidate_total_latency,
+                             std::move(initial_latency_json)})) {
+            last_total_latency_samples = candidate_total_latency;
+            last_plugin_latency_samples.swap(candidate_plugin_latencies);
+            last_latency_samples = candidate_total_latency;
         } else {
-            out_ch = std::max(1, node.num_outputs);
+            // An authoritative event may still be rejected when its reserve is
+            // exhausted.  Leave the comparison baseline unchanged so the
+            // maintenance pass retries the current latency snapshot.
+            latency_dirty.store(true, std::memory_order_release);
         }
-        graph->output_buffers.push_back(std::make_unique<juce::AudioBuffer<float>>(out_ch, bs));
-        graph->input_buffers.push_back(std::make_unique<juce::AudioBuffer<float>>(std::max(1, node.num_inputs), bs));
-        graph->nodes.push_back(node);
-    }
-    graph->connections = parsed_connections;
-
-    std::vector<int> latency(graph->nodes.size(), 0);
-    for (std::size_t i = 0; i < graph->nodes.size(); ++i) {
-        int incoming = 0;
-        for (const auto& c : graph->connections) {
-            if (c.target_node_id == graph->nodes[i].id) {
-                auto src = graph->node_index.find(c.source_node_id_str);
-                if (src != graph->node_index.end()) {
-                    incoming = std::max(incoming, latency[src->second]);
-                }
-            }
+        push_event(Event{EVENT_ACK, 0, "graph snapshot applied"});
+    } catch (const std::exception& error) {
+        try {
+            push_event(Event{EVENT_ERROR, 1,
+                std::string(graph_published ? "SetGraph notification failed: "
+                                            : "SetGraph rejected: ") + error.what()});
+        } catch (...) {
         }
-        const int node_latency = graph->nodes[i].reported_latency_samples.load();
-        latency[i] = incoming + node_latency;
-        if (graph->nodes[i].type == "output") {
-            graph->total_latency_samples = std::max(graph->total_latency_samples, latency[i]);
+    } catch (...) {
+        try {
+            push_event(Event{EVENT_ERROR, 1, graph_published
+                ? "SetGraph notification failed: unknown error"
+                : "SetGraph rejected: unknown error"});
+        } catch (...) {
         }
     }
-
-    {
-        // RISK 6: close editors ONLY for plugins that are being retired,
-        // not every open editor. A graph edit used to call
-        // close_plugin_editor({}, false) which cleared ALL editor windows —
-        // including those for plugins the new graph reuses — so users lost
-        // their open editors on any change.
-        //
-        // Reuse detection: during the topo loop above, a reused plugin (node
-        // id present with a matching path) has its PluginCacheEntry *moved*
-        // out of plugin_cache into next_cache, leaving a moved-from entry
-        // whose instance unique_ptr is null. Therefore the RETIRED plugins
-        // are exactly the plugin_cache entries whose instance is still
-        // non-null (node removed, or path changed so a fresh instance was
-        // built under the same key). We close editors for those node ids
-        // only; reused-plugin editors and the standalone "active" editor
-        // stay open.
-        //
-        // This must run BEFORE we acquire plugin_mutex: close_editors_for_nodes
-        // is a blocking marshal to the message thread, and acquiring
-        // plugin_mutex first would risk the deadlock documented below. It
-        // also runs before the retired processors are released further down,
-        // so retired editors cannot outlive their backing plugin objects.
-        std::vector<std::string> retired_editor_keys;
-        for (const auto& entry : plugin_cache) {
-            if (entry.second.instance != nullptr) {
-                retired_editor_keys.push_back(entry.first);
-            }
-        }
-        close_editors_for_nodes(retired_editor_keys);
-
-        // RISK 4: the retire below move-assigns plugin_cache and releases
-        // retired instances. open_plugin_editor's fire-and-forget callAsync
-        // lambda reads plugin_cache under plugin_mutex, so guard the swap +
-        // retire with plugin_mutex to prevent a concurrent read vs
-        // move-assignment (torn read / UAF).
-        //
-        // Deadlock-safety: close_editors_for_nodes() above is a *blocking*
-        // marshal that completes before we lock, so no pending editor lambda
-        // that reads plugin_cache remains. We therefore acquire plugin_mutex
-        // AFTER close_editors_for_nodes (never while marshalling to the message
-        // thread). The quiesce wait below only touches audio_callback (atomic
-        // callback_count + sleep) and the callback itself never takes
-        // plugin_mutex, so holding it across the wait cannot deadlock — it
-        // just briefly blocks other plugin_mutex users (e.g. get_graph),
-        // which is a control-thread op serialized behind this one anyway.
-        std::lock_guard<std::mutex> lock(plugin_mutex);
-
-        auto retired_graph = std::move(active_graph);
-        auto retired_cache = std::move(plugin_cache);
-
-        active_graph = std::move(graph);
-        plugin_cache = std::move(next_cache);
-
-        const auto baseline = audio_callback.callback_count();
-        audio_callback.set_graph_snapshot(active_graph.get());
-
-        // Sample after publishing so a callback that starts in the swap
-        // window is included in the quiesce target before we retire the
-        // old graph and plugin cache.
-        const auto quiesce_target = audio_callback.callback_count();
-
-        bool quiesce_timed_out = false;
-        if (retired_graph != nullptr && audio_callback.sample_rate() > 0.0) {
-            // RISK 2: wait for TWO full callback cycles past the target
-            // rather than one. With the acq_rel counter increment in the
-            // callback, cycle T+1 is guaranteed to observe the newly
-            // published graph_snapshot_ pointer; cycle T+2 guarantees that
-            // any callback which may still have loaded the OLD pointer in the
-            // swap window has fully completed processBlock before we release
-            // the retired graph/plugins below. Two cycles at 44100Hz/256
-            // samples is ~12ms, comfortably within the 100ms timeout.
-            const auto quiesce_wait_target = quiesce_target + 2;
-            dbg_logf("set_graph: quiesce wait start baseline_cb=%llu target_cb=%llu (waiting for +2 cycles -> %llu) sr=%.1f",
-                     static_cast<unsigned long long>(baseline),
-                     static_cast<unsigned long long>(quiesce_target),
-                     static_cast<unsigned long long>(quiesce_wait_target),
-                     audio_callback.sample_rate());
-
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-            while (audio_callback.callback_count() < quiesce_wait_target &&
-                   std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-
-            const auto current_cb = audio_callback.callback_count();
-            if (current_cb < quiesce_wait_target) {
-                quiesce_timed_out = true;
-                dbg_logf("set_graph: quiesce wait TIMED OUT after 100ms (baseline_cb=%llu target_cb=%llu need>=%llu current_cb=%llu) — deferring retirement",
-                         static_cast<unsigned long long>(baseline),
-                         static_cast<unsigned long long>(quiesce_target),
-                         static_cast<unsigned long long>(quiesce_wait_target),
-                         static_cast<unsigned long long>(current_cb));
-            } else {
-                dbg_logf("set_graph: quiesce wait complete after 2 cycles (baseline_cb=%llu target_cb=%llu need>=%llu current_cb=%llu)",
-                         static_cast<unsigned long long>(baseline),
-                         static_cast<unsigned long long>(quiesce_target),
-                         static_cast<unsigned long long>(quiesce_wait_target),
-                         static_cast<unsigned long long>(current_cb));
-            }
-        }
-
-        // Drain a previously-deferred graph from a prior timed-out quiesce.
-        // The RT callback is now guaranteed past 2 cycles on the NEW graph,
-        // so the old graph's buffers are no longer referenced.
-        pending_graph_retirement.reset();
-
-        // Drain any previously-pending retirements from a prior timed-out quiesce.
-        if (!pending_retirement.empty()) {
-            for (auto& pending_entry : pending_retirement) {
-                if (pending_entry.second.instance) {
-                    pending_entry.second.instance->suspendProcessing(true);
-                    pending_entry.second.instance->releaseResources();
-                }
-            }
-            pending_retirement.clear();
-        }
-
-        if (quiesce_timed_out) {
-            // Quiesce timed out — a callback may still be inside processBlock with the
-            // old graph. Defer release to the next successful graph swap or shutdown.
-            // See issue: plugin-audio-static.md (H6).
-            for (auto& retired_entry : retired_cache) {
-                pending_retirement.emplace(std::move(retired_entry.first),
-                                           std::move(retired_entry.second));
-            }
-            // Defer the old graph's destruction too — its output_buffers/input_buffers
-            // may still be in use by the RT callback. Drain on next successful quiesce.
-            pending_graph_retirement = std::move(retired_graph);
-        } else {
-            for (auto& retired_entry : retired_cache) {
-                if (retired_entry.second.instance) {
-                    retired_entry.second.instance->suspendProcessing(true);
-                    retired_entry.second.instance->releaseResources();
-                }
-            }
-        }
-    }
-
-    // --- Diagnostic: dump the applied graph structure to stderr. ---
-    // This reveals whether the frontend sent channel indices that match
-    // the actual ASIO channel count (2 in / 2 out → channels 0 and 1).
-    // The screenshot shows ports labeled "L (Ch 3)" / "R (Ch 4)" — if the
-    // frontend sends source_channel=3/target_channel=3, the C++ graph
-    // processor will skip them (only channels 0-1 exist), producing
-    // silence and choppy output from unfilled buffers.
-    {
-        juce::String dump;
-        dump << "set_graph applied: nodes=" << active_graph->nodes.size()
-             << " connections=" << active_graph->connections.size();
-        for (const auto& n : active_graph->nodes) {
-            dump << "\n  node[" << n.id << "] type=" << n.type
-                 << " num_in=" << n.num_inputs << " num_out=" << n.num_outputs
-                 << " plugin=" << (n.plugin != nullptr ? "yes" : "no")
-                 << " bypassed=" << (n.bypassed ? 1 : 0);
-        }
-        for (const auto& c : active_graph->connections) {
-            dump << "\n  conn " << c.source_node_id << "[ch" << c.source_channel
-                 << "] -> " << c.target_node_id << "[ch" << c.target_channel << "]";
-        }
-        dump << "\n  ASIO active channels: in=" << audio_callback.input_channels()
-             << " out=" << audio_callback.output_channels();
-        dbg_log(dump.toStdString());
-    }
-
-    {
-        int current_total = active_graph->total_latency_samples;
-        std::unordered_map<std::string, int> current_plugin_latencies;
-        for (const auto& node : active_graph->nodes) {
-            if (node.type == "plugin") {
-                current_plugin_latencies[node.id.toStdString()] = node.reported_latency_samples.load();
-            }
-        }
-
-        last_total_latency_samples = current_total;
-        last_plugin_latency_samples = current_plugin_latencies;
-        last_latency_samples = current_total;
-
-        juce::String json;
-        json << "{\"latency_samples\":" << current_total
-             << ",\"sample_rate\":" << juce::String(sr, 1)
-             << ",\"plugins\":[";
-        bool first = true;
-        for (const auto& node : active_graph->nodes) {
-            if (node.type == "plugin") {
-                if (!first) json << ",";
-                first = false;
-                json << "{\"node_id\":\"" << json_escape(node.id) << "\""
-                     << ",\"latency_samples\":" << node.reported_latency_samples.load() << "}";
-            }
-        }
-        json << "]}";
-
-        push_event(Event{EVENT_LATENCY_CHANGED, current_total, json.toStdString()});
-    }
-    push_event(Event{EVENT_ACK, 0, "graph snapshot applied"});
 }
 
 void AudioEngine::Impl::get_graph() {
-    // Pause 30Hz param polling for the duration of capture so callAsync work
-    // does not compete with getStateInformation on the message thread.
     graph_capture_pending.store(true, std::memory_order_release);
-    // Invalidate any in-flight fire-and-forget param poll lambdas.
+    AtomicFlagReset capture_pending_reset(graph_capture_pending);
     param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
 
-    auto build_graph_json = [this]() -> juce::String {
+    auto build_graph_json = [this]() -> std::string {
         std::lock_guard<std::mutex> lock(plugin_mutex);
-        juce::String graph_json;
-        graph_json << "{\"nodes\":[";
+        auto root = make_object();
+        auto* root_object = root.getDynamicObject();
+        juce::Array<juce::var> nodes;
+        juce::Array<juce::var> connections;
+        std::size_t total_state_bytes = 0;
+
         if (active_graph) {
             for (std::size_t i = 0; i < active_graph->nodes.size(); ++i) {
                 const auto& node = active_graph->nodes[i];
-                if (i > 0) graph_json << ",";
-                graph_json << "{\"id\":\"" << json_escape(node.id) << "\""
-                           << ",\"type\":\"" << json_escape(node.type) << "\""
-                           << ",\"path\":\"" << json_escape(node.path) << "\""
-                           << ",\"bypassed\":" << (node.bypassed ? "true" : "false")
-                           << ",\"num_inputs\":" << node.num_inputs
-                           << ",\"num_outputs\":" << node.num_outputs
-                           << ",\"x\":" << juce::String(node.x, 1)
-                           << ",\"y\":" << juce::String(node.y, 1);
-                if (node.plugin != nullptr) {
+                auto node_value = make_object();
+                auto* node_object = node_value.getDynamicObject();
+                node_object->setProperty("id", node.id);
+                node_object->setProperty("type", node.type);
+                node_object->setProperty("path", node.path);
+                node_object->setProperty("bypassed", node.bypassed);
+                node_object->setProperty("num_inputs", node.num_inputs);
+                node_object->setProperty("num_outputs", node.num_outputs);
+                node_object->setProperty("x", node.x);
+                node_object->setProperty("y", node.y);
+
+                const auto& handle = active_graph->plugin_handles[i];
+                if (handle && handle->instance) {
                     juce::MemoryBlock state;
-                    node.plugin->getStateInformation(state);
-                    graph_json << ",\"state\":\""
-                               << juce::Base64::toBase64(state.getData(), state.getSize())
-                               << "\"";
+                    handle->instance->getStateInformation(state);
+                    if (state.getSize() > safety_limits::kPluginStateBytes ||
+                        total_state_bytes > safety_limits::kGraphStateBytes - state.getSize()) {
+                        throw std::runtime_error("captured plugin state exceeds native limits");
+                    }
+                    total_state_bytes += state.getSize();
+                    node_object->setProperty("state",
+                        juce::Base64::toBase64(state.getData(), state.getSize()));
                 }
-                graph_json << "}";
+                nodes.add(std::move(node_value));
+            }
+
+            for (const auto& connection : active_graph->connections) {
+                auto connection_value = make_object();
+                auto* connection_object = connection_value.getDynamicObject();
+                connection_object->setProperty("source", connection.source_node_id);
+                connection_object->setProperty("source_channel", connection.source_channel);
+                connection_object->setProperty("target", connection.target_node_id);
+                connection_object->setProperty("target_channel", connection.target_channel);
+                connections.add(std::move(connection_value));
             }
         }
-        graph_json << "],\"connections\":[";
-        if (active_graph) {
-            for (std::size_t i = 0; i < active_graph->connections.size(); ++i) {
-                const auto& c = active_graph->connections[i];
-                if (i > 0) graph_json << ",";
-                graph_json << "{\"source\":\"" << json_escape(c.source_node_id) << "\""
-                           << ",\"source_channel\":" << c.source_channel
-                           << ",\"target\":\"" << json_escape(c.target_node_id) << "\""
-                           << ",\"target_channel\":" << c.target_channel << "}";
-            }
+
+        root_object->setProperty("nodes", juce::var(std::move(nodes)));
+        root_object->setProperty("connections", juce::var(std::move(connections)));
+        root_object->setProperty("latency_samples",
+                                 active_graph ? active_graph->total_latency_samples : 0);
+        auto serialized = json_to_string(root);
+        if (serialized.size() > safety_limits::kEventPayloadBytes) {
+            throw std::runtime_error("captured graph exceeds 16 MiB event limit");
         }
-        graph_json << "],\"latency_samples\":" << (active_graph ? active_graph->total_latency_samples : 0) << "}";
-        return graph_json;
+        return serialized;
     };
 
-    // Capture on the message thread via callAsync (getStateInformation is safest
-    // there for hosted VST3). Do NOT use MessageManagerLock here: locking from the
-    // control thread while the UI/message thread is busy freezes the app.
-    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-    juce::String graph_json_out;
-    if (mm == nullptr) {
-        dbg_log("get_graph: WARNING MessageManager is null, skipping get_graph.");
-        graph_json_out = "{}";
-    } else if (mm->isThisTheMessageThread()) {
-        graph_json_out = build_graph_json();
+    std::string graph_json_out;
+    std::string capture_error;
+    auto* message_manager = juce::MessageManager::getInstanceWithoutCreating();
+    if (message_manager == nullptr) {
+        capture_error = "MessageManager is unavailable";
+    } else if (message_manager->isThisTheMessageThread()) {
+        try {
+            graph_json_out = build_graph_json();
+        } catch (const std::exception& error) {
+            capture_error = error.what();
+        }
     } else {
-        auto graph_json = std::make_shared<juce::String>();
+        auto result = std::make_shared<std::string>();
+        auto error = std::make_shared<std::string>();
         auto done = std::make_shared<juce::WaitableEvent>();
         auto completed = std::make_shared<std::atomic<bool>>(false);
+        const bool posted = safe_call_async_blocking(message_manager,
+            [alive = this->alive, build_graph_json, result, error] {
+                if (!alive->load(std::memory_order_acquire)) return;
+                try {
+                    *result = build_graph_json();
+                } catch (const std::exception& exception) {
+                    *error = exception.what();
+                } catch (...) {
+                    *error = "unknown graph capture error";
+                }
+            }, done, completed);
 
-        safe_call_async_blocking(mm, [alive = this->alive, build_graph_json, graph_json] {
-            if (!*alive) return;
-            *graph_json = build_graph_json();
-        }, done, completed);
-
-        const bool signaled = done->wait(3000);
-        if (!signaled && !completed->load(std::memory_order_acquire)) {
-            dbg_log("get_graph: WARNING wait(3000) TIMED OUT — callAsync never executed!");
-            graph_json_out = "{}";
+        const bool signaled = posted && done->wait(3000);
+        if (!posted) {
+            capture_error = "failed to post graph capture to the message thread";
+        } else if (!signaled && !completed->load(std::memory_order_acquire)) {
+            capture_error = "graph capture timed out";
         } else {
-            if (!signaled) {
-                dbg_log("get_graph: wait timed out but lambda reports completed (race)");
-            }
-            graph_json_out = *graph_json;
+            graph_json_out = *result;
+            capture_error = *error;
         }
     }
 
-    push_event(Event{EVENT_GRAPH_STATE, 0, graph_json_out.toStdString()});
-    graph_capture_pending.store(false, std::memory_order_release);
+    // Capture is finished before any event-queue allocation can fail.  Never
+    // leave recurring maintenance disabled because notification delivery ran
+    // out of memory.
+    capture_pending_reset.reset();
+
+    if (!capture_error.empty()) {
+        dbg_log("get_graph failed: " + capture_error);
+        push_event(Event{EVENT_ERROR, 1, "get_graph failed: " + capture_error});
+        graph_json_out = "{}";
+    }
+    push_event(Event{EVENT_GRAPH_STATE, capture_error.empty() ? 0 : 1,
+                     std::move(graph_json_out)});
 }
 
 void AudioEngine::Impl::re_evaluate_latency() {
-    if (!active_graph) return;
-    if (!active_graph->latency_dirty.load(std::memory_order_acquire)) return;
-
-    // Collect current latency of each plugin
-    std::unordered_map<std::string, int> per_plugin;
-    for (const auto& node : active_graph->nodes) {
-        if (node.type == "plugin") {
-            per_plugin[node.id.toStdString()] = node.reported_latency_samples.load(std::memory_order_acquire);
-        }
+    if (!latency_dirty.exchange(false, std::memory_order_acq_rel)) {
+        return;
     }
 
-    // Recompute the longest-path total latency to the output node
-    int computed_total = 0;
-    std::vector<int> latency(active_graph->nodes.size(), 0);
-    for (std::size_t i = 0; i < active_graph->nodes.size(); ++i) {
-        int incoming = 0;
-        for (const auto& c : active_graph->connections) {
-            if (c.target_node_id == active_graph->nodes[i].id) {
-                auto src = active_graph->node_index.find(c.source_node_id_str);
-                if (src != active_graph->node_index.end()) {
-                    incoming = std::max(incoming, latency[src->second]);
+    try {
+        std::optional<Event> event;
+        std::unordered_map<std::string, int> per_plugin;
+        int total = 0;
+        {
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            if (!active_graph) {
+                return;
+            }
+
+            per_plugin.reserve(active_graph->nodes.size());
+            std::vector<int> path_latency(active_graph->nodes.size(), 0);
+            for (std::size_t i = 0; i < active_graph->nodes.size(); ++i) {
+                int incoming = 0;
+                for (const auto& route : active_graph->incoming_routes[i]) {
+                    incoming = std::max(incoming, path_latency[route.source_node]);
+                }
+                const int own_latency = active_graph->plugin_handles[i]
+                    ? std::max(0, active_graph->plugin_handles[i]->latency_samples.load(
+                                      std::memory_order_acquire))
+                    : 0;
+                if (active_graph->nodes[i].kind == NodeKind::Plugin) {
+                    per_plugin.emplace(active_graph->nodes[i].id.toStdString(),
+                                       own_latency);
+                }
+                path_latency[i] = saturated_latency_sum(incoming, own_latency);
+                if (active_graph->nodes[i].kind == NodeKind::Output) {
+                    total = std::max(total, path_latency[i]);
                 }
             }
-        }
-        int node_latency = 0;
-        if (active_graph->nodes[i].type == "plugin") {
-            node_latency = per_plugin[active_graph->nodes[i].id.toStdString()];
-        }
-        latency[i] = incoming + node_latency;
-        if (active_graph->nodes[i].type == "output") {
-            computed_total = std::max(computed_total, latency[i]);
-        }
-    }
-    active_graph->total_latency_samples = computed_total;
+            active_graph->total_latency_samples = total;
 
-    // Check if anything changed
-    bool changed = (computed_total != last_total_latency_samples) || (per_plugin != last_plugin_latency_samples);
-    if (changed || last_total_latency_samples == -1) {
-        const double sr = audio_callback.sample_rate() > 0.0 ? audio_callback.sample_rate() : 48000.0;
-        juce::String json;
-        json << "{\"latency_samples\":" << computed_total
-             << ",\"sample_rate\":" << juce::String(sr, 1)
-             << ",\"plugins\":[";
-        bool first = true;
-        for (const auto& node : active_graph->nodes) {
-            if (node.type == "plugin") {
-                if (!first) json << ",";
-                first = false;
-                json << "{\"node_id\":\"" << json_escape(node.id) << "\""
-                     << ",\"latency_samples\":" << node.reported_latency_samples.load(std::memory_order_acquire) << "}";
+            if (total != last_total_latency_samples ||
+                per_plugin != last_plugin_latency_samples) {
+                const double sample_rate = audio_callback.sample_rate() > 0.0
+                    ? audio_callback.sample_rate()
+                    : 48000.0;
+                event = Event{EVENT_LATENCY_CHANGED, total,
+                              latency_json(*active_graph, sample_rate)};
             }
         }
-        json << "]}";
 
-        push_event(Event{EVENT_LATENCY_CHANGED, computed_total, json.toStdString()});
-
-        last_total_latency_samples = computed_total;
-        last_plugin_latency_samples = per_plugin;
-        last_latency_samples = computed_total;
+        if (event) {
+            if (push_event(std::move(*event))) {
+                // Suppress repeats only after the event has actually entered
+                // the bounded queue.  A rejected event must be retried.
+                last_total_latency_samples = total;
+                last_plugin_latency_samples = std::move(per_plugin);
+                last_latency_samples = total;
+            } else {
+                latency_dirty.store(true, std::memory_order_release);
+            }
+        }
+    } catch (const std::exception& error) {
+        latency_dirty.store(true, std::memory_order_release);
+        dbg_log("latency re-evaluation deferred after failure: " +
+                std::string(error.what()));
+    } catch (...) {
+        latency_dirty.store(true, std::memory_order_release);
+        dbg_log("latency re-evaluation deferred after unknown failure");
     }
-
-    active_graph->latency_dirty.store(false, std::memory_order_release);
 }
 
 }  // namespace patchtray

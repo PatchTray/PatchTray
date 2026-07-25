@@ -291,9 +291,6 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
             juce::MidiBuffer midi_messages;
             try {
                 plugin->processBlock(buffer, midi_messages);
-                if (graph != nullptr) {
-                    graph->latency_dirty.store(true, std::memory_order_release);
-                }
             } catch (...) {
                 active_plugin_.store(nullptr, std::memory_order_release);
                 buffer.clear();
@@ -304,8 +301,13 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     }
 
     if (has_graph) {
+        const auto graph_generation = graph->generation;
         process_graph(*graph, inputChannelData, numInputChannels,
                       outputChannelData, numOutputChannels, numSamples, input_gain);
+        // This is deliberately the final access associated with this graph.
+        // A release store proves that this non-reentrant callback has finished
+        // every use of this and all older published generations.
+        completed_graph_generation_.store(graph_generation, std::memory_order_release);
     }
 
     double out_peak_l = 0.0;
@@ -396,6 +398,10 @@ int AudioEngineCallback::output_channels() const noexcept {
     return output_channels_.load(std::memory_order_acquire);
 }
 
+std::uint64_t AudioEngineCallback::completed_graph_generation() const noexcept {
+    return completed_graph_generation_.load(std::memory_order_acquire);
+}
+
 void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                                         const float* const* inputChannelData,
                                         int numInputChannels,
@@ -403,41 +409,22 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                                         int numOutputChannels,
                                         int numSamples,
                                         float input_gain) noexcept {
+    // Graph buffers are allocated off the audio thread. A later device switch
+    // may report a larger block than the snapshot was built for; do not let
+    // AudioBuffer::setSize allocate (or throw into this noexcept callback).
+    // Outputs were already cleared by the caller, so the safe fallback is one
+    // silent block until the control thread republishes a compatible graph.
+    if (numSamples <= 0 || numSamples > graph.max_block_size) {
+        return;
+    }
+
     // --- Diagnostic: log the first process_graph call to verify the graph is
     // active and see the channel counts. Subsequent calls are silent.
     const auto pg_n = pg_count_.fetch_add(1, std::memory_order_relaxed) + 1;
     if (pg_n == 1) {
-        RT_DBG_LOGF("process_graph FIRST CALL: nodes=%zu conns=%zu numIn=%d numOut=%d numSamples=%d",
-                    graph.nodes.size(), graph.connections.size(),
+        RT_DBG_LOGF("process_graph FIRST CALL: nodes=%zu routes=%zu numIn=%d numOut=%d numSamples=%d",
+                    graph.nodes.size(), graph.device_output_routes.size(),
                     numInputChannels, numOutputChannels, numSamples);
-        for (const auto& c : graph.connections) {
-            RT_DBG_LOGF("  conn %s[ch%d] -> %s[ch%d]",
-                        c.source_node_id.toStdString().c_str(), c.source_channel,
-                        c.target_node_id.toStdString().c_str(), c.target_channel);
-        }
-    }
-
-    // LAYER 3: log buffer sizing on the first call so we can confirm the
-    // pre-allocation (set_graph) matches the RT sizing formula and that
-    // setSize(avoidReallocating=true) never reallocates. Scoped block keeps
-    // the diagnostic loop index from shadowing the main loop's `i`.
-    if (pg_n == 1) {
-        for (std::size_t di = 0; di < graph.nodes.size(); ++di) {
-            auto& dnode = graph.nodes[di];
-            auto& d_in_buf = *graph.input_buffers[di];
-            auto& d_out_buf = *graph.output_buffers[di];
-            int plugin_in = -1, plugin_out = -1;
-            if (dnode.type == "plugin" && dnode.plugin != nullptr) {
-                plugin_in = dnode.plugin->getTotalNumInputChannels();
-                plugin_out = dnode.plugin->getTotalNumOutputChannels();
-            }
-            RT_DBG_LOGF("  node[%s] type=%s num_in=%d num_out=%d plugin_in=%d plugin_out=%d "
-                        "in_buf_ch=%d out_buf_ch=%d out_buf_alloc_samples=%d",
-                        dnode.id.toStdString().c_str(), dnode.type.toStdString().c_str(),
-                        dnode.num_inputs, dnode.num_outputs, plugin_in, plugin_out,
-                        d_in_buf.getNumChannels(), d_out_buf.getNumChannels(),
-                        d_out_buf.getNumSamples());
-        }
     }
 
     juce::MidiBuffer midi;
@@ -446,76 +433,54 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
         auto& node = graph.nodes[i];
         auto& in_buf = *graph.input_buffers[i];
         auto& out_buf = *graph.output_buffers[i];
-        in_buf.setSize(std::max(1, node.num_inputs), numSamples, false, false, true);
-        int out_ch;
-        if (node.type == "plugin") {
-            out_ch = std::max({1, node.num_inputs, node.num_outputs});
-            if (node.plugin != nullptr) {
-                const int plugin_in = node.plugin->getTotalNumInputChannels();
-                const int plugin_out = node.plugin->getTotalNumOutputChannels();
-                if (plugin_in > 0) out_ch = std::max(out_ch, plugin_in);
-                if (plugin_out > 0) out_ch = std::max(out_ch, plugin_out);
-            }
-        } else {
-            out_ch = std::max(1, node.num_outputs);
-        }
-        out_buf.setSize(out_ch, numSamples, false, false, true);
+        in_buf.setSize(in_buf.getNumChannels(), numSamples, false, false, true);
+        out_buf.setSize(out_buf.getNumChannels(), numSamples, false, false, true);
         const int workSamples = std::min({numSamples, in_buf.getNumSamples(), out_buf.getNumSamples()});
         jassert(workSamples == numSamples);  // buffers should be pre-allocated to max
         in_buf.clear();
         out_buf.clear();
 
-        if (node.type == "input") {
+        if (node.kind == NodeKind::Input) {
             // --- Diagnostic: log first-call input node channel mapping. ---
             if (pg_n == 1) {
-                RT_DBG_LOGF("  input node[%s]: copying min(numIn=%d, num_out=%d) channels",
-                            node.id.toStdString().c_str(), numInputChannels, node.num_outputs);
+                RT_DBG_LOGF("  input node[%zu]: copying min(numIn=%d, num_out=%d) channels",
+                            i, numInputChannels, node.num_outputs);
             }
             for (int ch = 0; ch < std::min(numInputChannels, node.num_outputs); ++ch) {
                 if (inputChannelData != nullptr && inputChannelData[ch] != nullptr) {
                     copy_with_gain(out_buf.getWritePointer(ch), inputChannelData[ch], workSamples, input_gain);
                 } else if (pg_n == 1) {
-                    RT_DBG_LOGF("  input node[%s]: ch%d inputChannelData is NULL — no signal copied",
-                                node.id.toStdString().c_str(), ch);
+                    RT_DBG_LOGF("  input node[%zu]: ch%d inputChannelData is NULL — no signal copied",
+                                i, ch);
                 }
             }
             continue;
         }
 
-        for (const auto& c : graph.connections) {
-            if (c.target_node_id != node.id || c.target_channel < 0 || c.target_channel >= in_buf.getNumChannels()) {
-                continue;
-            }
-            auto it = graph.node_index.find(c.source_node_id_str);
-            if (it == graph.node_index.end()) {
-                continue;
-            }
-            auto& src = *graph.output_buffers[it->second];
-            if (c.source_channel >= 0 && c.source_channel < src.getNumChannels()) {
-                in_buf.addFrom(c.target_channel, 0, src, c.source_channel, 0, workSamples);
-            }
+        for (const auto& route : graph.incoming_routes[i]) {
+            auto& src = *graph.output_buffers[route.source_node];
+            in_buf.addFrom(route.target_channel, 0, src, route.source_channel, 0, workSamples);
         }
 
-        if (node.type == "plugin") {
+        if (node.kind == NodeKind::Plugin) {
             const int copy_channels = std::min(in_buf.getNumChannels(), out_buf.getNumChannels());
             for (int ch = 0; ch < copy_channels; ++ch) {
                 out_buf.copyFrom(ch, 0, in_buf, ch, 0, workSamples);
             }
-            if (!node.bypassed && !node.failed && node.plugin != nullptr && !node.plugin->isSuspended()) {
+            if (!node.bypassed && !node.failed.load(std::memory_order_acquire) &&
+                node.plugin != nullptr && !node.plugin->isSuspended()) {
                 try {
                     node.plugin->processBlock(out_buf, midi);
-                    node.reported_latency_samples.store(node.plugin->getLatencySamples(), std::memory_order_release);
-                    graph.latency_dirty.store(true, std::memory_order_release);
                 } catch (...) {
-                    node.failed = true;
+                    node.failed.store(true, std::memory_order_release);
                     out_buf.clear();
                     midi.clear();
-                    RT_DBG_LOGF("process_graph: plugin '%s' threw exception - marking failed, bypassing",
-                                node.id.toStdString().c_str());
+                    RT_DBG_LOGF("process_graph: plugin node %zu threw exception - marking failed, bypassing",
+                                i);
                 }
                 midi.clear();
             }
-        } else if (node.type == "output") {
+        } else if (node.kind == NodeKind::Output) {
             const int copy_channels = std::min(in_buf.getNumChannels(), out_buf.getNumChannels());
             for (int ch = 0; ch < copy_channels; ++ch) {
                 out_buf.copyFrom(ch, 0, in_buf, ch, 0, workSamples);
@@ -523,44 +488,19 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
         }
     }
 
-    for (const auto& c : graph.connections) {
-        auto target_it = graph.node_index.find(c.target_node_id_str);
-        if (target_it == graph.node_index.end() || graph.nodes[target_it->second].type != "output") {
+    for (const auto& route : graph.device_output_routes) {
+        if (outputChannelData == nullptr || route.target_channel >= numOutputChannels ||
+            outputChannelData[route.target_channel] == nullptr) {
             continue;
         }
-        if (outputChannelData == nullptr || c.target_channel < 0 || c.target_channel >= numOutputChannels ||
-            outputChannelData[c.target_channel] == nullptr) {
-            // --- Diagnostic: log skipped output connections on first call. ---
-            if (pg_n == 1) {
-                RT_DBG_LOGF("  SKIP output conn %s[ch%d]->%s[ch%d]: target_channel=%d >= numOutputChannels=%d "
-                            "(or null output buffer) — SIGNAL DROPPED",
-                            c.source_node_id.toStdString().c_str(), c.source_channel,
-                            c.target_node_id.toStdString().c_str(), c.target_channel,
-                            c.target_channel, numOutputChannels);
-            }
-            continue;
-        }
-        auto src_it = graph.node_index.find(c.source_node_id_str);
-        if (src_it == graph.node_index.end()) {
-            continue;
-        }
-        auto& src = *graph.output_buffers[src_it->second];
-        if (c.source_channel >= 0 && c.source_channel < src.getNumChannels()) {
-            const int workSamples = std::min(numSamples, src.getNumSamples());
-            std::copy(src.getReadPointer(c.source_channel),
-                      src.getReadPointer(c.source_channel) + workSamples,
-                      outputChannelData[c.target_channel]);
-            if (pg_n == 1) {
-                RT_DBG_LOGF("  output conn OK: %s[ch%d]->%s[ch%d] copied to ASIO out",
-                            c.source_node_id.toStdString().c_str(), c.source_channel,
-                            c.target_node_id.toStdString().c_str(), c.target_channel);
-            }
-        } else if (pg_n == 1) {
-            RT_DBG_LOGF("  SKIP output conn %s[ch%d]->%s[ch%d]: source_channel=%d >= src channels=%d — SIGNAL DROPPED",
-                        c.source_node_id.toStdString().c_str(), c.source_channel,
-                        c.target_node_id.toStdString().c_str(), c.target_channel,
-                        c.source_channel, src.getNumChannels());
-        }
+        auto& src = *graph.output_buffers[route.source_node];
+        const int workSamples = std::min(numSamples, src.getNumSamples());
+        // The output buffers were cleared before graph processing.  Add each
+        // compiled route so fan-in to the same device channel is mixed, just
+        // like fan-in to an intermediate node's input buffer.
+        juce::FloatVectorOperations::add(
+            outputChannelData[route.target_channel],
+            src.getReadPointer(route.source_channel), workSamples);
     }
 }
 

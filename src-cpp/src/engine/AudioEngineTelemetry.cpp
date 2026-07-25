@@ -48,6 +48,9 @@ void AudioEngine::Impl::publish_telemetry() {
     // callback_count stops advancing, the callback stopped firing.
     static std::atomic<bool> last_is_playing{false};
     static std::atomic<std::uint64_t> last_cb_count{0};
+    // Avoid flooding the authoritative event path if a bad driver/plugin keeps
+    // producing NaN/Inf telemetry. A later valid record re-arms the report.
+    static bool reported_non_finite = false;
 
     if (count == 0) {
         // Diagnostic: no telemetry records were popped from the FIFO,
@@ -101,22 +104,36 @@ void AudioEngine::Impl::publish_telemetry() {
     const double headroom_avg = headroom_sum / static_cast<double>(count);
     const auto xruns = audio_callback.xrun_count();
     const auto cb_count = audio_callback.callback_count();
-    juce::String json;
-    json << "{\"cpu_load\":" << juce::String(cpu_avg, 6)
-         << ",\"headroom_us\":" << juce::String(headroom_avg, 1)
-         << ",\"peak_load\":" << juce::String(peak_load, 6)
-         << ",\"in_peak_l\":" << juce::String(last_record.in_peak_l, 6)
-         << ",\"in_peak_r\":" << juce::String(last_record.in_peak_r, 6)
-         << ",\"in_rms_l\":" << juce::String(last_record.in_rms_l, 6)
-         << ",\"in_rms_r\":" << juce::String(last_record.in_rms_r, 6)
-         << ",\"out_peak_l\":" << juce::String(last_record.out_peak_l, 6)
-         << ",\"out_peak_r\":" << juce::String(last_record.out_peak_r, 6)
-         << ",\"out_rms_l\":" << juce::String(last_record.out_rms_l, 6)
-         << ",\"out_rms_r\":" << juce::String(last_record.out_rms_r, 6)
-         << ",\"xrun_count\":" << juce::String(static_cast<juce::int64>(xruns))
-         << ",\"callback_count\":" << juce::String(static_cast<juce::int64>(cb_count))
-         << ",\"xrun\":" << (saw_xrun ? "true" : "false") << "}";
-    push_event(Event{EVENT_TELEMETRY, static_cast<std::int32_t>(xruns), json.toStdString()});
+    juce::var telemetry(new juce::DynamicObject());
+    auto* object = telemetry.getDynamicObject();
+    object->setProperty("cpu_load", cpu_avg);
+    object->setProperty("headroom_us", headroom_avg);
+    object->setProperty("peak_load", peak_load);
+    object->setProperty("in_peak_l", last_record.in_peak_l);
+    object->setProperty("in_peak_r", last_record.in_peak_r);
+    object->setProperty("in_rms_l", last_record.in_rms_l);
+    object->setProperty("in_rms_r", last_record.in_rms_r);
+    object->setProperty("out_peak_l", last_record.out_peak_l);
+    object->setProperty("out_peak_r", last_record.out_peak_r);
+    object->setProperty("out_rms_l", last_record.out_rms_l);
+    object->setProperty("out_rms_r", last_record.out_rms_r);
+    object->setProperty("xrun_count", static_cast<juce::int64>(xruns));
+    object->setProperty("callback_count", static_cast<juce::int64>(cb_count));
+    object->setProperty("xrun", saw_xrun);
+
+    try {
+        push_event(Event{EVENT_TELEMETRY, static_cast<std::int32_t>(xruns),
+                         json_to_string(telemetry)});
+        reported_non_finite = false;
+    } catch (const std::invalid_argument& error) {
+        dbg_logf("publish_telemetry: suppressed invalid payload: %s", error.what());
+        if (!reported_non_finite) {
+            reported_non_finite = true;
+            push_event(Event{EVENT_ERROR, 1,
+                             "telemetry suppressed: non-finite numeric value"});
+        }
+        return;
+    }
 
     // --- Diagnostic: log telemetry values periodically (every ~1s). ---
     // If in_peak/out_peak are all 0.0 while the callback is firing, either

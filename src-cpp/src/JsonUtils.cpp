@@ -1,28 +1,44 @@
 #include "JsonUtils.h"
 
+#include <cmath>
+#include <stdexcept>
+
 namespace patchtray {
 
-std::string json_escape(const juce::String& input) {
-    std::string out;
-    const auto text = input.toStdString();
-    out.reserve(text.size() + 8);
-    for (const char c : text) {
-        switch (c) {
-            case '\\': out += "\\\\"; break;
-            case '"': out += "\\\""; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default: out += c; break;
+namespace {
+
+void reject_non_finite_numbers(const juce::var& value) {
+    if (value.isDouble()) {
+        if (!std::isfinite(static_cast<double>(value))) {
+            throw std::invalid_argument("JSON value contains a non-finite number");
+        }
+        return;
+    }
+
+    if (const auto* array = value.getArray()) {
+        for (const auto& element : *array) {
+            reject_non_finite_numbers(element);
+        }
+        return;
+    }
+
+    if (const auto* object = value.getDynamicObject()) {
+        const auto& properties = object->getProperties();
+        for (int i = 0; i < properties.size(); ++i) {
+            reject_non_finite_numbers(properties.getValueAt(i));
         }
     }
-    return out;
 }
 
-std::string json_escape(const std::string& input) {
-    return json_escape(juce::String(input));
+juce::var make_object() {
+    return juce::var(new juce::DynamicObject());
+}
+
+}  // namespace
+
+std::string json_to_string(const juce::var& value) {
+    reject_non_finite_numbers(value);
+    return juce::JSON::toString(value, true).toStdString();
 }
 
 std::string device_state_json(const char* status,
@@ -32,33 +48,33 @@ std::string device_state_json(const char* status,
                               int input_latency_samples,
                               int output_latency_samples,
                               const juce::String& error) {
-    juce::String json;
-    json << "{\"status\":\"" << status << "\""
-         << ",\"driver_name\":\"" << json_escape(driver_name) << "\""
-         << ",\"sample_rate\":" << juce::String(sample_rate, 1)
-         << ",\"buffer_size\":" << buffer_size
-         << ",\"input_latency\":" << input_latency_samples
-         << ",\"output_latency\":" << output_latency_samples;
+    auto root = make_object();
+    auto* object = root.getDynamicObject();
+    object->setProperty("status", juce::String(status != nullptr ? status : ""));
+    object->setProperty("driver_name", driver_name);
+    object->setProperty("sample_rate", sample_rate);
+    object->setProperty("buffer_size", buffer_size);
+    object->setProperty("input_latency", input_latency_samples);
+    object->setProperty("output_latency", output_latency_samples);
     if (error.isNotEmpty()) {
-        json << ",\"error_message\":\"" << json_escape(error) << "\"";
+        object->setProperty("error_message", error);
     }
-    json << "}";
-    return json.toStdString();
+    return json_to_string(root);
 }
 
 std::string plugin_status_json(const char* status,
                                const juce::String& path,
                                const juce::String& error,
                                bool editor_open) {
-    juce::String json;
-    json << "{\"status\":\"" << status << "\""
-         << ",\"path\":\"" << json_escape(path) << "\""
-         << ",\"editor_open\":" << (editor_open ? "true" : "false");
+    auto root = make_object();
+    auto* object = root.getDynamicObject();
+    object->setProperty("status", juce::String(status != nullptr ? status : ""));
+    object->setProperty("path", path);
+    object->setProperty("editor_open", editor_open);
     if (error.isNotEmpty()) {
-        json << ",\"error_message\":\"" << json_escape(error) << "\"";
+        object->setProperty("error_message", error);
     }
-    json << "}";
-    return json.toStdString();
+    return json_to_string(root);
 }
 
 int json_int(const juce::var& obj, const char* key, int fallback) {

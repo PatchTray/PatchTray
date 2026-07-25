@@ -32,8 +32,9 @@ namespace patchtray::engine_detail {
 // (JUCE String/JSON, createDevice probe, bad_alloc, VST3 view teardown, etc).
 
 template <typename F>
-void safe_call_async(juce::MessageManager* mm, F&& f) {
-    mm->callAsync([f = std::forward<F>(f)]() mutable {
+bool safe_call_async(juce::MessageManager* mm, F&& f) {
+    if (mm == nullptr) return false;
+    return mm->callAsync([f = std::forward<F>(f)]() mutable {
         try {
             f();
         } catch (const std::exception& e) {
@@ -47,10 +48,11 @@ void safe_call_async(juce::MessageManager* mm, F&& f) {
 // Blocking variant: guarantees `done` is signaled and `completed` is set even
 // if the body throws, so the control thread's wait(2000) never stalls.
 template <typename F>
-void safe_call_async_blocking(juce::MessageManager* mm, F&& f,
+bool safe_call_async_blocking(juce::MessageManager* mm, F&& f,
                               std::shared_ptr<juce::WaitableEvent> done,
                               std::shared_ptr<std::atomic<bool>> completed) {
-    mm->callAsync([f = std::forward<F>(f), done, completed]() mutable {
+    if (mm == nullptr) return false;
+    return mm->callAsync([f = std::forward<F>(f), done, completed]() mutable {
         try {
             f();
         } catch (const std::exception& e) {

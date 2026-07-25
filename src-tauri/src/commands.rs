@@ -8,6 +8,12 @@ use crate::utils;
 use crate::license_manager;
 use tauri_plugin_autostart::ManagerExt;
 
+const FREE_TIER_VST3_NODE_LIMIT: usize = 4;
+
+fn exceeds_free_tier_vst3_node_limit(graph_json: &str) -> Result<bool, String> {
+    Ok(presets::vst3_node_count(graph_json)? > FREE_TIER_VST3_NODE_LIMIT)
+}
+
 /// The launch argument the autostart plugin appends to the HKCU Run entry.
 /// This is the single source of truth — `lib.rs` registers it with the
 /// autostart plugin via `Builder::args([commands::AUTOSTART_ARG])` and the
@@ -124,15 +130,6 @@ pub fn deactivate_license(license: tauri::State<'_, AppLicenseState>) -> Result<
         let _ = license_manager::deactivate_license(&state);
     }
     license_manager::delete_local_license(&license.license_path)
-}
-
-/// Dev-only: mirrors the frontend "mock pro" toggle so backend pro gates unlock.
-#[tauri::command]
-pub fn set_mock_pro(enabled: bool, license: tauri::State<'_, AppLicenseState>) -> Result<(), String> {
-    license
-        .mock_pro
-        .store(enabled, std::sync::atomic::Ordering::Relaxed);
-    Ok(())
 }
 
 /// Returns persisted app settings from `%APPDATA%/<identifier>/settings.json`.
@@ -426,8 +423,14 @@ pub fn set_graph(
     state: tauri::State<'_, EngineState>,
     license: tauri::State<'_, AppLicenseState>,
 ) -> Result<(), String> {
-    if !state::has_pro_license(&license) && presets::vst3_node_count(&graph_json)? > 2 {
-        return Err("Free tier is limited to 2 VST3 nodes. Please purchase PatchTray Pro.".into());
+    // Reject by UTF-8 byte length before the license helper parses the JSON.
+    // Native validation remains authoritative, but an oversized request should
+    // never spend time or memory in Rust-side semantic parsing first.
+    state::validate_engine_command_payload_size(graph_json.len())?;
+    if !state::has_pro_license(&license) && exceeds_free_tier_vst3_node_limit(&graph_json)? {
+        return Err(format!(
+            "Free tier is limited to {FREE_TIER_VST3_NODE_LIMIT} VST3 nodes. Please purchase PatchTray Pro."
+        ));
     }
     state::enqueue_engine_command(&state, cmd_kind::SET_GRAPH, graph_json)
 }
@@ -517,13 +520,25 @@ pub fn save_preset(
         }
     }
 
-    *state.pending_save.lock().map_err(|e| e.to_string())? = Some(PendingSave {
+    // Hold the pending-save mutex through the non-blocking enqueue so a
+    // concurrent save cannot make rollback ambiguous if the bounded native
+    // queue rejects this request.
+    let mut pending = state.pending_save.lock().map_err(|e| e.to_string())?;
+    let previous_pending = pending.replace(PendingSave {
         name: trimmed_name.clone(),
         ui_graph: current_ui_graph,
     });
-    // Track the free slot in settings even if the frontend fails to persist.
+    if let Err(error) =
+        state::enqueue_engine_command(&state, cmd_kind::GET_GRAPH, String::new())
+    {
+        *pending = previous_pending;
+        return Err(error);
+    }
+    drop(pending);
+
+    // Track the free slot only after the capture command was accepted.
     let _ = write_active_preset(&settings, &trimmed_name);
-    state::enqueue_engine_command(&state, cmd_kind::GET_GRAPH, String::new())
+    Ok(())
 }
 
 #[tauri::command]
@@ -753,6 +768,22 @@ pub fn pick_folder() -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_tier_allows_four_vst3_nodes_and_rejects_five() {
+        let graph_with = |count: usize| {
+            let nodes = (0..count)
+                .map(|index| serde_json::json!({
+                    "id": format!("plugin-{index}"),
+                    "type": "plugin"
+                }))
+                .collect::<Vec<_>>();
+            serde_json::json!({ "nodes": nodes }).to_string()
+        };
+
+        assert!(!exceeds_free_tier_vst3_node_limit(&graph_with(4)).unwrap());
+        assert!(exceeds_free_tier_vst3_node_limit(&graph_with(5)).unwrap());
+    }
 
     #[test]
     fn autostart_arg_matches_launch_flag() {

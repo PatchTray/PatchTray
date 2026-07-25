@@ -22,16 +22,16 @@ import { FloatingToolbar } from "./components/FloatingToolbar";
 
 import { Header } from "./components/Header";
 import { nodeTypes } from "./components/PatchNode";
-import { SettingsDialog } from "./components/SettingsDialog";
+import { SettingsDialog, type SettingsTab } from "./components/SettingsDialog";
 import { SetupIntro } from "./components/SetupIntro";
 import { SetupWizard, type SetupWizardDraft } from "./components/SetupWizard";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar, type TutorialMode } from "./components/StatusBar";
 import { ContextMenu, type ContextMenuItem } from "./components/ContextMenu";
-import { UpdateNotice, UpdateRecoveryScreen } from "./components/UpdateUi";
+import { UpdateNotice, UpdateRecoveryScreen, type UpdateUiState } from "./components/UpdateUi";
 import { useAppDialog } from "./components/AppDialog";
 import { useAppToast } from "./components/AppToast";
-import { eventLabels, channelNames } from "./constants";
+import { eventLabels, channelNames, FREE_TIER_VST3_NODE_LIMIT } from "./constants";
 import type { AppPreferences, AppSettings, DeviceState, EngineEvent, LicenseInfo, PatchNodeData, PluginLibraryItem, Telemetry, ParamDescriptor, TutorialState } from "./types";
 import { DEFAULT_APP_SETTINGS, DEFAULT_TUTORIAL_STATE } from "./types";
 import { TutorialChrome } from "./tutorial/TutorialChrome";
@@ -94,16 +94,6 @@ type UpdateStatusPayload = {
   downloaded_bytes?: number;
   total_bytes?: number;
   error?: string;
-};
-
-type UpdateUiState = {
-  phase: UpdateStatusPayload["phase"] | "idle";
-  version?: string;
-  notes?: string;
-  downloadedBytes?: number;
-  totalBytes?: number;
-  error?: string;
-  dismissed: boolean;
 };
 
 function isEditableContextTarget(target: EventTarget | null) {
@@ -243,7 +233,7 @@ function App() {
   const setupInProgressRef = useRef(false);
   const [portConfigNodeId, setPortConfigNodeId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<GraphContextMenuState | null>(null);
-  const [activeTab, setActiveTab] = useState<"audio" | "preferences" | "license" | "plugins">("audio");
+  const [activeTab, setActiveTab] = useState<SettingsTab>("audio");
   const [tutorialState, setTutorialState] = useState<TutorialState>(DEFAULT_TUTORIAL_STATE);
   const [licenseKey, setLicenseKey] = useState("");
   const [showMiniMap, setShowMiniMap] = useState(false);
@@ -302,6 +292,7 @@ function App() {
       ...current,
       phase: "checking",
       error: undefined,
+      operation: "check",
       // User-initiated recheck should re-open the notice path; background stays non-intrusive.
       dismissed: userInitiated ? false : current.dismissed,
     }));
@@ -311,12 +302,19 @@ function App() {
       if (result.available && result.version) {
         setUpdateUi({
           phase: "available",
+          currentVersion: result.current_version,
           version: result.version,
           notes: result.notes,
+          operation: "check",
           dismissed: false,
         });
       } else {
-        setUpdateUi({ phase: "up_to_date", dismissed: true });
+        setUpdateUi({
+          phase: "up_to_date",
+          currentVersion: result.current_version,
+          operation: "check",
+          dismissed: true,
+        });
         if (userInitiated) {
           showToast("already on the latest version", { type: "success", duration: 2500 });
         }
@@ -328,6 +326,7 @@ function App() {
         setUpdateUi({
           phase: "error",
           error: message,
+          operation: "check",
           dismissed: false,
         });
       } else {
@@ -338,6 +337,7 @@ function App() {
           ...current,
           phase: "idle",
           error: undefined,
+          operation: "check",
           dismissed: true,
         }));
       }
@@ -346,12 +346,19 @@ function App() {
 
   const installUpdate = useCallback(() => {
     quietUpdateCheckRef.current = false;
-    setUpdateUi((current) => ({ ...current, phase: "downloading", error: undefined, dismissed: false }));
+    setUpdateUi((current) => ({
+      ...current,
+      phase: "downloading",
+      error: undefined,
+      operation: "install",
+      dismissed: false,
+    }));
     void invoke("install_update").catch((error) => {
       setUpdateUi((current) => ({
         ...current,
         phase: "error",
         error: String(error).toLowerCase(),
+        operation: "install",
         dismissed: false,
       }));
     });
@@ -393,6 +400,12 @@ function App() {
         downloadedBytes: payload.downloaded_bytes ?? current.downloadedBytes,
         totalBytes: payload.total_bytes ?? current.totalBytes,
         error: payload.error,
+        operation:
+          ["downloading", "verifying", "preparing", "installing"].includes(payload.phase)
+            ? "install"
+            : payload.phase === "error"
+              ? current.operation
+              : "check",
         dismissed:
           payload.phase === "up_to_date"
             ? true
@@ -468,9 +481,8 @@ function App() {
   const [minimizeToTray, setMinimizeToTray] = useState(true);
   const [hardwareAcceleration, setHardwareAcceleration] = useState(true);
   const [uiScale, setUiScale] = useState(100);
-  const [mockPro, setMockPro] = useState(() => localStorage.getItem("mockPro") === "true");
 
-  const isProActive = licenseInfo.is_pro || mockPro;
+  const isProActive = licenseInfo.is_pro;
 
   const toggleBypass = useCallback((id: string) => {
     setNodes((nds) => nds.map((node) => node.id === id ? { ...node, data: { ...node.data, bypassed: !node.data.bypassed } } : node));
@@ -1354,10 +1366,13 @@ function App() {
   });
 
   const addPluginByPath = useCallback(async (name: string, path: string, customPosition?: FlowPosition) => {
-    if (!isProActive && nodes.filter((node) => node.data.type === "plugin").length >= 2) {
+    if (
+      !isProActive
+      && nodes.filter((node) => node.data.type === "plugin").length >= FREE_TIER_VST3_NODE_LIMIT
+    ) {
       await showDialogAlert({
         title: "system // limit",
-        message: "free tier is limited to 2 vst3 nodes. unlock pro in settings to add unlimited nodes",
+        message: `free tier is limited to ${FREE_TIER_VST3_NODE_LIMIT} vst3 nodes. unlock pro in settings to add unlimited nodes`,
         confirmLabel: "ok"
       });
       setSettingsOpen(true);
@@ -1817,23 +1832,6 @@ function App() {
     }
   }, [setupFinishing, showToast, setTutorialState, tutorial]);
 
-  const handleMockProChange = (checked: boolean) => {
-    setMockPro(checked);
-    localStorage.setItem("mockPro", String(checked));
-    invoke("set_mock_pro", { enabled: checked }).catch((e) =>
-      console.error("Failed to sync mock pro:", e)
-    );
-  };
-
-  // Sync persisted mock-pro toggle to backend on mount (localStorage alone does not unlock Rust gates).
-  useEffect(() => {
-    if (localStorage.getItem("mockPro") === "true") {
-      invoke("set_mock_pro", { enabled: true }).catch((e) =>
-        console.error("Failed to restore mock pro:", e)
-      );
-    }
-  }, []);
-
   const nodesRef = useRef(nodes);
   const edgesRef = useRef(edges);
 
@@ -2184,6 +2182,11 @@ function App() {
         pluginLatencyMs={pluginLatencyMs}
         hardwareLatencyMs={hardwareLatencyMs}
         onOpenSettings={() => { setSettingsOpen(true); }}
+        updateVersion={updateUi.phase === "available" ? updateUi.version : undefined}
+        onOpenUpdates={() => {
+          setActiveTab("updates");
+          setSettingsOpen(true);
+        }}
         tutorialMode={tutorialMode}
         tutorialStep={tutorial.state.step}
         onRunGuide={tutorial.startGuide}
@@ -2250,8 +2253,6 @@ function App() {
           licenseInfo={licenseInfo}
           licenseKey={licenseKey}
           onLicenseKeyChange={setLicenseKey}
-          mockPro={mockPro}
-          onMockProChange={handleMockProChange}
           onActivateLicense={activateLicense}
           onDeactivateLicense={deactivateLicense}
           onClose={() => { setSettingsOpen(false); }}
@@ -2261,6 +2262,15 @@ function App() {
           onRemovePluginDir={handleRemovePluginDir}
           disabledPlugins={disabledPlugins}
           onTogglePluginDisabled={handleTogglePluginDisabled}
+          currentVersion={updateUi.currentVersion ?? startupStatus?.running_version ?? ""}
+          updateState={updateUi}
+          onCheckForUpdates={() => {
+            void checkForUpdate({ userInitiated: true });
+          }}
+          onInstallUpdate={() => {
+            setSettingsOpen(false);
+            installUpdate();
+          }}
           onReplayGuide={() => { setSettingsOpen(false); tutorial.replayGuide(); }}
         />
       )}
@@ -2295,7 +2305,6 @@ function App() {
             ? (startupStatus.message ?? "the previous update did not finish.")
             : null
         }
-        onInstall={installUpdate}
         onRetryCheck={() => {
           void checkForUpdate({ userInitiated: true });
         }}

@@ -5,6 +5,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+/// Must not exceed the native per-command payload limit. Native validation is
+/// authoritative; this duplicate prevents oversized allocations crossing FFI.
+pub const MAX_ENGINE_COMMAND_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+const NATIVE_COMMAND_REJECTED_MESSAGE: &str =
+    "native engine rejected command: queue count or payload-byte limit reached";
+
 /// Command-kind discriminants shared (by value) with the C++ control thread.
 pub mod cmd_kind {
     pub const NOOP: u32 = 0;
@@ -121,8 +128,6 @@ pub struct PendingSave {
 pub struct AppLicenseState {
     pub state: RwLock<Option<license_manager::LocalLicenseState>>,
     pub license_path: PathBuf,
-    /// Dev-only UI toggle: when true, pro gates behave as licensed.
-    pub mock_pro: AtomicBool,
 }
 
 pub struct MinimizeToTrayState {
@@ -136,9 +141,6 @@ pub struct AppSettingsState {
 }
 
 pub fn has_pro_license(license: &AppLicenseState) -> bool {
-    if license.mock_pro.load(Ordering::Relaxed) {
-        return true;
-    }
     license
         .state
         .read()
@@ -146,11 +148,27 @@ pub fn has_pro_license(license: &AppLicenseState) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn validate_engine_command_payload_size(payload_bytes: usize) -> Result<(), String> {
+    if payload_bytes > MAX_ENGINE_COMMAND_PAYLOAD_BYTES {
+        return Err(format!(
+            "engine command payload is {payload_bytes} bytes; maximum is {MAX_ENGINE_COMMAND_PAYLOAD_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+fn native_command_result(accepted: bool) -> Result<(), String> {
+    accepted
+        .then_some(())
+        .ok_or_else(|| NATIVE_COMMAND_REJECTED_MESSAGE.to_owned())
+}
+
 pub fn enqueue_engine_command(
     state: &EngineState,
     kind: u32,
     payload: String,
 ) -> Result<(), String> {
+    validate_engine_command_payload_size(payload.len())?;
     state.lifecycle.ensure_engine_work_allowed()?;
     let cmd = ffi::EngineCommand {
         kind,
@@ -162,8 +180,7 @@ pub fn enqueue_engine_command(
     // use the pointer after the teardown caller has established exclusivity.
     state.lifecycle.ensure_engine_work_allowed()?;
     let engine = guard.as_mut().ok_or("engine not initialized")?;
-    ffi::engine_send_command(engine, cmd);
-    Ok(())
+    native_command_result(ffi::engine_send_command(engine, cmd))
 }
 
 #[cfg(test)]
@@ -185,5 +202,25 @@ mod tests {
         assert!(!lifecycle.begin_shutdown());
         lifecycle.set_recovery_mode(false);
         assert!(lifecycle.ensure_engine_work_allowed().is_err());
+    }
+
+    #[test]
+    fn command_payload_limit_uses_utf8_bytes_and_accepts_the_boundary() {
+        assert_eq!(MAX_ENGINE_COMMAND_PAYLOAD_BYTES, 16 * 1024 * 1024);
+        assert!(validate_engine_command_payload_size(MAX_ENGINE_COMMAND_PAYLOAD_BYTES).is_ok());
+
+        let oversized = MAX_ENGINE_COMMAND_PAYLOAD_BYTES + 1;
+        let error = validate_engine_command_payload_size(oversized).unwrap_err();
+        assert!(error.contains(&oversized.to_string()));
+        assert!(error.contains(&MAX_ENGINE_COMMAND_PAYLOAD_BYTES.to_string()));
+    }
+
+    #[test]
+    fn native_command_rejection_becomes_a_clear_rust_error() {
+        assert!(native_command_result(true).is_ok());
+        assert_eq!(
+            native_command_result(false).unwrap_err(),
+            NATIVE_COMMAND_REJECTED_MESSAGE
+        );
     }
 }

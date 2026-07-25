@@ -189,7 +189,6 @@ pub fn run() {
             app.manage(state::AppLicenseState {
                 state: RwLock::new(loaded_license.clone()),
                 license_path: license_path.clone(),
-                mock_pro: std::sync::atomic::AtomicBool::new(false),
             });
             app.manage(state::MinimizeToTrayState {
                 enabled: RwLock::new(loaded_settings.preferences.minimize_to_system_tray),
@@ -331,7 +330,6 @@ pub fn run() {
             commands::get_license_info,
             commands::activate_license,
             commands::deactivate_license,
-            commands::set_mock_pro,
             commands::set_minimize_to_tray,
             commands::get_settings,
             commands::update_settings,
@@ -521,6 +519,7 @@ mod tests {
     use std::time::{Instant, Duration};
 
     #[test]
+    #[ignore = "requires installed, available ASIO drivers and opens audio devices"]
     fn test_enumerate_and_open_device() {
         let mut engine = bridge::ffi::new_audio_engine();
         assert!(bridge::ffi::engine_start(engine.as_mut().unwrap()));
@@ -620,6 +619,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a machine-specific VST3 installation under Program Files"]
     fn test_scan_vst3_plugins() {
         let plugins = commands::scan_vst3_plugins(vec!["C:\\Program Files\\Common Files\\VST3".to_string()]);
         println!("Found {} plugins", plugins.len());

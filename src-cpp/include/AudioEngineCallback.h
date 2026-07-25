@@ -35,6 +35,7 @@ public:
     int buffer_size() const noexcept;
     int input_channels() const noexcept;
     int output_channels() const noexcept;
+    std::uint64_t completed_graph_generation() const noexcept;
 
     // --- Diagnostic accessors (debug logging only) -------------------------
     // about_to_start_called_ is set when JUCE invokes audioDeviceAboutToStart.
@@ -60,6 +61,7 @@ private:
     std::atomic<double>& output_gain_;
     std::atomic<juce::AudioPluginInstance*> active_plugin_{nullptr};
     std::atomic<GraphSnapshot*> graph_snapshot_{nullptr};
+    std::atomic<std::uint64_t> completed_graph_generation_{0};
     std::atomic<double> sample_rate_{0.0};
     std::atomic<int> buffer_size_{0};
     std::atomic<int> input_channels_{0};

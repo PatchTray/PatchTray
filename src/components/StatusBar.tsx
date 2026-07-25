@@ -12,6 +12,8 @@ type StatusBarProps = {
   pluginLatencyMs: number;
   hardwareLatencyMs: number;
   onOpenSettings?: () => void;
+  updateVersion?: string;
+  onOpenUpdates?: () => void;
   tutorialMode?: TutorialMode;
   tutorialStep?: number;
   onRunGuide?: () => void;
@@ -27,6 +29,8 @@ export function StatusBar({
   pluginLatencyMs,
   hardwareLatencyMs,
   onOpenSettings,
+  updateVersion,
+  onOpenUpdates,
   tutorialMode = "hidden",
   tutorialStep,
   onRunGuide,
@@ -66,6 +70,19 @@ export function StatusBar({
           </span>
         </div>
         <div className="flex items-center gap-4">
+          {updateVersion && (
+            <>
+              <button
+                type="button"
+                onClick={onOpenUpdates}
+                aria-label={`update ${updateVersion} available`}
+                className="text-[#ff6600] hover:text-[#ff8833] transition-colors cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+              >
+                [ update {updateVersion} available ]
+              </button>
+              <span className="text-[#e5e5e5]/20">│</span>
+            </>
+          )}
           {tutorialMode === "offer" && (
             <>
               <span className="text-[#b2b2b2]/70">new to patchtray?</span>
