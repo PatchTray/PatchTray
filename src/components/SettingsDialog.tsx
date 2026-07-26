@@ -747,7 +747,7 @@ function LicenseSettings({
               id="settings-license-key-help"
               className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase"
             >
-              // paste the key from your patchtray purchase email. existing lemonsqueezy keys remain supported.
+              // paste the license key from your patchtray purchase email.
             </p>
             {activationFailed && !isProActive && (
               <p

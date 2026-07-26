@@ -15,10 +15,9 @@ description: Architecture and rollout plan for PatchTray Pro licensing with Clou
 > integration ready. Private live-mode lifetime Checkouts have proven no-cost
 > and real-card fulfilment, signed webhook delivery, production D1 persistence,
 > outbound license email, signed desktop activation, full refund handling, and
-> targeted license revocation. The Phase 5 Lemon exchange and desktop upgrade
-> paths are implemented, locally verified, and deployed fail-closed to staging.
-> Exchanges remain disabled until the exact legacy entitlement IDs and a
-> migration end date are configured.
+> targeted license revocation. Phase 5 is complete: because no licenses were
+> issued by the previously planned provider, the desktop now uses the custom
+> PatchTray License Service exclusively and no migration path is required.
 >
 > This file is the source of truth in the PatchTray desktop repository. The
 > license-service repository carries an identical vendored copy; keep them
@@ -179,7 +178,7 @@ The recovery endpoint accepts the purchaser's email but always returns the same 
 - `stripe_checkout_session_id`
 - `stripe_payment_intent_id`
 - `stripe_price_id`
-- `source`, such as `stripe`, `lemonsqueezy_migration`, or `admin`
+- `source`, such as `stripe` or `admin`
 - `created_at`
 - `updated_at`
 
@@ -252,37 +251,14 @@ The command uses the authenticated Cloudflare CLI to write through an administra
 
 The command should print the complete key only once. The database records `source = admin` and stores only its hash.
 
-## Lemon Squeezy Migration
+## License Provider Cutover
 
-Use a gradual exchange process rather than invalidating existing customers.
-The implementation is intentionally disabled when its exact allowlist or end
-date is absent.
-
-1. Deploy the Cloudflare service while Lemon Squeezy remains active.
-2. Route new purchases to Stripe.
-3. Release a PatchTray version that understands both legacy Lemon state and the new signed lease format.
-4. When a legacy user validates, send the legacy key to the Worker over TLS.
-5. The Worker validates the key directly with Lemon Squeezy and checks the exact PatchTray product and variant IDs.
-6. It creates an internal license with `source = lemonsqueezy_migration` and preserves the customer's entitlement.
-7. PatchTray replaces its legacy state with the new signed lease.
-8. Maintain the Lemon fallback for 90 to 180 days before removing the legacy integration.
-
-Never trust a client-provided claim that a Lemon key represents PatchTray Pro. The server must perform the product and variant verification.
-
-The exchange supports lifetime variants only. A Lemon subscription would need
-ongoing renewal and cancellation synchronization; converting it once would
-risk granting a perpetual entitlement after the subscription ends.
-
-The released local license-state shape already deserializes as schema-v1
-`lemonsqueezy`. On a validation opportunity, the new client attempts the
-exchange, verifies the returned signed lease, and only then replaces it with
-schema-v2 `patchtray` state. If migration is disabled, rejected, or temporarily
-unavailable, it retains the legacy state and uses direct Lemon validation.
-
-Idempotency does not require storing either plaintext key. The database stores
-a domain-separated HMAC of the legacy key and upstream Lemon IDs. The new
-PatchTray key is deterministically derived from the trusted store and license
-IDs, so retries and concurrent requests converge on the same license.
+No licenses were issued by the previously planned provider before the custom
+service went live. There is therefore no customer entitlement set to migrate.
+PatchTray sends activation, validation, and deactivation requests only to the
+PatchTray License Service and accepts Pro status only from a locally verified
+signed lease. Do not add a dual-provider fallback or exchange endpoint unless a
+real externally issued entitlement set exists in the future.
 
 ## Security Controls
 
@@ -340,21 +316,15 @@ IDs, so retries and concurrent requests converge on the same license.
 - Update activation, deactivation, status, and error UI.
 - Ensure downgrade behavior preserves user data.
 
-### Phase 5: Lemon Migration — deployed disabled to staging; enablement pending
+### Phase 5: License Provider Cutover — complete; no migration required
 
-- Complete: server-side Lemon validation and idempotent exchange endpoint.
-- Complete: exact store/product/variant allowlist, lifetime-only guard, bounded
-  upstream handling, per-key/IP rate limits, and redacted audit records.
-- Complete: schema-v1 released-state compatibility, signed schema-v2 upgrade,
-  direct-Lemon fallback, and automated migration/concurrency/schema tests.
-- Complete: route new purchases to Stripe.
-- Pending: record the exact live Lemon IDs and choose the 90–180 day end date.
-- Complete: back up staging D1, apply the migration, deploy the disabled route,
-  verify healthy fail-closed behavior, and check foreign-key integrity.
-- Pending: enable staging and prove a real legacy installation without exposing
-  its key.
-- Pending: enable production, ship the dual-provider release, monitor aggregate
-  migrations, and retire the Lemon fallback after the transition window.
+- Confirm no licenses were issued by the previously planned provider.
+- Make the PatchTray License Service the desktop's only activation, validation,
+  and deactivation authority.
+- Require a valid signed PatchTray lease for every Pro entitlement.
+- Remove legacy provider routing, validation, configuration, and migration
+  documentation.
+- Route all new purchases through Stripe fulfilment into the custom service.
 
 ### Phase 6: Production Hardening — partly complete; required before production traffic
 
@@ -385,7 +355,6 @@ Automated and manual testing should cover:
 - Stripe, Resend, D1, and Worker outages
 - Email failure with successful claim-page recovery
 - Lost-key recovery and key rotation
-- Legacy Lemon migration
 - Upgrade from an existing PatchTray installation
 
 Use Wrangler and local D1 for unit and integration tests, Stripe test mode or the Stripe CLI for webhook tests, and a non-production PatchTray build for end-to-end activation.
@@ -410,10 +379,11 @@ Roll out in this order:
 3. A small private production purchase test — complete for no-cost and
    real-card lifetime fulfilment, signed activation, refund, and revocation
 4. New Stripe purchases for the public
-5. Lemon license exchanges
-6. Retirement of legacy validation
+5. Public release using the PatchTray License Service exclusively
 
-Keep the checkout provider and licensing provider behind remotely controlled configuration during the transition. If the new fulfillment service has a serious issue, restore the Lemon checkout link, leave existing signed leases operational, and fix the Worker without forcing a PatchTray downgrade.
+If new fulfilment has a serious issue, pause new checkout traffic while leaving
+existing signed leases operational, then fix the Worker without forcing a
+PatchTray downgrade.
 
 ## Launch Decisions
 
@@ -426,10 +396,6 @@ Before implementation is finalized, record the following values:
 - Offline grace: monthly 7 days, lifetime 30 days.
 - Refund and dispute policy: suspend during recoverable payment/dispute states; revoke on refund, lost dispute, or ended subscription.
 - License email sender domain: `send.patchtray.io`, with replies to `support@patchtray.io`.
-- Lemon store, product, and lifetime variant IDs: still to record before
-  enabling Phase 5 in staging or production.
-- Migration-window end date: still to choose within the planned 90–180 day
-  range, starting from the compatible desktop release.
 - Privacy-policy retention period: still to decide before production traffic.
 
 ## References
