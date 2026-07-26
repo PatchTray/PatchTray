@@ -12,5 +12,5 @@ PatchTray is a lightweight, system-tray VST3 host designed for low-latency audio
 ## Architecture
 
 * **Frontend Web UI**: Renders the nodal editor and dashboard. Invokes Tauri IPC commands to configure routing and settings, and receives real-time engine telemetry.
-* **Rust Application Core**: Manages app initialization, system tray lifecycle, local preset storage, and secure machine-bound LemonSqueezy license validation.
+* **Rust Application Core**: Manages app initialization, system tray lifecycle, local preset storage, and machine-bound licensing. The released path uses Lemon Squeezy; Phase 4 is migrating it to locally verified signed leases from the PatchTray licensing service.
 * **C++ Audio Engine**: Owns the ASIO device lifecycle (e.g., Voicemeeter Insert Virtual ASIO) and executes the visual routing graph as an immutable topological snapshot on the high-priority real-time thread. It hosts VST3 plugins and spawns their native editors as owned Win32 windows parented to the main Tauri window.

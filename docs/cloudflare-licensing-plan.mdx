@@ -5,9 +5,19 @@ description: Architecture and rollout plan for PatchTray Pro licensing with Clou
 
 # Cloudflare Licensing Service Plan
 
+> **Status (2026-07-25):** Phases 1 and 2 are complete. Phase 3 is deployed and
+> proven in staging for both plans, including real test-mode purchases, renewal,
+> cancellation, Resend delivery, and recovery. The remaining Phase 3 provider
+> exercise is failed payment followed by Stripe retry and reactivation. Phase 4
+> desktop integration is next. Production has no public origin or live webhook.
+>
+> This file is the source of truth in the PatchTray desktop repository. The
+> license-service repository carries an identical vendored copy; keep them
+> byte-for-byte synchronized.
+
 ## Summary
 
-PatchTray can operate its licensing service on Cloudflare's free tier for initial development and likely for a substantial production launch. The architecture uses a Cloudflare Worker for the API, Cloudflare D1 for license records, Stripe Managed Payments for checkout and payment lifecycle events, and Resend for transactional email.
+PatchTray can operate its licensing service on Cloudflare's free tier for initial development and likely for a substantial production launch. The architecture uses a Cloudflare Worker for the API, Cloudflare D1 for license records, Stripe Managed Payments for monthly and lifetime checkout and payment lifecycle events, and Resend for transactional email.
 
 The limiting factor is API traffic rather than the total number of customers. With 100,000 customers, two activated computers per customer, and one validation per device every seven days, the service would receive approximately 28,600 validation requests per day. This remains below the Workers Free allowance of 100,000 requests per day.
 
@@ -15,10 +25,10 @@ The expected starting infrastructure cost is $0 per month, excluding Stripe tran
 
 ## Proposed Product Rules
 
-- PatchTray Pro is initially a one-time perpetual purchase.
-- Each license permits two active devices.
-- Each device refreshes its license online once every seven days.
-- A device can continue operating offline for up to 30 days after its last successful validation.
+- PatchTray Pro has a $4.99/month subscription and a $29.99 lifetime purchase.
+- Monthly licenses permit two active devices and have seven days of offline grace.
+- Lifetime licenses permit three active devices and have 30 days of offline grace.
+- Each device normally refreshes its license online once every seven days.
 - Deactivating a device immediately frees its activation slot.
 - Refunded or disputed purchases are prevented from receiving future validations.
 - Expired or revoked licensing never deletes projects, presets, or plugin configuration. It only disables Pro-only actions.
@@ -48,7 +58,7 @@ flowchart LR
 | Resend | Purchase receipt, license delivery, and recovery email |
 | PatchTray | Local signature verification, offline grace handling, and encrypted license storage |
 
-The production API should use a custom domain such as `license.patchtray.com`. Development, staging, and production should use separate Workers, D1 databases, Stripe modes, and signing keys.
+The production API uses the planned custom domain `license.patchtray.io`. Development, staging, and production use separate Workers, D1 databases, Stripe modes, and signing keys. Production remains intentionally unreachable until its route and live webhook are configured for the private purchase test.
 
 ## Cost Model
 
@@ -110,16 +120,19 @@ POST /v1/licenses/activate
 POST /v1/licenses/validate
 POST /v1/licenses/deactivate
 POST /v1/licenses/recover
+POST /v1/licenses/recover/confirm
 GET  /health
 ```
 
 The PatchTray React webview should not call the licensing API directly. Its commands should continue through the Rust backend, which owns networking, device identification, encrypted storage, and lease verification.
 
-Do not expose a public license-creation or administrative endpoint.
+Do not expose an unauthenticated license-creation or administrative endpoint.
+The implemented `/v1/admin/*` routes require a bearer token and exist solely for
+the local operator CLI; PatchTray never calls them.
 
 ### Activation
 
-1. PatchTray sends the license key, a hashed device identifier, an optional device label, and the application version.
+1. PatchTray sends the license key, a stable random-looking device identifier, an optional device label, and the application version. The Worker applies the service-secret HMAC before storage; the client cannot produce the server-side device hash.
 2. The Worker validates the key format and hashes it for lookup.
 3. It confirms the license is active and has the PatchTray Pro entitlement.
 4. It checks whether the device is already active or an activation slot remains.
@@ -190,13 +203,13 @@ This table makes Stripe webhook processing idempotent.
 - `metadata`
 - `created_at`
 
-Use unique constraints and a D1 transaction to prevent concurrent requests from exceeding the activation limit. Index the license key hash, active device lookup, Stripe session ID, and customer email.
+Use unique constraints and one atomic `INSERT ... SELECT ... WHERE COUNT(...) < ?` statement to prevent concurrent requests from exceeding the activation limit. D1 has no interactive transaction covering a JavaScript read-then-write sequence. Index the license key hash, active device lookup, Stripe session ID, subscription ID, payment intent, and customer email.
 
 Store the minimum necessary personal data. Hash machine identifiers with a service-specific salt and redact email addresses from routine logs.
 
 ## Stripe Fulfillment
 
-Start with one Stripe Payment Link for the PatchTray Pro price. A server-created Checkout Session can be added later if the application needs coupon logic, upgrade paths, or more customized checkout behavior.
+Use separate Stripe Payment Links for the allowlisted monthly and lifetime prices. A server-created Checkout Session can be added later if the application needs coupon logic, upgrade paths, or more customized checkout behavior.
 
 1. The customer completes Stripe checkout.
 2. Stripe sends a signed event to `/webhooks/stripe`.
@@ -205,13 +218,13 @@ Start with one Stripe Payment Link for the PatchTray Pro price. A server-created
 5. It records the event ID so retries cannot create duplicate licenses.
 6. It confirms that payment is complete, including asynchronous payment success where applicable.
 7. It creates exactly one license for the Checkout Session.
-8. It emails the license and provides it on a secure post-purchase claim page.
+8. It emails the license. If delivery fails, the customer can use the two-step recovery flow; no browser claim page is currently part of the service.
 
 The webhook is authoritative. The browser success redirect alone must never grant a license because a customer may close the page and some payment methods complete asynchronously.
 
 Refund and dispute events update the license status. A revoked license continues to work only until its current signed lease reaches the end of its offline grace period, unless a future release adds a shorter emergency revocation window.
 
-If email delivery fails, license creation must still succeed. The customer can retrieve it from the claim page or recovery flow.
+If email delivery fails, license creation must still succeed. The customer can rotate and retrieve a replacement key through the two-step recovery flow.
 
 ## Internal and Temporary Licenses
 
@@ -265,16 +278,16 @@ The local license-state format should gain a provider and schema version with ba
 
 ## Implementation Phases
 
-### Phase 1: Service Foundation
+### Phase 1: Service Foundation — complete
 
 - Create a dedicated `PatchTray-License-Service` repository or an isolated service directory.
 - Scaffold a TypeScript Cloudflare Worker with Wrangler.
 - Add local and remote D1 configurations.
 - Create database migrations and typed data access.
 - Add development, staging, and production environments.
-- Configure `license.patchtray.com` after staging is stable.
+- Reserve `license.patchtray.io`; configure its route only for the private production test after staging and the desktop client are stable.
 
-### Phase 2: Core Licensing
+### Phase 2: Core Licensing — complete
 
 - Implement license generation and hashing.
 - Implement activation, validation, and deactivation.
@@ -283,16 +296,16 @@ The local license-state format should gain a provider and schema version with ba
 - Add audit records and structured, redacted logging.
 - Add the private administrative license command.
 
-### Phase 3: Stripe and Email
+### Phase 3: Stripe and Email — staging complete except failed-payment recovery exercise
 
-- Create the PatchTray Pro product and price in Stripe test mode.
+- Create the PatchTray Pro monthly and lifetime products and prices in Stripe test mode.
 - Add and verify the Stripe webhook.
 - Implement idempotent fulfillment.
 - Add Resend purchase and recovery emails.
-- Implement the secure claim and recovery flow.
+- Implement the secure two-step recovery flow. A browser claim page is not currently planned.
 - Add refund and dispute handling.
 
-### Phase 4: PatchTray Integration
+### Phase 4: PatchTray Integration — next
 
 - Remove any mock Pro behavior.
 - Add the new provider and schema version to local license state.
@@ -301,7 +314,7 @@ The local license-state format should gain a provider and schema version with ba
 - Update activation, deactivation, status, and error UI.
 - Ensure downgrade behavior preserves user data.
 
-### Phase 5: Lemon Migration
+### Phase 5: Lemon Migration — not started
 
 - Add the server-side Lemon validation and exchange endpoint.
 - Enforce the PatchTray Lemon product and variant IDs.
@@ -310,7 +323,7 @@ The local license-state format should gain a provider and schema version with ba
 - Route new purchases to Stripe.
 - Monitor migrations and retire the Lemon fallback after the transition window.
 
-### Phase 6: Production Hardening
+### Phase 6: Production Hardening — partly complete; required before production traffic
 
 - Run concurrency and replay tests.
 - Exercise Worker, D1, Stripe, and Resend failure scenarios.
@@ -372,16 +385,16 @@ Keep the checkout provider and licensing provider behind remotely controlled con
 
 Before implementation is finalized, record the following values:
 
-- Production license domain
-- Stripe product and price IDs
-- Number of permitted devices
-- Refresh interval
-- Offline grace duration
-- Refund and dispute policy
-- License email sender domain
-- Lemon product and variant IDs
-- Migration-window length
-- Privacy-policy retention period
+- Production license domain: `license.patchtray.io`.
+- Stripe products and price IDs: monthly and lifetime; exact IDs live in `wrangler.jsonc`, not this prose copy.
+- Permitted devices: monthly 2, lifetime 3.
+- Refresh interval: seven days outside development.
+- Offline grace: monthly 7 days, lifetime 30 days.
+- Refund and dispute policy: suspend during recoverable payment/dispute states; revoke on refund, lost dispute, or ended subscription.
+- License email sender domain: `send.patchtray.io`, with replies to `support@patchtray.io`.
+- Lemon product and variant IDs: still to record before Phase 5.
+- Migration-window length: still to decide within the planned 90–180 day range.
+- Privacy-policy retention period: still to decide before production traffic.
 
 ## References
 
