@@ -326,14 +326,14 @@ real externally issued entitlement set exists in the future.
   documentation.
 - Route all new purchases through Stripe fulfilment into the custom service.
 
-### Phase 6: Production Hardening — partly complete; required before production traffic
+### Phase 6: Production Hardening — complete
 
-- Run concurrency and replay tests.
-- Exercise Worker, D1, Stripe, and Resend failure scenarios.
-- Configure logs and alert thresholds.
-- Document support, recovery, refund, and manual revocation procedures.
-- Export encrypted D1 backups on a regular schedule.
-- Confirm the privacy policy covers stored email, payment identifiers, and device hashes.
+- Run concurrency and replay tests — covered by the workerd/D1 integration suite.
+- Exercise Worker, D1, Stripe, and Resend failure scenarios — covered by closed-health, retry-lock, and delivery-isolation tests.
+- Configure logs and alert thresholds — Workers Logs are fully sampled, external health runs every 15 minutes, and the production cron alerts on failed Stripe/email work, service errors, and invalid-key bursts.
+- Document support, recovery, refund, and manual revocation procedures in the license-service `docs/RUNBOOK.md`.
+- Export encrypted D1 backups weekly and verify restoration into isolated local D1; use Time Travel for the short-term layer.
+- Cover stored email, payment identifiers, device hashes, processors, and enforced retention in the public privacy policy.
 
 ## Test Plan
 
@@ -363,7 +363,7 @@ Use Wrangler and local D1 for unit and integration tests, Stripe test mode or th
 
 - Monitor Worker error rate, CPU duration, request volume, and latency.
 - Record aggregate activation and validation outcomes without including license keys.
-- Alert on repeated webhook failures, fulfillment failures, and unusual invalid-key volume.
+- Alert on any failed Stripe event or fulfillment email, five service errors, or 25 invalid-key denials in 15 minutes, with a one-hour cooldown.
 - Use D1 Time Travel for short-term recovery.
 - Schedule encrypted D1 exports to storage controlled by PatchTray; do not place customer data in a public or ordinary source repository.
 - Test restoration before relying on the backup procedure.
@@ -396,7 +396,7 @@ Before implementation is finalized, record the following values:
 - Offline grace: monthly 7 days, lifetime 30 days.
 - Refund and dispute policy: suspend during recoverable payment/dispute states; revoke on refund, lost dispute, or ended subscription.
 - License email sender domain: `send.patchtray.io`, with replies to `support@patchtray.io`.
-- Privacy-policy retention period: still to decide before production traffic.
+- Privacy retention: active license data while needed for service; inactive license/device and audit data for 24 months; billing links for seven years.
 
 ## References
 
