@@ -9,12 +9,13 @@ description: Architecture and rollout plan for PatchTray Pro licensing with Clou
 > for both plans, including real test-mode purchases, renewal, failed-payment
 > suspension, Stripe's scheduled retry and reactivation, cancellation, Resend
 > delivery, recovery, and a real desktop activate/verify/refresh/deactivate
-> cycle. The unrouted production Worker and empty migrated D1 database exist,
-> all required live Stripe/Resend secrets are installed, and the live Stripe
-> webhook is configured for the nine handled events. Production DNS and the
-> Worker custom domain remain absent while `patchtray.io` is moved from
-> Spaceship DNS to Cloudflare. The private production purchase test is next
-> after that cutover; Lemon migration follows.
+> cycle. Production DNS is delegated to Cloudflare, and the production Worker
+> is deployed only at `https://license.patchtray.io`; its health check reports
+> D1, configuration, signing, email, Stripe API, Stripe webhook, and admin
+> integration ready. The migrated production database is still empty, all
+> required live secrets are installed, and the live Stripe webhook listens for
+> the nine handled events. The private production purchase test is next; Lemon
+> migration follows.
 >
 > This file is the source of truth in the PatchTray desktop repository. The
 > license-service repository carries an identical vendored copy; keep them
@@ -63,7 +64,7 @@ flowchart LR
 | Resend | Purchase receipt, license delivery, and recovery email |
 | PatchTray | Local signature verification, offline grace handling, and encrypted license storage |
 
-The production API uses the planned custom domain `license.patchtray.io`. Development, staging, and production use separate Workers, D1 databases, Stripe modes, and signing keys. The live webhook exists, but production remains intentionally unreachable until the Cloudflare DNS delegation and Worker custom domain are configured for the private purchase test.
+The production API uses the custom domain `license.patchtray.io`. Development, staging, and production use separate Workers, D1 databases, Stripe modes, and signing keys. Cloudflare DNS now delegates the public custom domain to the production Worker, and the live webhook targets it. One private production purchase remains before public traffic is enabled.
 
 ## Cost Model
 
