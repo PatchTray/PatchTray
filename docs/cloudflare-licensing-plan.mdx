@@ -5,11 +5,13 @@ description: Architecture and rollout plan for PatchTray Pro licensing with Clou
 
 # Cloudflare Licensing Service Plan
 
-> **Status (2026-07-25):** Phases 1 and 2 are complete. Phase 3 is deployed and
-> proven in staging for both plans, including real test-mode purchases, renewal,
-> cancellation, Resend delivery, and recovery. The remaining Phase 3 provider
-> exercise is failed payment followed by Stripe retry and reactivation. Phase 4
-> desktop integration is next. Production has no public origin or live webhook.
+> **Status (2026-07-25):** Phases 1 through 4 are complete. Staging is proven
+> for both plans, including real test-mode purchases, renewal, failed-payment
+> suspension, Stripe's scheduled retry and reactivation, cancellation, Resend
+> delivery, recovery, and a real desktop activate/verify/refresh/deactivate
+> cycle. The unrouted production Worker and empty migrated D1 database exist,
+> but live Stripe/Resend secrets, DNS, and the live webhook remain absent.
+> Lemon migration and the private production purchase test are next.
 >
 > This file is the source of truth in the PatchTray desktop repository. The
 > license-service repository carries an identical vendored copy; keep them
@@ -296,7 +298,7 @@ The local license-state format should gain a provider and schema version with ba
 - Add audit records and structured, redacted logging.
 - Add the private administrative license command.
 
-### Phase 3: Stripe and Email — staging complete except failed-payment recovery exercise
+### Phase 3: Stripe and Email — complete in staging
 
 - Create the PatchTray Pro monthly and lifetime products and prices in Stripe test mode.
 - Add and verify the Stripe webhook.
@@ -304,8 +306,10 @@ The local license-state format should gain a provider and schema version with ba
 - Add Resend purchase and recovery emails.
 - Implement the secure two-step recovery flow. A browser claim page is not currently planned.
 - Add refund and dispute handling.
+- Verify a failed renewal suspends the license and Stripe's scheduled retry
+  reactivates it after the customer replaces the payment method.
 
-### Phase 4: PatchTray Integration — next
+### Phase 4: PatchTray Integration — complete and verified against staging
 
 - Remove any mock Pro behavior.
 - Add the new provider and schema version to local license state.

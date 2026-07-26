@@ -32,11 +32,15 @@ export interface DeviceState {
 export interface LicenseInfo {
   edition: string;
   is_pro: boolean;
+  provider?: string | null;
   customer_name?: string | null;
   customer_email?: string | null;
   product_name?: string | null;
   status?: string | null;
   last_verified_at?: number | null;
+  max_activations?: number | null;
+  refresh_after?: number | null;
+  valid_until?: number | null;
 }
 
 /** Nested preferences under settings.json `preferences`. */

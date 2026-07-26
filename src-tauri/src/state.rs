@@ -144,7 +144,12 @@ pub fn has_pro_license(license: &AppLicenseState) -> bool {
     license
         .state
         .read()
-        .map(|guard| guard.is_some())
+        .map(|guard| {
+            guard
+                .as_ref()
+                .map(license_manager::is_entitled)
+                .unwrap_or(false)
+        })
         .unwrap_or(false)
 }
 

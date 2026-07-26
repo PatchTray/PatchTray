@@ -238,6 +238,15 @@ function App() {
   const [licenseKey, setLicenseKey] = useState("");
   const [showMiniMap, setShowMiniMap] = useState(false);
 
+  useEffect(() => {
+    const unlistenPromise = listen<LicenseInfo>("license-updated", ({ payload }) => {
+      setLicenseInfo(payload);
+    });
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
+
   const [libraryPlugins, setLibraryPlugins] = useState<PluginLibraryItem[]>([]);
   const [isScanning, setIsScanning] = useState(false);
   const [reactFlowInstance, setReactFlowInstance] = useState<ReactFlowInstance<Node<PatchNodeData>, Edge> | null>(null);

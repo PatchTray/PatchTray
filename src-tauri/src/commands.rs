@@ -111,25 +111,30 @@ pub fn send_command(
 #[tauri::command]
 pub fn get_license_info(license: tauri::State<'_, AppLicenseState>) -> license_manager::LicenseInfo {
     match license.state.read() {
-        Ok(guard) => guard.as_ref().map(license_manager::LicenseInfo::from).unwrap_or_else(license_manager::LicenseInfo::free),
+        Ok(guard) => guard.as_ref().map(license_manager::LicenseInfo::from_state).unwrap_or_else(license_manager::LicenseInfo::free),
         Err(_) => license_manager::LicenseInfo::free(),
     }
 }
 
 #[tauri::command]
 pub fn activate_license(license_key: String, license: tauri::State<'_, AppLicenseState>) -> Result<license_manager::LicenseInfo, String> {
-    let state = license_manager::activate_license(&license_key)?;
+    let state = license_manager::activate_license(&license_key).map_err(|e| e.to_string())?;
     license_manager::save_local_license(&license.license_path, &state)?;
     *license.state.write().map_err(|e| e.to_string())? = Some(state.clone());
-    Ok(license_manager::LicenseInfo::from(&state))
+    Ok(license_manager::LicenseInfo::from_state(&state))
 }
 
 #[tauri::command]
 pub fn deactivate_license(license: tauri::State<'_, AppLicenseState>) -> Result<(), String> {
-    if let Some(state) = license.state.write().map_err(|e| e.to_string())?.take() {
-        let _ = license_manager::deactivate_license(&state);
+    let state = license.state.read().map_err(|e| e.to_string())?.clone();
+    if let Some(state) = state {
+        // Do not strand a device slot by deleting the only local credentials
+        // when the network request failed. The user can retry deactivation.
+        license_manager::deactivate_license(&state).map_err(|e| e.to_string())?;
     }
-    license_manager::delete_local_license(&license.license_path)
+    license_manager::delete_local_license(&license.license_path)?;
+    *license.state.write().map_err(|e| e.to_string())? = None;
+    Ok(())
 }
 
 /// Returns persisted app settings from `%APPDATA%/<identifier>/settings.json`.

@@ -679,6 +679,16 @@ function LicenseSettings({
                 label="product"
                 value={licenseInfo.product_name ?? "patchtray pro"}
               />
+              <LicenseField label="provider" value={licenseInfo.provider ?? "patchtray"} />
+              <LicenseField label="status" value={licenseInfo.status ?? "active"} />
+              <LicenseField
+                label="devices"
+                value={licenseInfo.max_activations ? `up to ${licenseInfo.max_activations}` : "—"}
+              />
+              <LicenseField
+                label="offline until"
+                value={formatLicenseDate(licenseInfo.valid_until)}
+              />
             </div>
             <button
               type="button"
@@ -690,7 +700,15 @@ function LicenseSettings({
           </div>
         ) : (
           <div className="flex flex-col gap-2">
-            <FieldLabel htmlFor="settings-license-key">license key (lemonsqueezy)</FieldLabel>
+            {licenseInfo.status && (
+              <p
+                role="status"
+                className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-[10px] tracking-normal text-[#f59e0b] lowercase"
+              >
+                // stored license status: {licenseInfo.status.replaceAll("_", " ")}. reconnect and activate again to refresh access.
+              </p>
+            )}
+            <FieldLabel htmlFor="settings-license-key">patchtray license key</FieldLabel>
             <div className="flex gap-2">
               <input
                 id="settings-license-key"
@@ -717,7 +735,7 @@ function LicenseSettings({
               id="settings-license-key-help"
               className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase"
             >
-              // paste the key from your lemonsqueezy receipt.
+              // paste the key from your patchtray purchase email. existing lemonsqueezy keys remain supported.
             </p>
             {activatedOnce && !isProActive && (
               <p
@@ -782,6 +800,11 @@ type LicenseFieldProps = {
   label: string;
   value: string;
 };
+
+function formatLicenseDate(unixSeconds?: number | null): string {
+  if (!unixSeconds) return "—";
+  return new Date(unixSeconds * 1000).toLocaleDateString();
+}
 
 function LicenseField({ label, value }: LicenseFieldProps) {
   return (

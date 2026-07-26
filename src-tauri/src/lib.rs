@@ -171,7 +171,7 @@ pub fn run() {
             let loaded_settings = settings::load_settings(&settings_path);
             let license_path = app_local_data_dir.join("license.dat");
             let loaded_license = match license_manager::load_local_license(&license_path) {
-                Ok(Some(state)) if license_manager::is_fresh(&state) => Some(state),
+                Ok(Some(state)) => Some(state),
                 _ => None,
             };
             app.manage(state::EngineState {
@@ -237,7 +237,7 @@ pub fn run() {
             });
             app.manage(TrayMenuAnchor::default());
 
-            if let Some(local) = loaded_license {
+            if let Some(local) = loaded_license.filter(license_manager::should_refresh) {
                 let handle = app.handle().clone();
                 let license_path_clone = license_path.clone();
                 thread::spawn(move || {
@@ -245,15 +245,26 @@ pub fn run() {
                     if let Some(license_state) = handle.try_state::<state::AppLicenseState>() {
                         match validation {
                             Ok(updated) => {
+                                let info = license_manager::LicenseInfo::from_state(&updated);
                                 let _ = license_manager::save_local_license(&license_path_clone, &updated);
                                 if let Ok(mut guard) = license_state.state.write() {
                                     *guard = Some(updated);
                                 }
+                                let _ = handle.emit("license-updated", info);
                             }
-                            Err(_) => {
-                                let _ = license_manager::delete_local_license(&license_path_clone);
-                                if let Ok(mut guard) = license_state.state.write() {
-                                    *guard = None;
+                            Err(error) => {
+                                // Transport errors, throttling, service faults, and a
+                                // suspended subscription do not erase a valid offline
+                                // lease. Only the service's terminal codes may do so.
+                                if error.is_terminal() {
+                                    let _ = license_manager::delete_local_license(&license_path_clone);
+                                    if let Ok(mut guard) = license_state.state.write() {
+                                        *guard = None;
+                                    }
+                                    let _ = handle.emit(
+                                        "license-updated",
+                                        license_manager::LicenseInfo::free(),
+                                    );
                                 }
                             }
                         }
