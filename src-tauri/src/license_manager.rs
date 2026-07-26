@@ -224,7 +224,11 @@ pub fn is_fresh(state: &LocalLicenseState) -> bool {
 }
 
 pub fn should_refresh(state: &LocalLicenseState) -> bool {
-    !is_fresh(state)
+    // Phase 5: give every released Lemon state one exchange opportunity on app
+    // startup, even if its old 30-day validation TTL is still fresh. A
+    // successful exchange changes the provider to PatchTray and returns to the
+    // normal seven-day lease schedule; a failed exchange falls back to Lemon.
+    state.provider == PROVIDER_LEMON || !is_fresh(state)
 }
 
 pub fn is_entitled(state: &LocalLicenseState) -> bool {
@@ -366,6 +370,16 @@ struct DeactivateRequest<'a> {
     device_id: &'a str,
 }
 
+#[derive(Serialize)]
+struct LemonMigrationRequest<'a> {
+    license_key: &'a str,
+    instance_id: &'a str,
+    device_id: &'a str,
+    device_label: &'a str,
+    app_version: &'a str,
+    os_version: &'a str,
+}
+
 #[derive(Deserialize)]
 struct LeaseResponse {
     ok: bool,
@@ -374,6 +388,13 @@ struct LeaseResponse {
     device_hash: String,
     license: LicenseResponseSummary,
     policy: LeasePolicy,
+}
+
+#[derive(Deserialize)]
+struct LemonMigrationResponse {
+    license_key: String,
+    #[serde(flatten)]
+    lease: LeaseResponse,
 }
 
 #[derive(Deserialize)]
@@ -444,6 +465,35 @@ fn parse_patchtray_response(
             _ => "The license request was rejected.".to_string(),
         });
     Err(LicenseServiceError::api(code, message))
+}
+
+fn parse_lemon_migration_response(
+    response: reqwest::blocking::Response,
+) -> Result<LemonMigrationResponse, LicenseServiceError> {
+    if response.status().is_success() {
+        let parsed = response.json::<LemonMigrationResponse>().map_err(|_| {
+            LicenseServiceError::local("The migration service returned an unreadable response.")
+        })?;
+        if !parsed.lease.ok {
+            return Err(LicenseServiceError::local(
+                "The migration service did not confirm the request.",
+            ));
+        }
+        return Ok(parsed);
+    }
+
+    let status = response.status();
+    let parsed = response.json::<ErrorEnvelope>().ok();
+    Err(LicenseServiceError::api(
+        parsed.as_ref().map(|body| body.error.code.clone()),
+        parsed
+            .map(|body| body.error.message)
+            .unwrap_or_else(|| match status.as_u16() {
+                429 => "Too many migration attempts. Wait a minute and try again.".to_string(),
+                500..=599 => "Legacy-license migration is temporarily unavailable.".to_string(),
+                _ => "The legacy license could not be migrated.".to_string(),
+            }),
+    ))
 }
 
 fn activate_patchtray_license(license_key: &str) -> Result<LocalLicenseState, LicenseServiceError> {
@@ -564,6 +614,22 @@ fn state_from_lease_response(
     })
 }
 
+fn state_from_lemon_migration_response(
+    legacy: &LocalLicenseState,
+    device_id: String,
+    response: LemonMigrationResponse,
+) -> Result<LocalLicenseState, LicenseServiceError> {
+    let mut migrated = state_from_lease_response(
+        &response.license_key,
+        legacy.machine_uid.clone(),
+        device_id,
+        response.lease,
+    )?;
+    migrated.activated_at = legacy.activated_at;
+    migrated.customer_name = legacy.customer_name.clone();
+    Ok(migrated)
+}
+
 fn trusted_public_key_hex(kid: &str) -> Option<&'static str> {
     match kid {
         #[cfg(debug_assertions)]
@@ -642,6 +708,16 @@ fn verify_lease_at(lease: &str, now: i64) -> Result<LeasePayload, String> {
 }
 
 fn activate_lemon_license(license_key: &str) -> Result<LocalLicenseState, LicenseServiceError> {
+    let legacy = activate_lemon_license_legacy(license_key)?;
+    // Migration is deliberately opportunistic. Until the server-side window is
+    // enabled (and during a transient outage), a freshly activated Lemon key
+    // must continue working exactly as it did in the released client.
+    Ok(migrate_lemon_license(&legacy).unwrap_or(legacy))
+}
+
+fn activate_lemon_license_legacy(
+    license_key: &str,
+) -> Result<LocalLicenseState, LicenseServiceError> {
     let instance_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows Desktop".into());
     let response = reqwest::blocking::Client::new()
         .post(format!("{LEMON_API_BASE}/activate"))
@@ -713,6 +789,19 @@ fn activate_lemon_license(license_key: &str) -> Result<LocalLicenseState, Licens
 fn validate_lemon_license(
     state: &LocalLicenseState,
 ) -> Result<LocalLicenseState, LicenseServiceError> {
+    // A successful response is verified before this function returns, so the
+    // caller replaces encrypted local state only after it holds a valid signed
+    // PatchTray lease. Any exchange failure falls through to the old provider
+    // for the duration of the migration window.
+    if let Ok(migrated) = migrate_lemon_license(state) {
+        return Ok(migrated);
+    }
+    validate_lemon_license_legacy(state)
+}
+
+fn validate_lemon_license_legacy(
+    state: &LocalLicenseState,
+) -> Result<LocalLicenseState, LicenseServiceError> {
     let response = reqwest::blocking::Client::new()
         .post(format!("{LEMON_API_BASE}/validate"))
         .form(&[
@@ -762,6 +851,25 @@ fn validate_lemon_license(
         .or(updated.product_name);
     updated.last_verified_at = now_unix();
     Ok(updated)
+}
+
+fn migrate_lemon_license(
+    state: &LocalLicenseState,
+) -> Result<LocalLicenseState, LicenseServiceError> {
+    let device_id = device_id_for_machine(&state.machine_uid);
+    let device_label = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows Desktop".into());
+    let response = patchtray_post(
+        "/v1/licenses/migrate/lemon",
+        &LemonMigrationRequest {
+            license_key: &state.license_key,
+            instance_id: &state.instance_id,
+            device_id: &device_id,
+            device_label: &device_label,
+            app_version: env!("CARGO_PKG_VERSION"),
+            os_version: std::env::consts::OS,
+        },
+    )?;
+    state_from_lemon_migration_response(state, device_id, parse_lemon_migration_response(response)?)
 }
 
 fn deactivate_lemon_license(state: &LocalLicenseState) -> Result<(), LicenseServiceError> {
@@ -888,6 +996,58 @@ mod tests {
         .unwrap();
         assert_eq!(state.schema_version, 1);
         assert_eq!(state.provider, PROVIDER_LEMON);
+        assert!(should_refresh(&state));
+    }
+
+    #[test]
+    fn released_lemon_state_upgrades_to_verified_patchtray_state() {
+        let legacy: LocalLicenseState = serde_json::from_value(serde_json::json!({
+            "license_key": "legacy-key",
+            "instance_id": "legacy-instance",
+            "machine_uid": "machine",
+            "customer_name": "Legacy Customer",
+            "customer_email": "legacy@example.com",
+            "product_name": "PatchTray Pro",
+            "status": "active",
+            "activated_at": 123,
+            "last_verified_at": 456
+        }))
+        .unwrap();
+        let payload = verify_lease(VALID_LEASE).unwrap();
+        let migrated = state_from_lemon_migration_response(
+            &legacy,
+            "00".repeat(32),
+            LemonMigrationResponse {
+                license_key: "PT-MIGRATED-KEY".into(),
+                lease: LeaseResponse {
+                    ok: true,
+                    lease: VALID_LEASE.into(),
+                    activation_id: payload.aid.clone(),
+                    device_hash: payload.dev.clone(),
+                    license: LicenseResponseSummary {
+                        status: payload.st.clone(),
+                        entitlement: payload.ent.clone(),
+                        max_activations: payload.max,
+                        expires_at: payload.lexp,
+                        customer_email_masked: Some("l***@example.com".into()),
+                    },
+                    policy: LeasePolicy {
+                        issued_at: payload.iat,
+                        refresh_after: payload.refresh_after,
+                        valid_until: payload.exp,
+                    },
+                },
+            },
+        )
+        .unwrap();
+
+        assert_eq!(migrated.schema_version, LOCAL_STATE_SCHEMA_VERSION);
+        assert_eq!(migrated.provider, PROVIDER_PATCHTRAY);
+        assert_eq!(migrated.license_key, "PT-MIGRATED-KEY");
+        assert_eq!(migrated.instance_id, payload.aid);
+        assert_eq!(migrated.customer_name.as_deref(), Some("Legacy Customer"));
+        assert_eq!(migrated.activated_at, 123);
+        assert_eq!(migrated.lease.as_deref(), Some(VALID_LEASE));
     }
 
     #[test]
