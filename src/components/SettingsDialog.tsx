@@ -8,7 +8,12 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-import type { DeviceState, LicenseInfo, PluginLibraryItem } from "../types";
+import type {
+  DeviceState,
+  LicenseInfo,
+  LicenseRecoveryRequestResult,
+  PluginLibraryItem,
+} from "../types";
 import { FREE_TIER_VST3_NODE_LIMIT } from "../constants";
 import type { UpdateUiState } from "./UpdateUi";
 
@@ -35,6 +40,8 @@ type SettingsDialogProps = {
   onLicenseKeyChange: (licenseKey: string) => void;
   onActivateLicense: () => Promise<boolean>;
   onDeactivateLicense: () => void;
+  onRequestLicenseRecovery: (email: string) => Promise<LicenseRecoveryRequestResult>;
+  onConfirmLicenseRecovery: (email: string, code: string) => Promise<boolean>;
   onClose: () => void;
   libraryPlugins: PluginLibraryItem[];
   pluginDirs: string[];
@@ -78,6 +85,8 @@ export function SettingsDialog({
   onLicenseKeyChange,
   onActivateLicense,
   onDeactivateLicense,
+  onRequestLicenseRecovery,
+  onConfirmLicenseRecovery,
   onClose,
   libraryPlugins,
   pluginDirs,
@@ -288,6 +297,8 @@ export function SettingsDialog({
                   onLicenseKeyChange={onLicenseKeyChange}
                   onActivateLicense={onActivateLicense}
                   onDeactivateLicense={onDeactivateLicense}
+                  onRequestLicenseRecovery={onRequestLicenseRecovery}
+                  onConfirmLicenseRecovery={onConfirmLicenseRecovery}
                 />
               </div>
             )}
@@ -627,6 +638,8 @@ type LicenseSettingsProps = {
   onLicenseKeyChange: (licenseKey: string) => void;
   onActivateLicense: () => Promise<boolean>;
   onDeactivateLicense: () => void;
+  onRequestLicenseRecovery: (email: string) => Promise<LicenseRecoveryRequestResult>;
+  onConfirmLicenseRecovery: (email: string, code: string) => Promise<boolean>;
 };
 
 function LicenseSettings({
@@ -636,9 +649,18 @@ function LicenseSettings({
   onLicenseKeyChange,
   onActivateLicense,
   onDeactivateLicense,
+  onRequestLicenseRecovery,
+  onConfirmLicenseRecovery,
 }: LicenseSettingsProps) {
   const [activating, setActivating] = useState(false);
   const [activationFailed, setActivationFailed] = useState(false);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [recoveryStep, setRecoveryStep] = useState<"email" | "code">("email");
+  const [recoveryEmail, setRecoveryEmail] = useState("");
+  const [recoveryCode, setRecoveryCode] = useState("");
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryMessage, setRecoveryMessage] = useState("");
+  const [recoveryError, setRecoveryError] = useState("");
 
   const handleActivate = async () => {
     if (activating) return;
@@ -656,6 +678,53 @@ function LicenseSettings({
   const handleDeactivate = () => {
     setActivationFailed(false);
     onDeactivateLicense();
+  };
+
+  const closeRecovery = () => {
+    if (recoveryBusy) return;
+    setRecoveryOpen(false);
+    setRecoveryStep("email");
+    setRecoveryCode("");
+    setRecoveryMessage("");
+    setRecoveryError("");
+  };
+
+  const handleRecoveryRequest = async () => {
+    const email = recoveryEmail.trim();
+    if (!email || recoveryBusy) return;
+    setRecoveryBusy(true);
+    setRecoveryError("");
+    try {
+      const result = await onRequestLicenseRecovery(email);
+      const minutes = Math.max(1, Math.ceil(result.expires_in_seconds / 60));
+      setRecoveryMessage(`${result.message} the code expires in ${minutes} minutes.`);
+      setRecoveryStep("code");
+    } catch {
+      setRecoveryError("recovery request failed. check your network connection and try again.");
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
+
+  const handleRecoveryConfirm = async () => {
+    const code = recoveryCode.replace(/[^a-z0-9]/gi, "").toUpperCase();
+    if (code.length !== 10 || recoveryBusy) return;
+    setRecoveryBusy(true);
+    setRecoveryError("");
+    try {
+      if (await onConfirmLicenseRecovery(recoveryEmail.trim(), code)) {
+        setRecoveryOpen(false);
+        setRecoveryStep("email");
+        setRecoveryCode("");
+        setRecoveryMessage("");
+      } else {
+        setRecoveryError("recovery did not activate patchtray pro. request a new code and try again.");
+      }
+    } catch {
+      setRecoveryError("that recovery code is invalid or expired. request a new code and try again.");
+    } finally {
+      setRecoveryBusy(false);
+    }
   };
 
   return (
@@ -762,6 +831,144 @@ function LicenseSettings({
         )}
 
       </SectionCard>
+
+      <div className="flex flex-col gap-3 border border-[#e5e5e5]/10 bg-[#0a090d] p-4">
+        {!recoveryOpen ? (
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <p className="font-mono text-[11px] tracking-normal text-[#f5f5f5] lowercase">
+                {isProActive ? "replace a lost or exposed key" : "lost your license key?"}
+              </p>
+              <p className="mt-1 font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+                // verify your purchase email to issue a replacement and activate this device.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setRecoveryOpen(true);
+                setRecoveryError("");
+              }}
+              aria-label={isProActive ? "rotate or recover license" : "recover lost license"}
+              className="shrink-0 border border-[#ff6600]/30 px-3 py-1.5 font-mono text-xs tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+            >
+              {isProActive ? "[ rotate or recover license ]" : "[ lost your key? ]"}
+            </button>
+          </div>
+        ) : recoveryStep === "email" ? (
+          <form
+            className="flex flex-col gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleRecoveryRequest();
+            }}
+          >
+            <FieldLabel htmlFor="settings-recovery-email">purchase email</FieldLabel>
+            <input
+              id="settings-recovery-email"
+              type="email"
+              value={recoveryEmail}
+              onChange={(event) => {
+                setRecoveryEmail(event.target.value);
+                setRecoveryError("");
+              }}
+              autoComplete="email"
+              required
+              disabled={recoveryBusy}
+              className="w-full bg-[#0f0e12] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50"
+              placeholder="you@example.com"
+            />
+            <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+              // for privacy, patchtray returns the same response whether or not the address is found.
+            </p>
+            {recoveryError && (
+              <p role="alert" className="font-mono text-[10px] tracking-normal text-[#ef4444] lowercase">
+                // {recoveryError}
+              </p>
+            )}
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                disabled={!recoveryEmail.trim() || recoveryBusy}
+                aria-label="send recovery code"
+                className="border border-[#ff6600]/30 px-4 py-1.5 font-mono text-xs tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+              >
+                {recoveryBusy ? "[ sending… ]" : "[ send recovery code ]"}
+              </button>
+              <button
+                type="button"
+                disabled={recoveryBusy}
+                onClick={closeRecovery}
+                aria-label="cancel license recovery"
+                className="border border-[#e5e5e5]/15 px-4 py-1.5 font-mono text-xs tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] disabled:opacity-30 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+              >
+                [ cancel ]
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form
+            className="flex flex-col gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleRecoveryConfirm();
+            }}
+          >
+            <p role="status" aria-live="polite" className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+              // {recoveryMessage}
+            </p>
+            <FieldLabel htmlFor="settings-recovery-code">recovery code</FieldLabel>
+            <input
+              id="settings-recovery-code"
+              type="text"
+              value={recoveryCode}
+              onChange={(event) => {
+                const normalized = event.target.value.replace(/[^a-z0-9-]/gi, "").toUpperCase();
+                setRecoveryCode(normalized.slice(0, 11));
+                setRecoveryError("");
+              }}
+              autoComplete="one-time-code"
+              inputMode="text"
+              spellCheck={false}
+              disabled={recoveryBusy}
+              placeholder="XXXXX-XXXXX"
+              className="w-full bg-[#0f0e12] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-widest text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50"
+            />
+            <p className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-[10px] tracking-normal text-[#f59e0b] lowercase">
+              // confirming replaces the current license key, signs out all other devices, and activates this device.
+            </p>
+            {recoveryError && (
+              <p role="alert" className="font-mono text-[10px] tracking-normal text-[#ef4444] lowercase">
+                // {recoveryError}
+              </p>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="submit"
+                disabled={recoveryCode.replace(/[^a-z0-9]/gi, "").length !== 10 || recoveryBusy}
+                aria-label="confirm license recovery"
+                className="border border-[#ff6600]/30 px-4 py-1.5 font-mono text-xs tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+              >
+                {recoveryBusy ? "[ replacing… ]" : "[ replace key & activate this device ]"}
+              </button>
+              <button
+                type="button"
+                disabled={recoveryBusy}
+                onClick={() => {
+                  setRecoveryStep("email");
+                  setRecoveryCode("");
+                  setRecoveryMessage("");
+                  setRecoveryError("");
+                }}
+                aria-label="restart license recovery"
+                className="border border-[#e5e5e5]/15 px-4 py-1.5 font-mono text-xs tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] disabled:opacity-30 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+              >
+                [ use another email ]
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
     </div>
   );
 }

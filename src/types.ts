@@ -43,6 +43,11 @@ export interface LicenseInfo {
   valid_until?: number | null;
 }
 
+export interface LicenseRecoveryRequestResult {
+  message: string;
+  expires_in_seconds: number;
+}
+
 /** Nested preferences under settings.json `preferences`. */
 export interface AppPreferences {
   ui_scale: number;

@@ -137,6 +137,28 @@ pub fn deactivate_license(license: tauri::State<'_, AppLicenseState>) -> Result<
     Ok(())
 }
 
+#[tauri::command]
+pub fn request_license_recovery(
+    email: String,
+) -> Result<license_manager::RecoveryRequestResult, String> {
+    license_manager::request_license_recovery(&email).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn confirm_license_recovery(
+    email: String,
+    code: String,
+    license: tauri::State<'_, AppLicenseState>,
+) -> Result<license_manager::LicenseInfo, String> {
+    let state =
+        license_manager::confirm_license_recovery(&email, &code).map_err(|e| e.to_string())?;
+    // The replacement key exists only in this Rust command and the encrypted
+    // DPAPI file. It is never returned to the webview or written to a log.
+    license_manager::save_local_license(&license.license_path, &state)?;
+    *license.state.write().map_err(|e| e.to_string())? = Some(state.clone());
+    Ok(license_manager::LicenseInfo::from_state(&state))
+}
+
 /// Returns persisted app settings from `%APPDATA%/<identifier>/settings.json`.
 #[tauri::command]
 pub fn get_settings(settings: tauri::State<'_, AppSettingsState>) -> Result<AppSettings, String> {

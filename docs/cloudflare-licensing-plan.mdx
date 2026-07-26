@@ -161,7 +161,7 @@ PatchTray sends the license credentials and activation ID. The Worker marks the 
 
 ### Recovery
 
-The recovery endpoint accepts the purchaser's email but always returns the same response whether or not an account exists. If a matching license exists, it sends a time-limited recovery link that rotates the key. Apply rate limits and use Cloudflare Turnstile on a browser-based recovery form if abuse becomes a concern.
+The in-app recovery flow accepts the purchaser's email but always returns the same response whether or not an account exists. If a matching active license exists, PatchTray emails a time-limited, single-use code. Confirming that code rotates the key, deactivates prior devices, activates the requesting device, and stores the replacement key only in the desktop's DPAPI-protected license state. The replacement key is also emailed to the purchaser and is never exposed to the webview. Apply rate limits to both recovery endpoints; there is no browser claim page.
 
 ## D1 Data Model
 
@@ -353,7 +353,7 @@ Automated and manual testing should cover:
 - Refunds and disputes
 - Concurrent activation attempts
 - Stripe, Resend, D1, and Worker outages
-- Email failure with successful claim-page recovery
+- Email failure with successful in-app recovery
 - Lost-key recovery and key rotation
 - Upgrade from an existing PatchTray installation
 

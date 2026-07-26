@@ -341,6 +341,8 @@ pub fn run() {
             commands::get_license_info,
             commands::activate_license,
             commands::deactivate_license,
+            commands::request_license_recovery,
+            commands::confirm_license_recovery,
             commands::set_minimize_to_tray,
             commands::get_settings,
             commands::update_settings,

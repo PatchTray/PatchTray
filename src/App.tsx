@@ -32,7 +32,7 @@ import { UpdateNotice, UpdateRecoveryScreen, type UpdateUiState } from "./compon
 import { useAppDialog } from "./components/AppDialog";
 import { useAppToast } from "./components/AppToast";
 import { eventLabels, channelNames, FREE_TIER_VST3_NODE_LIMIT } from "./constants";
-import type { AppPreferences, AppSettings, DeviceState, EngineEvent, LicenseInfo, PatchNodeData, PluginLibraryItem, Telemetry, ParamDescriptor, TutorialState } from "./types";
+import type { AppPreferences, AppSettings, DeviceState, EngineEvent, LicenseInfo, LicenseRecoveryRequestResult, PatchNodeData, PluginLibraryItem, Telemetry, ParamDescriptor, TutorialState } from "./types";
 import { DEFAULT_APP_SETTINGS, DEFAULT_TUTORIAL_STATE } from "./types";
 import { TutorialChrome } from "./tutorial/TutorialChrome";
 import { useTutorialBridge } from "./tutorial/useTutorialBridge";
@@ -1750,6 +1750,22 @@ function App() {
     setLicenseInfo(await invoke<LicenseInfo>("get_license_info"));
   });
 
+  const requestLicenseRecovery = useCallback(
+    async (email: string): Promise<LicenseRecoveryRequestResult> =>
+      invoke<LicenseRecoveryRequestResult>("request_license_recovery", { email }),
+    [],
+  );
+
+  const confirmLicenseRecovery = useCallback(
+    async (email: string, code: string): Promise<boolean> => {
+      const info = await invoke<LicenseInfo>("confirm_license_recovery", { email, code });
+      setLicenseInfo(info);
+      setLicenseKey("");
+      return info.is_pro === true;
+    },
+    [],
+  );
+
   /** Wizard-only activate: returns success without toast-blocking the flow. */
   const activateLicenseFromWizard = useCallback(async (key: string): Promise<boolean> => {
     try {
@@ -2270,6 +2286,8 @@ function App() {
           onLicenseKeyChange={setLicenseKey}
           onActivateLicense={activateLicense}
           onDeactivateLicense={deactivateLicense}
+          onRequestLicenseRecovery={requestLicenseRecovery}
+          onConfirmLicenseRecovery={confirmLicenseRecovery}
           onClose={() => { setSettingsOpen(false); }}
           libraryPlugins={libraryPlugins}
           pluginDirs={pluginDirs}

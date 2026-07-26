@@ -30,6 +30,20 @@ export const setupTauriMocks = `(function setupTauriMocks() {
       last_verified_at: Date.now(),
     }),
     deactivate_license: () => null,
+    request_license_recovery: () => ({
+      message: "If that address has a PatchTray Pro license, a recovery code has been sent.",
+      expires_in_seconds: 900,
+    }),
+    confirm_license_recovery: () => ({
+      edition: "PatchTray Pro",
+      is_pro: true,
+      customer_email: "t***@example.com",
+      product_name: "PatchTray Pro",
+      provider: "patchtray",
+      status: "active",
+      max_activations: 3,
+      valid_until: 1788000000,
+    }),
     set_minimize_to_tray: () => null,
     get_settings: () => ({
       $schema: "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json",

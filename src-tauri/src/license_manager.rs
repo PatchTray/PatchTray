@@ -301,6 +301,17 @@ pub fn deactivate_license(state: &LocalLicenseState) -> Result<(), LicenseServic
     deactivate_patchtray_license(state)
 }
 
+pub fn request_license_recovery(email: &str) -> Result<RecoveryRequestResult, LicenseServiceError> {
+    request_patchtray_license_recovery(email.trim())
+}
+
+pub fn confirm_license_recovery(
+    email: &str,
+    code: &str,
+) -> Result<LocalLicenseState, LicenseServiceError> {
+    confirm_patchtray_license_recovery(email.trim(), code.trim())
+}
+
 fn patchtray_api_base() -> String {
     if let Ok(value) = std::env::var("PATCHTRAY_LICENSE_API_BASE") {
         let trimmed = value.trim().trim_end_matches('/');
@@ -343,6 +354,34 @@ struct DeactivateRequest<'a> {
     device_id: &'a str,
 }
 
+#[derive(Serialize)]
+struct RecoveryRequest<'a> {
+    email: &'a str,
+}
+
+#[derive(Serialize)]
+struct RecoveryConfirmRequest<'a> {
+    email: &'a str,
+    code: &'a str,
+    device_id: &'a str,
+    device_label: &'a str,
+    app_version: &'a str,
+    os_version: &'a str,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RecoveryRequestResult {
+    pub message: String,
+    pub expires_in_seconds: u64,
+}
+
+#[derive(Deserialize)]
+struct RecoveryRequestResponse {
+    ok: bool,
+    message: String,
+    expires_in_seconds: u64,
+}
+
 #[derive(Deserialize)]
 struct LeaseResponse {
     ok: bool,
@@ -351,6 +390,8 @@ struct LeaseResponse {
     device_hash: String,
     license: LicenseResponseSummary,
     policy: LeasePolicy,
+    #[serde(default)]
+    license_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -410,6 +451,10 @@ fn parse_patchtray_response(
         return Ok(parsed);
     }
 
+    Err(parse_patchtray_error(response))
+}
+
+fn parse_patchtray_error(response: reqwest::blocking::Response) -> LicenseServiceError {
     let status = response.status();
     let parsed = response.json::<ErrorEnvelope>().ok();
     let code = parsed.as_ref().map(|body| body.error.code.clone());
@@ -420,7 +465,7 @@ fn parse_patchtray_response(
             500..=599 => "The license service is temporarily unavailable.".to_string(),
             _ => "The license request was rejected.".to_string(),
         });
-    Err(LicenseServiceError::api(code, message))
+    LicenseServiceError::api(code, message)
 }
 
 fn activate_patchtray_license(license_key: &str) -> Result<LocalLicenseState, LicenseServiceError> {
@@ -495,6 +540,56 @@ fn deactivate_patchtray_license(state: &LocalLicenseState) -> Result<(), License
             }),
         ))
     }
+}
+
+fn request_patchtray_license_recovery(
+    email: &str,
+) -> Result<RecoveryRequestResult, LicenseServiceError> {
+    let response = patchtray_post("/v1/licenses/recover", &RecoveryRequest { email })?;
+    if !response.status().is_success() {
+        return Err(parse_patchtray_error(response));
+    }
+    let parsed = response.json::<RecoveryRequestResponse>().map_err(|_| {
+        LicenseServiceError::local("The license service returned an unreadable response.")
+    })?;
+    if !parsed.ok {
+        return Err(LicenseServiceError::local(
+            "The license service did not confirm the recovery request.",
+        ));
+    }
+    Ok(RecoveryRequestResult {
+        message: parsed.message,
+        expires_in_seconds: parsed.expires_in_seconds,
+    })
+}
+
+fn confirm_patchtray_license_recovery(
+    email: &str,
+    code: &str,
+) -> Result<LocalLicenseState, LicenseServiceError> {
+    let machine_uid = current_machine_uid().map_err(LicenseServiceError::local)?;
+    let device_id = device_id_for_machine(&machine_uid);
+    let device_label = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows Desktop".into());
+    let response = patchtray_post(
+        "/v1/licenses/recover/confirm",
+        &RecoveryConfirmRequest {
+            email,
+            code,
+            device_id: &device_id,
+            device_label: &device_label,
+            app_version: env!("CARGO_PKG_VERSION"),
+            os_version: std::env::consts::OS,
+        },
+    )?;
+    let mut parsed = parse_patchtray_response(response)?;
+    let new_key = parsed
+        .license_key
+        .take()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            LicenseServiceError::local("The recovery response did not contain a replacement key.")
+        })?;
+    state_from_lease_response(&new_key, machine_uid, device_id, parsed)
 }
 
 fn state_from_lease_response(
@@ -758,6 +853,40 @@ mod tests {
         let mut mismatched = state;
         mismatched.device_hash = Some("00".repeat(32));
         assert!(!is_entitled_at(&mismatched, 1_782_950_460));
+    }
+
+    #[test]
+    fn recovery_request_sends_only_the_purchase_email() {
+        let body = serde_json::to_value(RecoveryRequest {
+            email: "test@example.com",
+        })
+        .unwrap();
+        assert_eq!(body, serde_json::json!({ "email": "test@example.com" }));
+    }
+
+    #[test]
+    fn recovery_confirmation_contains_device_context_without_a_license_key() {
+        let body = serde_json::to_value(RecoveryConfirmRequest {
+            email: "test@example.com",
+            code: "ABCDE12345",
+            device_id: "00ff",
+            device_label: "Studio PC",
+            app_version: "1.2.3",
+            os_version: "Windows 11",
+        })
+        .unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "email": "test@example.com",
+                "code": "ABCDE12345",
+                "device_id": "00ff",
+                "device_label": "Studio PC",
+                "app_version": "1.2.3",
+                "os_version": "Windows 11"
+            })
+        );
+        assert!(body.get("license_key").is_none());
     }
 
     #[test]
