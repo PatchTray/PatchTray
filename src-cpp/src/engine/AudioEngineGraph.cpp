@@ -257,7 +257,8 @@ PluginHandle AudioEngine::Impl::create_plugin_instance(const juce::String& path,
     return hosted;
 }
 
-void AudioEngine::Impl::set_graph(const std::string& graph_json) {
+void AudioEngine::Impl::set_graph(const std::string& graph_json,
+                                  std::uint32_t max_plugin_nodes) {
     bool graph_published = false;
     try {
         if (graph_json.size() > safety_limits::kGraphJsonBytes) {
@@ -297,6 +298,7 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json) {
         std::unordered_map<std::string, std::size_t> validated_index;
         validated_index.reserve(static_cast<std::size_t>(nodes_array->size()));
         std::size_t total_state_bytes = 0;
+        std::size_t plugin_node_count = 0;
 
         for (const auto& node_value : *nodes_array) {
             if (!node_value.isObject()) {
@@ -378,8 +380,22 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json) {
                 }
             }
 
+            if (node.kind == NodeKind::Plugin) {
+                ++plugin_node_count;
+            }
+
             validated_index.emplace(key, validated_nodes.size());
             validated_nodes.push_back(std::move(validated));
+        }
+
+        // The entitlement limit is re-checked here, on the far side of the FFI
+        // boundary, so a graph that reached the engine without authorization
+        // cannot host plug-ins even if the Rust-side check were bypassed. The
+        // native safety cap still applies independently of entitlement.
+        const auto authorized_plugin_nodes = std::min<std::size_t>(
+            static_cast<std::size_t>(max_plugin_nodes), safety_limits::kGraphNodes);
+        if (plugin_node_count > authorized_plugin_nodes) {
+            throw std::runtime_error("authorized plugin node limit exceeded");
         }
 
         std::vector<Connection> validated_connections;

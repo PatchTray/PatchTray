@@ -89,9 +89,21 @@ export interface AppSettings {
   plugin_directories: string[];
   setup: SetupState;
   tutorial: TutorialState;
-  /** Last selected/saved preset name. Free tier may only use this single preset. */
-  active_preset: string;
+  /**
+   * Last selected/saved preset name. Free tier may only use this single preset.
+   *
+   * Read-only from the frontend: the backend writes it after an authorized
+   * preset save, load, rename, or delete, and rejects it as an input. See
+   * {@link SettingsUpdate}.
+   */
+  readonly active_preset: string;
 }
+
+/**
+ * The settings document `update_settings` accepts — {@link AppSettings} without
+ * `active_preset`, which is entitlement state owned by the backend.
+ */
+export type SettingsUpdate = Omit<AppSettings, "active_preset">;
 
 export const SETTINGS_SCHEMA_URL =
   "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json";

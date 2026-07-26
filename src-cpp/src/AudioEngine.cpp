@@ -412,7 +412,7 @@ void AudioEngine::Impl::handle_command(const Command& c) {
             resize_editor(juce::String(c.payload));
             break;
         case cmd_kind::kSetGraph:
-            set_graph(c.payload);
+            set_graph(c.payload, c.max_plugin_nodes);
             break;
         case cmd_kind::kGetGraph:
             get_graph();

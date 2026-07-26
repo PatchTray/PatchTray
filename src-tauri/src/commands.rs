@@ -2,17 +2,12 @@ use std::fs;
 use std::path::Path;
 use crate::bridge::ffi;
 use crate::state::{self, EngineState, AppLicenseState, AppSettingsState, PendingSave, cmd_kind};
+use crate::preset_policy;
 use crate::presets;
 use crate::settings::{self, AppSettings};
 use crate::utils;
 use crate::license_manager;
 use tauri_plugin_autostart::ManagerExt;
-
-const FREE_TIER_VST3_NODE_LIMIT: usize = 4;
-
-fn exceeds_free_tier_vst3_node_limit(graph_json: &str) -> Result<bool, String> {
-    Ok(presets::vst3_node_count(graph_json)? > FREE_TIER_VST3_NODE_LIMIT)
-}
 
 /// The launch argument the autostart plugin appends to the HKCU Run entry.
 /// This is the single source of truth — `lib.rs` registers it with the
@@ -79,33 +74,27 @@ pub fn engine_running(state: tauri::State<'_, EngineState>) -> Result<bool, Stri
     Ok(ffi::engine_is_running(engine))
 }
 
-/// Enqueues a command for the engine control thread. `cmd_type` is mapped to a
-/// numeric discriminant; `payload` is passed through verbatim.
+/// Sets the input and output gain in decibels.
+///
+/// Deliberately typed: this replaced a generic `send_command(cmd_type, payload)`
+/// bridge that let any caller name an arbitrary engine command — including
+/// `set_graph` — and hand it an unvalidated payload. Every engine command now
+/// has its own IPC entry point carrying its own arguments and its own checks.
 #[tauri::command]
-pub fn send_command(
-    cmd_type: String,
-    payload: String,
+pub fn set_gain(
+    input_gain_db: f64,
+    output_gain_db: f64,
     state: tauri::State<'_, EngineState>,
 ) -> Result<(), String> {
-    let kind = match cmd_type.as_str() {
-        "ping" => cmd_kind::PING,
-        "set_gain" => cmd_kind::SET_GAIN,
-        "enumerate_devices" => cmd_kind::ENUMERATE_DEVICES,
-        "open_device" => cmd_kind::OPEN_DEVICE,
-        "close_device" => cmd_kind::CLOSE_DEVICE,
-        "load_plugin" => cmd_kind::LOAD_PLUGIN,
-        "get_plugin_state" => cmd_kind::GET_PLUGIN_STATE,
-        "set_plugin_state" => cmd_kind::SET_PLUGIN_STATE,
-        "open_plugin_editor" => cmd_kind::OPEN_PLUGIN_EDITOR,
-        "close_plugin_editor" => cmd_kind::CLOSE_PLUGIN_EDITOR,
-        "set_graph" => cmd_kind::SET_GRAPH,
-        "get_plugin_params" => cmd_kind::GET_PLUGIN_PARAMS,
-        "set_param" => cmd_kind::SET_PARAM,
-        "noop" => cmd_kind::NOOP,
-        other => return Err(format!("unknown command type: {other}")),
-    };
-
-    state::enqueue_engine_command(&state, kind, payload)
+    if !input_gain_db.is_finite() || !output_gain_db.is_finite() {
+        return Err("gain must be a finite number of decibels".into());
+    }
+    let payload = serde_json::json!({
+        "input_gain_db": input_gain_db,
+        "output_gain_db": output_gain_db,
+    })
+    .to_string();
+    state::enqueue_engine_command(&state, cmd_kind::SET_GAIN, payload)
 }
 
 #[tauri::command]
@@ -181,9 +170,13 @@ pub fn get_settings(settings: tauri::State<'_, AppSettingsState>) -> Result<AppS
 /// manager is best-effort restored to the prior persisted setting (which is
 /// still on disk) before returning the failure. Settings/tray locks are not
 /// held across autostart manager calls.
+///
+/// `next` is a [`settings::SettingsUpdate`], not a full `AppSettings`:
+/// `active_preset` is entitlement state and is carried over from the currently
+/// held document rather than accepted from the caller.
 #[tauri::command]
 pub fn update_settings(
-    next: AppSettings,
+    next: settings::SettingsUpdate,
     app: tauri::AppHandle,
     settings: tauri::State<'_, AppSettingsState>,
     tray: tauri::State<'_, state::MinimizeToTrayState>,
@@ -201,7 +194,7 @@ pub fn update_settings(
     // could clamp it — start_with_windows is a bool, so no clamping applies,
     // but we validate the full document first to avoid an OS change for an
     // otherwise-invalid settings payload).
-    let mut normalized = next.clone();
+    let mut normalized = next.into_settings(prior_settings.active_preset.clone());
     settings::normalize_settings(&mut normalized);
     settings::validate_settings(&normalized)?;
 
@@ -444,22 +437,15 @@ pub fn close_plugin_editor(
 
 /// Applies a routing graph snapshot. The graph is JSON so the UI can evolve
 /// independently while the C++ control thread owns validation and plugin reuse.
+/// Authorization (and the effective plug-in node limit handed to the engine) is
+/// owned by `state::apply_authorized_graph`.
 #[tauri::command]
 pub fn set_graph(
     graph_json: String,
     state: tauri::State<'_, EngineState>,
     license: tauri::State<'_, AppLicenseState>,
 ) -> Result<(), String> {
-    // Reject by UTF-8 byte length before the license helper parses the JSON.
-    // Native validation remains authoritative, but an oversized request should
-    // never spend time or memory in Rust-side semantic parsing first.
-    state::validate_engine_command_payload_size(graph_json.len())?;
-    if !state::has_pro_license(&license) && exceeds_free_tier_vst3_node_limit(&graph_json)? {
-        return Err(format!(
-            "Free tier is limited to {FREE_TIER_VST3_NODE_LIMIT} VST3 nodes. Please purchase PatchTray Pro."
-        ));
-    }
-    state::enqueue_engine_command(&state, cmd_kind::SET_GRAPH, graph_json)
+    state::apply_authorized_graph(&state, &license, graph_json)
 }
 
 /// Scan the presets directory and return all decoded display names (sorted).
@@ -488,6 +474,10 @@ fn read_active_preset(settings: &AppSettingsState) -> String {
 }
 
 /// Update `active_preset` in the shared settings state + persist to disk.
+///
+/// The only writer of `active_preset`, and only ever called after an authorized
+/// save, load, rename, or delete. The field is absent from the settings document
+/// the frontend may submit, so this is the sole path by which it changes.
 fn write_active_preset(
     settings_state: &AppSettingsState,
     new_active: &str,
@@ -510,6 +500,17 @@ fn write_active_preset(
     Ok(())
 }
 
+/// Record the authorized preset slot after the operation that earned it.
+///
+/// A failure here cannot undo work that already succeeded, so it is non-fatal —
+/// but it must not pass silently: this name is what keeps a Free installation
+/// with several presets on disk pointed at the right slot.
+fn record_active_preset(settings_state: &AppSettingsState, new_active: &str) {
+    if let Err(error) = write_active_preset(settings_state, new_active) {
+        eprintln!("presets: failed to persist the active preset name: {error}");
+    }
+}
+
 /// Starts an async preset save. Returns immediately after enqueueing GET_GRAPH.
 /// Completion is delivered via the `preset-saved` Tauri event:
 /// `{ "ok": true, "name": "..." }` or `{ "ok": false, "name": "...", "error": "..." }`.
@@ -530,17 +531,10 @@ pub fn save_preset(
     let trimmed_name = name.trim().to_string();
 
     if !state::has_pro_license(&license) {
-        // Free tier: allow exactly one preset slot.
+        // Free tier: one slot, derived from what is actually on disk.
         let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
         let active = read_active_preset(&settings);
-        let name_exists = existing.iter().any(|n| *n == trimmed_name);
-        // Allow if: no presets on disk, name equals active, name is the only existing file,
-        // or the existing set is empty.
-        let allow = existing.is_empty()
-            || (!active.is_empty() && trimmed_name == active)
-            || (existing.len() == 1 && (name_exists || trimmed_name == existing[0]))
-            || name_exists;
-        if !allow {
+        if !preset_policy::can_save(&existing, &active, &trimmed_name, false) {
             return Err(
                 "Free tier is limited to 1 preset. Overwrite your existing preset or upgrade to PatchTray Pro.".into(),
             );
@@ -564,7 +558,7 @@ pub fn save_preset(
     drop(pending);
 
     // Track the free slot only after the capture command was accepted.
-    let _ = write_active_preset(&settings, &trimmed_name);
+    record_active_preset(&settings, &trimmed_name);
     Ok(())
 }
 
@@ -579,27 +573,30 @@ pub fn load_preset(
     let trimmed_name = name.trim().to_string();
 
     if !state::has_pro_license(&license) {
-        // Free tier: only the active preset may be loaded.
+        // Free tier: only the single authorized slot may be loaded.
+        let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
         let active = read_active_preset(&settings);
-        if active.is_empty() {
-            return Err("No active free-tier preset. Save one first or upgrade to Pro.".into());
-        }
-        if trimmed_name != active {
-            return Err(
-                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets.".into(),
-            );
-        }
-        let path = presets::preset_path(&state.presets_dir, &trimmed_name);
-        if !path.exists() {
-            return Err("No active free-tier preset. Save one first or upgrade to Pro.".into());
+        match preset_policy::free_slot(&existing, &active) {
+            None => {
+                return Err("No active free-tier preset. Save one first or upgrade to Pro.".into())
+            }
+            Some(slot) if slot != trimmed_name => {
+                return Err(
+                    "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets.".into(),
+                )
+            }
+            Some(_) => {}
         }
     }
 
     let path = presets::preset_path(&state.presets_dir, &trimmed_name);
     let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    state::enqueue_engine_command(&state, cmd_kind::SET_GRAPH, content.clone())?;
+    // A preset file is untrusted input: it may have been written while the
+    // installation was Pro, or edited by hand. It gets the same authorization
+    // as a live canvas update.
+    state::apply_authorized_graph(&state, &license, content.clone())?;
     // Keep active_preset in sync on load for consistency.
-    let _ = write_active_preset(&settings, &trimmed_name);
+    record_active_preset(&settings, &trimmed_name);
     Ok(content)
 }
 
@@ -610,19 +607,12 @@ pub fn list_presets(
     settings: tauri::State<'_, AppSettingsState>,
 ) -> Result<Vec<String>, String> {
     let names = list_preset_names(&state.presets_dir)?;
-    if state::has_pro_license(&license) {
-        return Ok(names);
-    }
-    // Free tier: only expose the active preset if it exists on disk.
     let active = read_active_preset(&settings);
-    if active.is_empty() {
-        return Ok(Vec::new());
-    }
-    if names.iter().any(|n| *n == active) {
-        Ok(vec![active])
-    } else {
-        Ok(Vec::new())
-    }
+    Ok(preset_policy::visible(
+        &names,
+        &active,
+        state::has_pro_license(&license),
+    ))
 }
 
 #[tauri::command]
@@ -636,8 +626,9 @@ pub fn delete_preset(
     let trimmed_name = name.trim().to_string();
 
     if !state::has_pro_license(&license) {
+        let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
         let active = read_active_preset(&settings);
-        if trimmed_name != active {
+        if !preset_policy::can_access(&existing, &active, &trimmed_name, false) {
             return Err(
                 "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets.".into(),
             );
@@ -653,7 +644,7 @@ pub fn delete_preset(
     if existed {
         let active = read_active_preset(&settings);
         if trimmed_name == active {
-            let _ = write_active_preset(&settings, "");
+            record_active_preset(&settings, "");
         }
     }
     Ok(())
@@ -676,8 +667,9 @@ pub fn rename_preset(
     }
 
     if !state::has_pro_license(&license) {
+        let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
         let active = read_active_preset(&settings);
-        if old_trimmed != active {
+        if !preset_policy::can_access(&existing, &active, &old_trimmed, false) {
             return Err(
                 "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets.".into(),
             );
@@ -696,7 +688,7 @@ pub fn rename_preset(
     // If the renamed preset was active, update active_preset to the new name.
     let active = read_active_preset(&settings);
     if old_trimmed == active {
-        let _ = write_active_preset(&settings, &new_trimmed);
+        record_active_preset(&settings, &new_trimmed);
     }
     Ok(())
 }
@@ -796,20 +788,40 @@ pub fn pick_folder() -> Result<Option<String>, String> {
 mod tests {
     use super::*;
 
+    /// The generic `send_command(cmd_type, payload)` bridge accepted the string
+    /// `"set_graph"` and forwarded an arbitrary payload to the engine without
+    /// consulting the license. It must stay gone from the invoke handler — an
+    /// unregistered command is not reachable over IPC at all.
     #[test]
-    fn free_tier_allows_four_vst3_nodes_and_rejects_five() {
-        let graph_with = |count: usize| {
-            let nodes = (0..count)
-                .map(|index| serde_json::json!({
-                    "id": format!("plugin-{index}"),
-                    "type": "plugin"
-                }))
-                .collect::<Vec<_>>();
-            serde_json::json!({ "nodes": nodes }).to_string()
-        };
+    fn no_generic_engine_command_bridge_is_registered() {
+        let lib_source = include_str!("lib.rs");
+        assert!(
+            !lib_source.contains("commands::send_command"),
+            "the generic send_command IPC bridge must not be registered"
+        );
+        assert!(
+            lib_source.contains("commands::set_gain"),
+            "the typed set_gain command replaced it and must stay registered"
+        );
+    }
 
-        assert!(!exceeds_free_tier_vst3_node_limit(&graph_with(4)).unwrap());
-        assert!(exceeds_free_tier_vst3_node_limit(&graph_with(5)).unwrap());
+    /// `active_preset` is entitlement state. A submitted settings document must
+    /// not be able to carry one, no matter what the caller puts in the JSON.
+    #[test]
+    fn a_submitted_settings_document_cannot_carry_an_active_preset() {
+        let submitted = serde_json::json!({
+            "selected_device": "Some Driver",
+            "preferences": { "ui_scale": 110 },
+            "plugin_directories": [],
+            "active_preset": "attacker-chosen",
+        })
+        .to_string();
+
+        let update: settings::SettingsUpdate = serde_json::from_str(&submitted).unwrap();
+        let merged = update.into_settings("mine".to_string());
+
+        assert_eq!(merged.active_preset, "mine");
+        assert_eq!(merged.selected_device, "Some Driver");
     }
 
     #[test]

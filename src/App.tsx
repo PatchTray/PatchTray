@@ -32,7 +32,7 @@ import { UpdateNotice, UpdateRecoveryScreen, type UpdateUiState } from "./compon
 import { useAppDialog } from "./components/AppDialog";
 import { useAppToast } from "./components/AppToast";
 import { eventLabels, channelNames, FREE_TIER_VST3_NODE_LIMIT } from "./constants";
-import type { AppPreferences, AppSettings, DeviceState, EngineEvent, LicenseInfo, LicenseRecoveryRequestResult, PatchNodeData, PluginLibraryItem, Telemetry, ParamDescriptor, TutorialState } from "./types";
+import type { AppPreferences, AppSettings, DeviceState, EngineEvent, LicenseInfo, LicenseRecoveryRequestResult, PatchNodeData, PluginLibraryItem, SettingsUpdate, Telemetry, ParamDescriptor, TutorialState } from "./types";
 import { DEFAULT_APP_SETTINGS, DEFAULT_TUTORIAL_STATE } from "./types";
 import { TutorialChrome } from "./tutorial/TutorialChrome";
 import { useTutorialBridge } from "./tutorial/useTutorialBridge";
@@ -43,7 +43,6 @@ type SettingsPatch = {
   plugin_directories?: string[];
   setup?: AppSettings["setup"];
   tutorial?: AppSettings["tutorial"];
-  active_preset?: string;
 };
 import { graphToFlow, parseJson, serializeGraph, graphSignature, normalizeParamPages, setParamPageGrid, appendEmptyParamPage, filterEligibleNodeParams, clampParamPage, resolveTotalParamPages } from "./utils/graphUtils";
 
@@ -890,11 +889,15 @@ function App() {
     });
   }, []);
 
-  /** Build + validate-save the full settings document (backend schema). */
+  /**
+   * Build + validate-save the settings document (backend schema).
+   * `active_preset` is intentionally absent: the backend owns it and carries it
+   * over from its own state.
+   */
   const persistSettings = useCallback(async (patch: SettingsPatch) => {
     if (!settingsHydrated.current) return;
     const prev = settingsRef.current;
-    const next: AppSettings = {
+    const next: SettingsUpdate = {
       selected_device: patch.selected_device ?? prev.selected_device,
       preferences: {
         ...prev.preferences,
@@ -904,7 +907,6 @@ function App() {
       // Preserve setup gate across partial preference writes.
       setup: patch.setup ?? prev.setup ?? DEFAULT_APP_SETTINGS.setup,
       tutorial: patch.tutorial ?? prev.tutorial ?? DEFAULT_APP_SETTINGS.tutorial,
-      active_preset: patch.active_preset ?? prev.active_preset ?? DEFAULT_APP_SETTINGS.active_preset,
     };
     try {
       const saved = await invoke<AppSettings>("update_settings", { next });
@@ -1228,17 +1230,13 @@ function App() {
           if (Array.isArray(settings.plugin_directories) && settings.plugin_directories.length > 0) {
             setPluginDirs(settings.plugin_directories);
           }
-          // Hydrate selectedPreset from settings.active_preset (authoritative source).
-          // Optional one-time migrate from localStorage if settings active_preset is empty.
+          // Hydrate selectedPreset from settings.active_preset (authoritative
+          // source, written by the backend after an authorized save or load).
+          // When it is empty and a single preset exists, the backend adopts that
+          // file as the free-tier slot, so no client-side migration is needed.
           const savedActivePreset = (settings.active_preset ?? "").trim();
           if (savedActivePreset) {
             setSelectedPreset(savedActivePreset);
-          } else {
-            const legacy = localStorage.getItem("selectedPreset");
-            if (legacy) {
-              setSelectedPreset(legacy);
-              void persistSettings({ active_preset: legacy });
-            }
           }
           // Backend migrates missing setup key → completed:true for existing installs.
           // Cold install (defaults) has completed:false → intro + wizard.
@@ -1313,12 +1311,9 @@ function App() {
         clearTimeout(pendingGainTimeout.current);
         pendingGainTimeout.current = null;
       }
-      invoke("send_command", {
-        cmdType: "set_gain",
-        payload: JSON.stringify({
-          input_gain_db: input,
-          output_gain_db: output,
-        }),
+      invoke("set_gain", {
+        inputGainDb: input,
+        outputGainDb: output,
       }).catch((e) => console.error("Failed to set gain:", e));
     };
 
@@ -1576,15 +1571,9 @@ function App() {
     return () => cancelAnimationFrame(frameId);
   }, [presetLoadedEpoch, reactFlowInstance, windowRevealed]);
 
-  // Persist active_preset to settings.json when selection changes (authoritative source).
-  // Skip no-ops so boot hydration cannot wipe a saved active_preset with "".
-  useEffect(() => {
-    if (!settingsHydrated.current) return;
-    const current = (settingsRef.current.active_preset ?? "").trim();
-    const next = selectedPreset.trim();
-    if (current === next) return;
-    void persistSettings({ active_preset: selectedPreset });
-  }, [selectedPreset, persistSettings]);
+  // `active_preset` is not persisted from here. The backend records it as part
+  // of an authorized save, load, rename, or delete, so selection state in the UI
+  // can never become a source of preset authorization.
 
   // After the engine is up, restore the last selected preset (if it still exists).
   // Backend list_presets filters free tier to the active preset only.
@@ -1810,19 +1799,22 @@ function App() {
       ? { completed: false, skipped: false, current_step: 1, completed_at: null }
       : { completed: false, skipped: true, current_step: 0, completed_at: null };
 
-    const next: AppSettings = {
-      ...settingsRef.current,
-      selected_device: selected || settingsRef.current.selected_device || "",
+    // Listed field by field rather than spread from the current document:
+    // `active_preset` is backend-owned and must not be echoed back as an input.
+    const current = settingsRef.current;
+    const next: SettingsUpdate = {
+      $schema: current.$schema,
+      selected_device: selected || current.selected_device || "",
       preferences: {
-        ...settingsRef.current.preferences,
+        ...current.preferences,
         ui_scale: draft.uiScale,
         start_with_windows: draft.startWithWindows,
         minimize_to_system_tray: draft.minimizeToTray,
         hardware_acceleration: draft.hardwareAcceleration,
       },
       plugin_directories:
-        settingsRef.current.plugin_directories?.length > 0
-          ? settingsRef.current.plugin_directories
+        current.plugin_directories?.length > 0
+          ? current.plugin_directories
           : DEFAULT_APP_SETTINGS.plugin_directories,
       setup: {
         completed: true,
@@ -1830,7 +1822,6 @@ function App() {
         skipped: draft.skippedAny,
       },
       tutorial: tutorialPatch,
-      active_preset: settingsRef.current.active_preset ?? "",
     };
 
     try {
@@ -1850,7 +1841,8 @@ function App() {
       console.error("Failed to persist setup settings:", e);
       showToast("failed to save setup: " + String(e).toLowerCase(), { type: "error" });
       // Still dismiss so the user is not trapped; they can re-open settings.
-      settingsRef.current = next;
+      // active_preset is backend-owned, so the last known value carries over.
+      settingsRef.current = { ...next, active_preset: current.active_preset };
     } finally {
       setupInProgressRef.current = false;
       setShowSetupIntro(false);

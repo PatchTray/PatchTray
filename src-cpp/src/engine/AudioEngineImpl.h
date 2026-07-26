@@ -219,7 +219,10 @@ struct AudioEngine::Impl {
                                         int bs,
                                         juce::String& error);
 
-    void set_graph(const std::string& graph_json);
+    // `max_plugin_nodes` is the entitlement decision made by the licensing
+    // layer and revalidated here. It is deliberately required rather than
+    // defaulted: a caller that cannot state a limit has not authorized a graph.
+    void set_graph(const std::string& graph_json, std::uint32_t max_plugin_nodes);
 
     void get_graph();
 

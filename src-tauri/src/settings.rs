@@ -138,8 +138,65 @@ pub struct AppSettings {
     pub tutorial: TutorialState,
     /// Last selected/saved preset name. Free tier may only use this single
     /// preset when multiple files exist. Empty string means none selected.
+    ///
+    /// Authorization state: written by Rust only, after an authorized preset
+    /// save, load, rename, or delete. It is deliberately absent from
+    /// [`SettingsUpdate`], the document the frontend may submit.
     #[serde(default)]
     pub active_preset: String,
+}
+
+/// The settings document the frontend may write.
+///
+/// A mirror of [`AppSettings`] minus `active_preset`. Splitting the type — as
+/// opposed to filtering the field after deserialization — means there is no
+/// representation in which a submitted `active_preset` exists at all, so no
+/// future edit to the update path can accidentally begin honouring one. Unknown
+/// keys are ignored rather than rejected, keeping older frontends compatible.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SettingsUpdate {
+    #[serde(rename = "$schema", default = "settings_schema_url")]
+    pub schema: String,
+    pub selected_device: String,
+    pub preferences: Preferences,
+    pub plugin_directories: Vec<String>,
+    #[serde(default)]
+    pub setup: SetupState,
+    #[serde(default)]
+    pub tutorial: TutorialState,
+}
+
+impl Default for SettingsUpdate {
+    /// Mirrors [`AppSettings::default`] so a document that omits keys lands on
+    /// the same defaults it would have on a cold install.
+    fn default() -> Self {
+        let defaults = AppSettings::default();
+        Self {
+            schema: defaults.schema,
+            selected_device: defaults.selected_device,
+            preferences: defaults.preferences,
+            plugin_directories: defaults.plugin_directories,
+            setup: defaults.setup,
+            tutorial: defaults.tutorial,
+        }
+    }
+}
+
+impl SettingsUpdate {
+    /// Combine a frontend-submitted document with the server-held
+    /// `active_preset`, which the caller reads from authoritative state.
+    pub fn into_settings(self, active_preset: String) -> AppSettings {
+        AppSettings {
+            schema: self.schema,
+            selected_device: self.selected_device,
+            preferences: self.preferences,
+            plugin_directories: self.plugin_directories,
+            setup: self.setup,
+            tutorial: self.tutorial,
+            active_preset,
+        }
+    }
 }
 
 impl Default for AppSettings {

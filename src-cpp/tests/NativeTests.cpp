@@ -78,6 +78,12 @@ namespace limits = patchtray::safety_limits;
 constexpr std::uint32_t kPing = 1;
 constexpr std::uint32_t kSetGraph = 13;
 
+// The entitlement limit a Pro installation authorizes: the native safety cap.
+// Tests that are not about entitlement pass this so the tier check never
+// shadows the validation failure they are actually asserting.
+constexpr std::uint32_t kUnlimitedPlugins =
+    static_cast<std::uint32_t>(limits::kGraphNodes);
+
 static_assert(limits::kGraphJsonBytes == 16u * limits::kMiB);
 static_assert(limits::kGraphNodes == 128);
 static_assert(limits::kGraphConnections == 512);
@@ -585,7 +591,7 @@ void test_01_transactional_graph_failure() {
     auto* const original_graph = impl.active_graph.get();
     const auto original_generation = impl.active_graph->generation;
     const auto original_count = handle.use_count();
-    impl.set_graph(plugin_graph("missing://reusable", false));
+    impl.set_graph(plugin_graph("missing://reusable", false), kUnlimitedPlugins);
 
     PT_REQUIRE(impl.active_graph.get() == original_graph);
     PT_REQUIRE(impl.active_graph->generation == original_generation);
@@ -624,7 +630,7 @@ void test_02_state_uses_fresh_unpublished_instance() {
             impl.plugin_cache.at("p").plugin == old &&
             &replacement != old_raw;
     };
-    impl.set_graph(plugin_graph(plugin_path.toStdString(), true));
+    impl.set_graph(plugin_graph(plugin_path.toStdString(), true), kUnlimitedPlugins);
     PT_REQUIRE(impl.active_graph.get() != original_graph);
     PT_REQUIRE(impl.plugin_cache.at("p").plugin != old);
     PT_REQUIRE(old_raw->set_state_calls.load() == 0);
@@ -821,12 +827,12 @@ void test_05_retirement_generations_and_cap() {
             PT_REQUIRE_DETAIL(false, "graph A callback did not reach processBlock");
         }
 
-        impl.set_graph(valid_io_graph());
+        impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
         auto* const graph_b_raw = impl.active_graph.get();
         const bool b_published = graph_b_raw != nullptr &&
                                  graph_b_raw != graph_a_raw &&
                                  graph_b_raw->generation == 2;
-        impl.set_graph(valid_io_graph());
+        impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
         auto* const graph_c_raw = impl.active_graph.get();
         const bool c_published = graph_c_raw != nullptr &&
                                  graph_c_raw != graph_b_raw &&
@@ -892,7 +898,7 @@ void test_05_retirement_generations_and_cap() {
     impl.audio_callback.completed_graph_generation_.store(0,
                                                            std::memory_order_release);
     impl.audio_callback_registered.store(true, std::memory_order_release);
-    impl.set_graph(valid_io_graph());
+    impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
     impl.audio_callback_registered.store(false, std::memory_order_release);
     PT_REQUIRE(impl.active_graph.get() == active_before);
     PT_REQUIRE(impl.retired_graphs.size() == limits::kRetiredGraphs);
@@ -1166,11 +1172,12 @@ void test_10_json_roundtrip_and_nul_policy() {
     AudioEngine engine;
     std::string raw_nul = valid_io_graph();
     raw_nul.insert(raw_nul.begin() + 2, '\0');
-    engine.impl_->set_graph(raw_nul);
+    engine.impl_->set_graph(raw_nul, kUnlimitedPlugins);
     auto events = drain_events(engine);
     PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, "embedded NUL byte"));
     engine.impl_->set_graph(
-        R"({"nodes":[{"id":"bad\u0000id","type":"input","num_inputs":0,"num_outputs":1}],"connections":[]})");
+        R"({"nodes":[{"id":"bad\u0000id","type":"input","num_inputs":0,"num_outputs":1}],"connections":[]})",
+        kUnlimitedPlugins);
     events = drain_events(engine);
     PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR,
                               "embedded U+0000 value"));
@@ -1209,7 +1216,8 @@ std::string oversized_state_graph() {
 void test_11_graph_validation_precedes_plugin_creation() {
     AudioEngine engine;
     PT_REQUIRE(engine.start());
-    PT_REQUIRE(engine.send_command(Command{kSetGraph, 1, valid_io_graph()}));
+    PT_REQUIRE(engine.send_command(
+        Command{kSetGraph, 1, valid_io_graph(), kUnlimitedPlugins}));
     (void) require_event(engine, patchtray::EVENT_ACK, "graph snapshot applied");
 
     struct InvalidGraph {
@@ -1333,7 +1341,8 @@ void test_11_graph_validation_precedes_plugin_creation() {
     const auto next_generation = engine.impl_->next_graph_generation;
     std::uint64_t id = 10;
     for (const auto& item : invalid) {
-        PT_REQUIRE_DETAIL(engine.send_command(Command{kSetGraph, id++, item.json}),
+        PT_REQUIRE_DETAIL(engine.send_command(
+                              Command{kSetGraph, id++, item.json, kUnlimitedPlugins}),
                           item.name);
         const auto event = require_event(engine, patchtray::EVENT_ERROR,
                                          item.expected);
@@ -1347,7 +1356,7 @@ void test_11_graph_validation_precedes_plugin_creation() {
     }
     PT_REQUIRE(!engine.send_command(Command{
         kSetGraph, id,
-        std::string(limits::kGraphJsonBytes + 1, ' ')}));
+        std::string(limits::kGraphJsonBytes + 1, ' '), kUnlimitedPlugins}));
     engine.stop();
 }
 
@@ -1496,10 +1505,67 @@ struct NamedTest {
     void (*function)();
 };
 
+// A graph of `count` plug-in nodes pointing at a path that must never be
+// openable.  The entitlement check runs before any instantiation, so an
+// over-limit graph must be rejected without this path ever being touched.
+std::string plugin_count_graph(std::size_t count) {
+    std::string json = R"({"nodes":[)";
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i != 0) json += ',';
+        json += R"({"id":"p)" + std::to_string(i) +
+                R"(","type":"plugin","path":"Z:\\PATCHTRAY_MUST_NOT_OPEN\\limit.vst3","num_inputs":1,"num_outputs":1})";
+    }
+    json += R"(],"connections":[]})";
+    return json;
+}
+
+// The entitlement limit decided by the licensing layer is revalidated natively,
+// independently of the absolute safety cap.
+void test_14_authorized_plugin_node_limit() {
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+    const std::string limit_error = "authorized plugin node limit exceeded";
+
+    // An IO-only graph is unaffected by the entitlement limit, even at zero.
+    impl.set_graph(valid_io_graph(), 0);
+    auto events = drain_events(engine);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_ACK, "graph snapshot applied"));
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_ERROR, limit_error));
+
+    // Free tier authorizes four plug-in nodes: four clears the entitlement gate
+    // (it fails afterwards, at instantiation, which is not what this asserts).
+    impl.set_graph(plugin_count_graph(4), 4);
+    events = drain_events(engine);
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_ERROR, limit_error));
+
+    // Five does not, and is rejected before any plug-in is created.
+    impl.set_graph(plugin_count_graph(5), 4);
+    events = drain_events(engine);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, limit_error));
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_ERROR, "plugin node failed"));
+
+    // Zero is fail-closed: a graph that arrived without authorization hosts
+    // nothing at all.
+    impl.set_graph(plugin_count_graph(1), 0);
+    events = drain_events(engine);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, limit_error));
+
+    // The gate is entitlement, not the safety cap: Pro's limit admits five.
+    impl.set_graph(plugin_count_graph(5), kUnlimitedPlugins);
+    events = drain_events(engine);
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_ERROR, limit_error));
+
+    // An entitlement claim above the native cap cannot raise it.
+    impl.set_graph(plugin_count_graph(limits::kGraphNodes + 1),
+                   std::numeric_limits<std::uint32_t>::max());
+    events = drain_events(engine);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, "graph node limit exceeded"));
+}
+
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 13> tests{{
+    const std::array<NamedTest, 14> tests{{
         {"01 graph-build failure preserves old graph and reusable owners",
          test_01_transactional_graph_failure},
         {"02 graph and standalone state restoration use fresh unpublished instances",
@@ -1526,6 +1592,8 @@ int patchtray_run_native_tests() {
          test_12_compiled_routing_matches_reference},
         {"13 parameter maintenance is budgeted and emits no empty/unchanged event",
          test_13_parameter_budget_and_no_empty_events},
+        {"14 authorized plug-in node limit is revalidated natively",
+         test_14_authorized_plugin_node_limit},
     }};
 
     int passed = 0;

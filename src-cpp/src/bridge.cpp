@@ -47,6 +47,7 @@ bool engine_send_command(AudioEngine& engine, EngineCommand cmd) {
         native.kind = cmd.kind;
         native.id = cmd.id;
         native.payload = std::string(cmd.payload);
+        native.max_plugin_nodes = cmd.max_plugin_nodes;
         return engine.send_command(std::move(native));
     } catch (...) {
         return false;

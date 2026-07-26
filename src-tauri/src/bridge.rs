@@ -10,11 +10,19 @@ pub mod ffi {
     /// A coarse-grained command from Rust to the C++ engine. `kind` is a
     /// discriminant understood by the control thread; `payload` carries any
     /// string argument (e.g. a gain value).
+    ///
+    /// `max_plugin_nodes` carries the entitlement decision for `SET_GRAPH`: it
+    /// is the maximum number of plug-in nodes the authorized graph may contain,
+    /// and the control thread validates it again before instantiating anything.
+    /// Every other command kind leaves it zero. Zero is fail-closed — it permits
+    /// no plug-in nodes at all — so a graph path that forgets to authorize
+    /// breaks loudly instead of silently granting Pro.
     #[derive(Clone, Debug)]
     struct EngineCommand {
         kind: u32,
         id: u64,
         payload: String,
+        max_plugin_nodes: u32,
     }
 
     /// An event published by the C++ engine back to Rust. `kind` selects the

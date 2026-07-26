@@ -12,7 +12,14 @@ pub const MAX_ENGINE_COMMAND_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const NATIVE_COMMAND_REJECTED_MESSAGE: &str =
     "native engine rejected command: queue count or payload-byte limit reached";
 
+pub(crate) const UNAUTHORIZED_GRAPH_MESSAGE: &str =
+    "graph commands must be authorized; use apply_authorized_graph";
+
 /// Command-kind discriminants shared (by value) with the C++ control thread.
+///
+/// The full set is listed even where Rust has no caller today: this is the wire
+/// protocol, and it must stay readable against `cmd_kind` in AudioEngine.cpp.
+#[allow(dead_code)]
 pub mod cmd_kind {
     pub const NOOP: u32 = 0;
     pub const PING: u32 = 1;
@@ -173,12 +180,43 @@ pub fn enqueue_engine_command(
     kind: u32,
     payload: String,
 ) -> Result<(), String> {
+    // A graph carries an entitlement decision, so it may not be enqueued
+    // through the generic path. `apply_authorized_graph` is the only way in.
+    // This gate is what the removed generic `send_command` IPC bridge used to
+    // walk straight past.
+    if kind == cmd_kind::SET_GRAPH {
+        return Err(UNAUTHORIZED_GRAPH_MESSAGE.to_owned());
+    }
+    enqueue(state, kind, payload, 0)
+}
+
+/// Authorizes a routing graph against the current entitlement and hands it to
+/// the engine together with the effective plug-in node limit. This is the single
+/// entry point for canvas updates, preset loads, startup restoration, and any
+/// future graph source.
+pub fn apply_authorized_graph(
+    state: &EngineState,
+    license: &AppLicenseState,
+    graph_json: String,
+) -> Result<(), String> {
+    let max_plugin_nodes =
+        crate::graph_policy::authorize_graph(&graph_json, has_pro_license(license))?;
+    enqueue(state, cmd_kind::SET_GRAPH, graph_json, max_plugin_nodes)
+}
+
+fn enqueue(
+    state: &EngineState,
+    kind: u32,
+    payload: String,
+    max_plugin_nodes: u32,
+) -> Result<(), String> {
     validate_engine_command_payload_size(payload.len())?;
     state.lifecycle.ensure_engine_work_allowed()?;
     let cmd = ffi::EngineCommand {
         kind,
         id: 0,
         payload,
+        max_plugin_nodes,
     };
     let mut guard = state.engine.lock().map_err(|e| e.to_string())?;
     // Recheck under the engine mutex so a command that raced shutdown cannot
@@ -218,6 +256,57 @@ mod tests {
         let error = validate_engine_command_payload_size(oversized).unwrap_err();
         assert!(error.contains(&oversized.to_string()));
         assert!(error.contains(&MAX_ENGINE_COMMAND_PAYLOAD_BYTES.to_string()));
+    }
+
+    /// An engine-less state: enough to exercise the authorization gates, which
+    /// all reject before the engine pointer is ever touched.
+    fn detached_state() -> EngineState {
+        EngineState {
+            engine: Mutex::new(cxx::UniquePtr::null()),
+            presets_dir: PathBuf::new(),
+            pending_save: Mutex::new(None),
+            event_pump: Mutex::new(None),
+            open_editors: Mutex::new(std::collections::HashSet::new()),
+            lifecycle: Arc::new(ApplicationLifecycle::new(false)),
+        }
+    }
+
+    /// Regression test for the removed generic `send_command` IPC bridge, which
+    /// mapped the string `"set_graph"` onto `cmd_kind::SET_GRAPH` and forwarded
+    /// the payload without ever consulting the license.
+    #[test]
+    fn the_generic_enqueue_path_refuses_to_carry_a_graph() {
+        let state = detached_state();
+        let graph = r#"{"nodes":[],"connections":[]}"#.to_string();
+        let error = enqueue_engine_command(&state, cmd_kind::SET_GRAPH, graph).unwrap_err();
+        assert_eq!(error, UNAUTHORIZED_GRAPH_MESSAGE);
+    }
+
+    /// The gate is specific to graphs; unrelated commands still flow through
+    /// (this one fails later, at the uninitialized engine, not at the gate).
+    #[test]
+    fn other_command_kinds_are_not_blocked_by_the_graph_gate() {
+        let state = detached_state();
+        let error = enqueue_engine_command(&state, cmd_kind::PING, String::new()).unwrap_err();
+        assert_ne!(error, UNAUTHORIZED_GRAPH_MESSAGE);
+        assert!(error.contains("engine not initialized"));
+    }
+
+    /// A Free installation cannot reach the engine with an over-limit graph even
+    /// through the authorized entry point.
+    #[test]
+    fn authorized_graph_path_still_enforces_the_free_tier_limit() {
+        let state = detached_state();
+        let license = AppLicenseState {
+            state: RwLock::new(None),
+            license_path: PathBuf::new(),
+        };
+        let nodes: Vec<String> = (0..5)
+            .map(|i| format!(r#"{{"id":"p{i}","type":"plugin","path":"c:/p{i}.vst3"}}"#))
+            .collect();
+        let graph = format!(r#"{{"nodes":[{}],"connections":[]}}"#, nodes.join(","));
+        let error = apply_authorized_graph(&state, &license, graph).unwrap_err();
+        assert!(error.contains("Free tier is limited to 4 VST3 nodes"));
     }
 
     #[test]

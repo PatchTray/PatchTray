@@ -1,7 +1,9 @@
 mod bridge;
 mod license_manager;
 mod state;
+mod graph_policy;
 mod presets;
+mod preset_policy;
 mod settings;
 mod utils;
 mod commands;
@@ -337,7 +339,7 @@ pub fn run() {
             commands::start_engine,
             commands::stop_engine,
             commands::engine_running,
-            commands::send_command,
+            commands::set_gain,
             commands::get_license_info,
             commands::activate_license,
             commands::deactivate_license,
@@ -542,6 +544,7 @@ mod tests {
             kind: state::cmd_kind::ENUMERATE_DEVICES,
             id: 0,
             payload: String::new(),
+            max_plugin_nodes: 0,
         };
         bridge::ffi::engine_send_command(engine.as_mut().unwrap(), cmd);
 
@@ -579,6 +582,7 @@ mod tests {
                 kind: state::cmd_kind::OPEN_DEVICE,
                 id: 0,
                 payload: test_device.clone(),
+                max_plugin_nodes: 0,
             };
             bridge::ffi::engine_send_command(engine.as_mut().unwrap(), cmd_open);
 
@@ -613,6 +617,7 @@ mod tests {
                     kind: state::cmd_kind::CLOSE_DEVICE,
                     id: 0,
                     payload: String::new(),
+                    max_plugin_nodes: 0,
                 };
                 bridge::ffi::engine_send_command(engine.as_mut().unwrap(), cmd_close);
                 std::thread::sleep(Duration::from_millis(200));

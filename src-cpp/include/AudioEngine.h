@@ -21,6 +21,11 @@ struct Command {
     std::uint32_t kind{};
     std::uint64_t id{};
     std::string payload;
+    // For kSetGraph: the maximum number of plug-in nodes the authorized graph
+    // may contain, decided by the licensing layer and re-validated here. Zero
+    // for every other kind, and fail-closed for kSetGraph — zero permits no
+    // plug-in nodes, so an unauthorized graph cannot host anything.
+    std::uint32_t max_plugin_nodes{};
 };
 
 struct Event {

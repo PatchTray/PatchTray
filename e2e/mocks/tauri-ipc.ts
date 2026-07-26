@@ -10,7 +10,7 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     stop_engine: () => null,
     engine_running: () => false,
     was_launched_with_autostart: () => false,
-    send_command: () => null,
+    set_gain: () => null,
     get_license_info: () => ({
       edition: "Pro",
       is_pro: true,
@@ -69,7 +69,9 @@ export const setupTauriMocks = `(function setupTauriMocks() {
       },
       active_preset: "",
     }),
-    update_settings: (args) => args?.next ?? {
+    // Mirrors the backend: active_preset is not read from the request, it is
+    // carried over from state the frontend cannot write.
+    update_settings: (args) => (args?.next ? { ...args.next, active_preset: "" } : {
       $schema: "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json",
       selected_device: "",
       preferences: {
@@ -91,7 +93,7 @@ export const setupTauriMocks = `(function setupTauriMocks() {
         current_step: 0,
       },
       active_preset: "",
-    },
+    }),
     enumerate_devices: () => null,
     open_device: () => null,
     close_device: () => null,
@@ -107,6 +109,7 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     load_preset: () => '{"nodes":[],"edges":[]}',
     list_presets: () => ["Default", "Vocal Chain", "Guitar Rig"],
     delete_preset: () => null,
+    rename_preset: () => null,
     scan_vst3_plugins: () => [
       { name: "ReaEQ", developer: "Cockos", category: "Fx|EQ", path: "C:\\\\VST3\\\\ReaEQ.vst3" },
       { name: "ReaComp", developer: "Cockos", category: "Fx|Dynamics", path: "C:\\\\VST3\\\\ReaComp.vst3" },
@@ -203,7 +206,15 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     unregisterCallback(handlerId);
   };
 
+  // Commands deliberately removed from the backend. The real app answers these
+  // with "Command <name> not found", so the mock must not quietly resolve them —
+  // a spec that starts calling one again should fail.
+  const REMOVED_COMMANDS = ["send_command"];
+
   window.__TAURI_INTERNALS__.invoke = async (cmd, args = {}) => {
+    if (REMOVED_COMMANDS.includes(cmd)) {
+      throw new Error("Command " + cmd + " not found");
+    }
     if (cmd === "plugin:event|listen") {
       return handleListen(args.event, args.handler);
     }
