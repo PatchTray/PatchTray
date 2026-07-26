@@ -1,7 +1,7 @@
 {
   "name": "patchtray",
   "private": true,
-  "version": "0.3.2",
+  "version": "0.4.0",
   "type": "module",
   "description": "A low-latency, system-tray VST3 host for Voicemeeter ASIO inserts with visual nodal audio routing.",
   "scripts": {
