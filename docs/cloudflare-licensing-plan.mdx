@@ -16,8 +16,9 @@ description: Architecture and rollout plan for PatchTray Pro licensing with Clou
 > and real-card fulfilment, signed webhook delivery, production D1 persistence,
 > outbound license email, signed desktop activation, full refund handling, and
 > targeted license revocation. The Phase 5 Lemon exchange and desktop upgrade
-> paths are implemented and locally verified, but remain fail-closed until the
-> exact legacy entitlement IDs and a migration end date are configured.
+> paths are implemented, locally verified, and deployed fail-closed to staging.
+> Exchanges remain disabled until the exact legacy entitlement IDs and a
+> migration end date are configured.
 >
 > This file is the source of truth in the PatchTray desktop repository. The
 > license-service repository carries an identical vendored copy; keep them
@@ -339,7 +340,7 @@ IDs, so retries and concurrent requests converge on the same license.
 - Update activation, deactivation, status, and error UI.
 - Ensure downgrade behavior preserves user data.
 
-### Phase 5: Lemon Migration — implemented locally; rollout pending
+### Phase 5: Lemon Migration — deployed disabled to staging; enablement pending
 
 - Complete: server-side Lemon validation and idempotent exchange endpoint.
 - Complete: exact store/product/variant allowlist, lifetime-only guard, bounded
@@ -348,8 +349,10 @@ IDs, so retries and concurrent requests converge on the same license.
   direct-Lemon fallback, and automated migration/concurrency/schema tests.
 - Complete: route new purchases to Stripe.
 - Pending: record the exact live Lemon IDs and choose the 90–180 day end date.
-- Pending: deploy disabled to staging, enable staging, and prove a real legacy
-  installation without exposing its key.
+- Complete: back up staging D1, apply the migration, deploy the disabled route,
+  verify healthy fail-closed behavior, and check foreign-key integrity.
+- Pending: enable staging and prove a real legacy installation without exposing
+  its key.
 - Pending: enable production, ship the dual-provider release, monitor aggregate
   migrations, and retire the Lemon fallback after the transition window.
 
