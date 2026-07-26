@@ -12,10 +12,10 @@ description: Architecture and rollout plan for PatchTray Pro licensing with Clou
 > cycle. Production DNS is delegated to Cloudflare, and the production Worker
 > is deployed only at `https://license.patchtray.io`; its health check reports
 > D1, configuration, signing, email, Stripe API, Stripe webhook, and admin
-> integration ready. A private live-mode lifetime Checkout at a zero total has
-> proven signed webhook delivery, no-cost fulfilment, production D1 persistence,
-> outbound license email, and signed production desktop activation. A real paid
-> charge/refund test remains; Lemon migration follows.
+> integration ready. Private live-mode lifetime Checkouts have proven no-cost
+> and real-card fulfilment, signed webhook delivery, production D1 persistence,
+> outbound license email, signed desktop activation, full refund handling, and
+> targeted license revocation. Lemon migration follows.
 >
 > This file is the source of truth in the PatchTray desktop repository. The
 > license-service repository carries an identical vendored copy; keep them
@@ -64,7 +64,7 @@ flowchart LR
 | Resend | Purchase receipt, license delivery, and recovery email |
 | PatchTray | Local signature verification, offline grace handling, and encrypted license storage |
 
-The production API uses the custom domain `license.patchtray.io`. Development, staging, and production use separate Workers, D1 databases, Stripe modes, and signing keys. Cloudflare DNS now delegates the public custom domain to the production Worker, and the live webhook targets it. A zero-total private live-mode lifetime Checkout has proven webhook delivery, no-cost fulfillment, D1 persistence, email delivery, and signed production desktop activation. The real paid charge/refund path remains before public traffic is enabled.
+The production API uses the custom domain `license.patchtray.io`. Development, staging, and production use separate Workers, D1 databases, Stripe modes, and signing keys. Cloudflare DNS now delegates the public custom domain to the production Worker, and the live webhook targets it. Private live-mode lifetime Checkouts have proven both no-cost and real-card fulfillment, signed webhook delivery, D1 persistence, email delivery, signed desktop activation, full refund handling, and targeted revocation of only the refunded license.
 
 ## Cost Model
 
@@ -302,7 +302,7 @@ The local license-state format should gain a provider and schema version with ba
 - Add audit records and structured, redacted logging.
 - Add the private administrative license command.
 
-### Phase 3: Stripe and Email — complete in staging; live no-cost fulfilment verified
+### Phase 3: Stripe and Email — complete in staging; live lifetime purchase/refund verified
 
 - Create the PatchTray Pro monthly and lifetime products and prices in Stripe test mode.
 - Add and verify the Stripe webhook.
@@ -382,8 +382,8 @@ Roll out in this order:
 
 1. Internal development licenses
 2. Stripe test purchases
-3. A small private production purchase test — no-cost fulfilment and signed
-   desktop activation complete; paid charge/refund remains
+3. A small private production purchase test — complete for no-cost and
+   real-card lifetime fulfilment, signed activation, refund, and revocation
 4. New Stripe purchases for the public
 5. Lemon license exchanges
 6. Retirement of legacy validation
