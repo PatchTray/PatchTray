@@ -1733,11 +1733,17 @@ function App() {
     setSelectedPreset("");
   });
 
-  const activateLicense = () => runCommand(async () => {
-    const info = await invoke<LicenseInfo>("activate_license", { licenseKey });
-    setLicenseInfo(info);
-    setLicenseKey("");
-  });
+  const activateLicense = async (): Promise<boolean> => {
+    try {
+      const info = await invoke<LicenseInfo>("activate_license", { licenseKey });
+      setLicenseInfo(info);
+      setLicenseKey("");
+      return info.is_pro === true;
+    } catch (e) {
+      showToast(String(e).toLowerCase(), { type: "error" });
+      return false;
+    }
+  };
 
   const deactivateLicense = () => runCommand(async () => {
     await invoke("deactivate_license");

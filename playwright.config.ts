@@ -1,5 +1,7 @@
 import { defineConfig } from '@playwright/test';
 
+const port = Number(process.env.PATCHTRAY_E2E_PORT ?? 4173);
+
 export default defineConfig({
   testDir: './e2e/tests',
   timeout: 30000,
@@ -15,7 +17,7 @@ export default defineConfig({
       name: 'browser',
       use: {
         browserName: 'chromium',
-        baseURL: 'http://localhost:4173',
+        baseURL: `http://localhost:${port}`,
       },
     },
     // The "cdp" project connects over CDP for native Tauri E2E (Windows only)
@@ -30,8 +32,8 @@ export default defineConfig({
     */
   ],
   webServer: {
-    command: 'npm run preview',
-    port: 4173,
+    command: `npm run preview -- --port ${port}`,
+    port,
     reuseExistingServer: true,
   },
 });

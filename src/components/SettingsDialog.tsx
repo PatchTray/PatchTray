@@ -33,7 +33,7 @@ type SettingsDialogProps = {
   licenseInfo: LicenseInfo;
   licenseKey: string;
   onLicenseKeyChange: (licenseKey: string) => void;
-  onActivateLicense: () => void;
+  onActivateLicense: () => Promise<boolean>;
   onDeactivateLicense: () => void;
   onClose: () => void;
   libraryPlugins: PluginLibraryItem[];
@@ -625,7 +625,7 @@ type LicenseSettingsProps = {
   licenseInfo: LicenseInfo;
   licenseKey: string;
   onLicenseKeyChange: (licenseKey: string) => void;
-  onActivateLicense: () => void;
+  onActivateLicense: () => Promise<boolean>;
   onDeactivateLicense: () => void;
 };
 
@@ -637,15 +637,24 @@ function LicenseSettings({
   onActivateLicense,
   onDeactivateLicense,
 }: LicenseSettingsProps) {
-  const [activatedOnce, setActivatedOnce] = useState(false);
+  const [activating, setActivating] = useState(false);
+  const [activationFailed, setActivationFailed] = useState(false);
 
-  const handleActivate = () => {
-    setActivatedOnce(true);
-    onActivateLicense();
+  const handleActivate = async () => {
+    if (activating) return;
+    setActivating(true);
+    setActivationFailed(false);
+    try {
+      setActivationFailed(!(await onActivateLicense()));
+    } catch {
+      setActivationFailed(true);
+    } finally {
+      setActivating(false);
+    }
   };
 
   const handleDeactivate = () => {
-    setActivatedOnce(false);
+    setActivationFailed(false);
     onDeactivateLicense();
   };
 
@@ -714,7 +723,10 @@ function LicenseSettings({
                 id="settings-license-key"
                 type="text"
                 value={licenseKey}
-                onChange={(event) => { onLicenseKeyChange(event.target.value); }}
+                onChange={(event) => {
+                  setActivationFailed(false);
+                  onLicenseKeyChange(event.target.value);
+                }}
                 placeholder="pt-xxxx-xxxx-xxxx-xxxx"
                 aria-describedby="settings-license-key-help"
                 autoComplete="off"
@@ -723,12 +735,12 @@ function LicenseSettings({
               />
               <button
                 type="button"
-                disabled={!licenseKey}
-                onClick={handleActivate}
+                disabled={!licenseKey.trim() || activating}
+                onClick={() => { void handleActivate(); }}
                 aria-label="activate license"
                 className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
               >
-                [ activate ]
+                {activating ? "[ activating… ]" : "[ activate ]"}
               </button>
             </div>
             <p
@@ -737,7 +749,7 @@ function LicenseSettings({
             >
               // paste the key from your patchtray purchase email. existing lemonsqueezy keys remain supported.
             </p>
-            {activatedOnce && !isProActive && (
+            {activationFailed && !isProActive && (
               <p
                 role="status"
                 aria-live="polite"
