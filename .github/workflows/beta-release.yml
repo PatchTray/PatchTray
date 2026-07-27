@@ -81,18 +81,46 @@ jobs:
       - name: Build frontend and unsigned MSI
         run: npm run tauri -- build --bundles msi --config "$env:TAURI_CONFIG_OVERLAY" --ci --no-sign
 
-      - name: Sign MSI for Tauri updates
+      - name: Install WiX toolset
         shell: pwsh
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          dotnet tool install -g wix --version 4.0.5
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install the WiX CLI." }
+          wix extension add -g WixToolset.Bal.wixext/4.0.5
+          if ($LASTEXITCODE -ne 0) { throw "Failed to add the WiX Bal extension." }
+
+      - name: Build Burn bootstrapper
+        shell: pwsh
         run: |
           $msiFiles = @(Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/msi" -Filter "*.msi" -File -Recurse)
           if ($msiFiles.Count -ne 1) {
             throw "Expected exactly one MSI, found $($msiFiles.Count)."
           }
-          npm run tauri -- signer sign $msiFiles[0].FullName
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$($msiFiles[0].FullName).sig")) {
+          ./installer/build.ps1 -Version $env:RELEASE_VERSION -MsiPath $msiFiles[0].FullName
+          if (-not (Test-Path -LiteralPath "installer/PatchTraySetup.exe")) {
+            throw "Bootstrapper was not produced."
+          }
+
+      # The bootstrapper is the updater target, not the MSI: installing a bare
+      # MSI over a bundle install strands Burn's ARP registration. See
+      # docs/burn-bootstrapper-installer-plan.md, Phase 4. The MSI is still
+      # published for enterprise msiexec /qn deployment, just not auto-updated to.
+      #
+      # Code signing is not wired up yet. When it is, the Burn engine must be
+      # detached, signed, reattached and the bundle signed again BEFORE the
+      # updater signature below, because signing changes the bytes:
+      #   wix burn detach  -engine installer/PatchTraySetup.exe.engine.exe -input installer/PatchTraySetup.exe
+      #   <sign the engine>
+      #   wix burn reattach -engine installer/PatchTraySetup.exe.engine.exe -input installer/PatchTraySetup.exe -output installer/PatchTraySetup.signed.exe
+      #   <sign the bundle, then replace PatchTraySetup.exe with it>
+      - name: Sign bootstrapper for Tauri updates
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npm run tauri -- signer sign (Resolve-Path installer/PatchTraySetup.exe).Path
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "installer/PatchTraySetup.exe.sig")) {
             throw "Failed to create the Tauri updater signature."
           }
 
@@ -104,6 +132,7 @@ jobs:
             --version $env:RELEASE_VERSION `
             --tag $env:GITHUB_REF_NAME `
             --bundle-dir src-tauri/target/release/bundle/msi `
+            --bootstrapper installer/PatchTraySetup.exe `
             --output-dir release `
             --server-url $env:GITHUB_SERVER_URL `
             --repository $env:RELEASE_REPOSITORY
@@ -114,8 +143,14 @@ jobs:
           GH_TOKEN: ${{ secrets.PATCHTRAY_RELEASES_TOKEN }}
         run: |
           $assets = @(Get-ChildItem -LiteralPath "release" -File | ForEach-Object { $_.FullName })
+          $notes = @"
+          Unsigned beta build. Windows may show an Unknown Publisher warning.
+
+          **Download `PatchTraySetup.exe`** — the recommended installer.
+          The `.msi` is published for enterprise deployment (``msiexec /qn``).
+          "@
           gh release create $env:GITHUB_REF_NAME @assets `
             --repo $env:RELEASE_REPOSITORY `
             --title "PatchTray $env:GITHUB_REF_NAME (Beta)" `
-            --notes "Unsigned beta build. Windows may show an Unknown Publisher warning." `
+            --notes $notes `
             --latest

@@ -64,8 +64,18 @@ async function main() {
   const checksumTargets = [stagedInstaller];
 
   // Stage the Burn bootstrapper alongside the MSI if provided.
-  // The latest.json manifest URL continues pointing at the MSI (not the
-  // bootstrapper) so the Tauri updater downloads the MSI it can verify.
+  //
+  // When present it becomes the updater target: latest.json points at the
+  // bootstrapper, not the MSI. Installing a bare MSI over a bundle install
+  // strands Burn's ARP registration — the old hidden MSI product is removed
+  // by RemoveExistingProducts and the new one registers visibly, leaving two
+  // visible entries and a bundle entry pointing at a product that is no
+  // longer installed. See docs/burn-bootstrapper-installer-plan.md, Phase 4.
+  //
+  // The MSI stays published for enterprise `msiexec /qn` deployment.
+  let updaterAssetName = installerName;
+  let updaterSignaturePath = `${installer}.sig`;
+
   if (bootstrapperPath) {
     if (!bootstrapperPath.endsWith(".exe")) {
       throw new Error(`--bootstrapper must point to an .exe file: ${bootstrapperPath}`);
@@ -74,10 +84,13 @@ async function main() {
     const stagedBootstrapper = path.join(outputDirectory, bootstrapperName);
     await copyFile(bootstrapperPath, stagedBootstrapper);
     checksumTargets.push(stagedBootstrapper);
+
+    updaterAssetName = bootstrapperName;
+    updaterSignaturePath = `${bootstrapperPath}.sig`;
   }
 
   if (channel === "production") {
-    const signaturePath = `${installer}.sig`;
+    const signaturePath = updaterSignaturePath;
     const signature = (await readFile(signaturePath, "utf8")).trim();
     if (!signature) {
       throw new Error(`Updater signature is empty: ${signaturePath}`);
@@ -98,7 +111,7 @@ async function main() {
       throw new Error("--repository must be in owner/name form.");
     }
 
-    const assetUrl = `${serverUrl}/${repository}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(installerName)}`;
+    const assetUrl = `${serverUrl}/${repository}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(updaterAssetName)}`;
     const latestManifest = {
       version,
       notes: `PatchTray ${version}`,
