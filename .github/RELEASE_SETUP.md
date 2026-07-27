@@ -18,14 +18,19 @@ warning below, because one of those older locations is load-bearing for
 already-released builds.
 
 Pushing a stable `vX.Y.Z` tag runs `.github/workflows/beta-release.yml`. The
-workflow builds the Windows MSI in this repository, creates its Tauri updater
-signature, stages the release assets, and creates the matching public release
-in `PatchTray/PatchTray`. No source code is copied to the public repository.
+workflow builds the Windows MSI and the Burn bootstrapper in this repository,
+creates a Tauri updater signature for the bootstrapper, stages the release
+assets, and creates the matching public release in `PatchTray/PatchTray`. No
+source code is copied to the public repository.
 
-The public release contains the MSI, MSI `.sig`, `latest.json`, and
-`SHA256SUMS.txt`. The MSI is intentionally unsigned, so Windows may display an
-Unknown Publisher warning. The `.sig` is the separate Tauri updater signature
-used to verify the downloaded MSI.
+The public release contains `PatchTraySetup.exe`, the MSI,
+`PatchTraySetup.exe.sig`, `latest.json`, and `SHA256SUMS.txt`.
+`PatchTraySetup.exe` is the recommended interactive installer and the updater
+target; the MSI remains available for enterprise `msiexec /qn` deployment.
+Both installer binaries are currently Authenticode-unsigned, so Windows may
+display an Unknown Publisher warning. The `.sig` is the separate Tauri updater
+signature used to verify the downloaded bootstrapper; it is not an
+Authenticode signature.
 
 ## Public repository requirements
 
@@ -93,8 +98,8 @@ Commit matching application versions, then push the stable tag to the private
 source remote:
 
 ```text
-git tag v0.4.1
-git push origin v0.4.1
+git tag v0.4.3
+git push origin v0.4.3
 ```
 
 The tag must go to `origin` (`PatchTray/PatchTray-Source`). The workflow lives there and
@@ -124,10 +129,12 @@ play:
 | v0.4.1 and earlier post-rename builds | `https://github.com/CyR1en/PatchTray/releases/latest/download/latest.json` |
 | Current builds | `https://github.com/PatchTray/PatchTray/releases/latest/download/latest.json` |
 
-Each build's `latest.json` also carries MSI download URLs under the location
-current at the time. Older installs keep updating only while GitHub redirects
-their location to `PatchTray/PatchTray`, and each update moves that install onto
-the current endpoint.
+Each release's `latest.json` carries its updater payload URL under the location
+current at the time. Releases through v0.4.2 pointed at the MSI; beginning with
+v0.4.3, the payload is `PatchTraySetup.exe` so bundle registration remains
+coherent across upgrades. Older installs keep updating only while GitHub
+redirects their location to `PatchTray/PatchTray`, and each update moves that
+install onto the current endpoint.
 
 Both older locations were verified against the live v0.4.1 release after the
 organization move: each resolves to the same release asset as the current
@@ -158,7 +165,8 @@ break them:
 
 A hijack is not a practical concern here, because the same owner controls both
 the `CyR1en` account and the `PatchTray` organization, and the updater verifies
-every download against the `pubkey` in `tauri.conf.json`. An attacker-served MSI
-without the matching updater private key fails signature verification. The
-realistic failure mode is an accidental self-inflicted rename, not a takeover.
+every download against the `pubkey` in `tauri.conf.json`. An attacker-served
+installer without the matching updater private key fails signature
+verification. The realistic failure mode is an accidental self-inflicted
+rename, not a takeover.
 

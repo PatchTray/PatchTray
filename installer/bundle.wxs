@@ -56,21 +56,6 @@
       <PayloadGroupRef Id="BootstrapperPayloads" />
     </BootstrapperApplication>
 
-    <!--
-      Burn does not forward bundle variables to MSI packages: the compiled
-      manifest carries only the MsiProperty elements authored here, plus the
-      ARPSYSTEMCOMPONENT and MSIFASTINSTALL that Burn adds itself. Without the
-      declaration below, `PatchTraySetup.exe AUTOLAUNCHAPP=True` sets a Burn
-      variable that the MSI never sees, so its LaunchApplication custom action
-      (conditioned on `AUTOLAUNCHAPP AND NOT Installed`) never fires and an
-      updated PatchTray does not restart itself.
-
-      Declared empty so a manual install does not auto-launch: an MSI condition
-      naming a property is true for any non-empty value, so a default of "0"
-      would launch the app on every install.
-    -->
-    <Variable Name="AUTOLAUNCHAPP" Type="string" Value="" />
-
     <Chain>
       <!--
         Compressed: embed the MSI inside the bundle exe.
@@ -82,9 +67,7 @@
                   SourceFile="$(var.MsiPath)"
                   Compressed="yes"
                   bal:DisplayInternalUICondition="0"
-                  Vital="yes">
-        <MsiProperty Name="AUTOLAUNCHAPP" Value="[AUTOLAUNCHAPP]" />
-      </MsiPackage>
+                  Vital="yes" />
     </Chain>
 
   </Bundle>

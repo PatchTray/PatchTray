@@ -6,7 +6,7 @@ Replace the bare Tauri MSI as the primary download with a branded, fully custom-
 
 The chosen architecture is a **WiX v4 Burn bundle with a managed (WPF) bootstrapper application** that embeds the existing Tauri-generated MSI and suppresses its internal UI. The MSI itself is unchanged; Burn replaces only the UI layer in front of it.
 
-This architecture is already implemented in `installer/`. It has never been built, never been run, and is not referenced by the release workflow. This plan covers making it correct and shipping it.
+This architecture is implemented in `installer/`, exercised on Windows, and wired into the release workflow. This document preserves the original planning baseline and records the implementation and verification results through v0.4.3.
 
 ## Why Burn
 
@@ -20,7 +20,7 @@ This architecture is already implemented in `installer/`. It has never been buil
 
 Within Burn, the BA could be `WixStdBA` with a `.thmx` theme (small, no .NET, but a restrictive Win32 layout language), a native C++ BA (full control, high cost), or a managed WPF BA. The managed WPF BA is the correct choice for the intended visual design and is what exists.
 
-## Current state
+## Planning baseline (historical)
 
 Present and committed (`0206dcd`, v0.2.0 — untouched since, now three minor versions behind):
 
@@ -33,7 +33,7 @@ Present and committed (`0206dcd`, v0.2.0 — untouched since, now three minor ve
 
 Verified during planning: the BA compiles clean under the installed .NET 9 SDK targeting `net8.0-windows`, zero warnings. `WixToolset.Mba.Core` and the WiX CLI are both pinned to 4.0.5, so there is no version drift to resolve.
 
-Missing:
+Missing when this work began:
 
 - The WiX v4 CLI is not installed on the development machine.
 - `.github/workflows/beta-release.yml` never invokes `installer/build.ps1` and never passes `--bootstrapper` to the staging script.
@@ -114,7 +114,7 @@ The seven original items follow, all applied.
 
 Burn invokes the bundle with `LaunchAction.Uninstall` when the user uninstalls from Add/Remove Programs, and with `Modify` or `Repair` from the maintenance entry point. As written, **uninstalling from ARP would attempt a reinstall.** Plan the action the engine actually requested, and give the UI distinct copy for uninstall and repair.
 
-**Correction, after VM testing.** Honoring the requested action is necessary but not sufficient. Burn reports `LaunchAction.Install` for a *direct launch of the bootstrapper* regardless of what is already on the machine, so a BA that only obeys the requested action offers `[ install ]` to someone who already has PatchTray and gives them no route to repair or remove it. The registration state has to be read separately: `DetectBeginEventArgs.RegistrationType` is `Full` when this bundle is already recorded in ARP (`None` when it is not, `InProgress` when a previous run died partway through, which is a resume rather than a maintenance case). When that is `Full` **and** the requested action was `Install`, present maintenance actions instead. This does not affect the ARP entry points, which pass an explicit action, nor a newer bundle over an older one, which registers separately and is detected as a related bundle.
+**Correction, after VM testing.** Honoring the requested action is necessary but not sufficient. Burn reports `LaunchAction.Install` for a *direct launch of the bootstrapper* regardless of what is already on the machine, so a BA that only obeys the requested action offers `[ install ]` to someone who already has PatchTray and gives them no route to repair or remove it. The registration state has to be read separately: `DetectBeginEventArgs.RegistrationType` is `Full` when this bundle is already recorded in ARP (`None` when it is not, `InProgress` when a previous run died partway through, which is a resume rather than a maintenance case). When that is `Full` and the requested action is `Install` **or `Modify`**, present the repair/uninstall chooser. The latter maps Windows Settings' otherwise-useless Modify entry onto the same maintenance screen instead of planning a no-op package action. This does not affect uninstall/repair entry points, nor a newer bundle over an older one, which registers separately and is detected as a related bundle.
 
 ### 2. Honor the display mode
 
@@ -256,7 +256,7 @@ Everything below changes machine state (per-machine install, ARP, elevation) and
 `installer/verify-installer.ps1` automates the scriptable half — silent install, ARP registration and version, repair, reinstall-over-existing, silent uninstall, and exit codes — and refuses to run without `-Force` and elevation. It prints the interactive cases as a checklist, because cancel-mid-apply, files-in-use, UAC parenting and uninstall-from-Settings all need a human at the keyboard.
 
 ```
-.\installer\verify-installer.ps1 -SetupExe .\installer\PatchTraySetup.exe -ExpectedVersion 0.4.2 -Force
+.\installer\verify-installer.ps1 -SetupExe .\installer\PatchTraySetup.exe -ExpectedVersion 0.4.3 -Force
 ```
 
 Verify on a snapshot-capable VM, reverting between cases:
@@ -271,9 +271,11 @@ Verify on a snapshot-capable VM, reverting between cases:
 | Uninstall from ARP | Product and ARP entry both removed | Verified — Settings › Installed apps |
 | `/quiet` and `/passive` | No window (quiet), progress only (passive), correct exit codes | Verified |
 | App running during install or uninstall | `--quit` handshake closes it, or files-in-use is surfaced | Verified, including with a live audio graph |
-| Direct launch when already installed | Maintenance actions, not a second install | Fixed after a VM run reported install-only; not yet re-run |
+| Direct launch when already installed | Maintenance actions, not a second install | Verified |
+| Modify from Windows Settings | Opens the same repair/uninstall maintenance screen | Implemented; manual check pending |
+| Fresh interactive install | Choosing `[ finish ]` launches PatchTray | Verified manually |
 | Non-admin launch | Single UAC prompt, elevation succeeds | Verified |
-| `AUTOLAUNCHAPP=True` via the updater's argument vector | App relaunches after a silent upgrade | Property verified to reach the MSI; relaunch itself not yet run |
+| 0.4.2 → 0.4.3 bundle upgrade relaunch | App launches after the upgrade | Verified manually |
 
 Two notes for anyone repeating this:
 
@@ -326,7 +328,7 @@ Open questions Phase 5 has to resolve for Option A:
 
 1. **The updater signature moves from the MSI to the bootstrapper.** CI currently runs `tauri signer sign` on the MSI; it has to sign the exe that `latest.json` references.
 2. ~~**Migration for clients already in the wild.**~~ **Solved in the BA.** `installerArgs` is baked into the running app at build time, so existing installs have it unset and Burn would pick Full display for an auto-update. `InstallerViewModel.IsUpdaterLaunch` inspects `IBootstrapperCommand.CommandLine` for the NSIS markers the plugin always injects and downgrades Full to Passive. Burn consumes `/UPDATE` itself, so `/ARGS` is the token that actually survives — verified: an updater-style launch with no `/quiet` logs `passthrough='/P /R /ARGS'`, applies with no click, and exits 0, while a plain launch logs `passthrough=''` and still waits at "Ready to install". No client-side config dependency, so it covers version-skipping clients too.
-3. **Auto-relaunch after update.** The updater's MSI branch passes `AUTOLAUNCHAPP=True`; the NSIS branch does not. Via the bundle the app would not restart itself after an update unless `AUTOLAUNCHAPP=True` is added to `installerArgs` for Burn to forward to the package.
+3. ~~**Auto-relaunch after update.**~~ **Solved in the BA.** The earlier MSI-based attempt passed `AUTOLAUNCHAPP=True`, while the updater's NSIS path did not. More importantly, launching from the MSI puts the process on the elevated package side of Burn's process split. `InstallerViewModel` now detects the updater's `/ARGS` marker and, after a successful install/update apply, resolves the hidden MSI's machine-owned `InstallLocation` and starts `patchtray.exe` from the unelevated BA. Layout, cache, and uninstall actions never launch it. This also relaunches for old clients whose baked-in config has no `installerArgs`.
 
 Decision rule (kept for reference):
 
@@ -348,20 +350,18 @@ Applied, implementing Option A:
 
 - `beta-release.yml` installs the pinned WiX CLI plus the Bal extension, runs `installer/build.ps1` after the MSI is built, signs **the bootstrapper** with `tauri signer sign`, and passes `--bootstrapper` to staging. The MSI is no longer updater-signed — it is published for `msiexec /qn` only.
 - `stage-release.mjs` points `latest.json` at the bootstrapper and reads its `.sig` whenever `--bootstrapper` is supplied, falling back to the MSI otherwise. Verified with a dry run: `latest.json` resolves to `PatchTraySetup.exe`, and the MSI, exe, `.sig` and `SHA256SUMS.txt` are all staged.
-- `tauri.conf.json` sets `plugins.updater.windows.installerArgs` to `["/quiet", "AUTOLAUNCHAPP=True"]`. `/quiet` makes Burn silent for clients that have this config; `AUTOLAUNCHAPP=True` restores the auto-relaunch the NSIS branch otherwise omits.
+- `tauri.conf.json` sets `plugins.updater.windows.installerArgs` to `["/quiet"]`. `/quiet` makes Burn silent for clients that have this config; relaunch no longer depends on forwarding an MSI property.
 
-  **Correction.** The claim that "Burn forwards it to the MSI" was wrong twice over, and neither half held up:
+  **Auto-relaunch correction.** Forwarding `AUTOLAUNCHAPP=True` was made to work, but it was the wrong ownership boundary. The MSI defines `LaunchApplication` as an immediate, asynchronous executable custom action after `InstallFinalize`; Burn executes the per-machine package through its elevated child, while the BA remains in the signed-in user's process. Starting the GUI from the package is therefore session/token-sensitive and competes with package teardown. It also left old clients without relaunch because they do not have the new `installerArgs` baked in.
 
-  1. **Burn passes only the `MsiProperty` elements authored in the bundle.** Read from the compiled manifest, an `MsiPackage` with no `MsiProperty` children ships exactly two, both added by Burn itself: `ARPSYSTEMCOMPONENT=1` and `MSIFASTINSTALL=7`. A property the bundle does not declare is never handed to the package, whatever the command line says.
-  2. **Burn does not parse `NAME=VALUE` arguments into variables at all.** Tried as the only argument, before the switches, and after `/quiet`; in all three the token arrives as BA pass-through and the declared variable keeps its default. Assigning command-line variables is the BA's job — WixStdBA does it, gated on `bal:Overridable`, and a custom BA gets none of that for free. (`Overridable` is also not a core `Variable` attribute in WiX v4: authoring it is `error WIX0004`.)
-
-  Both halves are now fixed: `bundle.wxs` declares `<Variable Name="AUTOLAUNCHAPP" Value="" />` and `<MsiProperty Name="AUTOLAUNCHAPP" Value="[AUTOLAUNCHAPP]" />`, and the BA copies uppercase `NAME=VALUE` pass-through tokens into engine variables before planning. Verified by `-layout` against the real bundle: the updater's exact argument vector yields `Variable: AUTOLAUNCHAPP = True`, a manual run leaves it empty so a hand install does not auto-launch, and `WIXBUNDLENAME=pwned` is refused.
+  Launch now belongs to the BA. On a successful updater-initiated apply it relaunches immediately; after a successful interactive install it launches when the user chooses `[ finish ]`. It reads the hidden MSI registration from 64/32-bit HKLM, prefers the entry matching the current bundle version, validates that `patchtray.exe` exists, and starts it with shell execution from the BA. Unattended non-updater installs, repair, and uninstall never start an interactive process. Fixed Program Files and legacy Local AppData locations are fallback-only. A launch failure is logged without converting a successful installation into error 1603. The bundle-side `AUTOLAUNCHAPP` variable/property forwarding and updater argument were removed, preventing duplicate launches; the raw MSI's standard `AUTOLAUNCHAPP` support remains available to direct `msiexec` callers.
 - Release notes name `PatchTraySetup.exe` as the recommended download.
 - The detach/sign/reattach sequence is a comment in the workflow, ordered **before** the updater signature, since signing changes the bytes the signature covers.
+- All release version declarations (`package.json`, package lock root, `Cargo.toml`, PatchTray's `Cargo.lock` entry, and `tauri.conf.json`) are now `0.4.3`. A fresh Tauri build produced `PatchTray_0.4.3_x64_en-US.msi`, and the rebuilt `installer/PatchTraySetup.exe` reports and embeds version `0.4.3`.
 
 **Verified in CI** by a `workflow_dispatch` rehearsal, which builds and stages everything a tag push would and then uploads the result instead of publishing. Publishing is gated on `github.event_name == 'push'` rather than on an input, so a rehearsal cannot create a release. The run was green: WiX installed, the bundle built on a clean runner, `latest.json` pointed at `PatchTraySetup.exe` rather than the MSI, and the updater signature's key id matched the configured public key.
 
-**Still not verified:** that the MSI's `LaunchApplication` custom action actually restarts the app on a real machine. The property now demonstrably reaches the package, but only an install proves the action fires.
+**Relaunch verified:** installing the rebuilt 0.4.3 bundle over 0.4.2 launched PatchTray after the upgrade. Fresh interactive install launch-on-Finish was also confirmed. The remaining maintenance UX check is the Windows Settings Modify entry, which should now open the repair/uninstall chooser.
 
 Smaller than it looks, because the staging script already supports the bootstrapper.
 
@@ -379,7 +379,7 @@ Add `--bootstrapper installer/PatchTraySetup.exe` to the existing `stage-release
 
 ### 4. Keep the MSI in release assets
 
-The MSI remains published for the updater and for enterprise `msiexec /qn` deployment. `stage-release.mjs` still enforces exactly one MSI in the bundle directory; the bootstrapper is additive, never a replacement. (Revisit only if Phase 4 selects Option A.)
+The MSI remains published for enterprise `msiexec /qn` deployment, but it is no longer the updater target. `stage-release.mjs` still enforces exactly one MSI in the bundle directory and stages the bootstrapper alongside it; `latest.json` points at `PatchTraySetup.exe`.
 
 ### 5. Document the signing sequence
 

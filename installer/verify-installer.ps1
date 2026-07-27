@@ -199,6 +199,37 @@ $installed = @(Get-ArpEntries | Where-Object { $_.SystemComponent -eq 0 })
 $p41Ok = ($r.ExitCode -eq 0 -and $installed.Count -eq 1)
 Add-Result "P4-1: install survives the Tauri NSIS argument vector" $p41Ok `
     "exit=$($r.ExitCode), visible ARP=$($installed.Count), log=$($r.Log)"
+
+# The BA, not the elevated MSI custom action, owns updater relaunch. This
+# verifies the trigger and registered install-path lookup. Because this whole
+# script is intentionally elevated, the final end-to-end user-token check must
+# still be performed by initiating a real update from PatchTray itself.
+$launchDeadline = [DateTime]::UtcNow.AddSeconds(15)
+do {
+    $relaunched = @(Get-Process -Name "patchtray" -ErrorAction SilentlyContinue)
+    if ($relaunched.Count -gt 0) { break }
+    Start-Sleep -Milliseconds 250
+} while ([DateTime]::UtcNow -lt $launchDeadline)
+
+Add-Result "P4-1: updater vector relaunches PatchTray" ($relaunched.Count -gt 0) `
+    "processes=$($relaunched.Count), log=$($r.Log)"
+
+# Do not let the relaunched app interfere with the direct-MSI probe below.
+if ($relaunched.Count -gt 0) {
+    $imagePaths = @($relaunched | ForEach-Object {
+        try { $_.MainModule.FileName } catch { $null }
+    } | Where-Object { $_ } | Select-Object -Unique)
+
+    foreach ($imagePath in $imagePaths) {
+        Start-Process -FilePath $imagePath -ArgumentList @("--quit") -Wait | Out-Null
+    }
+
+    foreach ($process in $relaunched) {
+        try { $process.WaitForExit(20000) | Out-Null } catch { }
+        $process.Dispose()
+    }
+}
+
 Add-Observation "P4-1 argument pass-through" `
     "exit=$($r.ExitCode)" `
     $(if ($p41Ok) {
@@ -287,6 +318,7 @@ Write-Host "=== Manual checks (need a human at the keyboard) ===" -ForegroundCol
 @(
     "Orphan check before starting: confirm no patchtray.exe process is running. Uninstalling while the app runs removes the files and the ARP entry but leaves the process alive, running from a deleted image — it holds nothing registered, so nothing detects it. Do NOT delete %LOCALAPPDATA%\PatchTray to 'clean up': that is the app's WebView2 profile and crash data, not install output.",
     "Interactive install: launch with no arguments. Confirm the window appears, stops at 'Ready to install', and installs NOTHING until [ install ] is clicked.",
+    "Interactive launch-after-install: after a successful fresh install, choose [ finish ]. PatchTray should start automatically in the signed-in desktop session.",
     "UAC parenting: the elevation prompt should be owned by the installer window, not float free.",
     "Cancel mid-apply: click [ cancel ] while the bar is moving. Expect rollback, 'Install cancelled', and exit code 1602.",
     "Files in use (INSTALL): start PatchTray, leave it in the tray, then run the installer. Expect 'Closing PatchTray...', the app to exit on its own, and the install to complete. Confirm the tray icon disappears rather than the app being killed.",
@@ -294,7 +326,9 @@ Write-Host "=== Manual checks (need a human at the keyboard) ===" -ForegroundCol
     "Quit handshake fallback: if the app does NOT exit, expect the error block to say to quit it from the system tray, and [ retry ] to succeed after you do.",
     "Graceful vs killed: after a --quit-triggered exit, check the app's own log for a clean audio-engine teardown. A hard termination would leave the ASIO device claimed.",
     "Uninstall from Settings > Installed apps: must UNINSTALL, not reinstall. This is the regression that motivated honouring LaunchAction.",
+    "Modify from Settings > Installed apps: must open the maintenance screen with [ uninstall ] and [ repair ], not a no-op [ modify ] action.",
     "Passive: run with /passive. Progress should show with no footer buttons, and the window should close itself on completion.",
+    "Real updater relaunch: initiate an update from an unelevated PatchTray process. After UAC and a successful install, confirm the new app process is unelevated and visible in the signed-in desktop session.",
     "Upgrade over an MSI-only install: install the raw MSI first, then run the bootstrapper. Check the ARP entry is coherent afterwards (this feeds the Phase 4 decision)."
 ) | ForEach-Object { Write-Host "  - $_" }
 

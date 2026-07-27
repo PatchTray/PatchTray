@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Input;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using WixToolset.Mba.Core;
 
 namespace PatchTrayInstaller.ViewModels
@@ -69,6 +70,9 @@ namespace PatchTrayInstaller.ViewModels
         /// </summary>
         private const int QuitTimeout = 20_000;
 
+        private const string AppExecutableName = "patchtray.exe";
+        private const string UninstallRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+
         /// <summary>
         /// Maps Burn package ids (declared in bundle.wxs) to user-facing
         /// names. Burn derives an id from the file name when none is given,
@@ -95,6 +99,14 @@ namespace PatchTrayInstaller.ViewModels
 
         private readonly Display _display;
 
+        /// <summary>
+        /// True when tauri-plugin-updater launched this bundle. The BA keeps
+        /// this decision because the updater markers are consumed before the
+        /// MSI package runs, and the BA is the process that must relaunch the
+        /// app in the signed-in user's context after a successful apply.
+        /// </summary>
+        private readonly bool _isUpdaterLaunch;
+
         /// <summary>Signalled on every terminal outcome, for headless runs.</summary>
         private readonly ManualResetEventSlim _completed = new(false);
 
@@ -109,6 +121,12 @@ namespace PatchTrayInstaller.ViewModels
         /// marshalled or cached.
         /// </summary>
         private volatile bool _cancelRequested;
+
+        /// <summary>
+        /// Set after a successful interactive install so the checked-by-
+        /// default launch behavior occurs when the user chooses Finish.
+        /// </summary>
+        private bool _launchOnFinish;
 
         /// <summary>
         /// True when detection found this exact bundle already registered.
@@ -141,13 +159,10 @@ namespace PatchTrayInstaller.ViewModels
             // configured pass no /quiet, so Burn would otherwise choose Full
             // display and show an interactive installer mid-auto-update.
             // Downgrade to Passive; never upgrade an already-silent run.
-            _display = command.Display == Display.Full && IsUpdaterLaunch(command)
+            _isUpdaterLaunch = IsUpdaterLaunch(command);
+            _display = command.Display == Display.Full && _isUpdaterLaunch
                 ? Display.Passive
                 : command.Display;
-
-            // Must happen before Plan, so the values are in place when Burn
-            // formats the MsiProperty values declared in bundle.wxs.
-            ApplyCommandLineVariables(command);
 
             // Display from the splash screen, if Burn supplied one.
             _parentWindow = command.SplashScreen;
@@ -227,85 +242,6 @@ namespace PatchTrayInstaller.ViewModels
         public void WaitForCompletion() => _completed.Wait();
 
         /// <summary>
-        /// Copies <c>NAME=VALUE</c> arguments from the command line into Burn
-        /// variables.
-        ///
-        /// Burn does not do this itself: verified by observation, a
-        /// <c>NAME=VALUE</c> argument is handed to the BA as pass-through in
-        /// every position tried, and the declared variable keeps its default.
-        /// WixStdBA implements the same copy, gated on
-        /// <c>bal:Overridable</c>; this BA has to do its own.
-        ///
-        /// Without it, <c>PatchTraySetup.exe AUTOLAUNCHAPP=True</c> — which is
-        /// exactly what tauri-plugin-updater invokes — silently does nothing,
-        /// and an updated PatchTray never restarts itself.
-        /// </summary>
-        private void ApplyCommandLineVariables(IBootstrapperCommand command)
-        {
-            var commandLine = command.CommandLine;
-            if (string.IsNullOrWhiteSpace(commandLine))
-            {
-                return;
-            }
-
-            foreach (var token in commandLine.Split(
-                new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                var separator = token.IndexOf('=');
-                if (separator <= 0)
-                {
-                    continue;
-                }
-
-                var name = token.Substring(0, separator);
-                if (!IsPublicPropertyName(name))
-                {
-                    continue;
-                }
-
-                // Not formatted: the value is taken literally, so a value
-                // containing [brackets] cannot be made to expand into some
-                // other variable's contents.
-                var value = token.Substring(separator + 1).Trim('"');
-                try
-                {
-                    _engine.SetVariableString(name, value, false);
-                    _engine.Log(LogLevel.Standard, $"Command line set {name}='{value}'.");
-                }
-                catch (Exception ex)
-                {
-                    _engine.Log(LogLevel.Error, $"Could not set {name}: {ex.Message}");
-                }
-            }
-        }
-
-        /// <summary>
-        /// Accepts only MSI public-property spelling — uppercase, digits and
-        /// underscores — and refuses Burn's own namespaces, so a stray
-        /// pass-through token cannot overwrite engine state such as
-        /// <c>WixBundleName</c>.
-        /// </summary>
-        private static bool IsPublicPropertyName(string name)
-        {
-            if (name.Length == 0
-                || name.StartsWith("WIX", StringComparison.OrdinalIgnoreCase)
-                || name.StartsWith("BURN", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            foreach (var c in name)
-            {
-                if (!(char.IsUpper(c) || char.IsDigit(c) || c == '_'))
-                {
-                    return false;
-                }
-            }
-
-            return char.IsUpper(name[0]);
-        }
-
-        /// <summary>
         /// True when this run was started by tauri-plugin-updater rather than
         /// by a person.
         ///
@@ -358,9 +294,9 @@ namespace PatchTrayInstaller.ViewModels
 
         /// <summary>
         /// True when the bundle is already installed and the user launched the
-        /// bootstrapper directly. Burn still reports Install in that case — it
-        /// is the BA's job to notice the existing registration and offer
-        /// maintenance instead of a second install.
+        /// bootstrapper directly or chose Modify in Windows Settings. A direct
+        /// launch is reported as Install and the Settings entry as Modify; in
+        /// both cases the useful destination is the repair/uninstall chooser.
         ///
         /// Not true for the ARP entry points, which pass an explicit action, or
         /// for a newer bundle over an older one: that registers separately and
@@ -369,7 +305,7 @@ namespace PatchTrayInstaller.ViewModels
         public bool ShowMaintenanceActions =>
             State == InstallerState.Idle
             && _bundleInstalled
-            && _requestedAction == LaunchAction.Install;
+            && (_requestedAction is LaunchAction.Install or LaunchAction.Modify);
 
         /// <summary>The ordinary single-action footer, i.e. not maintenance.</summary>
         public bool ShowPrimaryAction =>
@@ -727,6 +663,9 @@ namespace PatchTrayInstaller.ViewModels
                     ? ExitRebootRequired
                     : ExitSuccess;
 
+                // Publish this before the Done state enables [ finish ].
+                _launchOnFinish = ShouldLaunchOnFinish();
+
                 OnUi(() =>
                 {
                     State = InstallerState.Done;
@@ -739,6 +678,11 @@ namespace PatchTrayInstaller.ViewModels
                         _ => "Installation complete",
                     };
                 });
+
+                if (ShouldLaunchAfterApply())
+                {
+                    TryLaunchInstalledApp();
+                }
             }
             else
             {
@@ -806,6 +750,7 @@ namespace PatchTrayInstaller.ViewModels
         private void ExecuteRetry()
         {
             _cancelRequested = false;
+            _launchOnFinish = false;
             _completed.Reset();
             ExitCode = ExitSuccess;
 
@@ -817,9 +762,159 @@ namespace PatchTrayInstaller.ViewModels
             _engine.Detect();
         }
 
-        private void ExecuteFinish() => CloseRequested?.Invoke(this, EventArgs.Empty);
+        private void ExecuteFinish()
+        {
+            if (_launchOnFinish)
+            {
+                _launchOnFinish = false;
+                TryLaunchInstalledApp();
+            }
+
+            CloseRequested?.Invoke(this, EventArgs.Empty);
+        }
 
         // --- Helpers ---
+
+        /// <summary>
+        /// Updater launches plan an install. Explicit update actions are
+        /// included for completeness, while layout/cache/uninstall actions
+        /// must never start the installed app.
+        /// </summary>
+        private bool ShouldLaunchAfterApply()
+            => _isUpdaterLaunch
+            && _action is LaunchAction.Install
+                or LaunchAction.UpdateReplace
+                or LaunchAction.UpdateReplaceEmbedded;
+
+        /// <summary>
+        /// A person completing a normal install expects the application to
+        /// open when they choose Finish. Silent enterprise installs, repairs,
+        /// and uninstalls must not start an interactive process.
+        /// </summary>
+        private bool ShouldLaunchOnFinish()
+            => IsInteractive
+            && !_isUpdaterLaunch
+            && _action is LaunchAction.Install
+                or LaunchAction.UpdateReplace
+                or LaunchAction.UpdateReplaceEmbedded;
+
+        /// <summary>
+        /// Starts PatchTray from the unelevated BA after Burn's elevated child
+        /// has finished the package transaction. Launch failure does not turn
+        /// a successful installation into a failed one, but it is recorded in
+        /// the bundle log for diagnosis.
+        /// </summary>
+        private void TryLaunchInstalledApp()
+        {
+            try
+            {
+                var imagePath = FindInstalledAppPath();
+                if (imagePath is null)
+                {
+                    _engine.Log(LogLevel.Error,
+                        "Installation succeeded, but the installed PatchTray executable could not be found.");
+                    return;
+                }
+
+                using var process = Process.Start(new ProcessStartInfo
+                {
+                    FileName = imagePath,
+                    WorkingDirectory = System.IO.Path.GetDirectoryName(imagePath) ?? string.Empty,
+                    UseShellExecute = true,
+                });
+
+                if (process is null)
+                {
+                    _engine.Log(LogLevel.Error,
+                        $"Installation succeeded, but Windows did not start '{imagePath}'.");
+                    return;
+                }
+
+                _engine.Log(LogLevel.Standard,
+                    $"Launched PatchTray from '{imagePath}' (pid {process.Id}).");
+            }
+            catch (Exception ex)
+            {
+                _engine.Log(LogLevel.Error,
+                    $"Installation succeeded, but PatchTray could not be launched: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Finds the MSI's registered install location. The hidden MSI ARP
+        /// entry is machine-owned even though Burn hides it from Settings,
+        /// which avoids trusting a user-writable path when the bundle happens
+        /// to have been started elevated.
+        /// </summary>
+        private string? FindInstalledAppPath()
+        {
+            string? fallback = null;
+
+            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                using var uninstall = machine.OpenSubKey(UninstallRegistryPath);
+                if (uninstall is null)
+                {
+                    continue;
+                }
+
+                foreach (var subkeyName in uninstall.GetSubKeyNames())
+                {
+                    using var product = uninstall.OpenSubKey(subkeyName);
+                    if (product is null
+                        || !string.Equals(product.GetValue("DisplayName") as string,
+                            "PatchTray", StringComparison.OrdinalIgnoreCase)
+                        || !Equals(product.GetValue("WindowsInstaller"), 1))
+                    {
+                        continue;
+                    }
+
+                    var installLocation = product.GetValue("InstallLocation") as string;
+                    if (string.IsNullOrWhiteSpace(installLocation))
+                    {
+                        continue;
+                    }
+
+                    var candidate = System.IO.Path.Combine(installLocation, AppExecutableName);
+                    if (!System.IO.File.Exists(candidate))
+                    {
+                        continue;
+                    }
+
+                    fallback ??= candidate;
+
+                    var installedVersion = product.GetValue("DisplayVersion") as string;
+                    if (!string.IsNullOrWhiteSpace(Version)
+                        && string.Equals(installedVersion, Version, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+
+            if (fallback is not null)
+            {
+                return fallback;
+            }
+
+            // Defensive fallbacks for a damaged/missing ARP entry. These are
+            // the fixed default roots used by current and legacy installers.
+            foreach (var root in new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            })
+            {
+                var candidate = System.IO.Path.Combine(root, "PatchTray", AppExecutableName);
+                if (System.IO.File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
+        }
 
         /// <summary>
         /// Terminal failure outside of apply (detect or plan). Records the
