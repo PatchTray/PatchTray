@@ -4,6 +4,19 @@ on:
   push:
     tags:
       - "v*"
+  # Manual rehearsal. Builds and stages everything a tag push would, then
+  # uploads the result as a workflow artifact instead of publishing it.
+  #
+  # A dispatch run NEVER creates a release: publishing is gated on the event
+  # being a tag push, not on an input, so there is no checkbox that can turn
+  # a rehearsal into a public release served to existing clients through the
+  # updater's `releases/latest` endpoint.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (defaults to the committed version)."
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -69,13 +82,31 @@ jobs:
 
       - name: Validate tag and prepare release config
         shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          $version = $env:GITHUB_REF_NAME.Substring(1)
+          # A tag push is the source of truth for its own version. A dispatch
+          # has no tag, so take the input, falling back to the committed
+          # version so a rehearsal builds exactly what is on the branch.
+          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
+            $version = $env:INPUT_VERSION
+            if ([string]::IsNullOrWhiteSpace($version)) {
+              $version = (Get-Content -LiteralPath "package.json" -Raw | ConvertFrom-Json).version
+            }
+          } else {
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          }
+
+          # stage-release asserts the tag matches the version, so derive it
+          # rather than reading GITHUB_REF_NAME, which is a branch on dispatch.
+          $tag = "v$version"
+
           $overlay = Join-Path $env:RUNNER_TEMP "tauri.release.conf.json"
           node scripts/release/prepare-release.mjs --channel release --version $version --output $overlay
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
           "TAURI_CONFIG_OVERLAY=$overlay" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Build frontend and unsigned MSI
@@ -130,27 +161,44 @@ jobs:
           node scripts/release/stage-release.mjs `
             --channel production `
             --version $env:RELEASE_VERSION `
-            --tag $env:GITHUB_REF_NAME `
+            --tag $env:RELEASE_TAG `
             --bundle-dir src-tauri/target/release/bundle/msi `
             --bootstrapper installer/PatchTraySetup.exe `
             --output-dir release `
             --server-url $env:GITHUB_SERVER_URL `
             --repository $env:RELEASE_REPOSITORY
 
+      # Retained for every run, so a rehearsal leaves something inspectable and
+      # a real release keeps a copy of exactly what was published.
+      - name: Upload staged assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: patchtray-${{ env.RELEASE_VERSION }}-staged
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+      # Publishing is gated on the event, not on an input: a workflow_dispatch
+      # run can never create a release, however it is configured.
       - name: Create public GitHub release
+        if: ${{ github.event_name == 'push' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.PATCHTRAY_RELEASES_TOKEN }}
         run: |
           $assets = @(Get-ChildItem -LiteralPath "release" -File | ForEach-Object { $_.FullName })
-          $notes = @"
+
+          # Single-quoted here-string: the backtick is PowerShell's escape
+          # character, so an interpolating @"..."@ silently strips the markdown
+          # code formatting instead of emitting it.
+          $notes = @'
           Unsigned beta build. Windows may show an Unknown Publisher warning.
 
           **Download `PatchTraySetup.exe`** — the recommended installer.
-          The `.msi` is published for enterprise deployment (``msiexec /qn``).
-          "@
-          gh release create $env:GITHUB_REF_NAME @assets `
+          The `.msi` is published for enterprise deployment (`msiexec /qn`).
+          '@
+          gh release create $env:RELEASE_TAG @assets `
             --repo $env:RELEASE_REPOSITORY `
-            --title "PatchTray $env:GITHUB_REF_NAME (Beta)" `
+            --title "PatchTray $env:RELEASE_TAG (Beta)" `
             --notes $notes `
             --latest
