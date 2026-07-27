@@ -16,9 +16,17 @@ namespace PatchTrayInstaller
         /// </summary>
         public static void MergeInto(Application app)
         {
+            // "pack://application:,,,/…" resolves against Application.ResourceAssembly,
+            // which defaults to the entry assembly. Burn's dnchost loads this BA as a
+            // library, so there may be no managed entry assembly to infer from — pin it
+            // explicitly, and qualify the URI with the assembly name as well.
+            Application.ResourceAssembly ??= typeof(AppResources).Assembly;
+
             var dict = new ResourceDictionary
             {
-                Source = new System.Uri("pack://application:,,,/App.xaml", System.UriKind.Absolute),
+                Source = new System.Uri(
+                    "pack://application:,,,/PatchTrayInstaller;component/App.xaml",
+                    System.UriKind.Absolute),
             };
             app.Resources.MergedDictionaries.Add(dict);
         }

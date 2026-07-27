@@ -1,5 +1,9 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Hides the footer actions for passive (non-interactive) runs. -->
+    <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
+
     <!-- ============================================================
          PatchTray installer design tokens (spec §5).
          Hardcoded WPF hex equivalents of the Tailwind/HSL tokens
@@ -35,10 +39,10 @@
          Fonts — Geist (sans) and Geist Mono, embedded as WPF
          Resource build items under Resources/.
          ============================================================ -->
-    <FontFamily x:Key="GeistFont">pack://application:,,,/Resources/Geist-Regular.ttf#Geist</FontFamily>
-    <FontFamily x:Key="GeistBoldFont">pack://application:,,,/Resources/Geist-Bold.ttf#Geist</FontFamily>
-    <FontFamily x:Key="GeistMonoFont">pack://application:,,,/Resources/GeistMono-Regular.ttf#Geist Mono</FontFamily>
-    <FontFamily x:Key="GeistMonoBoldFont">pack://application:,,,/Resources/GeistMono-Bold.ttf#Geist Mono</FontFamily>
+    <FontFamily x:Key="GeistFont">pack://application:,,,/PatchTrayInstaller;component/Resources/Geist-Regular.ttf#Geist</FontFamily>
+    <FontFamily x:Key="GeistBoldFont">pack://application:,,,/PatchTrayInstaller;component/Resources/Geist-Bold.ttf#Geist</FontFamily>
+    <FontFamily x:Key="GeistMonoFont">pack://application:,,,/PatchTrayInstaller;component/Resources/GeistMono-Regular.ttf#Geist Mono</FontFamily>
+    <FontFamily x:Key="GeistMonoBoldFont">pack://application:,,,/PatchTrayInstaller;component/Resources/GeistMono-Bold.ttf#Geist Mono</FontFamily>
 
     <!-- ============================================================
          Typography
@@ -77,6 +81,9 @@
         <Setter Property="FontSize" Value="11" />
         <Setter Property="Foreground" Value="{StaticResource MutedForegroundBrush}" />
         <Setter Property="TextWrapping" Value="Wrap" />
+        <!-- Centred to share the wordmark's optical axis. -->
+        <Setter Property="HorizontalAlignment" Value="Center" />
+        <Setter Property="TextAlignment" Value="Center" />
     </Style>
 
     <Style x:Key="ProgressPercentStyle" TargetType="TextBlock">

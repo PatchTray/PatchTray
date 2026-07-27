@@ -32,6 +32,7 @@ namespace PatchTrayInstaller.ViewModels
         public static readonly StateToVisibilityConverter IdleInstance = new() { VisibleState = InstallerState.Idle };
         public static readonly StateToVisibilityConverter InstallingInstance = new() { VisibleState = InstallerState.Installing };
         public static readonly StateToVisibilityConverter DoneInstance = new() { VisibleState = InstallerState.Done };
+        public static readonly StateToVisibilityConverter CancelledInstance = new() { VisibleState = InstallerState.Cancelled };
         public static readonly StateToVisibilityConverter ErrorInstance = new() { VisibleState = InstallerState.Error };
     }
 }

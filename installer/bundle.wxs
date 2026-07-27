@@ -26,11 +26,17 @@
           Version="$(var.Version)"
           Manufacturer="CyR1en"
           UpgradeCode="7A3F2E1B-9C4D-4E8A-B5F6-1D2E3F4A5B6C"
-          IconSourceFile="src/Resources/logo.svg">
+          IconSourceFile="$(var.IconPath)">
 
     <BootstrapperApplication>
-      <!-- Hosts the .NET runtime so the managed BA DLL can load. -->
-      <bal:WixDotNetCoreBootstrapperApplicationHost />
+      <!--
+        Hosts the .NET runtime so the managed BA DLL can load.
+        SelfContainedDeployment="yes" matches the self-contained publish in
+        build.ps1: the runtime ships inside the BA payloads, so no .NET
+        prerequisite package is chained. Leaving this at the default ("no")
+        fails the build with WIX6806.
+      -->
+      <bal:WixDotNetCoreBootstrapperApplicationHost SelfContainedDeployment="yes" />
 
       <!-- Explicit payloads: BAFactoryAssembly cannot be set on harvested entries. -->
       <Payload SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.dll"
@@ -40,14 +46,14 @@
       <Payload SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.deps.json" />
       <Payload SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.runtimeconfig.json" />
 
-      <!-- Harvest the rest of the publish directory, excluding the explicit payloads above. -->
-      <Payloads Include="$(var.BAPublishDir)/**">
-        <Exclude SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.dll" />
-        <Exclude SourceFile="$(var.BAPublishDir)/mbanative.dll" />
-        <Exclude SourceFile="$(var.BAPublishDir)/WixToolset.Mba.Core.dll" />
-        <Exclude SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.deps.json" />
-        <Exclude SourceFile="$(var.BAPublishDir)/PatchTrayInstaller.runtimeconfig.json" />
-      </Payloads>
+      <!--
+        The rest of the publish directory. WiX 4.0.5 has no glob-harvesting
+        element for Burn payloads (only singular <Payload>), so build.ps1
+        enumerates the publish output and generates obj/payloads.wxs, which
+        defines this PayloadGroup and is passed to wix build alongside this
+        file. The five payloads declared above are excluded there.
+      -->
+      <PayloadGroupRef Id="BootstrapperPayloads" />
     </BootstrapperApplication>
 
     <Chain>
@@ -57,7 +63,8 @@
         the MBA renders all UI. (WiX v4 removed DisplayInternalUI="no".)
         Vital="yes": abort the chain if this package fails.
       -->
-      <MsiPackage SourceFile="$(var.MsiPath)"
+      <MsiPackage Id="PatchTrayMsi"
+                  SourceFile="$(var.MsiPath)"
                   Compressed="yes"
                   bal:DisplayInternalUICondition="0"
                   Vital="yes" />

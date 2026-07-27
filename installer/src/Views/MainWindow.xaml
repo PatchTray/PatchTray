@@ -103,16 +103,30 @@
                                Style="{StaticResource TaglineStyle}" />
                 </StackPanel>
 
-                <!-- Segmented progress + mono % -->
-                <Grid Grid.Row="1" Margin="0,0,0,8">
+                <!--
+                  Segmented progress + mono %.
+                  Constrained and centred so the progress block sits on the
+                  same optical axis as the wordmark above it, rather than
+                  running the full body width.
+                -->
+                <Grid Grid.Row="1"
+                      Margin="0,0,0,10"
+                      Width="420"
+                      HorizontalAlignment="Center">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
+                    <!--
+                      Mode=OneWay is required: RangeBase.Value binds TwoWay by
+                      default, and ProgressPercentage has a private setter, so
+                      the default mode throws InvalidOperationException while
+                      the window is being built.
+                    -->
                     <ProgressBar Grid.Column="0"
                                  Style="{StaticResource SegmentedProgressBar}"
-                                 Value="{Binding ProgressPercentage}"
+                                 Value="{Binding ProgressPercentage, Mode=OneWay}"
                                  VerticalAlignment="Center" />
 
                     <TextBlock Grid.Column="1"
@@ -145,26 +159,36 @@
             </Grid>
 
             <!-- ============ Footer actions (bracket-notation) ============ -->
+            <!--
+              Collapsed entirely for passive runs: progress is shown, but the
+              user is not offered controls they did not ask for.
+            -->
             <Border Grid.Row="2"
                     Background="{StaticResource BackgroundBrush}"
                     BorderBrush="{StaticResource BorderBrush}"
                     BorderThickness="0,1,0,0"
-                    Padding="20,12">
+                    Padding="20,12"
+                    Visibility="{Binding IsInteractive, Converter={StaticResource BoolToVisibility}}">
                 <StackPanel Orientation="Horizontal"
                             HorizontalAlignment="Right">
 
-                    <!-- Idle: [ cancel ]  [ install ]  (primary right, matches spec layout) -->
+                    <!--
+                      Idle: [ cancel ]  [ install | uninstall | repair | modify ]
+                      The primary label tracks the launch action Burn was
+                      invoked with, so the ARP uninstall path does not read
+                      as an install.
+                    -->
                     <Button Content="[ cancel ]"
                             Command="{Binding CancelCommand}"
                             Style="{StaticResource BracketSecondaryButton}"
                             Margin="0,0,8,0"
                             Visibility="{Binding State, Converter={x:Static vm:StateToVisibilityConverter.IdleInstance}}" />
-                    <Button Content="[ install ]"
-                            Command="{Binding InstallCommand}"
+                    <Button Content="{Binding PrimaryActionLabel}"
+                            Command="{Binding PrimaryCommand}"
                             Style="{StaticResource BracketPrimaryButton}"
                             Visibility="{Binding State, Converter={x:Static vm:StateToVisibilityConverter.IdleInstance}}" />
 
-                    <!-- Installing: [ cancel ] -->
+                    <!-- Installing: [ cancel ] — requests rollback, does not quit -->
                     <Button Content="[ cancel ]"
                             Command="{Binding CancelCommand}"
                             Style="{StaticResource BracketSecondaryButton}"
@@ -181,7 +205,13 @@
                             Style="{StaticResource BracketPrimaryButton}"
                             Visibility="{Binding State, Converter={x:Static vm:StateToVisibilityConverter.ErrorInstance}}" />
 
-                    <!-- Done: [ finish ] (install action becomes finish) -->
+                    <!-- Cancelled: rolled back; nothing to retry, just leave -->
+                    <Button Content="[ exit ]"
+                            Command="{Binding FinishCommand}"
+                            Style="{StaticResource BracketPrimaryButton}"
+                            Visibility="{Binding State, Converter={x:Static vm:StateToVisibilityConverter.CancelledInstance}}" />
+
+                    <!-- Done: [ finish ] -->
                     <Button Content="[ finish ]"
                             Command="{Binding FinishCommand}"
                             Style="{StaticResource BracketPrimaryButton}"

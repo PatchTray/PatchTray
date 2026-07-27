@@ -23,10 +23,23 @@
       are auto-included as Pages.
     -->
     <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+    <!--
+      The installer UI is English-only. Without this, a self-contained publish
+      emits 13 satellite resource directories that become Burn payloads and
+      bloat the bootstrapper for no benefit.
+    -->
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="WixToolset.Mba.Core" Version="4.0.5" />
+    <!--
+      Emits WixToolset.Dnc.Host.BootstrapperApplicationFactory.CreateBAFactory
+      into this assembly. dnchost.dll resolves the managed BA by looking up
+      exactly that type and method through GetFunctionPointer; without this
+      package the BA fails to load with 0x80131522 at runtime.
+    -->
+    <PackageReference Include="WixToolset.Dnc.HostGenerator" Version="4.0.5" />
   </ItemGroup>
 
   <!-- Geist + Geist Mono fonts embedded as WPF resources (pack URI accessible). -->
@@ -35,11 +48,6 @@
     <Resource Include="Resources\Geist-Bold.ttf" />
     <Resource Include="Resources\GeistMono-Regular.ttf" />
     <Resource Include="Resources\GeistMono-Bold.ttf" />
-  </ItemGroup>
-
-  <!-- Logo wordmark placeholder. -->
-  <ItemGroup>
-    <Resource Include="Resources\logo.svg" />
   </ItemGroup>
 
 </Project>
