@@ -84,7 +84,14 @@ namespace PatchTrayInstaller.ViewModels
         private readonly IEngine _engine;
 
         /// <summary>The action Burn was invoked with, not an assumed install.</summary>
-        private readonly LaunchAction _action;
+        private readonly LaunchAction _requestedAction;
+
+        /// <summary>
+        /// The action that will actually be planned. Starts as
+        /// <see cref="_requestedAction"/> and is replaced when the user picks
+        /// repair or uninstall from the maintenance screen.
+        /// </summary>
+        private LaunchAction _action;
 
         private readonly Display _display;
 
@@ -103,6 +110,12 @@ namespace PatchTrayInstaller.ViewModels
         /// </summary>
         private volatile bool _cancelRequested;
 
+        /// <summary>
+        /// True when detection found this exact bundle already registered.
+        /// Set on the engine thread during DetectBegin, read once detection
+        /// has completed.
+        /// </summary>
+        private bool _bundleInstalled;
 
         private InstallerState _state = InstallerState.Detecting;
         private int _progressPercentage;
@@ -118,9 +131,10 @@ namespace PatchTrayInstaller.ViewModels
             // Burn passes Uninstall when launched from Add/Remove Programs,
             // and Modify/Repair from the maintenance entry point. Treating
             // every invocation as an install would reinstall on uninstall.
-            _action = command.Action == LaunchAction.Unknown
+            _requestedAction = command.Action == LaunchAction.Unknown
                 ? LaunchAction.Install
                 : command.Action;
+            _action = _requestedAction;
 
             // An update launched by tauri-plugin-updater must never sit there
             // waiting for a click. Clients built before installerArgs was
@@ -145,6 +159,7 @@ namespace PatchTrayInstaller.ViewModels
             }
 
             // --- Engine event wiring ---
+            _ba.DetectBegin += OnDetectBegin;
             _ba.DetectComplete += OnDetectComplete;
             _ba.PlanComplete += OnPlanComplete;
             _ba.ApplyBegin += OnApplyBegin;
@@ -157,6 +172,8 @@ namespace PatchTrayInstaller.ViewModels
 
             // --- Commands ---
             PrimaryCommand = new RelayCommand(ExecutePrimary, () => State == InstallerState.Idle);
+            RepairCommand = new RelayCommand(() => ExecuteMaintenance(LaunchAction.Repair), () => State == InstallerState.Idle);
+            UninstallCommand = new RelayCommand(() => ExecuteMaintenance(LaunchAction.Uninstall), () => State == InstallerState.Idle);
             CancelCommand = new RelayCommand(ExecuteCancel, () => State == InstallerState.Idle || State == InstallerState.Installing);
             RetryCommand = new RelayCommand(ExecuteRetry, () => State == InstallerState.Error);
             FinishCommand = new RelayCommand(ExecuteFinish, () => State != InstallerState.Installing);
@@ -256,6 +273,25 @@ namespace PatchTrayInstaller.ViewModels
         /// <summary>Footer primary button label, e.g. "[ uninstall ]".</summary>
         public string PrimaryActionLabel => $"[ {VerbLower} ]";
 
+        /// <summary>
+        /// True when the bundle is already installed and the user launched the
+        /// bootstrapper directly. Burn still reports Install in that case — it
+        /// is the BA's job to notice the existing registration and offer
+        /// maintenance instead of a second install.
+        ///
+        /// Not true for the ARP entry points, which pass an explicit action, or
+        /// for a newer bundle over an older one: that registers separately and
+        /// is detected as a related bundle, so it correctly reads as an install.
+        /// </summary>
+        public bool ShowMaintenanceActions =>
+            State == InstallerState.Idle
+            && _bundleInstalled
+            && _requestedAction == LaunchAction.Install;
+
+        /// <summary>The ordinary single-action footer, i.e. not maintenance.</summary>
+        public bool ShowPrimaryAction =>
+            State == InstallerState.Idle && !ShowMaintenanceActions;
+
         // --- Observable properties ---
 
         public InstallerState State
@@ -266,6 +302,11 @@ namespace PatchTrayInstaller.ViewModels
                 if (_state == value) return;
                 _state = value;
                 OnPropertyChanged();
+
+                // Footer visibility is a function of state as well as of what
+                // detection found, so both derived flags must be republished.
+                OnPropertyChanged(nameof(ShowMaintenanceActions));
+                OnPropertyChanged(nameof(ShowPrimaryAction));
 
                 // UI-thread affine, and pointless with no bound commands.
                 // Calling it headless would spin up a dispatcher on the
@@ -326,6 +367,8 @@ namespace PatchTrayInstaller.ViewModels
         // --- Commands ---
 
         public ICommand PrimaryCommand { get; }
+        public ICommand RepairCommand { get; }
+        public ICommand UninstallCommand { get; }
         public ICommand CancelCommand { get; }
         public ICommand RetryCommand { get; }
         public ICommand FinishCommand { get; }
@@ -336,6 +379,16 @@ namespace PatchTrayInstaller.ViewModels
         // state goes through OnUi(); anything that must be visible to the
         // engine before the handler returns (e.Cancel, e.Result) is set
         // synchronously and must never be marshalled.
+
+        /// <summary>
+        /// A Full registration type means this bundle is already recorded in
+        /// Add/Remove Programs. InProgress means a previous run died partway
+        /// through, which is a resume rather than a maintenance situation.
+        /// </summary>
+        private void OnDetectBegin(object? sender, DetectBeginEventArgs e)
+        {
+            _bundleInstalled = e.RegistrationType == RegistrationType.Full;
+        }
 
         private void OnDetectComplete(object? sender, DetectCompleteEventArgs e)
         {
@@ -352,7 +405,9 @@ namespace PatchTrayInstaller.ViewModels
                 OnUi(() =>
                 {
                     State = InstallerState.Idle;
-                    StatusText = $"Ready to {VerbLower}";
+                    StatusText = ShowMaintenanceActions
+                        ? "PatchTray is already installed"
+                        : $"Ready to {VerbLower}";
                 });
                 return;
             }
@@ -630,6 +685,20 @@ namespace PatchTrayInstaller.ViewModels
             });
 
             Guarded(() => _engine.Plan(_action), "Planning");
+        }
+
+        /// <summary>
+        /// Repair or uninstall chosen from the maintenance screen. The action
+        /// replaces the one Burn was launched with, so every subsequent status
+        /// line, error message and completion string reads correctly.
+        /// </summary>
+        private void ExecuteMaintenance(LaunchAction action)
+        {
+            _action = action;
+            OnPropertyChanged(nameof(Verb));
+            OnPropertyChanged(nameof(PrimaryActionLabel));
+
+            ExecutePrimary();
         }
 
         private void ExecuteCancel()

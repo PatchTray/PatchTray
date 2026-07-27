@@ -182,11 +182,32 @@
                             Command="{Binding CancelCommand}"
                             Style="{StaticResource BracketSecondaryButton}"
                             Margin="0,0,8,0"
-                            Visibility="{Binding State, Converter={x:Static vm:StateToVisibilityConverter.IdleInstance}}" />
+                            Visibility="{Binding ShowPrimaryAction, Converter={StaticResource BoolToVisibility}}" />
                     <Button Content="{Binding PrimaryActionLabel}"
                             Command="{Binding PrimaryCommand}"
                             Style="{StaticResource BracketPrimaryButton}"
-                            Visibility="{Binding State, Converter={x:Static vm:StateToVisibilityConverter.IdleInstance}}" />
+                            Visibility="{Binding ShowPrimaryAction, Converter={StaticResource BoolToVisibility}}" />
+
+                    <!--
+                      Idle, but already installed: [ cancel ] [ uninstall ] [ repair ]
+                      Burn reports Install for a direct launch regardless of
+                      what is on the machine, so offering only [ install ]
+                      leaves the user no way to repair or remove.
+                    -->
+                    <Button Content="[ cancel ]"
+                            Command="{Binding CancelCommand}"
+                            Style="{StaticResource BracketSecondaryButton}"
+                            Margin="0,0,8,0"
+                            Visibility="{Binding ShowMaintenanceActions, Converter={StaticResource BoolToVisibility}}" />
+                    <Button Content="[ uninstall ]"
+                            Command="{Binding UninstallCommand}"
+                            Style="{StaticResource BracketSecondaryButton}"
+                            Margin="0,0,8,0"
+                            Visibility="{Binding ShowMaintenanceActions, Converter={StaticResource BoolToVisibility}}" />
+                    <Button Content="[ repair ]"
+                            Command="{Binding RepairCommand}"
+                            Style="{StaticResource BracketPrimaryButton}"
+                            Visibility="{Binding ShowMaintenanceActions, Converter={StaticResource BoolToVisibility}}" />
 
                     <!-- Installing: [ cancel ] — requests rollback, does not quit -->
                     <Button Content="[ cancel ]"
