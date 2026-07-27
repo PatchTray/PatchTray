@@ -30,7 +30,26 @@ pub fn run() {
         // Single-instance must be the FIRST plugin so a second launch exits
         // before any other plugin/setup runs. On a second launch, show and
         // focus the existing main window (it may be hidden to tray).
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // The installer launches `patchtray.exe --quit` to ask a running
+            // instance to shut down before files are replaced. Restart Manager
+            // cannot do this for us — see commands::QUIT_ARG.
+            //
+            // shutdown_for_update dispatches engine destruction to the main
+            // thread and blocks on it, and this callback runs on that same
+            // thread, so it has to move to a worker.
+            if args.iter().any(|arg| arg == commands::QUIT_ARG) {
+                let quit_app = app.clone();
+                thread::spawn(move || {
+                    // On failure, exit anyway: RunEvent::Exit still runs
+                    // shutdown_on_main_thread as a second teardown path, and
+                    // the caller is waiting on this process to go away.
+                    let _ = shutdown::shutdown_for_update(&quit_app);
+                    quit_app.exit(0);
+                });
+                return;
+            }
+
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();

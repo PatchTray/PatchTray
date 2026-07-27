@@ -43,13 +43,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "windows": {
-      "wix": {
-        "fragmentPaths": [
-          "wix/fragments/close-app.wxs"
-        ]
-      }
-    }
+    "windows": {}
   },
   "plugins": {
     "updater": {

@@ -15,6 +15,18 @@ use tauri_plugin_autostart::ManagerExt;
 /// detection predicate below matches it against `std::env::args()`.
 pub const AUTOSTART_ARG: &str = "--autostart";
 
+/// The launch argument the installer uses to ask a running PatchTray to shut
+/// down gracefully before files are replaced.
+///
+/// The bootstrapper launches `patchtray.exe --quit`; the single-instance
+/// plugin forwards the argument to the already-running instance, which tears
+/// the audio engine down deterministically and exits. This exists because
+/// Windows Restart Manager cannot close PatchTray: tao does not handle
+/// `WM_QUERYENDSESSION`, and its `WM_ENDSESSION` path assumes the OS will
+/// terminate the process — which it does for logoff/shutdown but not for an
+/// RM-initiated `ENDSESSION_CLOSEAPP`.
+pub const QUIT_ARG: &str = "--quit";
+
 /// Reconcile the autostart manager with the persisted preference. Returns an
 /// error string on failure so callers can surface it without aborting startup.
 pub fn apply_autostart(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
