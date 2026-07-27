@@ -114,6 +114,8 @@ The seven original items follow, all applied.
 
 Burn invokes the bundle with `LaunchAction.Uninstall` when the user uninstalls from Add/Remove Programs, and with `Modify` or `Repair` from the maintenance entry point. As written, **uninstalling from ARP would attempt a reinstall.** Plan the action the engine actually requested, and give the UI distinct copy for uninstall and repair.
 
+**Correction, after VM testing.** Honoring the requested action is necessary but not sufficient. Burn reports `LaunchAction.Install` for a *direct launch of the bootstrapper* regardless of what is already on the machine, so a BA that only obeys the requested action offers `[ install ]` to someone who already has PatchTray and gives them no route to repair or remove it. The registration state has to be read separately: `DetectBeginEventArgs.RegistrationType` is `Full` when this bundle is already recorded in ARP (`None` when it is not, `InProgress` when a previous run died partway through, which is a resume rather than a maintenance case). When that is `Full` **and** the requested action was `Install`, present maintenance actions instead. This does not affect the ARP entry points, which pass an explicit action, nor a newer bundle over an older one, which registers separately and is detected as a related bundle.
+
 ### 2. Honor the display mode
 
 `IBootstrapperCommand.Display` is likewise never read. A `/quiet` or `/passive` invocation would still construct and show a WPF window. This breaks silent installation outright, which matters both for enterprise deployment and for the updater option in Phase 4.
@@ -259,17 +261,24 @@ Everything below changes machine state (per-machine install, ARP, elevation) and
 
 Verify on a snapshot-capable VM, reverting between cases:
 
-| Scenario | Expected |
-| --- | --- |
-| Fresh install, no prior PatchTray | Installs; ARP shows one entry |
-| Install over an MSI-installed 0.4.x | Major upgrade; no duplicate ARP entries |
-| Install over a bundle-installed build | Bundle upgrade path; version updates in ARP |
-| Cancel mid-apply | Full rollback; no files or registry left behind |
-| Forced package failure | Error state, non-zero exit, rollback |
-| Uninstall from ARP | Product and ARP entry both removed |
-| `/quiet` and `/passive` | No window (quiet), progress only (passive), correct exit codes |
-| App running during install | `close-app.wxs` closes it, or files-in-use is surfaced |
-| Non-admin launch | Single UAC prompt, elevation succeeds |
+| Scenario | Expected | Result |
+| --- | --- | --- |
+| Fresh install, no prior PatchTray | Installs; ARP shows one entry | Verified |
+| Install over an MSI-installed 0.4.x | Major upgrade; no duplicate ARP entries | Verified — one entry at the new version |
+| Install over a bundle-installed build | Bundle upgrade path; version updates in ARP | Not yet run |
+| Cancel mid-apply | Full rollback; exit 1602 | Verified |
+| Forced package failure | Error state, non-zero exit, rollback | Not yet run |
+| Uninstall from ARP | Product and ARP entry both removed | Verified — Settings › Installed apps |
+| `/quiet` and `/passive` | No window (quiet), progress only (passive), correct exit codes | Verified |
+| App running during install or uninstall | `--quit` handshake closes it, or files-in-use is surfaced | Verified, including with a live audio graph |
+| Direct launch when already installed | Maintenance actions, not a second install | Fixed after a VM run reported install-only; not yet re-run |
+| Non-admin launch | Single UAC prompt, elevation succeeds | Verified |
+| `AUTOLAUNCHAPP=True` via the updater's argument vector | App relaunches after a silent upgrade | Not yet run |
+
+Two notes for anyone repeating this:
+
+- **A Burn bundle is a GUI-subsystem executable** (verified: PE `Subsystem = 2`). PowerShell does not wait for it, so `$LASTEXITCODE` after `.\PatchTraySetup.exe` reports the shell, not the installer. Measure with `(Start-Process .\PatchTraySetup.exe -Wait -PassThru).ExitCode`.
+- **Graceful teardown was confirmed under load**, not just idle: with an ASIO device open and plugins loaded, the app closed cleanly and released the device back to the driver. This was the single largest open risk in the `--quit` design, since every earlier observation was consistent with an idle engine.
 
 ## Phase 4: Resolve ARP and updater coherence
 
