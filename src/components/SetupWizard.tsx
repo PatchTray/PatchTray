@@ -13,6 +13,9 @@ import { FREE_TIER_VST3_NODE_LIMIT } from "../constants";
 
 const TOTAL_STEPS = 5;
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 const SCALE_OPTIONS = [
   { value: 90, label: "small", sample: "compact" },
   { value: 100, label: "default", sample: "standard" },
@@ -164,30 +167,41 @@ export function SetupWizard({
     finishAndClose(nextDraft, { startTutorial: false });
   }, [draft, finishAndClose]);
 
-  // Focus trap + Escape = skip step
+  // Autofocus the first control — on step change only. Re-running this on every
+  // draft edit would yank focus mid-step and scroll long lists (e.g. the ASIO
+  // driver list) back to the top after each selection.
   useEffect(() => {
     const panel = panelRef.current;
     if (!panel) return;
-
-    const focusableSelector =
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-    const focusFirst = () => {
-      const nodes = panel.querySelectorAll<HTMLElement>(focusableSelector);
-      nodes[0]?.focus();
+    const t = window.setTimeout(() => {
+      panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)[0]?.focus();
+    }, 40);
+    return () => {
+      window.clearTimeout(t);
     };
-    const t = window.setTimeout(focusFirst, 40);
+  }, [step]);
+
+  // Escape = skip step. Kept in a ref so the listener below has stable deps.
+  const skipStepRef = useRef(skipStep);
+  useEffect(() => {
+    skipStepRef.current = skipStep;
+  }, [skipStep]);
+
+  // Focus trap
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        skipStep();
+        skipStepRef.current();
         return;
       }
       if (e.key !== "Tab") return;
 
-      const nodes = Array.from(panel.querySelectorAll<HTMLElement>(focusableSelector)).filter(
+      const nodes = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
         (el) => !el.hasAttribute("disabled") && el.tabIndex !== -1,
       );
       if (nodes.length === 0) return;
@@ -209,10 +223,9 @@ export function SetupWizard({
 
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
-      window.clearTimeout(t);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [step, skipStep]);
+  }, []);
 
   const handleScaleSelect = (value: number) => {
     patchDraft({ uiScale: value });
@@ -266,17 +279,24 @@ export function SetupWizard({
             : "motion-safe:animate-[impeccable-dialog-in_150ms_cubic-bezier(0.16,1,0.3,1)]"
         }`}
       >
-        {/* Header: progress + rail */}
-        <div className="flex shrink-0 items-center justify-between border-b border-[#e5e5e5]/10 px-6 py-4">
-          <div className="flex items-center gap-3">
-            <PatchTrayMark className="h-3.5 w-3.5 shrink-0" />
+        {/* Header: progress + rail. Doubles as the window drag handle — the wizard
+            backdrop covers the app title bar, so this is the only way to move the
+            window while setting up. Children are pointer-events-none or carry the
+            attribute themselves so the hit target always resolves to a drag region. */}
+        <div
+          data-tauri-drag-region
+          className="flex shrink-0 cursor-default select-none items-center justify-between border-b border-[#e5e5e5]/10 px-6 py-4"
+        >
+          <div data-tauri-drag-region className="flex items-center gap-3">
+            <PatchTrayMark className="pointer-events-none h-3.5 w-3.5 shrink-0" />
             <span
+              data-tauri-drag-region
               id={titleId}
               className="font-mono text-[11px] lowercase tracking-normal text-[#b2b2b2]"
             >
               setup · {step} / {TOTAL_STEPS}
             </span>
-            <div className="ml-1 flex gap-1" aria-hidden="true">
+            <div className="pointer-events-none ml-1 flex gap-1" aria-hidden="true">
               {Array.from({ length: TOTAL_STEPS }, (_, i) => {
                 const n = i + 1;
                 const filled = n <= step;
@@ -293,7 +313,10 @@ export function SetupWizard({
               })}
             </div>
           </div>
-          <span className="font-mono text-[10px] lowercase tracking-normal text-[#ff6600]">
+          <span
+            data-tauri-drag-region
+            className="font-mono text-[10px] lowercase tracking-normal text-[#ff6600]"
+          >
             [ first run ]
           </span>
         </div>
