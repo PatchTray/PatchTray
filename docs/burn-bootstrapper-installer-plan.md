@@ -273,7 +273,7 @@ Verify on a snapshot-capable VM, reverting between cases:
 | App running during install or uninstall | `--quit` handshake closes it, or files-in-use is surfaced | Verified, including with a live audio graph |
 | Direct launch when already installed | Maintenance actions, not a second install | Fixed after a VM run reported install-only; not yet re-run |
 | Non-admin launch | Single UAC prompt, elevation succeeds | Verified |
-| `AUTOLAUNCHAPP=True` via the updater's argument vector | App relaunches after a silent upgrade | Not yet run |
+| `AUTOLAUNCHAPP=True` via the updater's argument vector | App relaunches after a silent upgrade | Property verified to reach the MSI; relaunch itself not yet run |
 
 Two notes for anyone repeating this:
 
@@ -348,11 +348,20 @@ Applied, implementing Option A:
 
 - `beta-release.yml` installs the pinned WiX CLI plus the Bal extension, runs `installer/build.ps1` after the MSI is built, signs **the bootstrapper** with `tauri signer sign`, and passes `--bootstrapper` to staging. The MSI is no longer updater-signed — it is published for `msiexec /qn` only.
 - `stage-release.mjs` points `latest.json` at the bootstrapper and reads its `.sig` whenever `--bootstrapper` is supplied, falling back to the MSI otherwise. Verified with a dry run: `latest.json` resolves to `PatchTraySetup.exe`, and the MSI, exe, `.sig` and `SHA256SUMS.txt` are all staged.
-- `tauri.conf.json` sets `plugins.updater.windows.installerArgs` to `["/quiet", "AUTOLAUNCHAPP=True"]`. `/quiet` makes Burn silent for clients that have this config; `AUTOLAUNCHAPP=True` is forwarded by Burn to the MSI to restore the auto-relaunch the NSIS branch otherwise omits.
+- `tauri.conf.json` sets `plugins.updater.windows.installerArgs` to `["/quiet", "AUTOLAUNCHAPP=True"]`. `/quiet` makes Burn silent for clients that have this config; `AUTOLAUNCHAPP=True` restores the auto-relaunch the NSIS branch otherwise omits.
+
+  **Correction.** The claim that "Burn forwards it to the MSI" was wrong twice over, and neither half held up:
+
+  1. **Burn passes only the `MsiProperty` elements authored in the bundle.** Read from the compiled manifest, an `MsiPackage` with no `MsiProperty` children ships exactly two, both added by Burn itself: `ARPSYSTEMCOMPONENT=1` and `MSIFASTINSTALL=7`. A property the bundle does not declare is never handed to the package, whatever the command line says.
+  2. **Burn does not parse `NAME=VALUE` arguments into variables at all.** Tried as the only argument, before the switches, and after `/quiet`; in all three the token arrives as BA pass-through and the declared variable keeps its default. Assigning command-line variables is the BA's job — WixStdBA does it, gated on `bal:Overridable`, and a custom BA gets none of that for free. (`Overridable` is also not a core `Variable` attribute in WiX v4: authoring it is `error WIX0004`.)
+
+  Both halves are now fixed: `bundle.wxs` declares `<Variable Name="AUTOLAUNCHAPP" Value="" />` and `<MsiProperty Name="AUTOLAUNCHAPP" Value="[AUTOLAUNCHAPP]" />`, and the BA copies uppercase `NAME=VALUE` pass-through tokens into engine variables before planning. Verified by `-layout` against the real bundle: the updater's exact argument vector yields `Variable: AUTOLAUNCHAPP = True`, a manual run leaves it empty so a hand install does not auto-launch, and `WIXBUNDLENAME=pwned` is refused.
 - Release notes name `PatchTraySetup.exe` as the recommended download.
 - The detach/sign/reattach sequence is a comment in the workflow, ordered **before** the updater signature, since signing changes the bytes the signature covers.
 
-**Not verified:** nothing has run in CI. The workflow changes are unexercised, and the auto-relaunch behaviour via `AUTOLAUNCHAPP=True` through Burn has not been tested end to end.
+**Verified in CI** by a `workflow_dispatch` rehearsal, which builds and stages everything a tag push would and then uploads the result instead of publishing. Publishing is gated on `github.event_name == 'push'` rather than on an input, so a rehearsal cannot create a release. The run was green: WiX installed, the bundle built on a clean runner, `latest.json` pointed at `PatchTraySetup.exe` rather than the MSI, and the updater signature's key id matched the configured public key.
+
+**Still not verified:** that the MSI's `LaunchApplication` custom action actually restarts the app on a real machine. The property now demonstrably reaches the package, but only an install proves the action fires.
 
 Smaller than it looks, because the staging script already supports the bootstrapper.
 

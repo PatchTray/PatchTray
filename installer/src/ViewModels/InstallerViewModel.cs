@@ -145,6 +145,10 @@ namespace PatchTrayInstaller.ViewModels
                 ? Display.Passive
                 : command.Display;
 
+            // Must happen before Plan, so the values are in place when Burn
+            // formats the MsiProperty values declared in bundle.wxs.
+            ApplyCommandLineVariables(command);
+
             // Display from the splash screen, if Burn supplied one.
             _parentWindow = command.SplashScreen;
 
@@ -221,6 +225,85 @@ namespace PatchTrayInstaller.ViewModels
 
         /// <summary>Blocks a headless run until a terminal state is reached.</summary>
         public void WaitForCompletion() => _completed.Wait();
+
+        /// <summary>
+        /// Copies <c>NAME=VALUE</c> arguments from the command line into Burn
+        /// variables.
+        ///
+        /// Burn does not do this itself: verified by observation, a
+        /// <c>NAME=VALUE</c> argument is handed to the BA as pass-through in
+        /// every position tried, and the declared variable keeps its default.
+        /// WixStdBA implements the same copy, gated on
+        /// <c>bal:Overridable</c>; this BA has to do its own.
+        ///
+        /// Without it, <c>PatchTraySetup.exe AUTOLAUNCHAPP=True</c> — which is
+        /// exactly what tauri-plugin-updater invokes — silently does nothing,
+        /// and an updated PatchTray never restarts itself.
+        /// </summary>
+        private void ApplyCommandLineVariables(IBootstrapperCommand command)
+        {
+            var commandLine = command.CommandLine;
+            if (string.IsNullOrWhiteSpace(commandLine))
+            {
+                return;
+            }
+
+            foreach (var token in commandLine.Split(
+                new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var separator = token.IndexOf('=');
+                if (separator <= 0)
+                {
+                    continue;
+                }
+
+                var name = token.Substring(0, separator);
+                if (!IsPublicPropertyName(name))
+                {
+                    continue;
+                }
+
+                // Not formatted: the value is taken literally, so a value
+                // containing [brackets] cannot be made to expand into some
+                // other variable's contents.
+                var value = token.Substring(separator + 1).Trim('"');
+                try
+                {
+                    _engine.SetVariableString(name, value, false);
+                    _engine.Log(LogLevel.Standard, $"Command line set {name}='{value}'.");
+                }
+                catch (Exception ex)
+                {
+                    _engine.Log(LogLevel.Error, $"Could not set {name}: {ex.Message}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Accepts only MSI public-property spelling — uppercase, digits and
+        /// underscores — and refuses Burn's own namespaces, so a stray
+        /// pass-through token cannot overwrite engine state such as
+        /// <c>WixBundleName</c>.
+        /// </summary>
+        private static bool IsPublicPropertyName(string name)
+        {
+            if (name.Length == 0
+                || name.StartsWith("WIX", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("BURN", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            foreach (var c in name)
+            {
+                if (!(char.IsUpper(c) || char.IsDigit(c) || c == '_'))
+                {
+                    return false;
+                }
+            }
+
+            return char.IsUpper(name[0]);
+        }
 
         /// <summary>
         /// True when this run was started by tauri-plugin-updater rather than
