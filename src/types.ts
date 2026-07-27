@@ -106,7 +106,7 @@ export interface AppSettings {
 export type SettingsUpdate = Omit<AppSettings, "active_preset">;
 
 export const SETTINGS_SCHEMA_URL =
-  "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json";
+  "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json";
 
 export const DEFAULT_SETUP_STATE: SetupState = {
   completed: false,

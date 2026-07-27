@@ -2,22 +2,25 @@
 
 PatchTray source is private. Public installers and updater metadata are
 published from the private source workflow to the separate public repository
-`CyR1en/PatchTray`.
+`PatchTray/PatchTray`.
 
 | Repository | Visibility | Role |
 | --- | --- | --- |
-| `CyR1en/PatchTray-Source` | Private | Source, CI, Actions secrets. The `origin` remote. |
-| `CyR1en/PatchTray` | Public | Installers, updater metadata, media assets, issue tracking. Receives no source. |
+| `PatchTray/PatchTray-Source` | Private | Source, CI, Actions secrets. The `origin` remote. |
+| `PatchTray/PatchTray` | Public | Installers, updater metadata, media assets, issue tracking. Receives no source. |
+| `PatchTray/PatchTray-License-Service` | Private | Cloudflare Worker that issues and validates Pro licenses. |
+| `PatchTray/PatchTray-Web` | Private | Marketing site and checkout. |
 
-`CyR1en/PatchTray` was previously named `PatchTray-Releases`, and the private
-source repository previously held the `PatchTray` name. Both older names still
-resolve through GitHub's rename redirects. See the migration warning below,
-because one of those redirects is load-bearing for already-released builds.
+Every repository moved from the `CyR1en` user account to the `PatchTray`
+organization. Before that, the public repository was named `PatchTray-Releases`,
+and the private source repository held the `PatchTray` name. See the migration
+warning below, because one of those older locations is load-bearing for
+already-released builds.
 
 Pushing a stable `vX.Y.Z` tag runs `.github/workflows/beta-release.yml`. The
 workflow builds the Windows MSI in this repository, creates its Tauri updater
 signature, stages the release assets, and creates the matching public release
-in `CyR1en/PatchTray`. No source code is copied to the public repository.
+in `PatchTray/PatchTray`. No source code is copied to the public repository.
 
 The public release contains the MSI, MSI `.sig`, `latest.json`, and
 `SHA256SUMS.txt`. The MSI is intentionally unsigned, so Windows may display an
@@ -26,29 +29,36 @@ used to verify the downloaded MSI.
 
 ## Public repository requirements
 
-1. `CyR1en/PatchTray` must remain **public**. The workflow fails before the
+1. `PatchTray/PatchTray` must remain **public**. The workflow fails before the
    expensive build if it is private or inaccessible to the token.
 2. It must have a default branch. Release tags are created from it; the workflow
    never pushes PatchTray source.
-3. Keep the repository name stable. Released applications use this endpoint:
+3. Keep the owner and repository name stable. Released applications use this
+   endpoint:
 
    ```text
-   https://github.com/CyR1en/PatchTray/releases/latest/download/latest.json
+   https://github.com/PatchTray/PatchTray/releases/latest/download/latest.json
    ```
 
    The same value is committed to `src-tauri/tauri.conf.json` under
    `plugins.updater.endpoints`, and the workflow refuses to build unless the two
    match. Changing one without the other is a release-blocking error, which is
    the intended behaviour.
+4. `json_schema/settings.schema.json` and `json_schema/preset.schema.json` are
+   mirrored into the public repository by hand — no workflow copies them. The
+   `$schema` URL the app writes into every `settings.json` and preset resolves
+   to the *public* copy, so editing either schema here means pushing the same
+   file to `PatchTray/PatchTray` or editors validate against a stale document.
+   Nothing detects the drift; keep the two byte-identical.
 
 ## Private source repository secrets
 
-Configure these Actions secrets in the private `CyR1en/PatchTray-Source`
+Configure these Actions secrets in the private `PatchTray/PatchTray-Source`
 repository:
 
 | Name | Value |
 | --- | --- |
-| `PATCHTRAY_RELEASES_TOKEN` | Fine-grained personal access token limited to `CyR1en/PatchTray`, with repository **Contents: Read and write** permission. A GitHub App installation token with equivalent access can replace it later. |
+| `PATCHTRAY_RELEASES_TOKEN` | Fine-grained personal access token limited to `PatchTray/PatchTray`, with repository **Contents: Read and write** permission. A GitHub App installation token with equivalent access can replace it later. |
 | `TAURI_SIGNING_PRIVATE_KEY` | Existing Tauri updater private-key content. Do not generate or commit it here. |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password for that updater key; an empty secret is valid only for an unencrypted key. |
 
@@ -57,11 +67,25 @@ cannot publish to another repository. The workflow therefore uses
 `PATCHTRAY_RELEASES_TOKEN` only for validating and creating the public release.
 It never exposes the updater private key or release token as an artifact.
 
-If `PATCHTRAY_RELEASES_TOKEN` was scoped to the old `PatchTray-Releases` name,
-re-scope it to `CyR1en/PatchTray`. A fine-grained token selects repositories by
-ID rather than by name, so a token issued before the rename keeps working — but
-its stated scope no longer matches the name used anywhere else, which makes an
-expiry or rotation failure hard to diagnose.
+**The organization move invalidates the old token.** A fine-grained token is
+issued against a single *resource owner*. `PATCHTRAY_RELEASES_TOKEN` was issued
+against the `CyR1en` user account, and the release repository now belongs to the
+`PatchTray` organization, so the old token no longer grants access to it —
+selecting repositories by ID carried the token across the earlier
+`PatchTray-Releases` rename, but it does not carry it across an owner change.
+
+Reissue it:
+
+1. In the organization's **Settings → Personal access tokens**, allow
+   fine-grained tokens (with or without approval). An org that has not opted in
+   rejects every fine-grained token regardless of its permissions.
+2. Create a new fine-grained token with `PatchTray` as the resource owner, with
+   only `PatchTray/PatchTray` selected and **Contents: Read and write**.
+3. Approve it in the org if approval is required, then replace the
+   `PATCHTRAY_RELEASES_TOKEN` secret in `PatchTray/PatchTray-Source`.
+
+The "Validate public release repository" step fails fast on a stale token, so a
+missed rotation costs a failed tag rather than a partial release.
 
 ## Publishing
 
@@ -73,7 +97,7 @@ git tag v0.4.1
 git push origin v0.4.1
 ```
 
-The tag must go to `origin` (`PatchTray-Source`). The workflow lives there and
+The tag must go to `origin` (`PatchTray/PatchTray-Source`). The workflow lives there and
 publishes outward; pushing a tag to the public repository does nothing.
 
 Six committed files must carry the same version or the build fails before
@@ -90,31 +114,51 @@ tests. Run them locally before tagging.
 
 ## Existing-install migration warning
 
-Builds released before the rename compiled the old endpoint into the binary:
+The updater endpoint is compiled into each build, so every release in the wild
+polls whichever location was current when it shipped. Three locations are now in
+play:
 
-```text
-https://github.com/CyR1en/PatchTray-Releases/releases/latest/download/latest.json
+| Shipped in | Endpoint compiled into the binary |
+| --- | --- |
+| Pre-rename builds | `https://github.com/CyR1en/PatchTray-Releases/releases/latest/download/latest.json` |
+| v0.4.1 and earlier post-rename builds | `https://github.com/CyR1en/PatchTray/releases/latest/download/latest.json` |
+| Current builds | `https://github.com/PatchTray/PatchTray/releases/latest/download/latest.json` |
+
+Each build's `latest.json` also carries MSI download URLs under the location
+current at the time. Older installs keep updating only while GitHub redirects
+their location to `PatchTray/PatchTray`, and each update moves that install onto
+the current endpoint.
+
+Both older locations were verified against the live v0.4.1 release after the
+organization move: each resolves to the same release asset as the current
+endpoint, so a rename followed by an owner transfer does keep the original name
+working. Re-check after any future move:
+
+```bash
+curl -sIL -o /dev/null -w '%{url_effective}\n' https://github.com/CyR1en/PatchTray-Releases/releases/latest/download/latest.json https://github.com/CyR1en/PatchTray/releases/latest/download/latest.json
 ```
 
-Their `latest.json` also carries MSI download URLs under the old name. Both
-still resolve, because GitHub redirects the old repository name to
-`CyR1en/PatchTray`. Those installs therefore keep updating without
-intervention, and the first build that ships the new endpoint moves them onto
-the current name.
+Both should land on the same `release-assets.githubusercontent.com` asset the
+current endpoint returns. If either stops resolving, installs on that endpoint
+cannot self-update and need a manual reinstall.
 
-That redirect is load-bearing until every install has updated. Two things break
-it:
+Those redirects are load-bearing until every install has updated. Three things
+break them:
 
-1. **Creating a new repository named `CyR1en/PatchTray-Releases`.** GitHub
-   drops the redirect as soon as the old name is occupied, and pre-rename
-   installs would resolve the endpoint to the new, unrelated repository. Do not
-   reuse that name.
-2. **Renaming `CyR1en/PatchTray` again.** Redirects do not chain across a second
-   rename for the original name.
+1. **Creating a repository named `CyR1en/PatchTray-Releases` or
+   `CyR1en/PatchTray`.** GitHub drops a redirect as soon as the old location is
+   occupied, and affected installs would resolve the endpoint to the new,
+   unrelated repository. The `CyR1en` account is still active, so this is now
+   the easiest mistake to make — do not reuse either name there.
+2. **Renaming or transferring `PatchTray/PatchTray` again.** Each additional hop
+   lengthens a redirect chain that already has to survive one rename and one
+   owner change.
+3. **Deleting the organization or renaming it.** The org name is part of every
+   endpoint that current builds poll.
 
-A hijack is not a practical concern here, because only this account can create
-repositories under `CyR1en/`, and the updater verifies every download against
-the `pubkey` in `tauri.conf.json`. An attacker-served MSI without the matching
-updater private key fails signature verification. The realistic failure mode is
-an accidental self-inflicted rename, not a takeover.
+A hijack is not a practical concern here, because the same owner controls both
+the `CyR1en` account and the `PatchTray` organization, and the updater verifies
+every download against the `pubkey` in `tauri.conf.json`. An attacker-served MSI
+without the matching updater private key fails signature verification. The
+realistic failure mode is an accidental self-inflicted rename, not a takeover.
 

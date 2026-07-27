@@ -6,7 +6,7 @@ const WINDOWS_ILLEGAL: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|']
 
 /// GitHub raw URL for the committed preset JSON Schema (editor `$schema` + docs).
 pub const PRESET_SCHEMA_URL: &str =
-    "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/preset.schema.json";
+    "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/preset.schema.json";
 
 /// Ensure the document carries the canonical `$schema` URL for editor validation.
 pub fn inject_preset_schema(value: &mut serde_json::Value) {

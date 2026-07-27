@@ -46,7 +46,7 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     }),
     set_minimize_to_tray: () => null,
     get_settings: () => ({
-      $schema: "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json",
+      $schema: "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
       selected_device: "",
       preferences: {
         ui_scale: 100,
@@ -72,7 +72,7 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     // Mirrors the backend: active_preset is not read from the request, it is
     // carried over from state the frontend cannot write.
     update_settings: (args) => (args?.next ? { ...args.next, active_preset: "" } : {
-      $schema: "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json",
+      $schema: "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
       selected_device: "",
       preferences: {
         ui_scale: 100,

@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: always
-      RELEASE_REPOSITORY: CyR1en/PatchTray
+      RELEASE_REPOSITORY: PatchTray/PatchTray
 
     steps:
       - name: Check out source

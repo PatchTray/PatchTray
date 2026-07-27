@@ -12,7 +12,7 @@ pub const ACTIVE_PRESET_MAX_LEN: usize = 256;
 
 /// GitHub raw URL for the committed JSON Schema (editor `$schema` + docs).
 pub const SETTINGS_SCHEMA_URL: &str =
-    "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json";
+    "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json";
 
 fn settings_schema_url() -> String {
     SETTINGS_SCHEMA_URL.to_string()
@@ -98,7 +98,7 @@ impl Default for TutorialState {
 /// Schema (see `json_schema/settings.schema.json`):
 /// ```json
 /// {
-///   "$schema": "https://raw.githubusercontent.com/CyR1en/PatchTray/main/json_schema/settings.schema.json",
+///   "$schema": "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
 ///   "selected_device": "DRIVER NAME",
 ///   "preferences": {
 ///     "ui_scale": 110,
