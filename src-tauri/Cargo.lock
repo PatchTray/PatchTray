@@ -2881,7 +2881,7 @@ dependencies = [
 
 [[package]]
 name = "patchtray"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64 0.22.1",
  "cmake",
