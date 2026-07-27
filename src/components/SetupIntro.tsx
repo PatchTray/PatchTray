@@ -134,15 +134,6 @@ export function SetupIntro({ onComplete }: SetupIntroProps) {
       <div className="relative flex min-h-0 flex-1 w-full items-center justify-center overflow-hidden">
         <div className="setup-intro-grid absolute inset-0 z-0 opacity-60" aria-hidden="true" />
 
-        <div
-          className="setup-intro-line-h absolute left-0 right-0 top-1/2 z-10 mx-auto h-px -translate-y-1/2 bg-[#e5e5e5]/30"
-          aria-hidden="true"
-        />
-        <div
-          className="setup-intro-line-v absolute top-0 bottom-0 left-1/2 z-10 my-auto w-px -translate-x-1/2 bg-[#e5e5e5]/30"
-          aria-hidden="true"
-        />
-
         <svg
           className="pointer-events-none absolute z-10 h-[200px] w-[400px] max-w-[90vw]"
           viewBox="0 0 400 200"

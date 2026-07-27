@@ -35,6 +35,8 @@ import { eventLabels, channelNames, FREE_TIER_VST3_NODE_LIMIT } from "./constant
 import type { AppPreferences, AppSettings, DeviceState, EngineEvent, LicenseInfo, LicenseRecoveryRequestResult, PatchNodeData, PluginLibraryItem, SettingsUpdate, Telemetry, ParamDescriptor, TutorialState } from "./types";
 import { DEFAULT_APP_SETTINGS, DEFAULT_TUTORIAL_STATE } from "./types";
 import { TutorialChrome } from "./tutorial/TutorialChrome";
+import { getStep } from "./tutorial/steps";
+import { IO_INPUT_ID, IO_OUTPUT_ID } from "./tutorial/targets";
 import { useTutorialBridge } from "./tutorial/useTutorialBridge";
 
 type SettingsPatch = {
@@ -250,7 +252,9 @@ function App() {
   const [isScanning, setIsScanning] = useState(false);
   const [reactFlowInstance, setReactFlowInstance] = useState<ReactFlowInstance<Node<PatchNodeData>, Edge> | null>(null);
   const [presetLoadedEpoch, setPresetLoadedEpoch] = useState(0);
-  const initialGraphFitDone = useRef(false);
+  const flowContainerRef = useRef<HTMLElement>(null);
+  /** Set on the first pan, zoom, or node drag — the auto-fit stands down after it. */
+  const userMovedCamera = useRef(false);
 
   // Restored from settings.json `plugin_directories` on init.
   const [pluginDirs, setPluginDirs] = useState<string[]>(() => [
@@ -1540,25 +1544,64 @@ function App() {
     });
   }, [attachPluginCallbacks, withLiveDriverName, setNodes, setEdges]);
 
-  useEffect(() => {
-    if (initialGraphFitDone.current || !windowRevealed || !reactFlowInstance) return;
+  const tutorialStatus = tutorial.state.status;
+  const tutorialStep = tutorial.state.step;
 
-    let frameId: number | undefined;
-    let framesRemaining = 3;
-    const fitInitialGraph = () => {
+  /**
+   * While the guide runs it owns the camera: it locks pan/zoom and frames each
+   * step's target itself. The housekeeping fits below are deferred (boot reveal,
+   * preset autoload) and would otherwise land mid-guide and undo that framing —
+   * leaving the user staring at a step target they cannot reach.
+   */
+  const tutorialOwnsCamera = useRef(false);
+  useEffect(() => {
+    tutorialOwnsCamera.current = tutorialStatus === "active";
+  }, [tutorialStatus]);
+
+  /**
+   * Keep the graph fitted until the user takes the camera.
+   *
+   * A single fit N frames after reveal is not enough: the pane it measures is
+   * not the pane the user ends up looking at. Webview zoom (ui scale) resizes
+   * the whole viewport after settings hydrate, the window is created hidden and
+   * shown later, and node dimensions are only known once React Flow has
+   * measured them. A fit computed before any of that leaves a stale transform —
+   * which is what showed up as "loads zoomed into the asio input node", the
+   * left node being what survives the crop.
+   *
+   * So: fit only once the pane and the nodes have real dimensions, and re-fit
+   * on every container resize until the user pans, zooms, or drags a node.
+   */
+  useEffect(() => {
+    const container = flowContainerRef.current;
+    if (!windowRevealed || !reactFlowInstance || !container) return;
+
+    let frameId = 0;
+    const refit = () => {
+      cancelAnimationFrame(frameId);
       frameId = requestAnimationFrame(() => {
-        if (--framesRemaining > 0) {
-          fitInitialGraph();
-          return;
-        }
-        initialGraphFitDone.current = true;
-        reactFlowInstance.fitView({ padding: 0.2, duration: 0 });
+        if (userMovedCamera.current || tutorialOwnsCamera.current) return;
+
+        const { width, height } = container.getBoundingClientRect();
+        if (width < 1 || height < 1) return; // hidden window / collapsed pane
+
+        const flowNodes = reactFlowInstance.getNodes();
+        if (flowNodes.length === 0) return;
+        // Unmeasured nodes have no bounds — fitting on them yields a garbage
+        // transform that then sticks, since nothing re-fits afterwards.
+        if (flowNodes.some((n) => !n.measured?.width || !n.measured?.height)) return;
+
+        // maxZoom 1: a sparse graph should sit at 100%, never magnified.
+        reactFlowInstance.fitView({ padding: 0.2, maxZoom: 1, duration: 0 });
       });
     };
-    fitInitialGraph();
 
+    refit();
+    const observer = new ResizeObserver(refit);
+    observer.observe(container);
     return () => {
-      if (frameId !== undefined) cancelAnimationFrame(frameId);
+      observer.disconnect();
+      cancelAnimationFrame(frameId);
     };
   }, [reactFlowInstance, windowRevealed]);
 
@@ -1566,10 +1609,34 @@ function App() {
     if (presetLoadedEpoch === 0 || !windowRevealed || !reactFlowInstance) return;
 
     const frameId = requestAnimationFrame(() => {
-      reactFlowInstance.fitView({ duration: 200 });
+      if (tutorialOwnsCamera.current) return;
+      // Same maxZoom cap as the initial fit: a preset restored on boot with only
+      // a node or two should read as a fitted graph, not a magnified one.
+      reactFlowInstance.fitView({ maxZoom: 1, duration: 200 });
     });
     return () => cancelAnimationFrame(frameId);
   }, [presetLoadedEpoch, reactFlowInstance, windowRevealed]);
+
+  // Guided tour: bring the camera to the step's canvas target. The guide locks
+  // pan/zoom, so a target sitting outside the viewport (e.g. 'asio output' when
+  // the user was zoomed into 'asio input') would otherwise be unreachable.
+  useEffect(() => {
+    if (tutorialStatus !== "active" || !reactFlowInstance) return;
+    const frame = getStep(tutorialStep)?.frame;
+    if (!frame) return;
+
+    const frameId = requestAnimationFrame(() => {
+      reactFlowInstance.fitView({
+        nodes:
+          frame === "io" ? [{ id: IO_INPUT_ID }, { id: IO_OUTPUT_ID }] : undefined,
+        padding: 0.25,
+        // Two nodes alone would otherwise fit at the 2x cap and read as a lurch.
+        maxZoom: 1.2,
+        duration: 240,
+      });
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [tutorialStatus, tutorialStep, reactFlowInstance]);
 
   // `active_preset` is not persisted from here. The backend records it as part
   // of an authorized save, load, rename, or delete, so selection state in the UI
@@ -1981,11 +2048,17 @@ function App() {
           { isDivider: true },
           {
             label: "fit view",
-            onClick: () => reactFlowInstance?.fitView({ duration: 200 }),
+            onClick: () => {
+              userMovedCamera.current = true;
+              void reactFlowInstance?.fitView({ duration: 200 });
+            },
           },
           {
             label: "reset zoom",
-            onClick: () => reactFlowInstance?.zoomTo(1),
+            onClick: () => {
+              userMovedCamera.current = true;
+              void reactFlowInstance?.zoomTo(1);
+            },
           },
           {
             label: showMiniMap ? "hide minimap" : "show minimap",
@@ -2124,7 +2197,8 @@ function App() {
           onPluginContextMenu={handleSidebarPluginContextMenu}
         />
 
-        <section 
+        <section
+          ref={flowContainerRef}
           data-tour="canvas-drop"
           className="min-w-0 flex-1 speaker-grill relative"
           onDragOver={onDragOver}
@@ -2146,6 +2220,14 @@ function App() {
             reconnectRadius={8}
             nodeTypes={nodeTypes}
             onInit={setReactFlowInstance}
+            // `event` is null for programmatic viewport changes (our own fits),
+            // so only a real gesture stands the auto-fit down.
+            onMoveStart={(event) => {
+              if (event) userMovedCamera.current = true;
+            }}
+            onNodeDragStart={() => {
+              userMovedCamera.current = true;
+            }}
             panOnDrag={tutorial.flowInteraction.panOnDrag}
             zoomOnScroll={tutorial.flowInteraction.zoomOnScroll}
             zoomOnPinch={tutorial.flowInteraction.zoomOnPinch}
@@ -2155,6 +2237,7 @@ function App() {
             <FloatingToolbar
               showMiniMap={showMiniMap}
               onToggleMiniMap={() => { setShowMiniMap((value) => !value); }}
+              onUserCameraChange={() => { userMovedCamera.current = true; }}
             />
             {showMiniMap && (
               <div className="absolute bottom-4 right-4 z-50 flex w-[180px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] font-mono text-[9px] lowercase tracking-[0.08em] text-[#b2b2b2]">

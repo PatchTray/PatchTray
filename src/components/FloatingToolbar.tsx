@@ -3,9 +3,19 @@ import { Panel, useReactFlow, useViewport } from "@xyflow/react";
 interface FloatingToolbarProps {
   showMiniMap: boolean;
   onToggleMiniMap: () => void;
+  /**
+   * Fired before any camera control here runs. These reach React Flow as
+   * programmatic viewport changes, so `onMoveStart` cannot tell them apart from
+   * the app's own fits — the parent needs to hear about them directly.
+   */
+  onUserCameraChange?: () => void;
 }
 
-export function FloatingToolbar({ showMiniMap, onToggleMiniMap }: FloatingToolbarProps) {
+export function FloatingToolbar({
+  showMiniMap,
+  onToggleMiniMap,
+  onUserCameraChange,
+}: FloatingToolbarProps) {
   const { zoomIn, zoomOut, setViewport, fitView } = useReactFlow();
   const { zoom, x, y } = useViewport();
   const zoomPercent = Math.round(zoom * 100);
@@ -15,21 +25,21 @@ export function FloatingToolbar({ showMiniMap, onToggleMiniMap }: FloatingToolba
       {/* Zoom Control Pod */}
       <div className="flex items-center bg-[#0a090d] border border-[#e5e5e5]/15 h-7">
         <button
-          onClick={() => { zoomOut(); }}
+          onClick={() => { onUserCameraChange?.(); zoomOut(); }}
           className="h-full px-2 text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] border-r border-[#e5e5e5]/15 transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Zoom Out"
         >
           [ - ]
         </button>
         <button
-          onClick={() => { setViewport({ zoom: 1, x, y }); }}
+          onClick={() => { onUserCameraChange?.(); setViewport({ zoom: 1, x, y }); }}
           className="h-full px-2 text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] border-r border-[#e5e5e5]/15 transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Reset Zoom to 100%"
         >
           [ {zoomPercent}% ]
         </button>
         <button
-          onClick={() => { zoomIn(); }}
+          onClick={() => { onUserCameraChange?.(); zoomIn(); }}
           className="h-full px-2 text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Zoom In"
         >
@@ -40,7 +50,7 @@ export function FloatingToolbar({ showMiniMap, onToggleMiniMap }: FloatingToolba
       {/* View & Map Control Pod */}
       <div className="flex items-center bg-[#0a090d] border border-[#e5e5e5]/15 h-7">
         <button
-          onClick={() => fitView({ duration: 200 })}
+          onClick={() => { onUserCameraChange?.(); void fitView({ duration: 200 }); }}
           className="h-full px-2.5 text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] border-r border-[#e5e5e5]/15 transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Fit Graph to Viewport"
         >
