@@ -258,14 +258,85 @@ header {
   pointer-events: none;
 }
 
-/* TE Hardware Panel Node Styles */
-.node-card {
-  background: #0f0e12;
-  border: 1px solid rgba(229, 229, 229, 0.15);
-  transition: border-color 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+/* ── Node hover & selection system ─────────────────────────────────
+   Visibility ladder: default (recessed hairline) → hover (brighter
+   steel + faint lift) → selected (flat TE orange border, no glow).
+   Selected always wins over hover. Tokens are shared with the marquee
+   selection-box styles below so the future selection tool speaks the
+   same language. */
+:root {
+  /* Border colors — the three ladder rungs */
+  --node-border-color: rgba(229, 229, 229, 0.15);
+  --node-border-hover: rgba(229, 229, 229, 0.45);
+  --node-border-selected: var(--color-te-orange);
+
+  /* Glows — layered shadows. The zero-alpha base keeps box-shadow
+     interpolable (a shadow list can't smoothly transition to/from none). */
+  --node-glow-none:
+    0 0 0 rgba(229, 229, 229, 0),
+    0 0 0 rgba(0, 0, 0, 0);
+  --node-glow-hover:
+    0 0 12px rgba(229, 229, 229, 0.07),
+    0 2px 10px rgba(0, 0, 0, 0.45);
+
+  --node-transition-duration: 180ms;
+
+  /* Marquee selection-box palette (tool wiring comes later) */
+  --node-selection-border: color-mix(in srgb, var(--color-te-orange) 55%, transparent);
+  --node-selection-fill: color-mix(in srgb, var(--color-te-orange) 6%, transparent);
 }
+
+/* Base — recessed: hairline steel border, no glow. */
+.node-card {
+  background: var(--color-te-carbon);
+  border: 1px solid var(--node-border-color);
+  box-shadow: var(--node-glow-none);
+  transition:
+    border-color var(--node-transition-duration) var(--ease-out-expo),
+    box-shadow var(--node-transition-duration) var(--ease-out-expo);
+}
+
+/* Hover — clearly brighter steel + faint lift, still secondary to selected. */
 .node-card:hover {
-  border-color: rgba(229, 229, 229, 0.3);
+  border-color: var(--node-border-hover);
+  box-shadow: var(--node-glow-hover);
+}
+
+/* Selected — flat 1px TE orange border (matches --xy-edge-stroke-selected),
+   deliberately no glow. Higher specificity than :hover, plus an explicit
+   :hover variant with the zero-alpha glow, so a hovered-and-selected node
+   keeps the flat orange border and never picks up the hover glow. */
+.react-flow__node.selected .node-card,
+.react-flow__node.selected .node-card:hover {
+  border-color: var(--node-border-selected);
+  box-shadow: var(--node-glow-none);
+}
+
+/* Selection-box (marquee) — React Flow's drag rectangle, drawn while
+   left-dragging on empty pane. */
+.react-flow .react-flow__selection {
+  background: var(--node-selection-fill);
+  border: 1px solid var(--node-selection-border);
+  border-radius: 0;
+}
+
+/* Multi-selection bounding box — hidden by design. React Flow draws this
+   rect around the selected group after a marquee, but the per-node orange
+   border already communicates selection; the containing box is redundant. */
+.react-flow .react-flow__nodesselection-rect {
+  display: none;
+}
+
+/* Zoom compensation — at/below 60% zoom a 1px border lands on a fractional
+   device pixel and blends with the card (selected orange turns muddy brown).
+   App.tsx toggles .rf-zoomed-out on the canvas container from React Flow's
+   onMove; doubling the width puts the border back on whole device pixels
+   (2 CSS px at 50% zoom = 1 crisp physical px). Width only — the state rules
+   above still own border-color and box-shadow. box-sizing: border-box keeps
+   the card's outer box fixed, so the flip causes no layout shift. */
+.rf-zoomed-out .node-card,
+.rf-zoomed-out .react-flow__selection {
+  border-width: 2px;
 }
 
 /* ReactFlow node wrapper must not clip the protruding jack ports. */

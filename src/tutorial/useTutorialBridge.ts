@@ -6,7 +6,10 @@ import type { TutorialState } from "../types";
 import { IO_INPUT_ID, IO_OUTPUT_ID } from "./targets";
 
 export interface FlowInteraction {
+  /** Mouse button(s) that pan the canvas — [2] = right button (left-drag is the marquee). */
   panOnDrag: boolean | number[];
+  /** Left-drag on empty pane draws the marquee selection box. */
+  selectionOnDrag: boolean;
   zoomOnScroll: boolean;
   zoomOnPinch: boolean;
   zoomOnDoubleClick: boolean;
@@ -65,7 +68,8 @@ export function findInsertPlugin(
 }
 
 const DEFAULT_FLOW_INTERACTION: FlowInteraction = {
-  panOnDrag: true,
+  panOnDrag: [2],
+  selectionOnDrag: true,
   zoomOnScroll: true,
   zoomOnPinch: true,
   zoomOnDoubleClick: true,
@@ -73,6 +77,7 @@ const DEFAULT_FLOW_INTERACTION: FlowInteraction = {
 
 const LOCKED_FLOW_INTERACTION: FlowInteraction = {
   panOnDrag: false,
+  selectionOnDrag: false,
   zoomOnScroll: false,
   zoomOnPinch: false,
   zoomOnDoubleClick: false,

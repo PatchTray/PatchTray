@@ -7,6 +7,7 @@ import {
   addEdge,
   ReactFlow,
   reconnectEdge,
+  SelectionMode,
   type Connection,
   type Edge,
   type Node,
@@ -2352,7 +2353,24 @@ function App() {
             onNodeDragStart={() => {
               userMovedCamera.current = true;
             }}
+            // At/below 60% zoom a 1px border lands on a fractional device pixel
+            // and blends with the card (the orange turns muddy). Flag the container
+            // so CSS can double the border width back onto whole pixels. Plain DOM
+            // toggle, no re-render; idempotent across gestures and programmatic fits.
+            onMove={(_, viewport) => {
+              flowContainerRef.current?.classList.toggle('rf-zoomed-out', viewport.zoom <= 0.6);
+            }}
+            // Left-drag on empty pane owns the marquee; pan lives on the right
+            // mouse button (see DEFAULT_FLOW_INTERACTION). Right-click without
+            // dragging still opens the pane/node context menus, and dragging a
+            // selected node moves the whole selection (React Flow built-in).
             panOnDrag={tutorial.flowInteraction.panOnDrag}
+            selectionOnDrag={tutorial.flowInteraction.selectionOnDrag}
+            selectionMode={SelectionMode.Partial}
+            multiSelectionKeyCode={["Shift", "Meta", "Control"]}
+            // Backspace would remove selected nodes through onNodesChange and
+            // bypass our delete cleanup — deletion stays on the context menu.
+            deleteKeyCode={null}
             zoomOnScroll={tutorial.flowInteraction.zoomOnScroll}
             zoomOnPinch={tutorial.flowInteraction.zoomOnPinch}
             zoomOnDoubleClick={tutorial.flowInteraction.zoomOnDoubleClick}
