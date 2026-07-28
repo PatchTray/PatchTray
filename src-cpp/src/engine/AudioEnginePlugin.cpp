@@ -24,6 +24,8 @@
 namespace patchtray {
 
 using engine_detail::dbg_log;
+using engine_detail::dbg_logf;
+using engine_detail::dbg_thread_tag;
 using engine_detail::safe_call_async;
 
 namespace {
@@ -123,6 +125,8 @@ private:
 }  // namespace
 
 HostedPlugin::~HostedPlugin() noexcept {
+    dbg_logf("~HostedPlugin: thread=%s path=%s", dbg_thread_tag(),
+             path.toStdString().c_str());
     if (!instance) {
         return;
     }
@@ -215,6 +219,9 @@ void AudioEngine::Impl::load_plugin(const juce::String& path) {
                 // EditorEntry still owns the exact old processor. A failed UI
                 // close post must not affect the successfully loaded plugin.
             }
+            engine_detail::PluginDisposalBag disposal_bag;
+            disposal_bag.handles.push_back(std::move(old));
+            engine_detail::dispose_plugins_on_message_thread(std::move(disposal_bag));
         }
         push_event(Event{EVENT_PLUGIN_STATE, 0, plugin_status_json("Loaded", path)});
     } catch (const std::exception& e) {
@@ -275,6 +282,9 @@ void AudioEngine::Impl::unload_plugin() {
         } catch (...) {
             // Exact handle ownership still makes the old processor safe.
         }
+        engine_detail::PluginDisposalBag disposal_bag;
+        disposal_bag.handles.push_back(std::move(old));
+        engine_detail::dispose_plugins_on_message_thread(std::move(disposal_bag));
     }
     push_event(Event{EVENT_PLUGIN_STATE, 0, plugin_status_json("Unloaded")});
 }

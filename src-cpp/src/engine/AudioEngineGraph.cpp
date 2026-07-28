@@ -23,6 +23,8 @@
 namespace patchtray {
 
 using engine_detail::dbg_log;
+using engine_detail::dbg_logf;
+using engine_detail::dbg_thread_tag;
 using engine_detail::safe_call_async_blocking;
 
 namespace {
@@ -244,6 +246,8 @@ PluginHandle AudioEngine::Impl::create_plugin_instance(const juce::String& path,
     hosted->path = path;
     hosted->num_inputs = num_inputs;
     hosted->num_outputs = num_outputs;
+    dbg_logf("create_plugin_instance: thread=%s path=%s", dbg_thread_tag(),
+             path.toStdString().c_str());
     hosted->instance = plugin_format_manager.createPluginInstance(
         *descriptions[0], sample_rate, block_size, error);
     if (!hosted->instance) {
@@ -648,6 +652,8 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
             param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
             active_graph = std::move(candidate);
             plugin_cache.swap(candidate_cache);
+            dbg_logf("set_graph: thread=%s old_cache_entries_dropping=%zu",
+                     dbg_thread_tag(), candidate_cache.size());
             audio_callback.set_graph_snapshot(active_graph.get());
             ++next_graph_generation;
             graph_published = true;
@@ -664,6 +670,20 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
             // EditorEntry still owns every old processor; a failed close post
             // is a UI cleanup issue, never a processor-lifetime issue.
         }
+        // H1: move terminal ownership of every replaced plugin object off the
+        // control thread. Posted after close_editors_for_nodes so queued
+        // editor teardown runs first (FIFO).
+        engine_detail::PluginDisposalBag disposal_bag;
+        if (immediately_safe_graph) {
+            disposal_bag.graphs.push_back(std::move(immediately_safe_graph));
+        }
+        for (auto& [key, old_entry] : candidate_cache) {
+            if (old_entry.plugin) {
+                disposal_bag.handles.push_back(std::move(old_entry.plugin));
+            }
+        }
+        candidate_cache.clear();
+        engine_detail::dispose_plugins_on_message_thread(std::move(disposal_bag));
         if (push_event(Event{EVENT_LATENCY_CHANGED, candidate_total_latency,
                              std::move(initial_latency_json)})) {
             last_total_latency_samples = candidate_total_latency;

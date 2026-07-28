@@ -4,6 +4,7 @@
 #include "JsonUtils.h"
 #include "engine/AudioEngineImpl.h"
 #include "engine/Diagnostics.h"
+#include "engine/MessageThreadHelpers.h"
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +36,7 @@ namespace patchtray {
 
 using engine_detail::dbg_log;
 using engine_detail::dbg_logf;
+using engine_detail::dbg_thread_tag;
 
 namespace cmd_kind {
 constexpr std::uint32_t kNoop = 0;
@@ -246,8 +248,7 @@ bool AudioEngine::Impl::push_event(Event ev) {
 }
 
 void AudioEngine::Impl::drain_retired_graphs(bool force) {
-    std::array<std::unique_ptr<GraphSnapshot>, safety_limits::kRetiredGraphs> safe;
-    std::size_t safe_count = 0;
+    engine_detail::PluginDisposalBag disposal_bag;
     {
         std::lock_guard<std::mutex> lock(plugin_mutex);
         const auto completed = audio_callback.completed_graph_generation();
@@ -255,7 +256,7 @@ void AudioEngine::Impl::drain_retired_graphs(bool force) {
         for (std::size_t read = 0; read < retired_graphs.size(); ++read) {
             auto& entry = retired_graphs[read];
             if (force || completed >= entry.safe_after_generation) {
-                safe[safe_count++] = std::move(entry.graph);
+                disposal_bag.graphs.push_back(std::move(entry.graph));
             } else {
                 if (write != read) {
                     retired_graphs[write] = std::move(entry);
@@ -265,7 +266,12 @@ void AudioEngine::Impl::drain_retired_graphs(bool force) {
         }
         retired_graphs.resize(write);
     }
+    if (!disposal_bag.graphs.empty()) {
+        dbg_logf("drain_retired_graphs: thread=%s queued_for_msg_destroy=%zu",
+                 dbg_thread_tag(), disposal_bag.graphs.size());
+    }
     // Destruction (and HostedPlugin::releaseResources) occurs outside the lock.
+    engine_detail::dispose_plugins_on_message_thread(std::move(disposal_bag));
 }
 
 void AudioEngine::Impl::shutdown_owners_on_message_thread() {

@@ -6,6 +6,9 @@
 #include <exception>
 #include <memory>
 #include <utility>
+#include <vector>
+
+#include "GraphTypes.h"
 
 #include <juce_core/juce_core.h>
 #include <juce_events/juce_events.h>
@@ -63,6 +66,41 @@ bool safe_call_async_blocking(juce::MessageManager* mm, F&& f,
         completed->store(true, std::memory_order_release);
         done->signal();
     });
+}
+
+struct PluginDisposalBag {
+    std::vector<std::unique_ptr<GraphSnapshot>> graphs;
+    std::vector<PluginHandle> handles;
+
+    void destroy_contents() noexcept {
+        dbg_logf("PluginDisposalBag: destroying %zu graph(s) + %zu handle(s) on %s",
+                 graphs.size(), handles.size(), dbg_thread_tag());
+        graphs.clear();
+        handles.clear();
+    }
+};
+
+// Posts terminal ownership to the JUCE message thread. Fire-and-forget: the
+// control thread NEVER blocks on the message thread (no new deadlock risk).
+// Fallbacks (never a leak, never a new crash): mm == nullptr or already on the
+// message thread -> bag destroys inline at scope exit; allocation/post failure
+// -> unmoved bag destroys on this thread; posted but never delivered (pump
+// stopped) -> JUCE destroys the queued message on the message thread during
+// platform shutdown.
+inline bool dispose_plugins_on_message_thread(PluginDisposalBag&& bag) noexcept {
+    if (bag.graphs.empty() && bag.handles.empty()) {
+        return true;
+    }
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr || mm->isThisTheMessageThread()) {
+        return true;
+    }
+    try {
+        auto holder = std::make_shared<PluginDisposalBag>(std::move(bag));
+        return safe_call_async(mm, [holder]() mutable { holder->destroy_contents(); });
+    } catch (...) {
+        return false;
+    }
 }
 
 }  // namespace patchtray::engine_detail
