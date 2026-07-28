@@ -34,6 +34,7 @@ export function UpdateNotice({
   onRetryCheck,
   onDismiss,
   onDismissInterrupted,
+  onInstallUpdate,
 }: {
   state: UpdateUiState;
   /** Interrupted installer transition while still on the previous binary. */
@@ -41,11 +42,18 @@ export function UpdateNotice({
   onRetryCheck: () => void;
   onDismiss: () => void;
   onDismissInterrupted?: () => void;
+  /** Starts download + install of the available update (App wires this to
+      installUpdate). Optional until then — [ download ] renders disabled
+      without it. */
+  onInstallUpdate?: () => void;
 }) {
   const isInstalling = ["downloading", "verifying", "preparing", "installing"].includes(state.phase);
+  // Passive "update available" notice — interrupted recovery keeps precedence.
+  const showAvailable = state.phase === "available" && !state.dismissed && !interruptedMessage;
   const showPanel =
     (!state.dismissed && ((state.phase === "error" && state.operation === "install") || isInstalling)) ||
-    Boolean(interruptedMessage);
+    Boolean(interruptedMessage) ||
+    showAvailable;
 
   const progress =
     state.totalBytes && state.totalBytes > 0 && state.downloadedBytes !== undefined
@@ -168,6 +176,41 @@ export function UpdateNotice({
                 className="cursor-pointer text-[#ff6600] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
               >
                 [ check again ]
+              </button>
+            </div>
+          </>
+        )}
+
+        {showAvailable && (
+          <>
+            <p className="text-[#f5f5f5]">
+              update available
+              {state.version && (
+                <>
+                  {" — "}
+                  <span className="text-[#ff6600]">{state.version}</span>
+                </>
+              )}
+            </p>
+            <p>
+              download and install the new build. patchtray closes after a safe shutdown so the installer
+              can replace this one.
+            </p>
+            <div className="flex justify-end gap-3 pt-1">
+              <button
+                type="button"
+                onClick={onDismiss}
+                className="cursor-pointer text-[#b2b2b2] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+              >
+                [ later ]
+              </button>
+              <button
+                type="button"
+                onClick={onInstallUpdate}
+                disabled={!onInstallUpdate}
+                className="cursor-pointer text-[#ff6600] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+              >
+                [ download ]
               </button>
             </div>
           </>

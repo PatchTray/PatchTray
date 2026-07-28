@@ -206,6 +206,12 @@ function App() {
   const [interruptedDismissed, setInterruptedDismissed] = useState(false);
   /** Background boot checks must not open a persistent error panel (offline/dev/unconfigured). */
   const quietUpdateCheckRef = useRef(false);
+  /** Latest updateUi snapshot so timer/listener re-check guards never read stale phase. */
+  const updateUiRef = useRef<UpdateUiState>(updateUi);
+  /** Last focus/online re-check timestamp; starts hot because startup just checked. */
+  const lastPassiveRecheckRef = useRef(Date.now());
+  /** Pending startup-check retry timers; cleared on unmount and when a chain restarts. */
+  const startupRetryTimersRef = useRef<number[]>([]);
 
   const [devices, setDevices] = useState<string[]>([]);
   // Restored from settings.json via get_settings on init (not localStorage).
@@ -299,7 +305,8 @@ function App() {
     };
   }, []);
 
-  const checkForUpdate = useCallback(async (options?: { userInitiated?: boolean }) => {
+  /** Returns true when the check completed without error (regardless of update found). */
+  const checkForUpdate = useCallback(async (options?: { userInitiated?: boolean }): Promise<boolean> => {
     const userInitiated = options?.userInitiated === true;
     quietUpdateCheckRef.current = !userInitiated;
     setUpdateUi((current) => ({
@@ -333,6 +340,7 @@ function App() {
           showToast("already on the latest version", { type: "success", duration: 2500 });
         }
       }
+      return true;
     } catch (error) {
       const message = String(error).toLowerCase();
       if (userInitiated) {
@@ -355,6 +363,7 @@ function App() {
           dismissed: true,
         }));
       }
+      return false;
     }
   }, [showToast]);
 
@@ -430,6 +439,89 @@ function App() {
     });
     return () => {
       unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  // Keep the mirror current so the interval/focus guards below never act on stale phase.
+  useEffect(() => {
+    updateUiRef.current = updateUi;
+  }, [updateUi]);
+
+  /**
+   * Guarded quiet re-check for timers and window events. Skips while a check or
+   * install is in flight, or while an actionable result (update notice, install
+   * error) owns the update UI. "up_to_date" is allowed through: it is only a
+   * passive Settings indicator, so without it the periodic re-check could never
+   * run again after the first successful probe.
+   * Returns the check outcome, or null when the guard skipped the attempt.
+   */
+  const recheckUpdateQuietly = useCallback(async (): Promise<boolean | null> => {
+    const { phase, operation } = updateUiRef.current;
+    const mayRecheck =
+      phase === "idle" ||
+      phase === "up_to_date" ||
+      (phase === "error" && operation === "check");
+    if (!mayRecheck) return null;
+    return checkForUpdate({ userInitiated: false });
+  }, [checkForUpdate]);
+
+  /**
+   * Startup probe with recovery from a quietly-failed check: retries on a fixed
+   * backoff (+30s, +2m, +10m), each attempt guarded so it never interrupts a
+   * user-driven check/install, stopping permanently after the first success.
+   */
+  const checkForUpdateWithStartupRetry = useCallback(() => {
+    // A fresh chain supersedes pending retries from a previous boot attempt.
+    startupRetryTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+    startupRetryTimersRef.current = [];
+    const RETRY_DELAYS_MS = [30_000, 2 * 60_000, 10 * 60_000];
+    const scheduleAttempt = (attempt: number) => {
+      if (attempt >= RETRY_DELAYS_MS.length) return;
+      const timer = window.setTimeout(() => {
+        void recheckUpdateQuietly().then((result) => {
+          // null = guarded out (another flow owns the update UI) — stop the chain.
+          if (result === null || result) return;
+          scheduleAttempt(attempt + 1);
+        });
+      }, RETRY_DELAYS_MS[attempt]);
+      startupRetryTimersRef.current.push(timer);
+    };
+    void checkForUpdate({ userInitiated: false }).then((ok) => {
+      if (!ok) scheduleAttempt(0);
+    });
+  }, [checkForUpdate, recheckUpdateQuietly]);
+
+  // Proactive re-check: the app can stay open for days while an update ships.
+  useEffect(() => {
+    const RECHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
+    const interval = window.setInterval(() => {
+      void recheckUpdateQuietly();
+    }, RECHECK_INTERVAL_MS);
+    return () => window.clearInterval(interval);
+  }, [recheckUpdateQuietly]);
+
+  // Refocus / network-restore re-check, throttled so focus churn can't spam probes.
+  useEffect(() => {
+    const PASSIVE_THROTTLE_MS = 5 * 60 * 1000;
+    const onMaybeRecheck = () => {
+      const now = Date.now();
+      if (now - lastPassiveRecheckRef.current < PASSIVE_THROTTLE_MS) return;
+      lastPassiveRecheckRef.current = now;
+      void recheckUpdateQuietly();
+    };
+    window.addEventListener("focus", onMaybeRecheck);
+    window.addEventListener("online", onMaybeRecheck);
+    return () => {
+      window.removeEventListener("focus", onMaybeRecheck);
+      window.removeEventListener("online", onMaybeRecheck);
+    };
+  }, [recheckUpdateQuietly]);
+
+  // Pending startup retry timers must not fire after unmount.
+  useEffect(() => {
+    return () => {
+      startupRetryTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+      startupRetryTimersRef.current = [];
     };
   }, []);
 
@@ -1331,7 +1423,8 @@ function App() {
         }
         setEngineRunning(true);
         await invoke("enumerate_devices");
-        void checkForUpdate({ userInitiated: false });
+        // Startup probe retries on a fixed backoff when the quiet check fails.
+        checkForUpdateWithStartupRetry();
 
       } catch (e) {
         console.error("Failed to start audio engine:", e);
@@ -1343,7 +1436,7 @@ function App() {
     initApp();
     // tutorial.offerIfEligible is stable enough for one-shot hydrate; omit from deps to avoid re-init.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bootAttempt, checkForUpdate, showToast]);
+  }, [bootAttempt, checkForUpdateWithStartupRetry, showToast]);
 
   const runCommand = async (fn: () => Promise<unknown>) => {
     try {
@@ -2558,6 +2651,7 @@ function App() {
         onRetryCheck={() => {
           void checkForUpdate({ userInitiated: true });
         }}
+        onInstallUpdate={installUpdate}
         onDismiss={() => {
           setUpdateUi((current) => ({ ...current, dismissed: true }));
         }}
