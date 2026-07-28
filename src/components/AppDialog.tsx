@@ -9,8 +9,13 @@ export interface DialogOptions {
   danger?: boolean;
 }
 
+export interface ChoiceDialogOptions extends DialogOptions {
+  secondaryLabel?: string;
+}
+
 interface DialogState extends DialogOptions {
-  type: "alert" | "confirm" | "prompt";
+  type: "alert" | "confirm" | "prompt" | "choice";
+  secondaryLabel?: string;
   resolve: (value: boolean | string | null | undefined) => void;
 }
 
@@ -18,6 +23,7 @@ interface AppDialogContextType {
   alert: (options: DialogOptions | string) => Promise<void>;
   confirm: (options: DialogOptions | string) => Promise<boolean>;
   prompt: (options: DialogOptions | string) => Promise<string | null>;
+  choice: (options: ChoiceDialogOptions | string) => Promise<"confirm" | "secondary" | "cancel">;
 }
 
 const AppDialogContext = createContext<AppDialogContextType | undefined>(undefined);
@@ -40,6 +46,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
   const [inputValue, setInputValue] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
   const confirmBtnRef = useRef<HTMLButtonElement>(null);
+  const secondaryBtnRef = useRef<HTMLButtonElement>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
 
   const finishClose = useCallback(() => {
@@ -62,15 +69,21 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
 
   const handleConfirm = useCallback(() => {
     if (!dialog) return;
-    const value = dialog.type === "prompt" ? inputValue : true;
+    const value = dialog.type === "prompt" ? inputValue : dialog.type === "choice" ? "confirm" : true;
     dialog.resolve(value);
     startClose();
   }, [dialog, inputValue, startClose]);
 
   const handleCancel = useCallback(() => {
     if (!dialog) return;
-    const value = dialog.type === "prompt" ? null : false;
+    const value = dialog.type === "prompt" ? null : dialog.type === "choice" ? "cancel" : false;
     dialog.resolve(value);
+    startClose();
+  }, [dialog, startClose]);
+
+  const handleSecondary = useCallback(() => {
+    if (!dialog || dialog.type !== "choice") return;
+    dialog.resolve("secondary");
     startClose();
   }, [dialog, startClose]);
 
@@ -113,6 +126,9 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
         }
         if (cancelBtnRef.current) {
           focusableElements.push(cancelBtnRef.current);
+        }
+        if (dialog.type === "choice" && secondaryBtnRef.current) {
+          focusableElements.push(secondaryBtnRef.current);
         }
         if (confirmBtnRef.current) {
           focusableElements.push(confirmBtnRef.current);
@@ -180,11 +196,27 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const showChoice = useCallback((options: ChoiceDialogOptions | string) => {
+    return new Promise<"confirm" | "secondary" | "cancel">((resolve) => {
+      const opts = normalizeOptions(options, "system // choice") as ChoiceDialogOptions;
+      setDialog({
+        type: "choice",
+        confirmLabel: opts.confirmLabel || "confirm",
+        cancelLabel: opts.cancelLabel || "cancel",
+        resolve: (value) => {
+          resolve(value === "confirm" ? "confirm" : value === "secondary" ? "secondary" : "cancel");
+        },
+        ...opts,
+      });
+    });
+  }, []);
+
   const contextValue = useMemo(() => ({
     alert: showAlert,
     confirm: showConfirm,
     prompt: showPrompt,
-  }), [showAlert, showConfirm, showPrompt]);
+    choice: showChoice,
+  }), [showAlert, showConfirm, showPrompt, showChoice]);
 
   return (
     <AppDialogContext.Provider value={contextValue}>
@@ -232,6 +264,15 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
                     className="h-8 cursor-pointer rounded-none border border-[#e5e5e5]/15 px-4 font-mono text-[11px] lowercase tracking-normal text-[#b2b2b2] outline-none transition-colors hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] focus:border-[#e5e5e5]/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                   >
                     [ {dialog.cancelLabel || "cancel"} ]
+                  </button>
+                )}
+                {dialog.type === "choice" && (
+                  <button
+                    ref={secondaryBtnRef}
+                    onClick={handleSecondary}
+                    className="h-8 cursor-pointer rounded-none border px-4 font-mono text-[11px] lowercase tracking-normal outline-none transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] border-[#ef4444]/30 text-[#ef4444] hover:text-[#ff6666] hover:border-[#ef4444]/50 focus:border-[#ef4444]/50 bg-[#ef4444]/5"
+                  >
+                    [ {dialog.secondaryLabel || "discard"} ]
                   </button>
                 )}
                 <button

@@ -442,6 +442,102 @@ export function graphSignature(nodes: Node<PatchNodeData>[], edges: Edge[]): str
   });
 }
 
+/**
+ * Dirty-check fingerprint over everything `serializeGraph` persists, plus node
+ * positions. Same per-channel connection expansion + deterministic ordering as
+ * `graphSignature`, but the per-node shape covers the full persisted field set
+ * (param pages, page count, current page, collapsed, configureMode, pluginLabel,
+ * x/y) so any preset-relevant edit marks the preset dirty.
+ * Volatile/non-persisted fields (params, latency, driverName, label, editorOpen,
+ * callbacks) are excluded.
+ */
+export function presetFingerprint(nodes: Node<PatchNodeData>[], edges: Edge[]): string {
+  const inputNode = nodes.find((n) => n.data.type === "input");
+  const outputNode = nodes.find((n) => n.data.type === "output");
+  const inputSelected = inputNode?.data.selectedChannels ?? [0, 1];
+  const outputSelected = outputNode?.data.selectedChannels ?? [0, 1];
+
+  const toRelativeInput = (absCh: number) => {
+    const idx = inputSelected.indexOf(absCh);
+    return idx >= 0 ? idx : absCh;
+  };
+  const toRelativeOutput = (absCh: number) => {
+    const idx = outputSelected.indexOf(absCh);
+    return idx >= 0 ? idx : absCh;
+  };
+
+  const serializedNodes = nodes.map((node) => ({
+    id: node.id,
+    type: node.data.type,
+    path: node.data.path ?? "",
+    state: node.data.state ?? "",
+    bypassed: !!node.data.bypassed,
+    num_inputs: node.data.type === "input" ? 0 : (node.data.type === "output" ? outputSelected.length : node.data.channels ?? 2),
+    num_outputs: node.data.type === "output" ? 0 : (node.data.type === "input" ? inputSelected.length : node.data.channels ?? 2),
+    portType: node.data.portType,
+    selectedChannels: node.data.selectedChannels,
+    x: node.position.x,
+    y: node.position.y,
+    // Persist display name for plugins only (same rule as serializeGraph).
+    pluginLabel:
+      node.data.type === "plugin"
+        ? normalizePluginLabel(node.data.pluginLabel ?? node.data.label)
+        : undefined,
+    paramPages: normalizeParamPages(node.data.paramPages, node.data.paramGrid),
+    pageCount: normalizePageCount(node.data.pageCount),
+    currentPage: node.data.currentPage,
+    collapsed: node.data.collapsed,
+    configureMode: node.data.configureMode,
+  }));
+  serializedNodes.sort((a, b) => a.id.localeCompare(b.id));
+
+  // Expand edges to per-channel connections for fingerprint stability.
+  const serializedConnections: Array<{ source: string; source_channel: number; target: string; target_channel: number }> = [];
+  for (const edge of edges) {
+    const sourceNode = nodes.find((n) => n.id === edge.source);
+    const targetNode = nodes.find((n) => n.id === edge.target);
+    if (!sourceNode || !targetNode) continue;
+
+    const sourceChCount = channelCount(sourceNode);
+    const targetChCount = channelCount(targetNode);
+    const linkChCount = Math.min(sourceChCount, targetChCount);
+
+    for (let ch = 0; ch < linkChCount; ch++) {
+      let sourceChannel = ch;
+      if (sourceNode.data.type === "input" && sourceNode.data.selectedChannels) {
+        const absCh = sourceNode.data.selectedChannels[ch] ?? ch;
+        sourceChannel = toRelativeInput(absCh);
+      }
+
+      let targetChannel = ch;
+      if (targetNode.data.type === "output" && targetNode.data.selectedChannels) {
+        const absCh = targetNode.data.selectedChannels[ch] ?? ch;
+        targetChannel = toRelativeOutput(absCh);
+      }
+
+      serializedConnections.push({
+        source: edge.source,
+        source_channel: sourceChannel,
+        target: edge.target,
+        target_channel: targetChannel,
+      });
+    }
+  }
+  serializedConnections.sort((a, b) => {
+    const cmpSource = a.source.localeCompare(b.source);
+    if (cmpSource !== 0) return cmpSource;
+    const cmpTarget = a.target.localeCompare(b.target);
+    if (cmpTarget !== 0) return cmpTarget;
+    if (a.source_channel !== b.source_channel) return a.source_channel - b.source_channel;
+    return a.target_channel - b.target_channel;
+  });
+
+  return JSON.stringify({
+    nodes: serializedNodes,
+    connections: serializedConnections,
+  });
+}
+
 export function graphToFlow(
   graphJson: string,
 ): { nodes: Node<PatchNodeData>[]; edges: Edge[] } {

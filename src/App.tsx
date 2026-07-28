@@ -46,7 +46,7 @@ type SettingsPatch = {
   setup?: AppSettings["setup"];
   tutorial?: AppSettings["tutorial"];
 };
-import { graphToFlow, parseJson, serializeGraph, graphSignature, normalizeParamPages, setParamPageGrid, appendEmptyParamPage, filterEligibleNodeParams, clampParamPage, resolveTotalParamPages } from "./utils/graphUtils";
+import { graphToFlow, parseJson, serializeGraph, graphSignature, presetFingerprint, normalizeParamPages, setParamPageGrid, appendEmptyParamPage, filterEligibleNodeParams, clampParamPage, resolveTotalParamPages } from "./utils/graphUtils";
 
 import { parameterStore } from "./stores/parameterStore";
 import { meterStore } from "./stores/meterStore";
@@ -107,6 +107,7 @@ function App() {
     alert: showDialogAlert,
     confirm: showDialogConfirm,
     prompt: showDialogPrompt,
+    choice: showDialogChoice,
   } = useAppDialog();
   const { showToast } = useAppToast();
   const appWindow = getCurrentWindow();
@@ -594,6 +595,14 @@ function App() {
   /** Latest intended value per param key — used when flushing throttled set_param before save. */
   const pendingParamValues = useRef<Map<string, number>>(new Map());
 
+  /** Fingerprint of the graph at last preset load/save — dirty-check baseline. */
+  const baselineFingerprintRef = useRef<string | null>(null);
+  /** True when any param was tweaked since the baseline (param values are not in the fingerprint). */
+  const paramsDirtyRef = useRef(false);
+  /** While a preset is being applied, engine-emitted parameter-changed events must not count as edits. */
+  const suppressParamDirtyRef = useRef(false);
+  const suppressParamDirtyTimeoutRef = useRef<number | undefined>(undefined);
+
   const setParamThrottled = useCallback((nodeId: string, paramId: number, valueNorm: number) => {
     const key = `${nodeId}:${paramId}`;
     pendingParamValues.current.set(key, valueNorm);
@@ -655,6 +664,7 @@ function App() {
   }, []);
 
   const handleSetParam = useCallback((id: string, paramId: number, valueNorm: number) => {
+    if (!suppressParamDirtyRef.current) paramsDirtyRef.current = true;
     parameterStore.update(`${id}:${paramId}`, valueNorm);
     setParamThrottled(id, paramId, valueNorm);
   }, [setParamThrottled]);
@@ -692,6 +702,48 @@ function App() {
     },
   ]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
+
+  // Dirty-tracking baseline: fingerprint the initial canvas once. Null-guarded so
+  // the empty dep array stays a one-shot even under StrictMode double-invoke.
+  useEffect(() => {
+    baselineFingerprintRef.current ??= presetFingerprint(nodes, edges);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /**
+   * Dirty when any param was tweaked since the baseline, or the persisted graph
+   * shape (nodes/edges/positions/config) differs from the last load/save.
+   */
+  const isPresetDirty = useCallback(() =>
+    paramsDirtyRef.current ||
+    (baselineFingerprintRef.current !== null && presetFingerprint(nodes, edges) !== baselineFingerprintRef.current),
+  [nodes, edges]);
+
+  /**
+   * Reset the canvas to the blank slate: drop all plugin nodes (with the same
+   * parameterStore/meterStore cleanup as deletePlugin) and every edge, keep the
+   * I/O nodes and their channel config, and snap them back to default positions.
+   * The debounced set_graph effect tears down engine-side plugins on its own.
+   */
+  const clearCanvasToBlank = useCallback(() => {
+    // Clean sub-stores for removed plugin nodes (same pattern as deletePlugin).
+    nodes.forEach((node) => {
+      if (node.data.type !== "plugin") return;
+      node.data.params?.forEach((param) => {
+        parameterStore.remove(`${node.id}:${param.id}`);
+        meterStore.unsubscribe(`${node.id}:${param.id}`);
+      });
+    });
+    // Blank slate: keep I/O nodes (and their channel config), reset positions to defaults.
+    const blankNodes = nodes
+      .filter((n) => n.data.type === "input" || n.data.type === "output")
+      .map((n) => ({ ...n, position: { x: n.data.type === "input" ? 50 : 820, y: 180 } }));
+    setNodes(blankNodes);
+    setEdges([]);
+    baselineFingerprintRef.current = presetFingerprint(blankNodes, []);
+    paramsDirtyRef.current = false;
+    setPresetLoadedEpoch((epoch) => epoch + 1); // re-fit view on the blank canvas
+  }, [nodes, setNodes, setEdges]);
 
   useEffect(() => {
     let edgesChanged = false;
@@ -1088,6 +1140,8 @@ function App() {
       const parsed = parseJson<{ node_id: string; param_id: number; value_norm: number; plain: string }>(message);
       if (parsed) {
         const { node_id, param_id, value_norm, plain } = parsed;
+        // Native plugin-editor edits count as user edits (unless a preset apply is in flight).
+        if (!suppressParamDirtyRef.current) paramsDirtyRef.current = true;
         parameterStore.update(`${node_id}:${param_id}`, value_norm, plain);
         setNodes((nds) => nds.map((n) => {
           if (n.id !== node_id) return n;
@@ -1527,11 +1581,24 @@ function App() {
 
   const applyLoadedPreset = useCallback(async (name: string) => {
     // Backend enforces free-tier single-slot; no client-side pro gate here.
+    suppressParamDirtyRef.current = true;
+    if (suppressParamDirtyTimeoutRef.current !== undefined) {
+      window.clearTimeout(suppressParamDirtyTimeoutRef.current);
+      suppressParamDirtyTimeoutRef.current = undefined;
+    }
     const preset = await invoke<string>("load_preset", { name });
     const restored = graphToFlow(preset);
     const nodesWithCallbacks = withLiveDriverName(attachPluginCallbacks(restored.nodes));
     setNodes(nodesWithCallbacks);
     setEdges(restored.edges);
+    baselineFingerprintRef.current = presetFingerprint(nodesWithCallbacks, restored.edges);
+    paramsDirtyRef.current = false;
+    // The engine emits parameter-changed events while applying restored state;
+    // those must not count as user edits.
+    suppressParamDirtyTimeoutRef.current = window.setTimeout(() => {
+      suppressParamDirtyRef.current = false;
+      suppressParamDirtyTimeoutRef.current = undefined;
+    }, 2000);
     // Trigger fitting from an effect after React Flow has rendered and measured
     // the asynchronously restored nodes.
     setPresetLoadedEpoch((epoch) => epoch + 1);
@@ -1668,21 +1735,6 @@ function App() {
     })();
   }, [engineRunning, applyLoadedPreset, selectedPreset]);
 
-  const handlePresetChange = (name: string) => runCommand(async () => {
-    if (!name) {
-      setSelectedPreset("");
-      return;
-    }
-    // Backend enforces free-tier single-slot; no client-side pro gate.
-    setSelectedPreset(name);
-    await applyLoadedPreset(name);
-  });
-
-  const loadPreset = () => runCommand(async () => {
-    if (!selectedPreset) return;
-    await applyLoadedPreset(selectedPreset);
-  });
-
   const refreshPresets = useCallback(() => {
     invoke<string[]>("list_presets").then((list) => {
       setPresets(list);
@@ -1691,7 +1743,13 @@ function App() {
     });
   }, []);
 
-  const savePreset = () => runCommand(async () => {
+  /**
+   * Save flow shared by the save button and the unsaved-changes guard.
+   * Returns true only when the save fully completed (preset-saved ok); false on
+   * user cancel of the name prompt or free-tier rejection. Failures throw so the
+   * caller's runCommand surfaces the error toast.
+   */
+  const savePresetFlow = useCallback(async (): Promise<boolean> => {
     // Selected preset → overwrite in place. "no preset" → prompt for a new name.
     let name = selectedPreset.trim();
     if (!name) {
@@ -1702,9 +1760,9 @@ function App() {
         confirmLabel: "save",
         cancelLabel: "cancel",
       });
-      if (!prompted) return;
+      if (!prompted) return false;
       name = prompted.trim();
-      if (!name) return;
+      if (!name) return false;
     }
 
     // Free tier: reject if this would create a second preset file.
@@ -1714,7 +1772,7 @@ function App() {
       const hasExistingPreset = presets.length >= 1;
       if (hasExistingPreset && isNewName && name !== selectedPreset) {
         showToast("free tier is limited to 1 preset.", { type: "warning" });
-        return;
+        return false;
       }
     }
 
@@ -1760,8 +1818,53 @@ function App() {
     }
     await refreshPresets();
     setSelectedPreset(name);
+    // The saved graph becomes the dirty-check baseline.
+    baselineFingerprintRef.current = presetFingerprint(nodes, edges);
+    paramsDirtyRef.current = false;
     showToast(`preset saved: ${name.toLowerCase()}`, { type: "success" });
     tutorial.notifyPresetSaved();
+    return true;
+  }, [selectedPreset, showDialogPrompt, isProActive, presets, flushPendingParams, nodes, edges, refreshPresets, showToast, tutorial]);
+
+  const savePreset = () => runCommand(async () => {
+    await savePresetFlow();
+  });
+
+  /**
+   * Unsaved-changes gate before preset switching / reload.
+   * true = proceed (clean, saved, or discarded); false = abort the switch.
+   */
+  const guardUnsavedChanges = useCallback(async (): Promise<boolean> => {
+    if (!isPresetDirty()) return true;
+    const choice = await showDialogChoice({
+      title: "system // unsaved changes",
+      message: "the current preset has unsaved changes. save before switching?",
+      confirmLabel: "save",
+      secondaryLabel: "discard",
+      cancelLabel: "cancel",
+    });
+    if (choice === "cancel") return false;
+    if (choice === "secondary") return true;
+    return await savePresetFlow(); // false (e.g. name prompt cancelled) aborts the switch
+  }, [isPresetDirty, showDialogChoice, savePresetFlow]);
+
+  const handlePresetChange = (name: string) => runCommand(async () => {
+    if (name === selectedPreset) return;
+    if (!(await guardUnsavedChanges())) return;
+    if (!name) {
+      setSelectedPreset("");
+      clearCanvasToBlank();
+      return;
+    }
+    // Backend enforces free-tier single-slot; no client-side pro gate.
+    setSelectedPreset(name);
+    await applyLoadedPreset(name);
+  });
+
+  const loadPreset = () => runCommand(async () => {
+    if (!selectedPreset) return;
+    if (!(await guardUnsavedChanges())) return;
+    await applyLoadedPreset(selectedPreset);
   });
 
   const renamePreset = () => runCommand(async () => {
@@ -2077,8 +2180,7 @@ function App() {
                 danger: true
               });
               if (ok) {
-                setNodes((nds) => nds.filter((n) => n.data.type === "input" || n.data.type === "output"));
-                setEdges([]);
+                clearCanvasToBlank();
               }
             },
           },
@@ -2138,6 +2240,7 @@ function App() {
     handleTogglePluginDisabled,
     setEdges,
     setNodes,
+    clearCanvasToBlank,
     confirm,
   ]);
 
