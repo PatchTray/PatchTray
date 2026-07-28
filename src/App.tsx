@@ -1675,12 +1675,33 @@ function App() {
   useEffect(() => {
     if (presetLoadedEpoch === 0 || !windowRevealed || !reactFlowInstance) return;
 
-    const frameId = requestAnimationFrame(() => {
+    // Fit only once the restored nodes have real dimensions. A single rAF after
+    // setNodes races React Flow's measurement pass — fitting then yields a
+    // garbage transform that lands zoomed on the asio input node (the leftmost
+    // node is what survives the crop). Retry per frame until the pane and every
+    // node are measured, capped so a hidden window or a failed measure can't
+    // spin forever.
+    let frameId = 0;
+    let attempts = 0;
+    const fitWhenMeasured = () => {
       if (tutorialOwnsCamera.current) return;
-      // Same maxZoom cap as the initial fit: a preset restored on boot with only
-      // a node or two should read as a fitted graph, not a magnified one.
-      reactFlowInstance.fitView({ maxZoom: 1, duration: 200 });
-    });
+
+      const rect = flowContainerRef.current?.getBoundingClientRect();
+      const flowNodes = reactFlowInstance.getNodes();
+      const paneReady = !!rect && rect.width >= 1 && rect.height >= 1;
+      const nodesReady = flowNodes.length > 0
+        && flowNodes.every((n) => n.measured?.width && n.measured?.height);
+
+      if (paneReady && nodesReady) {
+        // Same framing as the initial fit: a sparse graph should sit at 100%,
+        // never magnified.
+        reactFlowInstance.fitView({ padding: 0.2, maxZoom: 1, duration: 200 });
+        return;
+      }
+      if (++attempts >= 60) return; // ~1s of frames — give up rather than spin
+      frameId = requestAnimationFrame(fitWhenMeasured);
+    };
+    frameId = requestAnimationFrame(fitWhenMeasured);
     return () => cancelAnimationFrame(frameId);
   }, [presetLoadedEpoch, reactFlowInstance, windowRevealed]);
 
