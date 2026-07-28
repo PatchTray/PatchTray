@@ -164,12 +164,17 @@ function generateRustNotices() {
     });
     return readFileSync(outputPath, "utf8");
   } catch (error) {
-    if (error.code === "ENOENT") {
+    // Tool unavailable means either cargo itself is missing (ENOENT) or cargo
+    // is present without the about subcommand (exit 101, "no such command").
+    const aboutMissing =
+      error.code === "ENOENT" ||
+      (error.status === 101 && /no such command/.test(String(error.stderr ?? "")));
+    if (aboutMissing) {
       if (requireTools) {
-        console.error("error: cargo-about not found on PATH (CI is set or --require-tools was passed)");
+        console.error("error: cargo-about is not installed (CI is set or --require-tools was passed)");
         process.exit(1);
       }
-      console.warn("warning: cargo-about not found on PATH; preserving existing RUST_NOTICES_TEXT");
+      console.warn("warning: cargo-about is not installed; preserving existing RUST_NOTICES_TEXT");
       return readExistingRustNotices();
     }
     // cargo-about ran and failed — most likely a crate license outside the

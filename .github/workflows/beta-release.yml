@@ -74,6 +74,14 @@ jobs:
         with:
           toolchain: stable
 
+      # The frontend prebuild runs scripts/licenses/generate-licenses.mjs, which
+      # needs cargo-about for the Rust crate notices (and fails hard in CI
+      # without it). Prebuilt binary via the install-action — no compile time.
+      - name: Install cargo-about
+        uses: taiki-e/install-action@41049aa56687c35e0afa74eed4f09cec4f9afabf # v2
+        with:
+          tool: cargo-about
+
       - name: Install frontend dependencies
         run: npm ci
 
