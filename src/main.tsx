@@ -22,6 +22,20 @@ document.addEventListener("contextmenu", (event) => {
   }
 });
 
+// Block native drag-and-drop of webview content (selected text, images) so
+// the UI can't be "picked up" like a webpage. Intentional drags — sidebar
+// plugin entries and port rows in configure mode — opt in via draggable="true";
+// dragging selected text out of editable fields also stays allowed.
+document.addEventListener("dragstart", (event) => {
+  const target = event.target as HTMLElement | null;
+  const intentional =
+    target?.closest('[draggable="true"]') ||
+    target?.closest("input, textarea, [contenteditable]");
+  if (!intentional) {
+    event.preventDefault();
+  }
+});
+
 // Spike: the plugin-editor Tauri window loads this same bundle with a query
 // param so the top-strip child webview renders ONLY the title bar (no router).
 const params = new URLSearchParams(window.location.search);
