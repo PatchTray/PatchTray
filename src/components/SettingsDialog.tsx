@@ -16,8 +16,10 @@ import type {
 } from "../types";
 import { FREE_TIER_VST3_NODE_LIMIT } from "../constants";
 import type { UpdateUiState } from "./UpdateUi";
+import { LicensesDialog } from "./LicensesDialog";
+import appIcon from "../../src-tauri/icons/32x32.png";
 
-export type SettingsTab = "audio" | "preferences" | "plugins" | "updates" | "license";
+export type SettingsTab = "audio" | "preferences" | "plugins" | "license" | "about";
 
 type SettingsDialogProps = {
   activeTab: SettingsTab;
@@ -60,8 +62,8 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: "audio", label: "audio device (asio)" },
   { id: "preferences", label: "preferences" },
   { id: "plugins", label: "plugins" },
-  { id: "updates", label: "updates" },
   { id: "license", label: "license & pro tiers" },
+  { id: "about", label: "about" },
 ];
 
 export function SettingsDialog({
@@ -104,8 +106,8 @@ export function SettingsDialog({
     audio: null,
     preferences: null,
     plugins: null,
-    updates: null,
     license: null,
+    about: null,
   });
 
   useEffect(() => {
@@ -303,17 +305,17 @@ export function SettingsDialog({
               </div>
             )}
 
-            {activeTab === "updates" && (
+            {activeTab === "about" && (
               <div
                 role="tabpanel"
-                id="settings-panel-updates"
-                aria-labelledby="settings-tab-updates"
+                id="settings-panel-about"
+                aria-labelledby="settings-tab-about"
               >
-                <UpdatesSettings
+                <AboutSettings
                   currentVersion={currentVersion}
-                  state={updateState}
-                  onCheck={onCheckForUpdates}
-                  onInstall={onInstallUpdate}
+                  updateState={updateState}
+                  onCheckForUpdates={onCheckForUpdates}
+                  onInstallUpdate={onInstallUpdate}
                 />
               </div>
             )}
@@ -414,6 +416,94 @@ function UpdatesSettings({ currentVersion, state, onCheck, onInstall }: UpdatesS
           // update installation is in progress
         </p>
       )}
+    </div>
+  );
+}
+
+type AboutSettingsProps = {
+  currentVersion: string;
+  updateState: UpdateUiState;
+  onCheckForUpdates: () => void;
+  onInstallUpdate: () => void;
+};
+
+function AboutSettings({
+  currentVersion,
+  updateState,
+  onCheckForUpdates,
+  onInstallUpdate,
+}: AboutSettingsProps) {
+  const [licensesOpen, setLicensesOpen] = useState(false);
+
+  return (
+    <div className="flex flex-col gap-6">
+      <SectionHeader
+        title="about patchtray"
+        description="low-latency vst3 host for voicemeeter asio inserts."
+      />
+
+      <SectionCard>
+        <div className="flex items-center gap-3">
+          <img src={appIcon} className="h-8 w-8 object-contain" alt="" />
+          <span className="flex-1 text-sm font-semibold text-[#f5f5f5] lowercase tracking-tight">
+            patchtray
+          </span>
+          <span className="font-mono text-[9px] tracking-normal lowercase border px-1.5 py-0.5 text-[#ff6600] border-[#ff6600]/30">
+            v{currentVersion}
+          </span>
+        </div>
+        <Hairline />
+        <div className="flex flex-col gap-1.5">
+          <VersionRow label="patchtray" value={currentVersion} />
+          <VersionRow label="juce" value="8.0.14" />
+          <VersionRow label="tauri" value="2" />
+          <VersionRow label="react" value="19" />
+          <VersionRow label="steinberg vst3 sdk" value="bundled" />
+        </div>
+        <p className="normal-case select-text text-[10px] text-[#a0a0a5]">
+          © 2026 CyR1en (Ethan Bacurio). All rights reserved.
+        </p>
+      </SectionCard>
+
+      <UpdatesSettings
+        currentVersion={currentVersion}
+        state={updateState}
+        onCheck={onCheckForUpdates}
+        onInstall={onInstallUpdate}
+      />
+
+      <SectionHeader
+        title="legal & notices"
+        description="trademark attributions and open-source licenses."
+      />
+
+      <SectionCard>
+        <p className="normal-case select-text text-[11px] leading-relaxed text-[#b2b2b2]">
+          VST is a registered trademark of Steinberg Media Technologies GmbH.
+        </p>
+        <button
+          type="button"
+          onClick={() => { setLicensesOpen(true); }}
+          className="self-start border border-[#e5e5e5]/20 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/40 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
+        >
+          [ third-party licenses ]
+        </button>
+      </SectionCard>
+
+      <LicensesDialog open={licensesOpen} onClose={() => { setLicensesOpen(false); }} />
+    </div>
+  );
+}
+
+function VersionRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+        {label}
+      </span>
+      <span className="font-mono text-[10px] tracking-normal text-[#f5f5f5] lowercase">
+        {value}
+      </span>
     </div>
   );
 }

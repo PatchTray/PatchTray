@@ -1,0 +1,14 @@
+[
+  {
+    "name": "Steinberg VST3 SDK",
+    "copyright": "Copyright (c) Steinberg Media Technologies GmbH",
+    "license": "mit license (sdk 3.8.0+)",
+    "note": "VST is a registered trademark of Steinberg Media Technologies GmbH. Earlier SDK versions are used under the Steinberg VST3 License Agreement."
+  },
+  {
+    "name": "JUCE 8",
+    "copyright": "Copyright (c) PACE Anti-Piracy Inc.",
+    "license": "commercial license",
+    "note": "Used under the JUCE 8 End User License Agreement. https://juce.com/legal/juce-8-licence/"
+  }
+]

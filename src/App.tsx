@@ -2414,7 +2414,7 @@ function App() {
         onOpenSettings={() => { setSettingsOpen(true); }}
         updateVersion={updateUi.phase === "available" ? updateUi.version : undefined}
         onOpenUpdates={() => {
-          setActiveTab("updates");
+          setActiveTab("about");
           setSettingsOpen(true);
         }}
         tutorialMode={tutorialMode}

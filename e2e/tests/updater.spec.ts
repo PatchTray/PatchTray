@@ -133,7 +133,7 @@ async function openAvailableUpdateSettings(page: Page) {
   await expect(statusButton).toBeVisible({ timeout: 15000 });
   await statusButton.click();
 
-  const updatesPanel = page.locator('#settings-panel-updates');
+  const updatesPanel = page.locator('#settings-panel-about');
   await expect(updatesPanel).toBeVisible();
   return updatesPanel;
 }
@@ -157,16 +157,16 @@ test.describe('Updater / Recovery UI', () => {
 
     // Manual checks live in the dedicated Settings tab.
     await page.locator('button[title="ASIO Settings"]').click();
-    await page.getByRole('tab', { name: 'updates' }).click();
+    await page.getByRole('tab', { name: 'about' }).click();
     await expect(checkButton).toBeVisible();
-    await expect(page.locator('#settings-panel-updates')).toContainText('patchtray 0.1.0');
+    await expect(page.locator('#settings-panel-about')).toContainText('patchtray 0.1.0');
   });
 
   test('manual check from settings reports an available update', async ({ page }) => {
     await waitForBootShieldGone(page);
 
     await page.locator('button[title="ASIO Settings"]').click();
-    await page.getByRole('tab', { name: 'updates' }).click();
+    await page.getByRole('tab', { name: 'about' }).click();
 
     // Change the mock after the quiet startup check so this click exercises the
     // user-initiated Settings path rather than the automatic boot probe.
@@ -177,7 +177,7 @@ test.describe('Updater / Recovery UI', () => {
 
     await page.getByRole('button', { name: 'check for updates' }).click();
 
-    const updatesPanel = page.locator('#settings-panel-updates');
+    const updatesPanel = page.locator('#settings-panel-about');
     await expect(updatesPanel).toContainText('update available');
     await expect(updatesPanel).toContainText('patchtray 0.2.0');
     await expect(page.getByRole('button', { name: 'update 0.2.0 available' })).toBeVisible();

@@ -36,6 +36,7 @@
     "active": true,
     "createUpdaterArtifacts": false,
     "targets": ["msi"],
+    "resources": ["../THIRD_PARTY_NOTICES.txt"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
