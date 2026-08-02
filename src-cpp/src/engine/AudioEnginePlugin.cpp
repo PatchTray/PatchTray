@@ -144,6 +144,59 @@ HostedPlugin::~HostedPlugin() noexcept {
     }
 }
 
+void AudioEngine::Impl::restore_unpublished_plugin_state(
+    const PluginHandle& plugin, const juce::MemoryBlock& state) {
+    if (!plugin || !plugin->instance) {
+        throw std::runtime_error("plugin instance is unavailable");
+    }
+
+    auto restore = [this, &plugin, &state] {
+        if (!alive->load(std::memory_order_acquire)) {
+            throw std::runtime_error("engine stopped while applying plugin state");
+        }
+
+        auto* instance = plugin->instance.get();
+        const double sample_rate =
+            plugin->prepared_sample_rate.load(std::memory_order_acquire);
+        const int block_size =
+            plugin->prepared_block_size.load(std::memory_order_acquire);
+        if (sample_rate <= 0.0 || block_size <= 0) {
+            throw std::runtime_error("plugin has no prepared audio format");
+        }
+
+        // Steinberg component state belongs to the inactive lifecycle. JUCE
+        // warns that some VST3s misbehave if get/set state is used while live.
+        // This replacement is still unpublished, so deactivate it, restore,
+        // and establish fresh rate-dependent DSP storage before publication.
+        instance->suspendProcessing(true);
+        instance->releaseResources();
+        instance->setStateInformation(
+            state.getData(), static_cast<int>(state.getSize()));
+        instance->setPlayConfigDetails(
+            std::max(1, plugin->num_inputs),
+            std::max(1, plugin->num_outputs), sample_rate, block_size);
+        instance->prepareToPlay(sample_rate, block_size);
+        instance->reset();
+        instance->suspendProcessing(false);
+    };
+
+    auto* message_manager = juce::MessageManager::getInstanceWithoutCreating();
+    if (message_manager == nullptr) {
+        throw std::runtime_error("MessageManager is unavailable for plugin state");
+    }
+    if (message_manager->isThisTheMessageThread()) {
+        restore();
+        return;
+    }
+
+    const juce::MessageManagerLock message_lock;
+    if (!message_lock.lockWasGained()) {
+        throw std::runtime_error(
+            "failed to acquire MessageManagerLock for plugin state");
+    }
+    restore();
+}
+
 void AudioEngine::Impl::load_plugin(const juce::String& path) {
     if (path.isEmpty()) {
         unload_plugin();
@@ -447,8 +500,7 @@ void AudioEngine::Impl::set_plugin_state(const std::string& base64_state) {
         // The replacement is unpublished and owned by this job, so applying
         // state here can never race the real-time callback.
         try {
-            replacement->instance->setStateInformation(
-                state.getData(), static_cast<int>(state.getSize()));
+            restore_unpublished_plugin_state(replacement, state);
         } catch (const std::exception& e) {
             fail(juce::String("Plugin state restore failed: ") + e.what());
             return;
@@ -531,6 +583,156 @@ void AudioEngine::Impl::set_plugin_state(const std::string& base64_state) {
             dbg_log("set_plugin_state: WARNING MessageManager is null, skipping set_plugin_state.");
             reject("Message manager unavailable for plugin state restore");
         }
+    }
+}
+
+void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
+                                      bool run_inline_for_test) {
+    const auto run = [alive = this->alive, this, node_id] {
+        if (!alive->load(std::memory_order_acquire)) return;
+
+        const auto fail = [this, node_id](const juce::String& detail) {
+            {
+                std::lock_guard<std::mutex> lock(plugin_mutex);
+                if (active_graph) {
+                    const auto found = active_graph->node_index.find(node_id.toStdString());
+                    if (found != active_graph->node_index.end()) {
+                        active_graph->nodes[found->second].failed.store(
+                            true, std::memory_order_release);
+                    }
+                }
+            }
+            push_event(Event{EVENT_ERROR, 34,
+                "\"" + node_id.toStdString() +
+                "\" could not reload at the current audio format; the slot is bypassed. " +
+                detail.toStdString() + " (V34)"});
+        };
+
+        PluginHandle expected;
+        juce::String path;
+        int inputs = 0;
+        int outputs = 0;
+        std::size_t node_index = 0;
+        juce::String lookup_error;
+        {
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            if (!active_graph) {
+                lookup_error = "No graph is active.";
+            } else {
+                const auto found = active_graph->node_index.find(node_id.toStdString());
+                if (found == active_graph->node_index.end() ||
+                    active_graph->nodes[found->second].kind != NodeKind::Plugin) {
+                    lookup_error = "The plugin node was not found.";
+                } else {
+                    node_index = found->second;
+                    expected = active_graph->plugin_handles[node_index];
+                    path = active_graph->nodes[node_index].path;
+                    inputs = active_graph->nodes[node_index].num_inputs;
+                    outputs = active_graph->nodes[node_index].num_outputs;
+                    active_graph->nodes[node_index].failed.store(true, std::memory_order_release);
+                }
+            }
+        }
+        if (lookup_error.isNotEmpty()) {
+            fail(lookup_error);
+            return;
+        }
+        if (!expected || !expected->instance) {
+            fail("The plugin instance is unavailable.");
+            return;
+        }
+
+        // The target node is already atomically bypassed. Wait only for a
+        // callback that could still hold its old pointer; every other graph
+        // path remains live throughout the reload.
+        const auto in_flight = audio_callback.callback_count();
+        const auto deadline = juce::Time::getMillisecondCounterHiRes() + 250.0;
+        while (audio_callback.completed_callback_count() < in_flight &&
+               juce::Time::getMillisecondCounterHiRes() < deadline) {
+            juce::Thread::sleep(1);
+        }
+        if (audio_callback.completed_callback_count() < in_flight) {
+            fail("The audio callback did not quiesce.");
+            return;
+        }
+
+        try {
+            close_plugin_editor(node_id, false, expected);
+        } catch (...) {
+        }
+
+        juce::MemoryBlock state;
+        try {
+            expected->instance->getStateInformation(state);
+        } catch (...) {
+            fail("State capture failed.");
+            return;
+        }
+        const double sample_rate = audio_callback.sample_rate() > 0.0
+                                       ? audio_callback.sample_rate() : 48000.0;
+        const int block_size = audio_callback.buffer_size() > 0
+                                   ? audio_callback.buffer_size() : 512;
+        juce::String create_error;
+        PluginHandle replacement;
+        try {
+            replacement = create_plugin_instance(
+                path, inputs, outputs, sample_rate, block_size, create_error);
+            if (!replacement || !replacement->instance) {
+                fail(create_error.isNotEmpty() ? create_error
+                                               : "Replacement creation failed.");
+                return;
+            }
+            restore_unpublished_plugin_state(replacement, state);
+        } catch (...) {
+            fail("Replacement creation or same-rate state restore failed.");
+            return;
+        }
+
+        PluginHandle retired;
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> callback_lock(audio_callback_mutex);
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            if (!active_graph || node_index >= active_graph->nodes.size() ||
+                active_graph->nodes[node_index].id != node_id ||
+                active_graph->plugin_handles[node_index] != expected) {
+                committed = false;
+            } else {
+                retired = std::move(active_graph->plugin_handles[node_index]);
+                active_graph->plugin_handles[node_index] = replacement;
+                active_graph->nodes[node_index].plugin = replacement->instance.get();
+                active_graph->nodes[node_index].failed.store(false, std::memory_order_release);
+                plugin_cache[node_id.toStdString()] = PluginCacheEntry{replacement};
+                param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
+                latency_dirty.store(true, std::memory_order_release);
+                committed = true;
+            }
+        }
+        if (!committed) {
+            fail("The graph changed before reload completed.");
+            return;
+        }
+        retired.reset(); // message thread: safe after callback quiescence
+        push_event(Event{EVENT_ACK, 0,
+                         "plugin reloaded: " + node_id.toStdString()});
+    };
+
+    if (run_inline_for_test) {
+        run();
+        return;
+    }
+
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm != nullptr && !mm->isThisTheMessageThread()) {
+        if (!safe_call_async(mm, run)) {
+            push_event(Event{EVENT_ERROR, 34,
+                             "Failed to schedule Reload Plugin. (V34)"});
+        }
+    } else if (mm != nullptr) {
+        run();
+    } else {
+        push_event(Event{EVENT_ERROR, 34,
+                         "Message manager unavailable for Reload Plugin. (V34)"});
     }
 }
 

@@ -56,7 +56,7 @@ export function LicensesDialog({ open, onClose }: LicensesDialogProps) {
         aria-labelledby="licenses-dialog-title"
         className="w-full max-w-xl max-h-[80vh] flex flex-col border border-[#e5e5e5]/15 bg-[#0f0e12] motion-safe:animate-[impeccable-dialog-in_150ms_cubic-bezier(0.16,1,0.3,1)]"
       >
-        <div className="h-11 border-b border-[#e5e5e5]/10 bg-[#0a090d] flex items-center justify-between px-4 select-none">
+        <div className="h-11 shrink-0 border-b border-[#e5e5e5]/10 bg-[#0a090d] flex items-center justify-between px-4 select-none">
           <div className="flex items-center gap-2 min-w-0">
             <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
               system

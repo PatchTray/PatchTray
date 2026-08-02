@@ -1,3 +1,4 @@
+mod audio_config;
 mod bridge;
 mod license_manager;
 mod state;
@@ -8,6 +9,7 @@ mod settings;
 mod utils;
 mod commands;
 mod event_pump;
+mod voicemeeter_remote;
 mod shutdown;
 mod updater;
 #[cfg(windows)]
@@ -202,6 +204,14 @@ pub fn run() {
                 event_pump: Mutex::new(None),
                 open_editors: Mutex::new(std::collections::HashSet::new()),
                 lifecycle: lifecycle.clone(),
+                device_catalog: RwLock::new(state::DeviceCatalogCache::default()),
+                device_capabilities: RwLock::new(None),
+                voicemeeter_observation: RwLock::new(None),
+                session_request: RwLock::new(None),
+                // WIN-11: apply correlation IDs start at one; zero is reserved
+                // for legacy/non-correlated commands.
+                next_command_id: std::sync::atomic::AtomicU64::new(1),
+                pending_applies: Mutex::new(std::collections::HashMap::new()),
             });
             app.manage(updater::UpdateRuntimeState::new(
                 sentinel_store,
@@ -369,8 +379,9 @@ pub fn run() {
             commands::update_settings,
             commands::was_launched_with_autostart,
             commands::enumerate_devices,
-            commands::open_device,
             commands::close_device,
+            commands::probe_device,
+            commands::apply_audio_session,
             commands::load_plugin,
             commands::get_plugin_state,
             commands::set_plugin_state,
@@ -378,7 +389,7 @@ pub fn run() {
             commands::set_param,
             commands::open_plugin_editor,
             commands::close_plugin_editor,
-            commands::set_graph,
+            commands::reload_plugin,
             commands::save_preset,
             commands::load_preset,
             commands::list_presets,
@@ -479,7 +490,7 @@ fn set_square_corners(hwnd: usize) {
 fn finalize_tray_menu(width: f64, height: f64, app: tauri::AppHandle, state: tauri::State<TrayMenuAnchor>) {
     use tauri::Manager;
     let Some(win) = app.get_webview_window("tray-menu") else { return; };
-    let anchor = state.0.lock().unwrap().clone();
+    let anchor = *state.0.lock().unwrap();
     let (_rect, cursor) = match anchor { Some(a) => a, None => return };
     let scale = win.scale_factor().unwrap_or(1.0);
 
@@ -550,110 +561,6 @@ fn tray_action(action: String, app: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Instant, Duration};
-
-    #[test]
-    #[ignore = "requires installed, available ASIO drivers and opens audio devices"]
-    fn test_enumerate_and_open_device() {
-        let mut engine = bridge::ffi::new_audio_engine();
-        assert!(bridge::ffi::engine_start(engine.as_mut().unwrap()));
-
-        // 1. Enumerate
-        let cmd = bridge::ffi::EngineCommand {
-            kind: state::cmd_kind::ENUMERATE_DEVICES,
-            id: 0,
-            payload: String::new(),
-            max_plugin_nodes: 0,
-        };
-        bridge::ffi::engine_send_command(engine.as_mut().unwrap(), cmd);
-
-        let start = Instant::now();
-        let mut devices_list = Vec::new();
-
-        while start.elapsed() < Duration::from_secs(5) {
-            let mut ev = bridge::ffi::EngineEvent {
-                kind: 0,
-                code: 0,
-                message: String::new(),
-            };
-            if bridge::ffi::engine_poll_event(engine.as_mut().unwrap(), &mut ev) {
-                println!("Received event: kind={}, code={}, message={}", ev.kind, ev.code, ev.message);
-                if ev.kind == 6 { // EVENT_DEVICES_LIST
-                    if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&ev.message) {
-                        devices_list = parsed;
-                    }
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-
-        assert!(!devices_list.is_empty(), "No ASIO devices found in the system for testing");
-
-        let mut success_devices = Vec::new();
-        let mut failed_devices = Vec::new();
-
-        for test_device in &devices_list {
-            println!("--- Testing device: {} ---", test_device);
-
-            // 2. Open Device
-            let cmd_open = bridge::ffi::EngineCommand {
-                kind: state::cmd_kind::OPEN_DEVICE,
-                id: 0,
-                payload: test_device.clone(),
-                max_plugin_nodes: 0,
-            };
-            bridge::ffi::engine_send_command(engine.as_mut().unwrap(), cmd_open);
-
-            let start = Instant::now();
-            let mut device_running = false;
-
-            while start.elapsed() < Duration::from_secs(5) {
-                let mut ev = bridge::ffi::EngineEvent {
-                    kind: 0,
-                    code: 0,
-                    message: String::new(),
-                };
-                if bridge::ffi::engine_poll_event(engine.as_mut().unwrap(), &mut ev) {
-                    println!("Received event: kind={}, code={}, message={}", ev.kind, ev.code, ev.message);
-                    if ev.kind == 7 { // EVENT_DEVICE_STATE
-                        if ev.message.contains("\"Running\"") || ev.message.contains("\"status\":\"Running\"") {
-                            device_running = true;
-                            break;
-                        } else if ev.message.contains("\"Error\"") || ev.message.contains("\"status\":\"Error\"") {
-                            break;
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-
-            if device_running {
-                println!("Successfully opened device: {}", test_device);
-                success_devices.push(test_device.clone());
-                // Close it before testing the next one
-                let cmd_close = bridge::ffi::EngineCommand {
-                    kind: state::cmd_kind::CLOSE_DEVICE,
-                    id: 0,
-                    payload: String::new(),
-                    max_plugin_nodes: 0,
-                };
-                bridge::ffi::engine_send_command(engine.as_mut().unwrap(), cmd_close);
-                std::thread::sleep(Duration::from_millis(200));
-            } else {
-                println!("Failed to open device: {}", test_device);
-                failed_devices.push(test_device.clone());
-            }
-        }
-
-        bridge::ffi::engine_stop(engine.as_mut().unwrap());
-
-        println!("Test summary:");
-        println!("  Successful devices: {:?}", success_devices);
-        println!("  Failed devices: {:?}", failed_devices);
-
-        assert!(!success_devices.is_empty(), "None of the available ASIO devices could be opened!");
-    }
 
     #[test]
     #[ignore = "requires a machine-specific VST3 installation under Program Files"]

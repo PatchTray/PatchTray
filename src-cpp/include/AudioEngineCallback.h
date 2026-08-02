@@ -7,6 +7,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 
 #include "GraphTypes.h"
+#include "IOMeterFIFO.h"
 #include "TelemetryFIFO.h"
 
 namespace patchtray {
@@ -14,14 +15,19 @@ namespace patchtray {
 class AudioEngineCallback final : public juce::AudioIODeviceCallback {
 public:
     AudioEngineCallback(TelemetryFIFO<4096>& telemetry_fifo,
+                        IOMeterFIFO<128>& io_meter_fifo,
                         std::atomic<double>& input_gain,
                         std::atomic<double>& output_gain);
 
     void set_active_plugin(juce::AudioPluginInstance* plugin) noexcept;
     void set_graph_snapshot(GraphSnapshot* snapshot) noexcept;
+    void set_session_ready(bool ready) noexcept;
+    void set_device_layout(const DeviceIoLayout& layout) noexcept;
+    bool session_ready() const noexcept;
 
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
     void audioDeviceStopped() override;
+    void audioDeviceError(const juce::String& errorMessage) override;
     void audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
                                           int numInputChannels,
                                           float* const* outputChannelData,
@@ -36,6 +42,7 @@ public:
     int input_channels() const noexcept;
     int output_channels() const noexcept;
     std::uint64_t completed_graph_generation() const noexcept;
+    std::uint64_t completed_callback_count() const noexcept;
 
     // --- Diagnostic accessors (debug logging only) -------------------------
     // about_to_start_called_ is set when JUCE invokes audioDeviceAboutToStart.
@@ -45,7 +52,9 @@ public:
     // by a reset request (H4).
     bool about_to_start_called() const noexcept;
     bool stopped_called() const noexcept;
+    std::uint64_t start_generation() const noexcept;
     std::uint64_t last_callback_time_ms() const noexcept;
+    bool consume_device_error() noexcept;
 
 private:
     void process_graph(GraphSnapshot& graph,
@@ -57,11 +66,14 @@ private:
                        float input_gain) noexcept;
 
     TelemetryFIFO<4096>& telemetry_fifo_;
+    IOMeterFIFO<128>& io_meter_fifo_;
     std::atomic<double>& input_gain_;
     std::atomic<double>& output_gain_;
     std::atomic<juce::AudioPluginInstance*> active_plugin_{nullptr};
     std::atomic<GraphSnapshot*> graph_snapshot_{nullptr};
+    std::atomic<bool> session_ready_{false};
     std::atomic<std::uint64_t> completed_graph_generation_{0};
+    std::atomic<std::uint64_t> completed_callback_count_{0};
     std::atomic<double> sample_rate_{0.0};
     std::atomic<int> buffer_size_{0};
     std::atomic<int> input_channels_{0};
@@ -73,7 +85,14 @@ private:
     // --- Diagnostic state (debug logging only) -----------------------------
     std::atomic<bool> about_to_start_called_{false};
     std::atomic<bool> stopped_called_{false};
+    std::atomic<std::uint64_t> start_generation_{0};
     std::atomic<std::uint64_t> last_callback_time_ms_{0};
+    std::atomic<bool> device_error_{false};
+    std::uint64_t layout_generation_{};
+    std::array<int, safety_limits::kDeviceChannelsPerDirection> input_absolute_channels_{};
+    std::array<int, safety_limits::kDeviceChannelsPerDirection> output_absolute_channels_{};
+    int input_absolute_count_{};
+    int output_absolute_count_{};
 };
 
 }  // namespace patchtray

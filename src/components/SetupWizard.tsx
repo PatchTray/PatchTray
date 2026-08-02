@@ -7,9 +7,11 @@ import {
   useState,
 } from "react";
 
-import type { LicenseInfo } from "../types";
+import type { AudioDeviceConfig, DeviceCapabilities, LicenseInfo } from "../types";
 import { DEFAULT_APP_SETTINGS } from "../types";
 import { FREE_TIER_VST3_NODE_LIMIT } from "../constants";
+import { V1_MESSAGE } from "../audio/deviceCatalog";
+import { DevicePicker } from "./DevicePicker";
 
 const TOTAL_STEPS = 5;
 
@@ -24,6 +26,8 @@ const SCALE_OPTIONS = [
 
 export type SetupWizardDraft = {
   selectedDevice: string;
+  audioDevice: AudioDeviceConfig | null;
+  deviceCapabilities: DeviceCapabilities | null;
   uiScale: number;
   startWithWindows: boolean;
   minimizeToTray: boolean;
@@ -35,9 +39,9 @@ export type SetupWizardDraft = {
 };
 
 export type SetupWizardProps = {
-  devices: string[];
   /** Initial values from hydrated settings (defaults for cold install). */
   initialDevice: string;
+  sessionGraphJson: string;
   initialUiScale: number;
   initialStartWithWindows: boolean;
   initialMinimizeToTray: boolean;
@@ -62,7 +66,7 @@ export type SetupWizardProps = {
 };
 
 const STEP_TITLES = [
-  "audio driver",
+  "audio device",
   "ui scale",
   "window behaviour",
   "license",
@@ -70,8 +74,8 @@ const STEP_TITLES = [
 ] as const;
 
 export function SetupWizard({
-  devices,
   initialDevice,
+  sessionGraphJson,
   initialUiScale,
   initialStartWithWindows,
   initialMinimizeToTray,
@@ -89,9 +93,17 @@ export function SetupWizard({
   const [activating, setActivating] = useState(false);
   const [activateError, setActivateError] = useState<string | null>(null);
   const [proActiveLocal, setProActiveLocal] = useState(licenseInfo.is_pro);
+  /**
+   * Device confirmed in the picker's first-run step. The picker persists and
+   * applies the complete typed session; the display-name draft is presentation
+   * state only and never opens a device.
+   */
+  const [appliedDevice, setAppliedDevice] = useState<AudioDeviceConfig | null>(null);
 
   const [draft, setDraft] = useState<SetupWizardDraft>(() => ({
     selectedDevice: initialDevice,
+    audioDevice: null,
+    deviceCapabilities: null,
     uiScale: nearestScaleOption(initialUiScale),
     startWithWindows: initialStartWithWindows,
     minimizeToTray: initialMinimizeToTray,
@@ -129,8 +141,11 @@ export function SetupWizard({
   );
 
   const goNext = useCallback(() => {
-    if (step === 1 && !draft.selectedDevice.trim() && devices.length > 0) {
-      onSoftToast?.("// select a driver or skip");
+    // §8.1: audio starts only with a confirmed full-duplex device (V1);
+    // an empty catalog or no choice yet is the [ skip ] path, never a
+    // fake first entry.
+    if (step === 1 && !appliedDevice) {
+      onSoftToast?.(V1_MESSAGE);
       return;
     }
     if (step >= TOTAL_STEPS) {
@@ -141,7 +156,7 @@ export function SetupWizard({
       return;
     }
     setStep((s) => Math.min(TOTAL_STEPS, s + 1));
-  }, [step, draft, devices.length, onSoftToast, finishAndClose]);
+  }, [step, draft, appliedDevice, onSoftToast, finishAndClose]);
 
   const goBack = useCallback(() => {
     setStep((s) => Math.max(1, s - 1));
@@ -340,11 +355,16 @@ export function SetupWizard({
             className="motion-safe:animate-[impeccable-dialog-in_120ms_cubic-bezier(0.16,1,0.3,1)]"
           >
             {step === 1 && (
-              <StepAudioDriver
-                devices={devices}
-                selected={draft.selectedDevice}
-                onSelect={(device) => {
-                  patchDraft({ selectedDevice: device });
+              <DevicePicker
+                confirmLabel="[ use device ]"
+                graphJson={sessionGraphJson}
+                onApplied={(config, capabilities) => {
+                  setAppliedDevice(config);
+                  patchDraft({
+                    audioDevice: config,
+                    deviceCapabilities: capabilities,
+                    selectedDevice: config.display_name,
+                  });
                 }}
               />
             )}
@@ -391,7 +411,11 @@ export function SetupWizard({
               />
             )}
             {step === 5 && (
-              <StepFinish draft={draft} proActive={proActiveLocal} />
+              <StepFinish
+                draft={draft}
+                proActive={proActiveLocal}
+                audioDeviceName={appliedDevice?.display_name ?? null}
+              />
             )}
           </div>
         </div>
@@ -468,7 +492,7 @@ export function SetupWizard({
 function stepHelp(step: number): string {
   switch (step) {
     case 1:
-      return "pick the asio device used for insert routing.";
+      return "pick the audio device patchtray routes through. you can skip and set this later in settings.";
     case 2:
       return "set layout sizing for your display. you can change this anytime in settings.";
     case 3:
@@ -525,70 +549,6 @@ function PatchTrayMark({ className }: { className?: string }) {
         />
       </g>
     </svg>
-  );
-}
-
-/* ─── Step 1: Audio driver ─────────────────────────────────────────── */
-
-function StepAudioDriver({
-  devices,
-  selected,
-  onSelect,
-}: {
-  devices: string[];
-  selected: string;
-  onSelect: (device: string) => void;
-}) {
-  if (devices.length === 0) {
-    return (
-      <div className="flex flex-col gap-3 border border-[#e5e5e5]/15 bg-[#0a090d]/60 p-4">
-        <p className="text-[13px] leading-[1.4] text-[#b2b2b2] lowercase">
-          no asio drivers found yet. you can open settings later or skip this step.
-        </p>
-        <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
-          // scanning… or none installed
-        </p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex flex-col gap-2 max-h-56 overflow-y-auto pr-0.5" role="listbox" aria-label="asio drivers">
-      {devices.map((device) => {
-        const isSelected = selected === device;
-        return (
-          <button
-            key={device}
-            type="button"
-            role="option"
-            aria-selected={isSelected}
-            onClick={() => {
-              onSelect(device);
-            }}
-            className={`flex w-full items-center justify-between border p-3 text-left transition-colors duration-100 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] ${
-              isSelected
-                ? "border-[#ff6600] bg-[#0a090d]/80"
-                : "border-[#e5e5e5]/15 bg-[#0a090d]/30 hover:border-[#e5e5e5]/30"
-            }`}
-          >
-            <span
-              className={`font-mono text-xs lowercase tracking-normal ${
-                isSelected ? "text-[#e5e5e5]" : "text-[#b2b2b2]"
-              }`}
-            >
-              {device.toLowerCase()}
-            </span>
-            <span
-              className={`font-mono text-xs lowercase tracking-normal shrink-0 ml-3 ${
-                isSelected ? "text-[#ff6600]" : "text-[#b2b2b2]/60"
-              }`}
-            >
-              {isSelected ? "[ selected ]" : "[ standby ]"}
-            </span>
-          </button>
-        );
-      })}
-    </div>
   );
 }
 
@@ -883,17 +843,22 @@ function StepLicense({
 function StepFinish({
   draft,
   proActive,
+  audioDeviceName,
 }: {
   draft: SetupWizardDraft;
   proActive: boolean;
+  /** Display name of the device confirmed in step 1, if any. */
+  audioDeviceName: string | null;
 }) {
   const rows: { label: string; value: string; accent?: "orange" | "green" }[] = useMemo(
     () => [
       {
-        label: "asio device",
-        value: draft.selectedDevice.trim()
-          ? draft.selectedDevice.toLowerCase()
-          : "(none — set later)",
+        label: "audio device",
+        value: audioDeviceName?.trim()
+          ? audioDeviceName
+          : draft.selectedDevice.trim()
+            ? draft.selectedDevice
+            : "(none — set later)",
       },
       {
         label: "ui scale",
@@ -917,7 +882,7 @@ function StepFinish({
         accent: proActive ? "orange" : undefined,
       },
     ],
-    [draft, proActive],
+    [draft, proActive, audioDeviceName],
   );
 
   return (
@@ -954,6 +919,8 @@ function StepFinish({
 export function defaultSetupDraft(): SetupWizardDraft {
   return {
     selectedDevice: DEFAULT_APP_SETTINGS.selected_device,
+    audioDevice: DEFAULT_APP_SETTINGS.audio_device ?? null,
+    deviceCapabilities: null,
     uiScale: DEFAULT_APP_SETTINGS.preferences.ui_scale,
     startWithWindows: DEFAULT_APP_SETTINGS.preferences.start_with_windows,
     minimizeToTray: DEFAULT_APP_SETTINGS.preferences.minimize_to_system_tray,

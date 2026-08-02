@@ -14,6 +14,7 @@ type SidebarProps = {
   filteredPlugins: PluginLibraryItem[];
   onAddPluginByPath: (name: string, path: string) => void;
   onToggleEngine: () => void;
+  startDisabled?: boolean;
   isScanning: boolean;
   onRefreshPlugins: () => void;
   inputGain: number;
@@ -33,6 +34,7 @@ export function Sidebar({
   filteredPlugins,
   onAddPluginByPath,
   onToggleEngine,
+  startDisabled = false,
   isScanning,
   onRefreshPlugins,
   inputGain,
@@ -75,8 +77,9 @@ export function Sidebar({
         <div className="absolute inset-0 flex flex-col items-center pt-6 pb-4 bg-transparent z-20">
           <button
             onClick={onToggleEngine}
-            className="w-8 h-8 flex items-center justify-center hover:bg-[#e5e5e5]/10 rounded-none transition-colors mb-5 relative shrink-0 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-            title={`asio engine: ${statusRunning ? "running" : "stopped"} (click to toggle)`}
+            disabled={startDisabled}
+            className="w-8 h-8 flex items-center justify-center hover:bg-[#e5e5e5]/10 rounded-none transition-colors mb-5 relative shrink-0 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] disabled:cursor-not-allowed disabled:opacity-30"
+            title={`audio engine: ${statusRunning ? "running" : "stopped"} (click to toggle)`}
           >
             <span className={`h-2.5 w-2.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : "bg-[#ef4444]"}`} />
           </button>
@@ -173,12 +176,13 @@ export function Sidebar({
 
             <div className="flex items-center gap-3 shrink-0 font-mono text-[10px]">
               <button
+                disabled={startDisabled}
                 onClick={(e) => {
                   e.stopPropagation();
                   onToggleEngine();
                 }}
-                className="focus:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-                title={statusRunning ? "click to stop engine" : "click to start engine"}
+                className="focus:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] disabled:cursor-not-allowed disabled:opacity-30"
+                title={statusRunning ? "click to stop engine" : startDisabled ? "fix invalid channel bindings before starting" : "click to start engine"}
               >
                 <span className={`font-mono text-[9px] font-normal tracking-[0.08em] ${statusRunning ? "text-[#00ff66]" : "text-[#ef4444]"}`}>
                   {statusRunning ? "[ running ]" : "[ stopped ]"}
@@ -194,7 +198,7 @@ export function Sidebar({
           <div className={`accordion-content px-4 pb-4 space-y-3 bg-[#e5e5e5]/5 ${!telemetryExpanded ? "accordion-collapsed" : ""}`}>
             <div className="space-y-1.5 mt-2">
               <div className="flex items-center justify-between text-[10px] font-mono tracking-[0.08em]">
-                <span className="text-[#b2b2b2]">asio dsp workload</span>
+                <span className="text-[#b2b2b2]">dsp workload</span>
                 <span className="text-[#f5f5f5]">{(telemetry.cpu_load * 100).toFixed(1)}%</span>
               </div>
               <div className="h-2 w-full bg-[#e5e5e5]/10 rounded-none overflow-hidden relative">
@@ -214,7 +218,7 @@ export function Sidebar({
                 <span className="text-[9px] text-[#b2b2b2] font-mono tracking-[0.08em]">headroom</span>
                 <span className="text-[10px] font-mono text-[#f5f5f5] mt-1">{(telemetry.headroom_us / 1000).toFixed(1)} ms</span>
               </div>
-              <div className="bg-[#0f0e12] p-2 flex flex-col justify-between" title={`asio hardware: ${hardwareLatencyMs.toFixed(1)} ms\nplugins (vst3): ${pluginLatencyMs.toFixed(1)} ms`}>
+              <div className="bg-[#0f0e12] p-2 flex flex-col justify-between" title={`device hardware: ${hardwareLatencyMs.toFixed(1)} ms\nplugins (vst3): ${pluginLatencyMs.toFixed(1)} ms`}>
                 <span className="text-[9px] text-[#b2b2b2] font-mono tracking-[0.08em]">total rtl</span>
                 <span className="text-[10px] font-mono text-[#ff6600] mt-1">{totalLatencyMs.toFixed(1)} ms</span>
               </div>
@@ -222,10 +226,13 @@ export function Sidebar({
                 <span className="text-[9px] text-[#b2b2b2] font-mono tracking-[0.08em]">peak load</span>
                 <span className="text-[10px] font-mono text-[#f5f5f5] mt-1">{(telemetry.peak_load * 100).toFixed(1)}%</span>
               </div>
-              <div className="bg-[#0f0e12] p-2 flex flex-col justify-between">
-                <span className="text-[9px] text-[#b2b2b2] font-mono tracking-[0.08em]">xruns</span>
+              <div
+                className="bg-[#0f0e12] p-2 flex flex-col justify-between"
+                title="DSP deadline misses / native device discontinuities"
+              >
+                <span className="text-[9px] text-[#b2b2b2] font-mono tracking-[0.08em]">xruns dsp/dev</span>
                 <span className={`text-[10px] font-mono mt-1 ${telemetry.xrun_count > 0 ? "text-[#ef4444]" : "text-[#b2b2b2]"}`}>
-                  {telemetry.xrun_count}
+                  {telemetry.dsp_xrun_count ?? telemetry.xrun_count}/{(telemetry.device_xrun_count ?? -1) >= 0 ? telemetry.device_xrun_count : "—"}
                 </span>
               </div>
             </div>

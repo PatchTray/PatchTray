@@ -9,7 +9,7 @@ export interface Step {
    * Pan and zoom are locked while the guide runs, so a target parked off-screen
    * is unreachable — the step has to bring the camera to it.
    *
-   * "io"  — the asio input + output pair
+   * "io"  — every device input and output node
    * "all" — every node, including plugins placed during the guide
    */
   frame?: "io" | "all";
@@ -21,16 +21,16 @@ const steps: Record<number, Step> = {
   1: {
     stepNumber: 1,
     title: "step 01/05 · configure input",
-    body: "right-click the 'asio input' node, select 'configure channels', and check at least one physical input.",
-    selector: '[data-id="asio-input"]',
+    body: "right-click a 'device input' node, select 'configure channels', and check at least one physical input.",
+    selector: '[data-node-kind="input"]',
     // Frame both io nodes up front so step 02 needs no second camera move.
     frame: "io",
   },
   2: {
     stepNumber: 2,
     title: "step 02/05 · configure output",
-    body: "right-click the 'asio output' node, select 'configure channels', and map your monitoring outputs.",
-    selector: '[data-id="asio-output"]',
+    body: "right-click a 'device output' node, select 'configure channels', and map your monitoring outputs.",
+    selector: '[data-node-kind="output"]',
     // Idempotent after step 01's fit — re-frames only if a node moved.
     frame: "io",
   },
@@ -43,7 +43,7 @@ const steps: Record<number, Step> = {
   4: {
     stepNumber: 4,
     title: "step 04/05 · route signal path",
-    body: "connect 'asio input' out → plugin in, then plugin out → 'asio output' in.",
+    body: "connect a device input → plugin → device output.",
     selector: '[data-tour="canvas-drop"]',
     // Both io nodes and the new plugin must be reachable to drag the cables.
     frame: "all",

@@ -53,6 +53,7 @@
 #include "SafetyLimits.h"
 #include "../src/ParameterDiscovery.h"
 #include "../src/engine/AudioEngineImpl.h"
+#include "FakeAudioDevice.h"
 
 namespace {
 
@@ -76,7 +77,7 @@ using patchtray::RetiredGraph;
 namespace limits = patchtray::safety_limits;
 
 constexpr std::uint32_t kPing = 1;
-constexpr std::uint32_t kSetGraph = 13;
+constexpr std::uint32_t kApplyAudioSession = 19;
 
 // The entitlement limit a Pro installation authorizes: the native safety cap.
 // Tests that are not about entitlement pass this so the tier check never
@@ -241,8 +242,13 @@ public:
           vst3_(vst3) {}
 
     const juce::String getName() const override { return "PatchTray Test Plugin"; }
-    void prepareToPlay(double, int) override { ++prepare_calls; }
+    void prepareToPlay(double sample_rate, int block_size) override {
+        last_prepare_sample_rate.store(sample_rate, std::memory_order_release);
+        last_prepare_block_size.store(block_size, std::memory_order_release);
+        ++prepare_calls;
+    }
     void releaseResources() override { ++release_calls; }
+    void reset() override { ++reset_calls; }
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override {
         ++process_calls;
         {
@@ -266,6 +272,7 @@ public:
     const juce::String getProgramName(int) override { return "Default"; }
     void changeProgramName(int, const juce::String&) override {}
     void getStateInformation(juce::MemoryBlock& destination) override {
+        ++get_state_calls;
         if (!state.empty()) destination.append(state.data(), state.size());
     }
     void setStateInformation(const void* data, int size) override {
@@ -312,9 +319,13 @@ public:
     }
 
     std::atomic<int> prepare_calls{0};
+    std::atomic<double> last_prepare_sample_rate{0.0};
+    std::atomic<int> last_prepare_block_size{0};
     std::atomic<int> release_calls{0};
+    std::atomic<int> reset_calls{0};
     std::atomic<int> process_calls{0};
     std::atomic<int> set_state_calls{0};
+    std::atomic<int> get_state_calls{0};
     float process_gain{1.0f};
     std::vector<std::uint8_t> state;
     std::function<void(TestPlugin&)> on_set_state;
@@ -638,6 +649,10 @@ void test_02_state_uses_fresh_unpublished_instance() {
     auto* graph_replacement_raw =
         static_cast<TestPlugin*>(graph_replacement->instance.get());
     PT_REQUIRE(graph_replacement_raw->set_state_calls.load() == 1);
+    PT_REQUIRE(graph_replacement_raw->prepare_calls.load() == 2);
+    PT_REQUIRE(graph_replacement_raw->release_calls.load() == 1);
+    PT_REQUIRE(graph_replacement_raw->reset_calls.load() == 1);
+    PT_REQUIRE(!graph_replacement_raw->isSuspended());
     PT_REQUIRE(graph_state_was_unpublished);
     auto events = drain_events(engine);
     PT_REQUIRE(contains_event(events, patchtray::EVENT_ACK, "graph snapshot applied"));
@@ -655,6 +670,10 @@ void test_02_state_uses_fresh_unpublished_instance() {
     auto* standalone_replacement_raw =
         static_cast<TestPlugin*>(impl.active_plugin->instance.get());
     PT_REQUIRE(standalone_replacement_raw->set_state_calls.load() == 1);
+    PT_REQUIRE(standalone_replacement_raw->prepare_calls.load() == 2);
+    PT_REQUIRE(standalone_replacement_raw->release_calls.load() == 1);
+    PT_REQUIRE(standalone_replacement_raw->reset_calls.load() == 1);
+    PT_REQUIRE(!standalone_replacement_raw->isSuspended());
     PT_REQUIRE(standalone_state_was_unpublished);
     events = drain_events(engine);
     PT_REQUIRE(contains_event(events, patchtray::EVENT_ACK,
@@ -812,6 +831,7 @@ void test_05_retirement_generations_and_cap() {
         impl.active_graph = std::move(graph_a);
         impl.next_graph_generation = 2;
         impl.audio_callback.set_graph_snapshot(impl.active_graph.get());
+        impl.audio_callback.set_session_ready(true);
         impl.audio_callback_registered.store(true, std::memory_order_release);
         plugin_a.reset();
 
@@ -1216,8 +1236,7 @@ std::string oversized_state_graph() {
 void test_11_graph_validation_precedes_plugin_creation() {
     AudioEngine engine;
     PT_REQUIRE(engine.start());
-    PT_REQUIRE(engine.send_command(
-        Command{kSetGraph, 1, valid_io_graph(), kUnlimitedPlugins}));
+    engine.impl_->set_graph(valid_io_graph(), kUnlimitedPlugins);
     (void) require_event(engine, patchtray::EVENT_ACK, "graph snapshot applied");
 
     struct InvalidGraph {
@@ -1341,9 +1360,8 @@ void test_11_graph_validation_precedes_plugin_creation() {
     const auto next_generation = engine.impl_->next_graph_generation;
     std::uint64_t id = 10;
     for (const auto& item : invalid) {
-        PT_REQUIRE_DETAIL(engine.send_command(
-                              Command{kSetGraph, id++, item.json, kUnlimitedPlugins}),
-                          item.name);
+        ++id;
+        engine.impl_->set_graph(item.json, kUnlimitedPlugins);
         const auto event = require_event(engine, patchtray::EVENT_ERROR,
                                          item.expected);
         PT_REQUIRE_DETAIL(event.message.find("plugin node failed") == std::string::npos,
@@ -1355,16 +1373,17 @@ void test_11_graph_validation_precedes_plugin_creation() {
                           item.name);
     }
     PT_REQUIRE(!engine.send_command(Command{
-        kSetGraph, id,
+        kApplyAudioSession, id,
         std::string(limits::kGraphJsonBytes + 1, ' '), kUnlimitedPlugins}));
     engine.stop();
 }
 
 void test_12_compiled_routing_matches_reference() {
     patchtray::TelemetryFIFO<4096> telemetry;
+    patchtray::IOMeterFIFO<128> io_meters;
     std::atomic<double> input_gain{0.5};
     std::atomic<double> output_gain{1.0};
-    patchtray::AudioEngineCallback callback(telemetry, input_gain, output_gain);
+    patchtray::AudioEngineCallback callback(telemetry, io_meters, input_gain, output_gain);
 
     constexpr int samples = 64;
     GraphSnapshot graph;
@@ -1373,10 +1392,12 @@ void test_12_compiled_routing_matches_reference() {
     graph.nodes.push_back(make_node("in-b", NodeKind::Input, 0, 1));
     graph.nodes.push_back(make_node("out", NodeKind::Output, 1, 0));
     graph.incoming_routes.resize(3);
+    graph.compiled_input_slots.resize(3);
+    graph.compiled_input_slots[0] = {0};
+    graph.compiled_input_slots[1] = {0};
     graph.incoming_routes[2] = {
         CompiledRoute{0, 0, 0}, CompiledRoute{1, 0, 0}};
-    graph.device_output_routes = {
-        CompiledRoute{0, 0, 0}, CompiledRoute{1, 0, 0}};
+    graph.compiled_device_outputs = {patchtray::CompiledDeviceOutput{2, 0, 0}};
     for (int i = 0; i < 3; ++i) {
         graph.input_buffers.push_back(
             std::make_unique<juce::AudioBuffer<float>>(1, samples));
@@ -1403,6 +1424,7 @@ void test_12_compiled_routing_matches_reference() {
     float* output_channels[] = {output.data()};
     graph.generation = 1;
     callback.set_graph_snapshot(&graph);
+    callback.set_session_ready(true);
     const juce::AudioIODeviceCallbackContext context{};
     callback.audioDeviceIOCallbackWithContext(
         input_channels, 1, output_channels, 1, samples, context);
@@ -1562,10 +1584,1450 @@ void test_14_authorized_plugin_node_limit() {
     PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, "graph node limit exceeded"));
 }
 
+void test_15_noncontiguous_absolute_slots_and_session_gate() {
+    patchtray::TelemetryFIFO<4096> telemetry;
+    patchtray::IOMeterFIFO<128> io_meters;
+    std::atomic<double> input_gain{1.0};
+    std::atomic<double> output_gain{1.0};
+    patchtray::AudioEngineCallback callback(telemetry, io_meters, input_gain, output_gain);
+
+    constexpr int samples = 16;
+    GraphSnapshot graph;
+    graph.generation = 42;
+    graph.max_block_size = samples;
+    graph.device_layout_generation = 7;
+    graph.nodes.push_back(make_node("in-23", NodeKind::Input, 0, 2));
+    graph.nodes.push_back(make_node("in-67", NodeKind::Input, 0, 2));
+    graph.nodes.push_back(make_node("out-23", NodeKind::Output, 2, 0));
+    graph.nodes.push_back(make_node("out-67", NodeKind::Output, 2, 0));
+    graph.incoming_routes.resize(4);
+    graph.incoming_routes[2] = {
+        CompiledRoute{0, 0, 0}, CompiledRoute{0, 1, 1}};
+    graph.incoming_routes[3] = {
+        CompiledRoute{1, 0, 0}, CompiledRoute{1, 1, 1}};
+    // Active absolute mask [2,3,6,7] becomes four dense callback slots.
+    graph.compiled_input_slots = {{0, 1}, {2, 3}, {}, {}};
+    graph.compiled_device_outputs = {
+        patchtray::CompiledDeviceOutput{2, 0, 0},
+        patchtray::CompiledDeviceOutput{2, 1, 1},
+        patchtray::CompiledDeviceOutput{3, 0, 2},
+        patchtray::CompiledDeviceOutput{3, 1, 3},
+    };
+    for (int i = 0; i < 4; ++i) {
+        graph.input_buffers.push_back(
+            std::make_unique<juce::AudioBuffer<float>>(2, samples));
+        graph.output_buffers.push_back(
+            std::make_unique<juce::AudioBuffer<float>>(2, samples));
+    }
+
+    std::array<std::array<float, samples>, 4> inputs{};
+    std::array<std::array<float, samples>, 4> outputs{};
+    const float* input_ptrs[4]{};
+    float* output_ptrs[4]{};
+    for (int channel = 0; channel < 4; ++channel) {
+        inputs[channel].fill(static_cast<float>(channel + 1));
+        outputs[channel].fill(99.0f);
+        input_ptrs[channel] = inputs[channel].data();
+        output_ptrs[channel] = outputs[channel].data();
+    }
+    patchtray::DeviceIoLayout meter_layout;
+    meter_layout.generation = 7;
+    meter_layout.active_input_channels = {2, 3, 6, 7};
+    meter_layout.active_output_channels = {2, 3, 6, 7};
+    callback.set_device_layout(meter_layout);
+    callback.set_graph_snapshot(&graph);
+    const juce::AudioIODeviceCallbackContext context{};
+    callback.audioDeviceIOCallbackWithContext(
+        input_ptrs, 4, output_ptrs, 4, samples, context);
+    for (const auto& channel : outputs) {
+        PT_REQUIRE(std::all_of(channel.begin(), channel.end(),
+                               [](float sample) { return sample == 0.0f; }));
+    }
+
+    callback.set_session_ready(true);
+    callback.audioDeviceIOCallbackWithContext(
+        input_ptrs, 4, output_ptrs, 4, samples, context);
+    for (int channel = 0; channel < 4; ++channel) {
+        PT_REQUIRE(std::all_of(outputs[channel].begin(), outputs[channel].end(),
+            [channel](float sample) {
+                return std::abs(sample - static_cast<float>(channel + 1)) < 1.0e-6f;
+            }));
+    }
+    patchtray::IOMeterRecord meter_record;
+    PT_REQUIRE(io_meters.pop(meter_record));
+    PT_REQUIRE(meter_record.layout_generation == 7);
+    PT_REQUIRE(meter_record.input_count == 4);
+    PT_REQUIRE(meter_record.output_count == 4);
+    for (int slot = 0; slot < 4; ++slot) {
+        PT_REQUIRE(meter_record.inputs[slot].channel == meter_layout.active_input_channels[slot]);
+        PT_REQUIRE(meter_record.outputs[slot].channel == meter_layout.active_output_channels[slot]);
+        PT_REQUIRE(std::abs(meter_record.inputs[slot].peak - static_cast<float>(slot + 1)) < 1.0e-6f);
+        PT_REQUIRE(std::abs(meter_record.outputs[slot].peak - static_cast<float>(slot + 1)) < 1.0e-6f);
+    }
+
+    // The JUCE lifecycle callback itself must close the gate. Waiting for the
+    // control-loop watchdog permits a restarted new-format callback to enter
+    // a plug-in that is still prepared at the old rate.
+    callback.audioDeviceStopped();
+    PT_REQUIRE(!callback.session_ready());
+    for (auto& channel : outputs) channel.fill(99.0f);
+    callback.audioDeviceIOCallbackWithContext(
+        input_ptrs, 4, output_ptrs, 4, samples, context);
+    for (const auto& channel : outputs) {
+        PT_REQUIRE(std::all_of(channel.begin(), channel.end(),
+                               [](float sample) { return sample == 0.0f; }));
+    }
+
+    patchtray::IOMeterFIFO<2> full_fifo;
+    PT_REQUIRE(full_fifo.push(meter_record));
+    PT_REQUIRE(!full_fifo.push(meter_record));
+}
+
+void test_16_format_reprepare_preserves_instance_without_state_capture() {
+    PT_REQUIRE((patchtray::kReconnectBackoffMs ==
+                std::array<int, 5>{1000, 2000, 5000, 10000, 30000}));
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+    TestPlugin* raw = nullptr;
+    auto handle = make_plugin_handle("test://format-stable", raw, 2, 2);
+    auto graph = std::make_unique<GraphSnapshot>();
+    graph->nodes.push_back(make_node("stable", NodeKind::Plugin, 2, 2, raw));
+    graph->plugin_handles.push_back(handle);
+    impl.active_graph = std::move(graph);
+    impl.plugin_cache.emplace("stable", PluginCacheEntry{handle});
+    handle->prepared_sample_rate.store(48'000.0, std::memory_order_release);
+    handle->prepared_block_size.store(512, std::memory_order_release);
+
+    const auto* identity = handle->instance.get();
+    impl.reprepare_graph_in_place(44'100.0, 256);
+    PT_REQUIRE(handle->instance.get() == identity);
+    PT_REQUIRE(raw->prepare_calls.load() == 1);
+    PT_REQUIRE(raw->release_calls.load() == 1);
+    PT_REQUIRE(raw->reset_calls.load() == 1);
+    PT_REQUIRE(!raw->isSuspended());
+    PT_REQUIRE(raw->get_state_calls.load() == 0);
+    PT_REQUIRE(raw->set_state_calls.load() == 0);
+    PT_REQUIRE(handle->prepared_sample_rate.load() == 44'100.0);
+    PT_REQUIRE(handle->prepared_block_size.load() == 256);
+
+    impl.reprepare_graph_in_place(48'000.0, 512);
+    PT_REQUIRE(handle->instance.get() == identity);
+    PT_REQUIRE(raw->prepare_calls.load() == 2);
+    PT_REQUIRE(raw->release_calls.load() == 2);
+    PT_REQUIRE(raw->reset_calls.load() == 2);
+    PT_REQUIRE(!raw->isSuspended());
+    PT_REQUIRE(raw->get_state_calls.load() == 0);
+    PT_REQUIRE(raw->set_state_calls.load() == 0);
+}
+
+void test_19_reconnect_relapse_restarts_short_backoff() {
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+    const auto base = std::chrono::steady_clock::time_point{} + 1h;
+
+    // Model a callback that recovered after several retries, then dropped
+    // again during the ten-second stabilization window.
+    impl.reconnect_armed = true;
+    impl.reconnect_backoff_index = patchtray::kReconnectBackoffMs.size() - 1;
+    impl.reconnect_stable_since = base;
+    impl.reconnect_at = base - 1ms;
+
+    PT_REQUIRE(!impl.update_reconnect_schedule(false, base + 100ms));
+    PT_REQUIRE(impl.reconnect_backoff_index == 0);
+    PT_REQUIRE(impl.reconnect_at == base + 1100ms);
+
+    PT_REQUIRE(impl.update_reconnect_schedule(false, base + 1100ms));
+    PT_REQUIRE(impl.reconnect_backoff_index == 1);
+
+    PT_REQUIRE(!impl.update_reconnect_schedule(true, base + 11s));
+    PT_REQUIRE(impl.reconnect_backoff_index == 0);
+
+    // A second rate change is another fresh interruption with a one-second
+    // first delay, not the prior attempt's elevated delay.
+    PT_REQUIRE(!impl.update_reconnect_schedule(false, base + 12s));
+    PT_REQUIRE(impl.reconnect_at == base + 13s);
+    PT_REQUIRE(impl.update_reconnect_schedule(false, base + 13s));
+
+    PT_REQUIRE(!impl.update_reconnect_schedule(true, base + 14s));
+    PT_REQUIRE(!impl.update_reconnect_schedule(true, base + 24s));
+    PT_REQUIRE(!impl.reconnect_armed);
+
+    // Once a failed retry has torn the old session down, an endpoint-list
+    // change should wake one exact-identity attempt immediately instead of
+    // leaving a newly replugged device behind the silent 30-second backoff.
+    // A failed wake-up attempt resumes normal backoff at two seconds.
+    impl.reconnect_armed = true;
+    impl.reconnect_backoff_index = patchtray::kReconnectBackoffMs.size() - 1;
+    impl.reconnect_at = base + 60s;
+    PT_REQUIRE(impl.update_reconnect_schedule(false, base + 30s, true));
+    PT_REQUIRE(impl.reconnect_backoff_index == 1);
+    PT_REQUIRE(impl.reconnect_at == base + 32s);
+    PT_REQUIRE(!impl.update_reconnect_schedule(false, base + 31s));
+
+    // Integration through publish_telemetry: do not lose an arrival edge while
+    // a message-thread open is marked in flight, then consume it exactly once
+    // and post an immediate recovery attempt after that open finishes.
+    int arrival_wake_attempts = 0;
+    impl.test_open_hook =
+        [&](const AudioEngine::Impl::DeviceOpenParams& params,
+            std::uint64_t) {
+            ++arrival_wake_attempts;
+            PT_REQUIRE(params.reconnect_attempt);
+            return AudioEngine::Impl::DeviceOpenOutcome::failure(
+                patchtray::device_error_code::kDeviceNotFound,
+                "test endpoint is still settling", true);
+        };
+    impl.reconnect_device_identity.backend =
+        patchtray::DeviceBackend::direct_sound;
+    impl.reconnect_device_identity.juce_type_name = "DirectSound";
+    impl.reconnect_device_identity.display_name = "Test endpoint pair";
+    impl.reconnect_device_identity.auto_reconnect = true;
+    impl.reconnect_armed = true;
+    impl.reconnect_backoff_index = patchtray::kReconnectBackoffMs.size() - 1;
+    impl.reconnect_at = std::chrono::steady_clock::now() + 30s;
+    impl.device_list_changed.store(true, std::memory_order_release);
+    impl.device_switch_in_progress.store(true, std::memory_order_release);
+
+    impl.publish_telemetry();
+    PT_REQUIRE(arrival_wake_attempts == 0);
+    PT_REQUIRE(impl.device_list_changed.load(std::memory_order_acquire));
+
+    impl.device_switch_in_progress.store(false, std::memory_order_release);
+    impl.publish_telemetry();
+    PT_REQUIRE(arrival_wake_attempts == 1);
+    PT_REQUIRE(!impl.device_list_changed.load(std::memory_order_acquire));
+    impl.publish_telemetry();
+    PT_REQUIRE(arrival_wake_attempts == 1);
+    impl.test_open_hook = nullptr;
+}
+
+void test_20_self_restarted_callback_reprepares_before_unmute() {
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+    TestPlugin* raw = nullptr;
+    auto handle = make_plugin_handle("test://callback-resume", raw, 2, 2);
+    auto graph = std::make_unique<GraphSnapshot>();
+    graph->nodes.push_back(make_node("resumed", NodeKind::Plugin, 2, 2, raw));
+    graph->plugin_handles.push_back(handle);
+    impl.active_graph = std::move(graph);
+
+    constexpr std::uint64_t generation = 42;
+    impl.session_generation.store(generation, std::memory_order_release);
+    impl.audio_callback_registered.store(true, std::memory_order_release);
+    impl.audio_callback.session_ready_.store(false, std::memory_order_release);
+    impl.audio_callback.stopped_called_.store(false, std::memory_order_release);
+    impl.audio_callback.start_generation_.store(2, std::memory_order_release);
+    impl.audio_callback.sample_rate_.store(44'100.0, std::memory_order_release);
+    impl.audio_callback.buffer_size_.store(256, std::memory_order_release);
+    impl.operational_sample_rate.store(48'000.0, std::memory_order_release);
+    impl.operational_buffer_size.store(512, std::memory_order_release);
+    impl.active_device_identity.backend = patchtray::DeviceBackend::asio;
+    impl.active_device_identity.juce_type_name = "ASIO";
+    impl.active_device_identity.display_name = "Self-restarted ASIO";
+
+    impl.finalize_callback_resume_on_message_thread(generation, 2);
+    PT_REQUIRE(impl.audio_callback.session_ready());
+    PT_REQUIRE(raw->prepare_calls.load() == 1);
+    PT_REQUIRE(handle->prepared_sample_rate.load() == 44'100.0);
+    PT_REQUIRE(handle->prepared_block_size.load() == 256);
+    PT_REQUIRE(impl.operational_sample_rate.load() == 44'100.0);
+    PT_REQUIRE(impl.operational_buffer_size.load() == 256);
+    const auto events = drain_events(engine);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_DEVICE_STATE,
+                              "Running"));
+    PT_REQUIRE(contains_event(
+        events, patchtray::EVENT_DEVICE_STATE,
+        "Audio format changed. PatchTray muted audio while plugins "
+        "reconfigure at 44100 Hz / 256 samples."));
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_DEVICE_STATE, "V26"));
+
+    // A stale finalizer must never unmute a callback that stopped again.
+    impl.audio_callback.set_session_ready(false);
+    impl.audio_callback.stopped_called_.store(true, std::memory_order_release);
+    impl.audio_callback.sample_rate_.store(48'000.0, std::memory_order_release);
+    impl.finalize_callback_resume_on_message_thread(generation, 2);
+    PT_REQUIRE(!impl.audio_callback.session_ready());
+    PT_REQUIRE(raw->prepare_calls.load() == 1);
+
+    // A queued finalizer from an older callback start cannot publish the
+    // prior rate after a newer lifecycle has already begun.
+    impl.audio_callback.stopped_called_.store(false, std::memory_order_release);
+    impl.audio_callback.start_generation_.store(3, std::memory_order_release);
+    impl.finalize_callback_resume_on_message_thread(generation, 2);
+    PT_REQUIRE(!impl.audio_callback.session_ready());
+    PT_REQUIRE(raw->prepare_calls.load() == 1);
+}
+
+void test_21_reconnect_preserves_identity_but_adopts_live_format() {
+    AudioEngine::Impl::DeviceOpenParams configured;
+    configured.backend = patchtray::DeviceBackend::asio;
+    configured.juce_type_name = "ASIO";
+    configured.display_name = "Voicemeeter Potato Insert Virtual ASIO";
+    configured.input_endpoint_id = "input-id";
+    configured.output_endpoint_id = "output-id";
+    configured.container_id = "container-id";
+    configured.capture_device_token = "capture-token";
+    configured.render_device_token = "render-token";
+    configured.sample_rate = 48'000.0;
+    configured.buffer_size = 128;
+    configured.capability_revision = 17;
+    configured.input_channels = {2, 3, 4, 5};
+    configured.output_channels = {2, 3, 4, 5};
+    configured.auto_reconnect = true;
+
+    const auto recovery =
+        AudioEngine::Impl::recovery_open_params(configured);
+    PT_REQUIRE(recovery.backend == configured.backend);
+    PT_REQUIRE(recovery.juce_type_name == configured.juce_type_name);
+    PT_REQUIRE(recovery.display_name == configured.display_name);
+    PT_REQUIRE(recovery.input_endpoint_id == configured.input_endpoint_id);
+    PT_REQUIRE(recovery.output_endpoint_id == configured.output_endpoint_id);
+    PT_REQUIRE(recovery.container_id == configured.container_id);
+    PT_REQUIRE(recovery.capture_device_token == configured.capture_device_token);
+    PT_REQUIRE(recovery.render_device_token == configured.render_device_token);
+    PT_REQUIRE(recovery.input_channels == configured.input_channels);
+    PT_REQUIRE(recovery.output_channels == configured.output_channels);
+    PT_REQUIRE(recovery.auto_reconnect);
+    // Marks the open as automatic recovery, so a driver that is not ready yet
+    // (VoiceMeeter's Insert refuses to open for seconds after its engine
+    // restarts) is a retryable diagnostic rather than a fresh user-facing error.
+    PT_REQUIRE(recovery.reconnect_attempt);
+    PT_REQUIRE(!configured.reconnect_attempt);
+    PT_REQUIRE(recovery.sample_rate == 0.0);
+    PT_REQUIRE(recovery.buffer_size == 0);
+    PT_REQUIRE(recovery.capability_revision == 0);
+
+    // The persisted/configured request itself is not mutated. A later manual
+    // Settings apply remains strict and may request 48 kHz again explicitly.
+    PT_REQUIRE(configured.sample_rate == 48'000.0);
+    PT_REQUIRE(configured.buffer_size == 128);
+    PT_REQUIRE(configured.capability_revision == 17);
+}
+
+void test_22_voicemeeter_engine_stop_mutes_and_holds_identity() {
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+
+    // An open VoiceMeeter Insert session. The Insert driver keeps invoking its
+    // callback and keeps reporting isPlaying after the VoiceMeeter engine stops,
+    // so no native lifecycle signal fires: the Remote observation is the only
+    // thing that can classify this as an interruption (V17).
+    impl.audio_callback_registered.store(true, std::memory_order_release);
+    impl.audio_callback.set_session_ready(true);
+    impl.reconnect_device_identity.backend = patchtray::DeviceBackend::asio;
+    impl.reconnect_device_identity.juce_type_name = "ASIO";
+    impl.reconnect_device_identity.display_name =
+        "Voicemeeter Potato Insert Virtual ASIO";
+    impl.reconnect_device_identity.input_channels = {2, 3};
+    impl.reconnect_device_identity.output_channels = {2, 3};
+    impl.reconnect_device_identity.auto_reconnect = true;
+
+    // "unavailable" says Remote could not be used at all. That is not evidence
+    // about the engine and must leave the generic watchdog as the only
+    // authority; a malformed payload must not gate audio either.
+    impl.set_voicemeeter_engine_state(
+        R"({"observability":"unavailable","option_sample_rate_hz":0})");
+    PT_REQUIRE(!impl.voicemeeter_engine_blocked.load(std::memory_order_acquire));
+    impl.set_voicemeeter_engine_state("not json");
+    PT_REQUIRE(!impl.voicemeeter_engine_blocked.load(std::memory_order_acquire));
+
+    impl.set_voicemeeter_engine_state(
+        R"({"observability":"disconnected","option_sample_rate_hz":0})");
+    PT_REQUIRE(impl.voicemeeter_engine_blocked.load(std::memory_order_acquire));
+
+    const auto generation_before =
+        impl.session_generation.load(std::memory_order_acquire);
+    impl.publish_telemetry();
+
+    // Muted, armed, and attributed to the VoiceMeeter engine rather than to a
+    // driver fault.
+    PT_REQUIRE(!impl.audio_callback.session_ready());
+    PT_REQUIRE(impl.reconnect_armed);
+    PT_REQUIRE(impl.reconnect_cause_voicemeeter);
+
+    const auto events = drain_events(engine);
+    const auto device_state =
+        std::find_if(events.begin(), events.end(), [](const Event& event) {
+            return event.kind == patchtray::EVENT_DEVICE_STATE;
+        });
+    PT_REQUIRE(device_state != events.end());
+    const auto parsed = juce::JSON::parse(juce::String(device_state->message));
+    auto* object = parsed.getDynamicObject();
+    PT_REQUIRE(object != nullptr);
+    PT_REQUIRE(object->getProperty("status").toString() == "Disconnected");
+    PT_REQUIRE(object->getProperty("error_code").toString() == "V17");
+    // The exact identity is held; no other device may be named or substituted.
+    PT_REQUIRE(object->getProperty("display_name").toString() ==
+               "Voicemeeter Potato Insert Virtual ASIO");
+    // V17 recovery waits for a live engine, so it must promise no countdown.
+    PT_REQUIRE(object->getProperty("retry_delay_ms").isVoid());
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_DEVICE_STATE,
+                               "reconnecting exact device identity"));
+
+    // A due retry must not reopen the Insert driver while the engine is down,
+    // and must not burn a backoff step waiting for it.
+    impl.reconnect_at = std::chrono::steady_clock::now() - 1s;
+    impl.publish_telemetry();
+    PT_REQUIRE(impl.session_generation.load(std::memory_order_acquire) ==
+               generation_before);
+    PT_REQUIRE(impl.reconnect_backoff_index == 0);
+    PT_REQUIRE(!impl.audio_callback.session_ready());
+
+    // Recovery is unblocked as soon as the engine reports a live rate again.
+    // The unmute itself runs through finalize_callback_resume_on_message_thread
+    // (test 20), which publish_telemetry may now reach even though the Insert
+    // callback never restarted and its start generation never advanced.
+    impl.set_voicemeeter_engine_state(
+        R"({"observability":"connected","option_sample_rate_hz":48000})");
+    PT_REQUIRE(!impl.voicemeeter_engine_blocked.load(std::memory_order_acquire));
+
+    // The frozen deadline above is now far in the past. Recovery must not treat
+    // it as authorization to reopen on the same tick the engine returns — that
+    // races VoiceMeeter's own startup and fails the driver open. The first
+    // attempt is deferred by one short backoff step instead.
+    const auto before_unblock = std::chrono::steady_clock::now();
+    impl.publish_telemetry();
+    PT_REQUIRE(impl.session_generation.load(std::memory_order_acquire) ==
+               generation_before);
+    PT_REQUIRE(impl.reconnect_backoff_index == 0);
+    PT_REQUIRE(impl.reconnect_at >=
+               before_unblock + std::chrono::milliseconds(
+                                    patchtray::kVoiceMeeterEngineSettleMs));
+
+    // VoiceMeeter can report a live engine while the Insert stream is already
+    // dead: the device still answers isPlaying() and never calls
+    // audioDeviceStopped(). Resuming on that would publish a Running session
+    // that passes no audio, so the callback count must actually advance first.
+    const auto baseline = impl.voicemeeter_resume_callback_baseline;
+    PT_REQUIRE(baseline == impl.audio_callback.callback_count());
+    PT_REQUIRE(!impl.audio_callback.session_ready());
+
+    (void) drain_events(engine);
+}
+
+void test_23_callback_health_authority_decoupled_from_diagnostic_grace() {
+    // WIN-12 hardware regression: a frozen DirectSound callback (transport still
+    // reports isPlaying) was held "healthy" by the single two-second window,
+    // delaying mute/disconnect by ~3 s. Health now
+    // uses a short 250 ms authority while the 2000 ms window only suppresses the
+    // empty-FIFO diagnostic status.
+    PT_REQUIRE(patchtray::kCallbackHealthTimeoutMs == 250);
+    PT_REQUIRE(patchtray::kCallbackRecentWindowMs == 2000);
+
+    // Pure classification: a timestamp older than the health timeout but younger
+    // than the diagnostic window is unhealthy yet still recent. This is the
+    // decoupling itself — under the old single window both booleans tracked the
+    // same 2000 ms threshold, so a 1 s-stale callback still looked healthy.
+    constexpr std::uint64_t now = 1'000'000;
+    const auto fresh = patchtray::classify_callback_liveness(now - 100, now);
+    PT_REQUIRE(fresh.healthy);
+    PT_REQUIRE(fresh.recent);
+
+    const auto stalled = patchtray::classify_callback_liveness(now - 1000, now);
+    PT_REQUIRE(!stalled.healthy);  // past the 250 ms health authority
+    PT_REQUIRE(stalled.recent);    // inside the 2000 ms diagnostic grace
+
+    const auto gone = patchtray::classify_callback_liveness(now - 3000, now);
+    PT_REQUIRE(!gone.healthy);
+    PT_REQUIRE(!gone.recent);
+
+    // Window edges are inclusive.
+    PT_REQUIRE(patchtray::classify_callback_liveness(
+                   now - patchtray::kCallbackHealthTimeoutMs, now)
+                   .healthy);
+    PT_REQUIRE(!patchtray::classify_callback_liveness(
+                    now - patchtray::kCallbackHealthTimeoutMs - 1, now)
+                    .healthy);
+    PT_REQUIRE(patchtray::classify_callback_liveness(
+                   now - patchtray::kCallbackRecentWindowMs, now)
+                   .recent);
+    PT_REQUIRE(!patchtray::classify_callback_liveness(
+                    now - patchtray::kCallbackRecentWindowMs - 1, now)
+                    .recent);
+
+    // No callback ever, or a clock skew, is neither healthy nor recent.
+    const auto never = patchtray::classify_callback_liveness(0, now);
+    PT_REQUIRE(!never.healthy);
+    PT_REQUIRE(!never.recent);
+    const auto skew = patchtray::classify_callback_liveness(now + 500, now);
+    PT_REQUIRE(!skew.healthy);
+    PT_REQUIRE(!skew.recent);
+
+    // Integration: publish_telemetry wires callback_live to session health /
+    // recovery and callback_recent to the empty-FIFO diagnostic. A callback last
+    // seen 1000 ms ago (stale for health, recent for diagnostics) on an open,
+    // auto-reconnect session must mute, arm recovery, and raise the device-state
+    // interruption WITHOUT the "no callback activity" status.
+    {
+        AudioEngine engine;
+        auto& impl = *engine.impl_;
+        impl.audio_callback_registered.store(true, std::memory_order_release);
+        impl.audio_callback.set_session_ready(true);
+        impl.reconnect_device_identity.backend =
+            patchtray::DeviceBackend::direct_sound;
+        impl.reconnect_device_identity.juce_type_name = "DirectSound";
+        impl.reconnect_device_identity.display_name =
+            "Speakers (2- Focusrite USB Audio)";
+        impl.reconnect_device_identity.auto_reconnect = true;
+        const auto wall =
+            static_cast<std::uint64_t>(juce::Time::currentTimeMillis());
+        impl.audio_callback.last_callback_time_ms_.store(
+            wall - 1000, std::memory_order_release);
+
+        impl.publish_telemetry();
+
+        PT_REQUIRE(!impl.audio_callback.session_ready());  // transition mute
+        PT_REQUIRE(impl.reconnect_armed);                  // recovery armed
+        const auto events = drain_events(engine);
+        PT_REQUIRE(contains_event(events, patchtray::EVENT_DEVICE_STATE,
+                                  "Disconnected"));
+        PT_REQUIRE(contains_event(events, patchtray::EVENT_DEVICE_STATE,
+                                  "reconnecting exact device identity"));
+        // The diagnostic grace window is still valid, so no empty-FIFO status.
+        PT_REQUIRE(!contains_event(events, patchtray::EVENT_STATUS,
+                                   "no callback activity"));
+    }
+
+    // A second outage can occur while reconnect_armed is intentionally still
+    // true for the prior recovery's ten-second stabilization window. It is a
+    // distinct ready->muted transition and must publish one fresh Disconnected
+    // state; the old !reconnect_armed gate left the canvas falsely Active.
+    {
+        AudioEngine engine;
+        auto& impl = *engine.impl_;
+        impl.audio_callback_registered.store(true, std::memory_order_release);
+        impl.audio_callback.set_session_ready(true);
+        impl.reconnect_device_identity.backend =
+            patchtray::DeviceBackend::direct_sound;
+        impl.reconnect_device_identity.juce_type_name = "DirectSound";
+        impl.reconnect_device_identity.display_name =
+            "Speakers (2- Focusrite USB Audio)";
+        impl.reconnect_device_identity.auto_reconnect = true;
+        impl.reconnect_armed = true;
+        impl.reconnect_backoff_index =
+            patchtray::kReconnectBackoffMs.size() - 1;
+        impl.reconnect_stable_since =
+            std::chrono::steady_clock::now() - 1s;
+        const auto wall =
+            static_cast<std::uint64_t>(juce::Time::currentTimeMillis());
+        impl.audio_callback.last_callback_time_ms_.store(
+            wall - 1000, std::memory_order_release);
+
+        impl.publish_telemetry();
+
+        PT_REQUIRE(!impl.audio_callback.session_ready());
+        PT_REQUIRE(impl.reconnect_armed);
+        PT_REQUIRE(impl.reconnect_backoff_index == 0);
+        auto events = drain_events(engine);
+        PT_REQUIRE(contains_event(events, patchtray::EVENT_DEVICE_STATE,
+                                  "Disconnected"));
+        PT_REQUIRE(contains_event(events, patchtray::EVENT_DEVICE_STATE,
+                                  "reconnecting exact device identity"));
+
+        // Ongoing ticks in the same outage must not raise duplicate state/toast
+        // events after the ready->muted edge has already been consumed.
+        impl.publish_telemetry();
+        events = drain_events(engine);
+        PT_REQUIRE(!contains_event(events, patchtray::EVENT_DEVICE_STATE));
+    }
+
+    // Past the diagnostic window the empty-FIFO status is published again.
+    {
+        AudioEngine engine;
+        auto& impl = *engine.impl_;
+        impl.audio_callback_registered.store(true, std::memory_order_release);
+        impl.audio_callback.set_session_ready(true);
+        impl.reconnect_device_identity.backend =
+            patchtray::DeviceBackend::direct_sound;
+        impl.reconnect_device_identity.display_name =
+            "Speakers (2- Focusrite USB Audio)";
+        impl.reconnect_device_identity.auto_reconnect = true;
+        const auto wall =
+            static_cast<std::uint64_t>(juce::Time::currentTimeMillis());
+        impl.audio_callback.last_callback_time_ms_.store(
+            wall - 3000, std::memory_order_release);
+
+        impl.publish_telemetry();
+
+        const auto events = drain_events(engine);
+        PT_REQUIRE(contains_event(events, patchtray::EVENT_STATUS,
+                                  "no callback activity"));
+    }
+}
+
+void test_24_split_reconnect_retry_errors_are_diagnostic_only() {
+    // WIN-12 hardware regression: the split-backend open path omitted the ASIO
+    // reconnect guard, so each bounced automatic retry published a fresh
+    // EVENT_DEVICE_STATE ("audio endpoints are no longer present"); a long
+    // endpoint scan that overshot its deadline made a second retry immediately
+    // due, raising a duplicate device-state error. Recoverable failures during
+    // params.reconnect_attempt must be diagnostic EVENT_STATUS only, while manual
+    // failures and nonrecoverable errors stay authoritative device-state errors.
+    // Both open paths now route through emit_reconnect_diagnostic.
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+
+    AudioEngine::Impl::DeviceOpenParams reconnect;
+    reconnect.backend = patchtray::DeviceBackend::direct_sound;
+    reconnect.juce_type_name = "DirectSound";
+    reconnect.display_name = "Speakers (2- Focusrite USB Audio)";
+    reconnect.input_endpoint_id = "in-endpoint";
+    reconnect.output_endpoint_id = "out-endpoint";
+    reconnect.container_id = "container";
+    reconnect.auto_reconnect = true;
+    reconnect.reconnect_attempt = true;  // automatic exact-identity retry
+
+    // A recoverable bounce during an automatic reconnect attempt is diagnostic
+    // EVENT_STATUS only: it returns the failure outcome and pushes no
+    // authoritative EVENT_DEVICE_STATE.
+    const auto diagnostic = impl.emit_reconnect_diagnostic(
+        reconnect, patchtray::device_error_code::kDeviceNotFound,
+        "audio endpoints are no longer present", true);
+    PT_REQUIRE(diagnostic.has_value());
+    PT_REQUIRE(!diagnostic->success);
+    PT_REQUIRE(diagnostic->recoverable);
+    PT_REQUIRE(diagnostic->error_code ==
+               patchtray::device_error_code::kDeviceNotFound);
+    PT_REQUIRE(diagnostic->error_message ==
+               "audio endpoints are no longer present");
+    auto events = drain_events(engine);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_STATUS,
+                              "reconnect attempt failed (device_not_found)"));
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_STATUS,
+                              "audio endpoints are no longer present"));
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_STATUS,
+                              "retrying exact device identity"));
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_DEVICE_STATE));
+
+    // A manual apply/open error (reconnect_attempt == false) is not a diagnostic
+    // bounce: the helper declines it so the caller publishes the authoritative
+    // EVENT_DEVICE_STATE, keeping legitimate manual failures visible. The helper
+    // itself emits nothing on this path.
+    AudioEngine::Impl::DeviceOpenParams manual = reconnect;
+    manual.reconnect_attempt = false;
+    PT_REQUIRE(!impl.emit_reconnect_diagnostic(
+                    manual, patchtray::device_error_code::kDeviceNotFound,
+                    "audio endpoints are no longer present", true)
+                    .has_value());
+    events = drain_events(engine);
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_STATUS,
+                               "reconnect attempt failed"));
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_DEVICE_STATE));
+
+    // A nonrecoverable failure during an automatic attempt is still authoritative
+    // (e.g. the endpoint pair is no longer one same-container pair): the helper
+    // declines so the caller raises the device-state error.
+    PT_REQUIRE(!impl.emit_reconnect_diagnostic(
+                    reconnect, patchtray::device_error_code::kEndpointMappingChanged,
+                    "audio endpoints are no longer one same-container pair", false)
+                    .has_value());
+    events = drain_events(engine);
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_STATUS,
+                               "reconnect attempt failed"));
+}
+
+void test_17_manual_reload_isolates_target_slot() {
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+    const juce::String plugin_path = "fake://reload-target";
+    auto format = std::make_unique<TestPluginFormat>();
+    auto* format_raw = format.get();
+    impl.plugin_format_manager.addFormat(std::move(format));
+
+    TestPlugin* target_raw = nullptr;
+    auto target = make_plugin_handle(plugin_path, target_raw);
+    target_raw->state = {1, 2, 3, 4};
+    TestPlugin* other_raw = nullptr;
+    auto other = make_plugin_handle("test://other-slot", other_raw);
+
+    auto graph = std::make_unique<GraphSnapshot>();
+    auto target_node = make_node("target", NodeKind::Plugin, 2, 2, target_raw);
+    target_node.path = plugin_path;
+    graph->nodes.push_back(std::move(target_node));
+    graph->nodes.push_back(make_node("other", NodeKind::Plugin, 2, 2, other_raw));
+    graph->plugin_handles.push_back(target);
+    graph->plugin_handles.push_back(other);
+    graph->node_index.emplace("target", 0);
+    graph->node_index.emplace("other", 1);
+    impl.active_graph = std::move(graph);
+    impl.plugin_cache.emplace("target", PluginCacheEntry{target});
+    impl.plugin_cache.emplace("other", PluginCacheEntry{other});
+    impl.audio_callback.set_session_ready(true);
+
+    bool other_path_remained_ready = false;
+    format_raw->state_observer = [&](TestPlugin&) {
+        other_path_remained_ready =
+            impl.audio_callback.session_ready() &&
+            impl.active_graph->nodes[0].failed.load(std::memory_order_acquire) &&
+            !impl.active_graph->nodes[1].failed.load(std::memory_order_acquire) &&
+            impl.active_graph->plugin_handles[1] == other;
+    };
+
+    impl.reload_plugin("target", true);
+    const auto reload_events = drain_events(engine);
+
+    const auto replacement = impl.active_graph->plugin_handles[0];
+    PT_REQUIRE(replacement != target);
+    PT_REQUIRE(replacement->instance.get() != target_raw);
+    PT_REQUIRE(impl.active_graph->plugin_handles[1] == other);
+    PT_REQUIRE(impl.plugin_cache.at("other").plugin == other);
+    PT_REQUIRE(target_raw->get_state_calls.load() == 1);
+    PT_REQUIRE(static_cast<TestPlugin*>(replacement->instance.get())
+                   ->set_state_calls.load() == 1);
+    PT_REQUIRE(other_path_remained_ready);
+    PT_REQUIRE(!impl.active_graph->nodes[0].failed.load(std::memory_order_acquire));
+    PT_REQUIRE(contains_event(reload_events, patchtray::EVENT_ACK,
+                              "plugin reloaded: target"));
+}
+
+void test_18_compiled_device_bindings_reach_plugin_and_output() {
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+    auto format = std::make_unique<TestPluginFormat>();
+    auto* format_raw = format.get();
+    impl.plugin_format_manager.addFormat(std::move(format));
+
+    patchtray::DeviceIoLayout layout;
+    layout.generation = 9;
+    layout.active_input_channels = {0, 1};
+    layout.active_output_channels = {0, 1};
+    layout.input_absolute_to_callback_slot = {0, 1};
+    layout.output_absolute_to_callback_slot = {0, 1};
+    impl.current_device_layout = layout;
+    impl.audio_callback.set_device_layout(layout);
+    impl.audio_callback.sample_rate_.store(48'000.0, std::memory_order_release);
+    impl.audio_callback.buffer_size_.store(256, std::memory_order_release);
+
+    // Keep output before the plug-in in request order. The compiler must both
+    // preserve device bindings across NodeState moves and publish topo order.
+    const auto graph_json = R"({"nodes":[
+        {"id":"input","type":"input","num_inputs":0,"num_outputs":2,
+         "device_binding":{"mode":"stereo","channels":[0,1]}},
+        {"id":"output","type":"output","num_inputs":2,"num_outputs":0,
+         "device_binding":{"mode":"stereo","channels":[0,1]}},
+        {"id":"gain","type":"plugin","path":"fake://route-gain",
+         "num_inputs":2,"num_outputs":2}],
+        "connections":[
+          {"source":"input","source_channel":0,"target":"gain","target_channel":0},
+          {"source":"input","source_channel":1,"target":"gain","target_channel":1},
+          {"source":"gain","source_channel":0,"target":"output","target_channel":0},
+          {"source":"gain","source_channel":1,"target":"output","target_channel":1}]})";
+    impl.set_graph(graph_json, kUnlimitedPlugins);
+
+    PT_REQUIRE(impl.active_graph != nullptr);
+    PT_REQUIRE(impl.active_graph->nodes.size() == 3);
+    PT_REQUIRE(impl.active_graph->nodes[0].id == "input");
+    PT_REQUIRE(impl.active_graph->nodes[1].id == "gain");
+    PT_REQUIRE(impl.active_graph->nodes[2].id == "output");
+    PT_REQUIRE((impl.active_graph->nodes[0].device_binding.channels ==
+                std::vector<int>{0, 1}));
+    PT_REQUIRE((impl.active_graph->nodes[2].device_binding.channels ==
+                std::vector<int>{0, 1}));
+    PT_REQUIRE((impl.active_graph->compiled_input_slots[0] ==
+                std::vector<int>{0, 1}));
+    PT_REQUIRE(impl.active_graph->compiled_device_outputs.size() == 2);
+    PT_REQUIRE(format_raw->created.size() == 1);
+    // Scratch buffers retain the 4096-sample safety capacity, while plug-ins
+    // receive the real ASIO callback contract rather than that capacity.
+    PT_REQUIRE(impl.active_graph->max_block_size == 4096);
+    PT_REQUIRE(format_raw->created.front()->last_prepare_sample_rate.load() == 48'000.0);
+    PT_REQUIRE(format_raw->created.front()->last_prepare_block_size.load() == 256);
+    auto* const routed_plugin = format_raw->created.front();
+
+    const auto bypassed_graph_json = R"({"nodes":[
+        {"id":"input","type":"input","num_inputs":0,"num_outputs":2,
+         "device_binding":{"mode":"stereo","channels":[0,1]}},
+        {"id":"output","type":"output","num_inputs":2,"num_outputs":0,
+         "device_binding":{"mode":"stereo","channels":[0,1]}},
+        {"id":"gain","type":"plugin","path":"fake://route-gain",
+         "num_inputs":2,"num_outputs":2,"bypassed":true}],
+        "connections":[
+          {"source":"input","source_channel":0,"target":"gain","target_channel":0},
+          {"source":"input","source_channel":1,"target":"gain","target_channel":1},
+          {"source":"gain","source_channel":0,"target":"output","target_channel":0},
+          {"source":"gain","source_channel":1,"target":"output","target_channel":1}]})";
+    impl.set_graph(bypassed_graph_json, kUnlimitedPlugins);
+    PT_REQUIRE(format_raw->created.size() == 1);
+    PT_REQUIRE(routed_plugin->reset_calls.load() == 0);
+    impl.set_graph(graph_json, kUnlimitedPlugins);
+    PT_REQUIRE(format_raw->created.size() == 1);
+    PT_REQUIRE(format_raw->created.front() == routed_plugin);
+    PT_REQUIRE(routed_plugin->reset_calls.load() == 1);
+    format_raw->created.front()->process_gain = 2.0f;
+
+    constexpr int samples = 32;
+    std::array<float, samples> input_left{};
+    std::array<float, samples> input_right{};
+    std::array<float, samples> output_left{};
+    std::array<float, samples> output_right{};
+    input_left.fill(0.125f);
+    input_right.fill(-0.25f);
+    const float* inputs[] = {input_left.data(), input_right.data()};
+    float* outputs[] = {output_left.data(), output_right.data()};
+
+    impl.audio_callback.set_session_ready(true);
+    const juce::AudioIODeviceCallbackContext context{};
+    impl.audio_callback.audioDeviceIOCallbackWithContext(
+        inputs, 2, outputs, 2, samples, context);
+
+    PT_REQUIRE(format_raw->created.front()->process_calls.load() == 1);
+    PT_REQUIRE(std::all_of(output_left.begin(), output_left.end(),
+                           [](float sample) {
+                               return std::abs(sample - 0.25f) < 1.0e-6f;
+                           }));
+    PT_REQUIRE(std::all_of(output_right.begin(), output_right.end(),
+                           [](float sample) {
+                               return std::abs(sample + 0.5f) < 1.0e-6f;
+                           }));
+
+    impl.audio_callback.set_session_ready(false);
+    impl.audio_callback.set_graph_snapshot(nullptr);
+}
+
+void test_25_exclusive_cadence_runtime_monitor() {
+    // WIN-25: runtime stream health catches a WASAPI-exclusive stream
+    // that degrades AFTER the point-in-time empirical probe approved it (the
+    // Focusrite 192-sample field case: on-rate at first, then a limping
+    // ~0.7x stream with fresh callbacks, zero xruns, and a still-playing
+    // transport). Pure classifier behavior, deterministic timestamps.
+    using patchtray::ExclusiveCadenceHealthConfig;
+    using patchtray::ExclusiveCadenceHealthState;
+    using patchtray::exclusive_runtime_device_xruns_authoritative;
+    using patchtray::observe_exclusive_cadence;
+    using patchtray::reset_exclusive_cadence;
+
+    const ExclusiveCadenceHealthConfig config;
+    // The live native counter is recovery authority only for an explicit,
+    // confidently known sub-default request. Device Default and default-or-
+    // larger formats remain advisory even when their raw counter grows.
+    PT_REQUIRE(!exclusive_runtime_device_xruns_authoritative(0, 480));
+    PT_REQUIRE(!exclusive_runtime_device_xruns_authoritative(480, 480));
+    PT_REQUIRE(!exclusive_runtime_device_xruns_authoritative(512, 480));
+    PT_REQUIRE(!exclusive_runtime_device_xruns_authoritative(256, 0));
+    PT_REQUIRE(exclusive_runtime_device_xruns_authoritative(256, 480));
+    // 48000/192 -> 250 callbacks/s; the phase-margin window is 500 ms.
+    PT_REQUIRE(patchtray::exclusive_cadence_window_ms(config, 48'000.0, 192) ==
+               500);
+    // 44100/960 -> the window lengthens so jitter stays below the floor.
+    PT_REQUIRE(patchtray::exclusive_cadence_window_ms(config, 44'100.0, 960) ==
+               726);
+    // The cap bounds detection latency for pathological huge buffers.
+    PT_REQUIRE(patchtray::exclusive_cadence_window_ms(config, 44'100.0,
+                                                      8192) == 4000);
+    // No usable format: no measurement window at all.
+    PT_REQUIRE(patchtray::exclusive_cadence_window_ms(config, 0.0, 192) == 500);
+
+    // --- Healthy exact-rate sequence stays healthy and never arms. ---
+    {
+        ExclusiveCadenceHealthState state;
+        std::uint64_t t = 1'000'000;  // synthetic wall ms
+        std::uint64_t cb = 0;
+        // Startup: no callback has fired yet -> no baseline, no fault.
+        auto obs =
+            observe_exclusive_cadence(state, config, 1, cb, t, 48'000.0, 192);
+        PT_REQUIRE(!obs.fault_active);
+        PT_REQUIRE(!obs.fault_edge);
+        PT_REQUIRE(state.baseline_callback_count == 0);
+        // On-rate: 125 callbacks per 500 ms window (250/s exactly). The
+        // first tick only arms the baseline; every later tick completes a
+        // window.
+        for (int i = 0; i < 30; ++i) {
+            t += 500;
+            cb += 125;
+            obs = observe_exclusive_cadence(state, config, 1, cb, t, 48'000.0,
+                                            192);
+            PT_REQUIRE(!obs.fault_active);
+            PT_REQUIRE(!obs.fault_edge);
+            if (i == 0) continue;  // baseline-arming tick: no window yet
+            PT_REQUIRE(!obs.under_delivering);
+            PT_REQUIRE(std::abs(obs.measured_ratio - 1.0) < 1e-9);
+            PT_REQUIRE(obs.window_callback_delta == 125);
+        }
+        PT_REQUIRE(state.fault_accumulated_ms == 0);
+    }
+
+    // --- The Focusrite case: on-rate first, then sustained ~0.70x. ---
+    {
+        ExclusiveCadenceHealthState state;
+        std::uint64_t t = 2'000'000;
+        std::uint64_t cb = 0;
+        // ~7 s healthy at 250 callbacks/s (the field log showed healthy
+        // telemetry for ~7 s before the degradation).
+        for (int i = 0; i < 14; ++i) {
+            t += 500;
+            cb += 125;
+            const auto obs = observe_exclusive_cadence(
+                state, config, 1, cb, t, 48'000.0, 192);
+            PT_REQUIRE(!obs.fault_active);
+        }
+        // 0.70x: 175 callbacks per 1000 ms -> measured ratio exactly 0.7.
+        t += 1000;
+        cb += 175;
+        auto obs = observe_exclusive_cadence(state, config, 1, cb, t, 48'000.0,
+                                             192);
+        PT_REQUIRE(obs.under_delivering);
+        PT_REQUIRE(std::abs(obs.measured_ratio - 0.7) < 1e-9);
+        // One under window (1000 ms) is below the 1500 ms sustained
+        // threshold: no fault yet.
+        PT_REQUIRE(!obs.fault_edge);
+        PT_REQUIRE(!obs.fault_active);
+        // A second under window crosses the sustained threshold exactly on
+        // that window's completion tick.
+        t += 1000;
+        cb += 175;
+        obs = observe_exclusive_cadence(state, config, 1, cb, t, 48'000.0,
+                                        192);
+        PT_REQUIRE(obs.under_delivering);
+        PT_REQUIRE(obs.fault_edge);
+        PT_REQUIRE(obs.fault_active);
+        PT_REQUIRE(obs.window_callback_delta == 175);
+        PT_REQUIRE(std::abs(obs.measured_ratio - 0.7) < 1e-9);
+        PT_REQUIRE(obs.accumulated_ms >= config.sustained_fault_ms);
+        // The fault stays latched on every later tick: no repeat edges.
+        for (int i = 0; i < 5; ++i) {
+            t += 1000;
+            cb += 175;
+            obs = observe_exclusive_cadence(state, config, 1, cb, t, 48'000.0,
+                                            192);
+            PT_REQUIRE(obs.fault_active);
+            PT_REQUIRE(!obs.fault_edge);
+        }
+    }
+
+    // --- A stream that recovers clears the accumulation and never faults. ---
+    {
+        ExclusiveCadenceHealthState state;
+        std::uint64_t t = 3'000'000;
+        std::uint64_t cb = 0;
+        t += 1000;
+        cb += 175;  // baseline armed on this tick (no window completes)
+        observe_exclusive_cadence(state, config, 1, cb, t, 48'000.0, 192);
+        t += 1000;
+        cb += 175;  // one under window (1000 ms < 1500 ms sustained)
+        auto obs = observe_exclusive_cadence(state, config, 1, cb, t, 48'000.0,
+                                             192);
+        PT_REQUIRE(obs.under_delivering);
+        PT_REQUIRE(!obs.fault_edge);
+        // Full recovery: on-rate windows clear the accumulation.
+        for (int i = 0; i < 10; ++i) {
+            t += 1000;
+            cb += 250;
+            obs = observe_exclusive_cadence(state, config, 1, cb, t, 48'000.0,
+                                            192);
+            PT_REQUIRE(!obs.under_delivering);
+        }
+        PT_REQUIRE(state.fault_accumulated_ms == 0);
+        PT_REQUIRE(!state.fault_active);
+        // A later limp still needs the full sustained duration again.
+        t += 1000;
+        cb += 175;
+        obs = observe_exclusive_cadence(state, config, 1, cb, t, 48'000.0,
+                                        192);
+        PT_REQUIRE(!obs.fault_edge);
+    }
+
+    // --- Reset/reconnect: a new session generation carries no stale fault. ---
+    {
+        ExclusiveCadenceHealthState state;
+        std::uint64_t t = 4'000'000;
+        std::uint64_t cb = 0;
+        t += 1000;
+        cb += 175;  // baseline armed on this tick
+        observe_exclusive_cadence(state, config, 7, cb, t, 48'000.0, 192);
+        t += 1000;
+        cb += 175;  // under window 1: 1000 ms accumulated < 1500 ms
+        auto obs = observe_exclusive_cadence(state, config, 7, cb, t, 48'000.0,
+                                             192);
+        PT_REQUIRE(!obs.fault_edge);
+        t += 1000;
+        cb += 175;  // under window 2: 2000 ms accumulated -> fault confirmed
+        obs = observe_exclusive_cadence(state, config, 7, cb, t, 48'000.0,
+                                        192);
+        PT_REQUIRE(obs.fault_edge);  // fault confirmed in generation 7
+        // The reconnect's open bumps the generation: the monitor re-arms and
+        // the stale fault is gone before the next session is evaluated.
+        reset_exclusive_cadence(state, 8);
+        t += 500;
+        cb += 125;
+        obs = observe_exclusive_cadence(state, config, 8, cb, t, 48'000.0,
+                                        192);
+        PT_REQUIRE(!obs.fault_active);
+        PT_REQUIRE(!obs.fault_edge);
+        // Generation change is also detected implicitly by observe() itself.
+        ExclusiveCadenceHealthState implicit_state;
+        t += 1000;
+        cb += 175;  // baseline armed in generation 9
+        observe_exclusive_cadence(implicit_state, config, 9, cb, t, 48'000.0,
+                                  192);
+        t += 1000;
+        cb += 175;  // under window 1: 1000 ms accumulated
+        obs = observe_exclusive_cadence(implicit_state, config, 9, cb, t,
+                                        48'000.0, 192);
+        PT_REQUIRE(!obs.fault_edge);
+        t += 1000;
+        cb += 175;  // under window 2: 2000 ms accumulated -> fault
+        obs = observe_exclusive_cadence(implicit_state, config, 9, cb, t,
+                                        48'000.0, 192);
+        PT_REQUIRE(obs.fault_edge);
+        t += 500;
+        cb += 125;
+        obs = observe_exclusive_cadence(implicit_state, config, 10, cb, t,
+                                        48'000.0, 192);
+        PT_REQUIRE(!obs.fault_active);  // generation 10 re-armed the state
+    }
+
+    // --- Format invalidation and format change re-arm the baseline. ---
+    {
+        ExclusiveCadenceHealthState state;
+        std::uint64_t t = 5'000'000;
+        std::uint64_t cb = 0;
+        t += 1000;
+        cb += 175;
+        auto obs = observe_exclusive_cadence(state, config, 1, cb, t, 48'000.0,
+                                             192);
+        PT_REQUIRE(!obs.fault_edge);
+        // audioDeviceStopped cleared the format atomics: nothing to measure.
+        obs = observe_exclusive_cadence(state, config, 1, cb, t + 1, 0.0, 0);
+        PT_REQUIRE(!obs.fault_active);
+        PT_REQUIRE(state.baseline_callback_count == 0);
+        // A driver-initiated reconfigure (V26) to a new format re-baselines:
+        // no window spans the two formats, so no bogus under-delivery.
+        obs = observe_exclusive_cadence(state, config, 1, cb, t + 1, 44'100.0,
+                                        256);
+        PT_REQUIRE(state.baseline_sample_rate == 44'100.0);
+        PT_REQUIRE(state.baseline_buffer_size == 256);
+        PT_REQUIRE(!obs.fault_edge);
+        // A callback counter reset (new device session) also re-baselines.
+        t += 1000;
+        cb = 10;
+        obs = observe_exclusive_cadence(state, config, 1, cb, t, 44'100.0,
+                                        256);
+        PT_REQUIRE(state.baseline_callback_count == 10);
+        PT_REQUIRE(!obs.fault_edge);
+        // Wall-clock skew re-baselines instead of producing a bogus ratio.
+        t += 1000;
+        cb += 200;
+        obs = observe_exclusive_cadence(state, config, 1, cb, t - 5000,
+                                        44'100.0, 256);
+        PT_REQUIRE(state.baseline_wall_ms == t - 5000);
+        PT_REQUIRE(!obs.fault_edge);
+    }
+
+    // --- Native xruns need a baseline-relative limit and sustained rate. ---
+    {
+        ExclusiveCadenceHealthState state;
+        std::uint64_t t = 6'000'000;
+        std::uint64_t cb = 100;
+        constexpr double xrun_rate_limit = 2.5;
+        // The first production observation establishes both callback and
+        // native-xrun baselines. A startup count is not itself a fault.
+        auto obs = observe_exclusive_cadence(
+            state, config, 1, cb, t, 48'000.0, 256, 3,
+            xrun_rate_limit);
+        PT_REQUIRE(!obs.fault_active);
+        PT_REQUIRE(state.baseline_device_xrun_count == 3);
+
+        // No native growth and too little wall time for a cadence window.
+        t += 100;
+        cb += 19;
+        obs = observe_exclusive_cadence(
+            state, config, 1, cb, t, 48'000.0, 256, 3,
+            xrun_rate_limit);
+        PT_REQUIRE(!obs.fault_active);
+
+        // One native discontinuity arrives before the first rolling window is
+        // complete. It is evidence, but not enough to mute the session.
+        t += 100;
+        cb += 19;
+        obs = observe_exclusive_cadence(
+            state, config, 1, cb, t, 48'000.0, 256, 4,
+            xrun_rate_limit);
+        PT_REQUIRE(!obs.fault_active);
+
+        // Complete the 500 ms window at healthy callback cadence. Its one
+        // discontinuity is tolerated and becomes the next window's baseline.
+        t += 300;
+        cb += 56;
+        obs = observe_exclusive_cadence(
+            state, config, 1, cb, t, 48'000.0, 256, 4,
+            xrun_rate_limit);
+        PT_REQUIRE(!obs.fault_edge);
+        PT_REQUIRE(!obs.fault_active);
+        PT_REQUIRE(!obs.device_xrun_fault);
+        PT_REQUIRE(obs.device_xrun_count == 4);
+        PT_REQUIRE(obs.device_xrun_delta == 1);
+        PT_REQUIRE(std::abs(obs.device_xrun_rate_per_second - 2.0) < 1e-9);
+        PT_REQUIRE(state.xrun_fault_accumulated_ms == 0);
+        PT_REQUIRE(state.baseline_device_xrun_count == 4);
+
+        // Without an apply-time control baseline, even a very large raw burst
+        // is telemetry only and cannot mute the session.
+        ExclusiveCadenceHealthState advisory;
+        observe_exclusive_cadence(advisory, config, 1, 100, t, 48'000.0,
+                                  256, 0);
+        auto advisory_obs = observe_exclusive_cadence(
+            advisory, config, 1, 194, t + 500, 48'000.0, 256, 100);
+        PT_REQUIRE(!advisory_obs.fault_active);
+        PT_REQUIRE(advisory_obs.device_xrun_delta == 100);
+
+        // An elevated 4 xruns/s relative to the 2.5/s limit must persist for
+        // three 500 ms windows. The first two are evidence, not a fault.
+        for (int window = 0; window < 2; ++window) {
+            t += 500;
+            cb += 94;
+            obs = observe_exclusive_cadence(
+                state, config, 1, cb, t, 48'000.0, 256, 6 + window * 2,
+                xrun_rate_limit);
+            PT_REQUIRE(!obs.fault_active);
+            PT_REQUIRE(obs.device_xrun_delta == 2);
+            PT_REQUIRE(state.xrun_fault_accumulated_ms ==
+                       static_cast<std::uint64_t>((window + 1) * 500));
+        }
+        t += 500;
+        cb += 94;
+        obs = observe_exclusive_cadence(
+            state, config, 1, cb, t, 48'000.0, 256, 10,
+            xrun_rate_limit);
+        PT_REQUIRE(obs.fault_edge);
+        PT_REQUIRE(obs.fault_active);
+        PT_REQUIRE(obs.device_xrun_fault);
+        PT_REQUIRE(obs.device_xrun_count == 10);
+        PT_REQUIRE(obs.device_xrun_delta == 2);
+        PT_REQUIRE(obs.accumulated_ms == config.sustained_xrun_fault_ms);
+
+        // The fault remains latched without repeating its edge, then a new
+        // session generation establishes a clean device counter baseline.
+        obs = observe_exclusive_cadence(
+            state, config, 1, cb + 19, t + 100, 48'000.0, 256, 10,
+            xrun_rate_limit);
+        PT_REQUIRE(obs.fault_active);
+        PT_REQUIRE(obs.device_xrun_fault);
+        PT_REQUIRE(!obs.fault_edge);
+        obs = observe_exclusive_cadence(
+            state, config, 2, 20, t + 200, 48'000.0, 288, 0,
+            xrun_rate_limit);
+        PT_REQUIRE(!obs.fault_active);
+        PT_REQUIRE(state.baseline_device_xrun_count == 0);
+
+        // -1 is the explicit unsupported sentinel and never creates a fault.
+        ExclusiveCadenceHealthState unsupported;
+        observe_exclusive_cadence(unsupported, config, 1, 10, t, 48'000.0,
+                                  256, -1, xrun_rate_limit);
+        obs = observe_exclusive_cadence(unsupported, config, 1, 30, t + 100,
+                                        48'000.0, 256, -1,
+                                        xrun_rate_limit);
+        PT_REQUIRE(!obs.fault_active);
+        PT_REQUIRE(unsupported.baseline_device_xrun_count == -1);
+    }
+}
+
+void test_26_exclusive_cadence_warning_is_advisory_and_rate_limited() {
+    // A production stream that under-delivers must stay active and emit one
+    // Running/V34 warning for the actual format. Reopening that same format
+    // does not re-arm a toast; changing buffer does.
+    patchtray::ExclusiveInstabilityWarningState warning;
+    PT_REQUIRE(!patchtray::should_emit_exclusive_instability_warning(
+        warning, 48'000.0, 192, false));
+    PT_REQUIRE(patchtray::should_emit_exclusive_instability_warning(
+        warning, 48'000.0, 192, true));
+    PT_REQUIRE(!patchtray::should_emit_exclusive_instability_warning(
+        warning, 48'000.0, 192, true));
+    PT_REQUIRE(!patchtray::should_emit_exclusive_instability_warning(
+        warning, 48'000.0, 288, false));
+    PT_REQUIRE(patchtray::should_emit_exclusive_instability_warning(
+        warning, 48'000.0, 288, true));
+    PT_REQUIRE(!patchtray::should_emit_exclusive_instability_warning(
+        warning, 48'000.0, 192, false));
+    PT_REQUIRE(patchtray::should_emit_exclusive_instability_warning(
+        warning, 48'000.0, 192, true));
+
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+    patchtray_test::FakeType type;
+    type.config.actual_rate = 48'000.0;
+    type.config.actual_buffer = 192;
+    type.config.cadence_ratio_by_format[{48'000, 192}] = 0.70;
+    auto session =
+        std::make_unique<patchtray::SplitDuplexSession>(impl.audio_callback);
+    patchtray::SplitDuplexOpenParams open_params;
+    open_params.device_type = &type;
+    open_params.capture_device_name = "Capture Token";
+    open_params.render_device_name = "Render Token";
+    open_params.capture_channels = 2;
+    open_params.render_channels = 2;
+    open_params.sample_rate = 48'000.0;
+    open_params.buffer_size = 192;
+    PT_REQUIRE(session->open(open_params));
+    PT_REQUIRE(session->start());
+    auto* device = type.last_created;
+    PT_REQUIRE(device != nullptr);
+    impl.split_session = std::move(session);
+    impl.audio_callback_registered.store(true, std::memory_order_release);
+    impl.audio_callback.set_session_ready(true);
+    impl.reconnect_device_identity.backend =
+        patchtray::DeviceBackend::wasapi_exclusive;
+    impl.reconnect_device_identity.juce_type_name = "Fake WASAPI";
+    impl.reconnect_device_identity.display_name = "Fake Focusrite";
+    impl.reconnect_device_identity.buffer_size = 192;
+    impl.reconnect_device_identity.auto_reconnect = true;
+
+    device->pump_one_block(2, 2, 192);
+    impl.publish_telemetry();
+    drain_events(engine);
+    const auto window_ms = patchtray::exclusive_cadence_window_ms(
+        patchtray::kExclusiveCadenceHealthConfig, 48'000.0, 192);
+    for (int window_index = 0; window_index < 3; ++window_index) {
+        device->advance_virtual_time(std::chrono::milliseconds(window_ms));
+        const auto now = static_cast<std::uint64_t>(
+            juce::Time::currentTimeMillis());
+        PT_REQUIRE(now >= window_ms);
+        impl.exclusive_cadence_health.baseline_wall_ms = now - window_ms;
+        impl.publish_telemetry();
+        if (window_index < 2) {
+            PT_REQUIRE(!impl.exclusive_cadence_health.fault_active);
+            const auto intermediate_events = drain_events(engine);
+            PT_REQUIRE(!contains_event(intermediate_events,
+                                       patchtray::EVENT_DEVICE_STATE, "V34"));
+        }
+    }
+
+    PT_REQUIRE(impl.exclusive_cadence_health.fault_active);
+    PT_REQUIRE(impl.audio_callback.session_ready());
+    PT_REQUIRE(!impl.reconnect_armed);
+    auto events = drain_events(engine);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_DEVICE_STATE, "V34"));
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_DEVICE_STATE, "Running"));
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_DEVICE_STATE,
+                              "Audio instability detected"));
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_DEVICE_STATE,
+                               "Disconnected"));
+
+    // The monitor is latched and the warning owner is consumed: no repeat.
+    impl.publish_telemetry();
+    events = drain_events(engine);
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_DEVICE_STATE, "V34"));
+
+    impl.audio_callback.set_session_ready(false);
+    impl.split_session->close();
+    impl.split_session.reset();
+    impl.audio_callback_registered.store(false, std::memory_order_release);
+    impl.reconnect_device_identity = {};
+}
+
+void test_27_native_device_xruns_stay_advisory_for_explicit_buffers() {
+    // Full wiring test with a real SplitDuplexSession around the fake JUCE
+    // device: callback cadence remains healthy while the native discontinuity
+    // counter grows aggressively. Raw driver xruns stay visible in telemetry,
+    // but never mute, warn, cache a verdict, or arm recovery.
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+
+    patchtray_test::FakeType type;
+    type.config.actual_rate = 48'000.0;
+    type.config.actual_buffer = 256;
+    auto session =
+        std::make_unique<patchtray::SplitDuplexSession>(impl.audio_callback);
+    patchtray::SplitDuplexOpenParams open_params;
+    open_params.device_type = &type;
+    open_params.capture_device_name = "Capture Token";
+    open_params.render_device_name = "Render Token";
+    open_params.capture_channels = 2;
+    open_params.render_channels = 2;
+    open_params.sample_rate = 48'000.0;
+    open_params.buffer_size = 256;
+    PT_REQUIRE(session->open(open_params));
+    PT_REQUIRE(session->start());
+    auto* device = type.last_created;
+    PT_REQUIRE(device != nullptr);
+    impl.split_session = std::move(session);
+    impl.audio_callback_registered.store(true, std::memory_order_release);
+    impl.audio_callback.set_session_ready(true);
+
+    impl.reconnect_device_identity.backend =
+        patchtray::DeviceBackend::wasapi_exclusive;
+    impl.reconnect_device_identity.juce_type_name = "Fake WASAPI";
+    impl.reconnect_device_identity.display_name = "Fake Focusrite";
+    impl.reconnect_device_identity.input_endpoint_id = "capture-id";
+    impl.reconnect_device_identity.output_endpoint_id = "render-id";
+    impl.reconnect_device_identity.container_id = "container-id";
+    impl.reconnect_device_identity.buffer_size = 256;
+    impl.reconnect_device_identity.auto_reconnect = true;
+
+    // First callback + telemetry tick establish a native count of zero as the
+    // post-start production baseline.
+    device->pump_one_block(2, 2, 256);
+    impl.publish_telemetry();
+    drain_events(engine);
+    PT_REQUIRE(impl.exclusive_cadence_health.baseline_device_xrun_count == 0);
+    PT_REQUIRE(!impl.exclusive_cadence_health.fault_active);
+
+    const auto runtime_window_ms = patchtray::exclusive_cadence_window_ms(
+        patchtray::kExclusiveCadenceHealthConfig, 48'000.0, 256);
+    const auto complete_window = [&] {
+        device->advance_virtual_time(
+            std::chrono::milliseconds(runtime_window_ms));
+        const auto now = static_cast<std::uint64_t>(
+            juce::Time::currentTimeMillis());
+        PT_REQUIRE(now >= runtime_window_ms);
+        // Native tests never sleep. The fake pumps the exact callback count;
+        // moving only the observer baseline supplies the matching virtual wall
+        // duration before exercising the real publish_telemetry wiring.
+        impl.exclusive_cadence_health.baseline_wall_ms =
+            now - runtime_window_ms;
+        impl.publish_telemetry();
+    };
+
+    // The callback continues normally and the native counter grows once. A
+    // complete healthy window containing this singleton must stay operational,
+    // publish no interruption, and re-baseline the counter at one.
+    device->increment_device_xrun_count();
+    complete_window();
+
+    PT_REQUIRE(!impl.exclusive_cadence_health.fault_active);
+    PT_REQUIRE(impl.audio_callback.session_ready());
+    PT_REQUIRE(!impl.reconnect_armed);
+    PT_REQUIRE(impl.exclusive_cadence_health.baseline_device_xrun_count == 1);
+    auto events = drain_events(engine);
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_DEVICE_STATE,
+                               "Disconnected"));
+
+    // Repeated 22/s bursts remain advisory for an explicit sub-default buffer.
+    for (int window = 0; window < 3; ++window) {
+        device->increment_device_xrun_count(11);
+        complete_window();
+        PT_REQUIRE(!impl.exclusive_cadence_health.fault_active);
+        PT_REQUIRE(impl.audio_callback.session_ready());
+        PT_REQUIRE(!impl.reconnect_armed);
+        if (window < 2) {
+            const auto intermediate_events = drain_events(engine);
+            PT_REQUIRE(!contains_event(intermediate_events,
+                                       patchtray::EVENT_DEVICE_STATE,
+                                       "V34"));
+        }
+    }
+
+    events = drain_events(engine);
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_DEVICE_STATE, "V34"));
+    const auto telemetry_it = std::find_if(
+        events.begin(), events.end(), [](const Event& event) {
+            return event.kind == patchtray::EVENT_TELEMETRY;
+        });
+    PT_REQUIRE(telemetry_it != events.end());
+    const auto telemetry_json =
+        juce::JSON::parse(juce::String(telemetry_it->message));
+    const auto* telemetry_object = telemetry_json.getDynamicObject();
+    PT_REQUIRE(telemetry_object != nullptr);
+    PT_REQUIRE(static_cast<int>(
+                   telemetry_object->getProperty("dsp_xrun_count")) == 0);
+    PT_REQUIRE(static_cast<int>(
+                   telemetry_object->getProperty("device_xrun_count")) == 34);
+    PT_REQUIRE(static_cast<int>(telemetry_object->getProperty("xrun_count")) ==
+               34);
+
+    PT_REQUIRE(impl.exclusive_cadence_cache.empty());
+
+    // Keep teardown local and deterministic.
+    impl.audio_callback.set_session_ready(false);
+    impl.split_session->close();
+    impl.split_session.reset();
+    impl.audio_callback_registered.store(false, std::memory_order_release);
+    impl.reconnect_device_identity = {};
+}
+
+void test_28_device_default_xrun_bursts_stay_advisory() {
+    // Hardware regression: Focusrite Device Default negotiates 48 kHz / 480
+    // frames with healthy callback cadence, but its live cumulative WASAPI
+    // counter can still grow by 13-23 inside 500 ms. That signal remains in
+    // telemetry; it must not mute, blacklist, or exact-reconnect the same
+    // Device Default format forever.
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+
+    patchtray_test::FakeType type;
+    type.config.actual_rate = 48'000.0;
+    type.config.actual_buffer = 480;
+    auto session =
+        std::make_unique<patchtray::SplitDuplexSession>(impl.audio_callback);
+    patchtray::SplitDuplexOpenParams open_params;
+    open_params.device_type = &type;
+    open_params.capture_device_name = "Capture Token";
+    open_params.render_device_name = "Render Token";
+    open_params.capture_channels = 2;
+    open_params.render_channels = 2;
+    open_params.sample_rate = 48'000.0;
+    open_params.buffer_size = 480;
+    PT_REQUIRE(session->open(open_params));
+    PT_REQUIRE(session->start());
+    auto* device = type.last_created;
+    PT_REQUIRE(device != nullptr);
+    impl.split_session = std::move(session);
+    impl.audio_callback_registered.store(true, std::memory_order_release);
+    impl.audio_callback.set_session_ready(true);
+
+    impl.reconnect_device_identity.backend =
+        patchtray::DeviceBackend::wasapi_exclusive;
+    impl.reconnect_device_identity.juce_type_name = "Fake WASAPI";
+    impl.reconnect_device_identity.display_name = "Fake Focusrite";
+    impl.reconnect_device_identity.input_endpoint_id = "capture-id";
+    impl.reconnect_device_identity.output_endpoint_id = "render-id";
+    impl.reconnect_device_identity.container_id = "container-id";
+    impl.reconnect_device_identity.buffer_size = 0;  // Device Default request
+    impl.reconnect_device_identity.auto_reconnect = true;
+
+    // Establish the production callback/cadence baseline through the real
+    // telemetry path.
+    device->pump_one_block(2, 2, 480);
+    impl.publish_telemetry();
+    drain_events(engine);
+    // Advisory sessions still track the raw counter for telemetry.
+    PT_REQUIRE(impl.exclusive_cadence_health.baseline_device_xrun_count == 0);
+
+    // Reproduce the largest current field burst while delivering exactly 100
+    // callbacks/s. Advance virtual time and the observer's synthetic wall
+    // baseline without a real sleep.
+    const auto runtime_window_ms = patchtray::exclusive_cadence_window_ms(
+        patchtray::kExclusiveCadenceHealthConfig, 48'000.0, 480);
+    device->increment_device_xrun_count(23);
+    device->advance_virtual_time(
+        std::chrono::milliseconds(runtime_window_ms));
+    const auto now =
+        static_cast<std::uint64_t>(juce::Time::currentTimeMillis());
+    PT_REQUIRE(now >= runtime_window_ms);
+    impl.exclusive_cadence_health.baseline_wall_ms =
+        now - runtime_window_ms;
+    impl.publish_telemetry();
+
+    PT_REQUIRE(!impl.exclusive_cadence_health.fault_active);
+    PT_REQUIRE(impl.audio_callback.session_ready());
+    PT_REQUIRE(!impl.reconnect_armed);
+    PT_REQUIRE(impl.exclusive_cadence_cache.empty());
+
+    const auto events = drain_events(engine);
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_DEVICE_STATE,
+                               "Disconnected"));
+    const auto telemetry_it = std::find_if(
+        events.begin(), events.end(), [](const Event& event) {
+            return event.kind == patchtray::EVENT_TELEMETRY;
+        });
+    PT_REQUIRE(telemetry_it != events.end());
+    const auto telemetry_json =
+        juce::JSON::parse(juce::String(telemetry_it->message));
+    const auto* telemetry_object = telemetry_json.getDynamicObject();
+    PT_REQUIRE(telemetry_object != nullptr);
+    PT_REQUIRE(static_cast<int>(
+                   telemetry_object->getProperty("device_xrun_count")) == 23);
+
+    impl.audio_callback.set_session_ready(false);
+    impl.split_session->close();
+    impl.split_session.reset();
+    impl.audio_callback_registered.store(false, std::memory_order_release);
+    impl.reconnect_device_identity = {};
+}
+
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 14> tests{{
+    const std::array<NamedTest, 28> tests{{
         {"01 graph-build failure preserves old graph and reusable owners",
          test_01_transactional_graph_failure},
         {"02 graph and standalone state restoration use fresh unpublished instances",
@@ -1594,6 +3056,34 @@ int patchtray_run_native_tests() {
          test_13_parameter_budget_and_no_empty_events},
         {"14 authorized plug-in node limit is revalidated natively",
          test_14_authorized_plugin_node_limit},
+        {"15 non-contiguous absolute channels compile to dense slots and transitions mute",
+         test_15_noncontiguous_absolute_slots_and_session_gate},
+        {"16 format reprepare preserves instance identity and captures no state",
+         test_16_format_reprepare_preserves_instance_without_state_capture},
+        {"17 manual reload replaces one slot while other graph paths stay ready",
+         test_17_manual_reload_isolates_target_slot},
+        {"18 compiled device bindings reach a plug-in and hardware output",
+         test_18_compiled_device_bindings_reach_plugin_and_output},
+        {"19 reconnect relapse restarts short backoff",
+         test_19_reconnect_relapse_restarts_short_backoff},
+        {"20 self-restarted callback reprepares before unmute",
+         test_20_self_restarted_callback_reprepares_before_unmute},
+        {"21 reconnect preserves identity but adopts the live driver format",
+         test_21_reconnect_preserves_identity_but_adopts_live_format},
+        {"22 stopped VoiceMeeter engine mutes, holds identity, and does not reopen",
+         test_22_voicemeeter_engine_stop_mutes_and_holds_identity},
+        {"23 callback health authority is decoupled from the diagnostic grace window",
+         test_23_callback_health_authority_decoupled_from_diagnostic_grace},
+        {"24 split reconnect retry errors are diagnostic-only; manual errors stay device-state",
+         test_24_split_reconnect_retry_errors_are_diagnostic_only},
+        {"25 exclusive runtime health classifies cadence and native xrun bursts",
+         test_25_exclusive_cadence_runtime_monitor},
+        {"26 exclusive cadence warning stays active and emits once per format change",
+         test_26_exclusive_cadence_warning_is_advisory_and_rate_limited},
+        {"27 explicit-buffer native xruns remain advisory",
+         test_27_native_device_xruns_stay_advisory_for_explicit_buffers},
+        {"28 Device Default xrun bursts remain advisory and stay active",
+         test_28_device_default_xrun_bursts_stay_advisory},
     }};
 
     int passed = 0;

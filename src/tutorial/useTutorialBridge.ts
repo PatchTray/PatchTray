@@ -3,10 +3,12 @@ import type { Edge, Node } from "@xyflow/react";
 import { useTutorial, type TutorialMachineState } from "./TutorialProvider";
 import type { TutorialSignal } from "./signals";
 import type { TutorialState } from "../types";
-import { IO_INPUT_ID, IO_OUTPUT_ID } from "./targets";
 
 export interface FlowInteraction {
+  /** Mouse button(s) that pan the canvas — [2] = right button (left-drag is the marquee). */
   panOnDrag: boolean | number[];
+  /** Left-drag on empty pane draws the marquee selection box. */
+  selectionOnDrag: boolean;
   zoomOnScroll: boolean;
   zoomOnPinch: boolean;
   zoomOnDoubleClick: boolean;
@@ -41,31 +43,31 @@ export function edgeSignature(edges: Edge[]): string {
 }
 
 /**
- * Find a plugin node P such that there is an edge asio-input → P AND an edge P → asio-output.
+ * Find a plugin node P with a route from any device input to any device output.
  * Returns the plugin node id, or null if no single plugin satisfies both.
  */
 export function findInsertPlugin(
   nodes: Node<PatchNodeDataBridge>[],
   edges: Edge[],
 ): string | null {
-  const pluginIds = nodes
+  const pluginIds = new Set(nodes
     .filter((n) => n.data?.type === "plugin")
-    .map((n) => n.id);
-  if (pluginIds.length === 0) return null;
-
-  const hasInputToPlugin = (id: string) =>
-    edges.some((e) => e.source === IO_INPUT_ID && e.target === id);
-  const hasPluginToOutput = (id: string) =>
-    edges.some((e) => e.source === id && e.target === IO_OUTPUT_ID);
+    .map((n) => n.id));
+  if (pluginIds.size === 0) return null;
+  const inputIds = new Set(nodes.filter((n) => n.data?.type === "input").map((n) => n.id));
+  const outputIds = new Set(nodes.filter((n) => n.data?.type === "output").map((n) => n.id));
 
   for (const id of pluginIds) {
-    if (hasInputToPlugin(id) && hasPluginToOutput(id)) return id;
+    const hasInput = edges.some((edge) => inputIds.has(edge.source) && edge.target === id);
+    const hasOutput = edges.some((edge) => edge.source === id && outputIds.has(edge.target));
+    if (hasInput && hasOutput) return id;
   }
   return null;
 }
 
 const DEFAULT_FLOW_INTERACTION: FlowInteraction = {
-  panOnDrag: true,
+  panOnDrag: [2],
+  selectionOnDrag: true,
   zoomOnScroll: true,
   zoomOnPinch: true,
   zoomOnDoubleClick: true,
@@ -73,6 +75,7 @@ const DEFAULT_FLOW_INTERACTION: FlowInteraction = {
 
 const LOCKED_FLOW_INTERACTION: FlowInteraction = {
   panOnDrag: false,
+  selectionOnDrag: false,
   zoomOnScroll: false,
   zoomOnPinch: false,
   zoomOnDoubleClick: false,
@@ -205,8 +208,7 @@ export function useTutorialBridge(opts: UseTutorialBridgeOptions) {
 
   // ─── Signal helpers ──────────────────────────────────────────────────
   const notifyPortSaved = useCallback(
-    (nodeId: string, channelCount: number) => {
-      const nodeRole: "input" | "output" = nodeId === IO_INPUT_ID ? "input" : "output";
+    (nodeRole: "input" | "output", channelCount: number) => {
       dispatch({ type: "PORT_SAVED", nodeRole, channelCount });
     },
     [dispatch],

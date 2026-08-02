@@ -7,6 +7,7 @@ import {
   addEdge,
   ReactFlow,
   reconnectEdge,
+  SelectionMode,
   type Connection,
   type Edge,
   type Node,
@@ -29,18 +30,26 @@ import { Sidebar } from "./components/Sidebar";
 import { StatusBar, type TutorialMode } from "./components/StatusBar";
 import { ContextMenu, type ContextMenuItem } from "./components/ContextMenu";
 import { UpdateNotice, UpdateRecoveryScreen, type UpdateUiState } from "./components/UpdateUi";
+import { PortConfigDialog } from "./components/PortConfigDialog";
 import { useAppDialog } from "./components/AppDialog";
 import { useAppToast } from "./components/AppToast";
-import { eventLabels, channelNames, FREE_TIER_VST3_NODE_LIMIT } from "./constants";
-import type { AppPreferences, AppSettings, DeviceState, EngineEvent, LicenseInfo, LicenseRecoveryRequestResult, PatchNodeData, PluginLibraryItem, SettingsUpdate, Telemetry, ParamDescriptor, TutorialState } from "./types";
+import {
+  eventLabels,
+  FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION,
+  FREE_TIER_IO_UPSELL_MESSAGE,
+  FREE_TIER_PRESET_UPSELL_MESSAGE,
+  FREE_TIER_VST3_NODE_LIMIT,
+} from "./constants";
+import type { AppPreferences, AppSettings, AudioDeviceConfig, DeviceAffinity, DeviceBinding, DeviceCapabilities, DeviceCatalogSnapshot, DeviceDescriptor, DeviceState, EngineEvent, LicenseInfo, LicenseRecoveryRequestResult, PatchNodeData, PluginLibraryItem, SettingsUpdate, Telemetry, ParamDescriptor, TutorialState, VoiceMeeterObservation } from "./types";
 import { DEFAULT_APP_SETTINGS, DEFAULT_TUTORIAL_STATE } from "./types";
+import { configMatchesDescriptor, parseIpcError, resolveVoiceMeeterChannelMap } from "./audio/deviceCatalog";
+import { displayedDeviceDriver, isHeldMutedSession } from "./audio/deviceSessionPresentation";
+import { resolveStartupSampleRate } from "./audio/startupSampleRate";
 import { TutorialChrome } from "./tutorial/TutorialChrome";
 import { getStep } from "./tutorial/steps";
-import { IO_INPUT_ID, IO_OUTPUT_ID } from "./tutorial/targets";
 import { useTutorialBridge } from "./tutorial/useTutorialBridge";
 
 type SettingsPatch = {
-  selected_device?: string;
   preferences?: Partial<AppPreferences>;
   plugin_directories?: string[];
   setup?: AppSettings["setup"];
@@ -50,11 +59,19 @@ import { graphToFlow, parseJson, serializeGraph, graphSignature, presetFingerpri
 
 import { parameterStore } from "./stores/parameterStore";
 import { meterStore } from "./stores/meterStore";
+import { ioMeterStore, type IoMeterFrame } from "./stores/ioMeterStore";
 
-const initialTelemetry: Telemetry = { cpu_load: 0, headroom_us: 0, peak_load: 0, xrun_count: 0 };
+const initialTelemetry: Telemetry = {
+  cpu_load: 0,
+  headroom_us: 0,
+  peak_load: 0,
+  xrun_count: 0,
+  dsp_xrun_count: 0,
+  device_xrun_count: -1,
+};
 const initialDeviceState: DeviceState = {
   status: "Stopped",
-  driver_name: "No ASIO device open",
+  driver_name: "No audio device open",
   sample_rate: 0,
   buffer_size: 0,
   input_latency: 0,
@@ -66,7 +83,22 @@ type FlowPosition = { x: number; y: number };
 type GraphContextMenuState =
   | { type: "pane"; x: number; y: number; flowPosition: FlowPosition }
   | { type: "plugin-node" | "io-node" | "edge"; x: number; y: number; targetId: string }
-  | { type: "sidebar-plugin"; x: number; y: number; plugin: PluginLibraryItem };
+  | { type: "sidebar-plugin"; x: number; y: number; plugin: PluginLibraryItem }
+  | { type: "preset-save"; x: number; y: number };
+
+/**
+ * Next free "<stem> <n>" for a save-as prompt: bump a trailing number when the
+ * name already has one, otherwise start at 2, then skip names already taken.
+ */
+function suggestPresetName(base: string, existing: string[]): string {
+  const trimmed = base.trim() || "Preset";
+  const numbered = /^(.*?)\s*(\d+)$/.exec(trimmed);
+  const stem = numbered ? numbered[1].trim() || trimmed : trimmed;
+  const taken = new Set(existing.map((preset) => preset.toLowerCase()));
+  let ordinal = numbered ? Number(numbered[2]) + 1 : 2;
+  while (taken.has(`${stem} ${ordinal}`.toLowerCase())) ordinal += 1;
+  return `${stem} ${ordinal}`;
+}
 
 type GraphContextMenuEvent = ReactMouseEvent | globalThis.MouseEvent;
 
@@ -97,9 +129,79 @@ type UpdateStatusPayload = {
   error?: string;
 };
 
+/**
+ * How far the pointer may travel between right-press and release while still
+ * counting as a click rather than a pan. Windows' own drag threshold is 4px;
+ * this is deliberately looser so an unsteady hand can still reach the menu.
+ */
+const PANE_DRAG_THRESHOLD_PX = 8;
+
 function isEditableContextTarget(target: EventTarget | null) {
   if (!(target instanceof HTMLElement)) return false;
   return target.isContentEditable || target.closest("input, textarea, [contenteditable]") !== null;
+}
+
+function nodeBinding(node: Node<PatchNodeData>): DeviceBinding | null {
+  if (node.data.type !== "input" && node.data.type !== "output") return null;
+  const channels = node.data.device_binding?.channels ?? node.data.selectedChannels ?? [0, 1];
+  return {
+    mode: node.data.device_binding?.mode ?? node.data.portType ?? (channels.length === 1 ? "mono" : "stereo"),
+    channels: [...channels],
+  };
+}
+
+function validateIoBindings(
+  nodes: Node<PatchNodeData>[],
+  capabilities: DeviceCapabilities | null,
+): Map<string, string> {
+  const errors = new Map<string, string>();
+  const outputOwners = new Map<number, string[]>();
+  for (const node of nodes) {
+    const binding = nodeBinding(node);
+    if (!binding) continue;
+    const { channels, mode } = binding;
+    const shapeValid =
+      (mode === "mono" && channels.length === 1) ||
+      (mode === "stereo" && channels.length === 2 && channels[0] % 2 === 0 && channels[1] === channels[0] + 1);
+    if (!shapeValid || new Set(channels).size !== channels.length || channels.some((channel) => !Number.isInteger(channel) || channel < 0)) {
+      errors.set(node.id, "Choose one channel for mono or one adjacent L/R pair for stereo.");
+      continue;
+    }
+    const available = node.data.type === "input"
+      ? capabilities?.input_channel_names.length
+      : capabilities?.output_channel_names.length;
+    const unavailableChannel = available === undefined
+      ? undefined
+      : channels.find((channel) => channel >= available);
+    if (available !== undefined && unavailableChannel !== undefined) {
+      errors.set(
+        node.id,
+        `“${node.data.label}” references ${node.data.type} channel ${unavailableChannel + 1}, but this device exposes channels 1–${available}.`,
+      );
+    }
+    if (node.data.type === "output") {
+      for (const channel of channels) {
+        const owners = outputOwners.get(channel) ?? [];
+        owners.push(node.id);
+        outputOwners.set(channel, owners);
+      }
+    }
+  }
+  for (const [channel, owners] of outputOwners) {
+    if (owners.length < 2) continue;
+    const firstOwner = nodes.find((node) => node.id === owners[0]);
+    for (const owner of owners.slice(1)) {
+      errors.set(
+        owner,
+        `Output channel ${channel + 1} is already owned by “${firstOwner?.data.label ?? owners[0]}”. Sum signals before a single output node.`,
+      );
+    }
+  }
+  return errors;
+}
+
+function genericChannelNames(count: number, direction: "input" | "output"): string[] {
+  return Array.from({ length: Math.max(1, count) }, (_, index) => `${direction} ${index + 1}`);
 }
 
 function App() {
@@ -113,6 +215,11 @@ function App() {
   const appWindow = getCurrentWindow();
 
   const edgeReconnectSuccessful = useRef(true);
+  const instabilityToastStateRef = useRef({
+    sampleRateHz: 0,
+    bufferSizeSamples: 0,
+    emitted: false,
+  });
 
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     const saved = localStorage.getItem("theme");
@@ -205,14 +312,67 @@ function App() {
   const [interruptedDismissed, setInterruptedDismissed] = useState(false);
   /** Background boot checks must not open a persistent error panel (offline/dev/unconfigured). */
   const quietUpdateCheckRef = useRef(false);
+  /** Latest updateUi snapshot so timer/listener re-check guards never read stale phase. */
+  const updateUiRef = useRef<UpdateUiState>(updateUi);
+  /** Last focus/online re-check timestamp; starts hot because startup just checked. */
+  const lastPassiveRecheckRef = useRef(Date.now());
+  /** Pending startup-check retry timers; cleared on unmount and when a chain restarts. */
+  const startupRetryTimersRef = useRef<number[]>([]);
 
-  const [devices, setDevices] = useState<string[]>([]);
   // Restored from settings.json via get_settings on init (not localStorage).
   const [selectedDevice, setSelectedDevice] = useState("");
   const settingsHydrated = useRef(false);
   /** Latest settings snapshot for partial updates (avoids stale closures). */
   const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
+  const startupSampleRateMatchDoneRef = useRef(false);
+  /** Session request the native engine last committed (WIN-11: set only after
+   *  the result-bearing apply resolves); suppresses identical re-sends. */
+  const lastAppliedSessionKeyRef = useRef<string | null>(null);
+  const [startupVmObservationWaitExpired, setStartupVmObservationWaitExpired] = useState(false);
   const [deviceState, setDeviceState] = useState<DeviceState>(initialDeviceState);
+  const [probedDeviceCapabilities, setDeviceCapabilities] = useState<DeviceCapabilities | null>(null);
+  const [deviceCatalog, setDeviceCatalog] = useState<DeviceCatalogSnapshot | null>(null);
+  const [voiceMeeterObservation, setVoiceMeeterObservation] = useState<VoiceMeeterObservation | null>(null);
+  // Only these two fields affect the mapped layout. Depending on the whole
+  // observation object rebuilt this memo on every Remote poll — the payload is a
+  // fresh object even when nothing changed — which handed a new capabilities
+  // identity to every consumer. That silently cancelled the debounced graph
+  // apply (its cleanup clears the pending timeout) faster than the debounce
+  // could elapse, starving it indefinitely. Keep these as primitives.
+  const voiceMeeterConnected = voiceMeeterObservation?.status === "connected";
+  const voiceMeeterType = voiceMeeterObservation?.voicemeeter_type ?? null;
+  // Resolve the map's Remote type to a primitive before memoizing capabilities.
+  // A VoiceMeeter engine stop/start flips connected → disconnected → connected,
+  // but the disconnected fallback resolves to the same edition, so capabilities
+  // keep a stable identity straight through the interruption rather than
+  // invalidating every consumer twice per recovery.
+  const voiceMeeterRemoteType = useMemo(() => {
+    const profile = probedDeviceCapabilities?.vm_profile;
+    if (!profile) return null;
+    return voiceMeeterConnected ? voiceMeeterType : profile === "banana_insert" ? 2 : 3;
+  }, [probedDeviceCapabilities?.vm_profile, voiceMeeterConnected, voiceMeeterType]);
+  const deviceCapabilities = useMemo<DeviceCapabilities | null>(() => {
+    const caps = probedDeviceCapabilities;
+    if (!caps || !caps.vm_profile) return caps;
+    const map = resolveVoiceMeeterChannelMap(
+      voiceMeeterRemoteType,
+      caps.input_channel_names.length,
+      caps.output_channel_names.length,
+    );
+    return {
+      ...caps,
+      input_channel_names: map.inputNames,
+      output_channel_names: map.outputNames,
+      vm_profile: map.profile,
+      vm_layout_warning: map.warning,
+    };
+  }, [probedDeviceCapabilities, voiceMeeterRemoteType]);
+  useEffect(() => {
+    if (deviceCapabilities?.vm_layout_warning) {
+      showToast(deviceCapabilities.vm_layout_warning, { type: "warning", duration: 7000 });
+    }
+  }, [deviceCapabilities?.vm_layout_warning, showToast]);
+  const capabilityProbeTargetRef = useRef<string | null>(null);
   const [telemetry, setTelemetry] = useState<Telemetry>(initialTelemetry);
   const [latencySamples, setLatencySamples] = useState(0);
   const [pluginLatencies, setPluginLatencies] = useState<Record<string, number>>({});
@@ -234,6 +394,7 @@ function App() {
   /** Ref mirror for async engine listeners (avoid opening ASIO mid-setup). */
   const setupInProgressRef = useRef(false);
   const [portConfigNodeId, setPortConfigNodeId] = useState<string | null>(null);
+  const nextIoNodeId = useRef(1);
   const [contextMenu, setContextMenu] = useState<GraphContextMenuState | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTab>("audio");
   const [tutorialState, setTutorialState] = useState<TutorialState>(DEFAULT_TUTORIAL_STATE);
@@ -252,6 +413,10 @@ function App() {
   const [libraryPlugins, setLibraryPlugins] = useState<PluginLibraryItem[]>([]);
   const [isScanning, setIsScanning] = useState(false);
   const [reactFlowInstance, setReactFlowInstance] = useState<ReactFlowInstance<Node<PatchNodeData>, Edge> | null>(null);
+  /** Where the right button went down, for the pane click-vs-pan threshold. */
+  const rightPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  /** True while a right-drag is still inside the dead zone. */
+  const panDeadZoneRef = useRef(false);
   const [presetLoadedEpoch, setPresetLoadedEpoch] = useState(0);
   const flowContainerRef = useRef<HTMLElement>(null);
   /** Set on the first pan, zoom, or node drag — the auto-fit stands down after it. */
@@ -298,7 +463,8 @@ function App() {
     };
   }, []);
 
-  const checkForUpdate = useCallback(async (options?: { userInitiated?: boolean }) => {
+  /** Returns true when the check completed without error (regardless of update found). */
+  const checkForUpdate = useCallback(async (options?: { userInitiated?: boolean }): Promise<boolean> => {
     const userInitiated = options?.userInitiated === true;
     quietUpdateCheckRef.current = !userInitiated;
     setUpdateUi((current) => ({
@@ -332,6 +498,7 @@ function App() {
           showToast("already on the latest version", { type: "success", duration: 2500 });
         }
       }
+      return true;
     } catch (error) {
       const message = String(error).toLowerCase();
       if (userInitiated) {
@@ -354,6 +521,7 @@ function App() {
           dismissed: true,
         }));
       }
+      return false;
     }
   }, [showToast]);
 
@@ -432,6 +600,89 @@ function App() {
     };
   }, []);
 
+  // Keep the mirror current so the interval/focus guards below never act on stale phase.
+  useEffect(() => {
+    updateUiRef.current = updateUi;
+  }, [updateUi]);
+
+  /**
+   * Guarded quiet re-check for timers and window events. Skips while a check or
+   * install is in flight, or while an actionable result (update notice, install
+   * error) owns the update UI. "up_to_date" is allowed through: it is only a
+   * passive Settings indicator, so without it the periodic re-check could never
+   * run again after the first successful probe.
+   * Returns the check outcome, or null when the guard skipped the attempt.
+   */
+  const recheckUpdateQuietly = useCallback(async (): Promise<boolean | null> => {
+    const { phase, operation } = updateUiRef.current;
+    const mayRecheck =
+      phase === "idle" ||
+      phase === "up_to_date" ||
+      (phase === "error" && operation === "check");
+    if (!mayRecheck) return null;
+    return checkForUpdate({ userInitiated: false });
+  }, [checkForUpdate]);
+
+  /**
+   * Startup probe with recovery from a quietly-failed check: retries on a fixed
+   * backoff (+30s, +2m, +10m), each attempt guarded so it never interrupts a
+   * user-driven check/install, stopping permanently after the first success.
+   */
+  const checkForUpdateWithStartupRetry = useCallback(() => {
+    // A fresh chain supersedes pending retries from a previous boot attempt.
+    startupRetryTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+    startupRetryTimersRef.current = [];
+    const RETRY_DELAYS_MS = [30_000, 2 * 60_000, 10 * 60_000];
+    const scheduleAttempt = (attempt: number) => {
+      if (attempt >= RETRY_DELAYS_MS.length) return;
+      const timer = window.setTimeout(() => {
+        void recheckUpdateQuietly().then((result) => {
+          // null = guarded out (another flow owns the update UI) — stop the chain.
+          if (result === null || result) return;
+          scheduleAttempt(attempt + 1);
+        });
+      }, RETRY_DELAYS_MS[attempt]);
+      startupRetryTimersRef.current.push(timer);
+    };
+    void checkForUpdate({ userInitiated: false }).then((ok) => {
+      if (!ok) scheduleAttempt(0);
+    });
+  }, [checkForUpdate, recheckUpdateQuietly]);
+
+  // Proactive re-check: the app can stay open for days while an update ships.
+  useEffect(() => {
+    const RECHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
+    const interval = window.setInterval(() => {
+      void recheckUpdateQuietly();
+    }, RECHECK_INTERVAL_MS);
+    return () => window.clearInterval(interval);
+  }, [recheckUpdateQuietly]);
+
+  // Refocus / network-restore re-check, throttled so focus churn can't spam probes.
+  useEffect(() => {
+    const PASSIVE_THROTTLE_MS = 5 * 60 * 1000;
+    const onMaybeRecheck = () => {
+      const now = Date.now();
+      if (now - lastPassiveRecheckRef.current < PASSIVE_THROTTLE_MS) return;
+      lastPassiveRecheckRef.current = now;
+      void recheckUpdateQuietly();
+    };
+    window.addEventListener("focus", onMaybeRecheck);
+    window.addEventListener("online", onMaybeRecheck);
+    return () => {
+      window.removeEventListener("focus", onMaybeRecheck);
+      window.removeEventListener("online", onMaybeRecheck);
+    };
+  }, [recheckUpdateQuietly]);
+
+  // Pending startup retry timers must not fire after unmount.
+  useEffect(() => {
+    return () => {
+      startupRetryTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+      startupRetryTimersRef.current = [];
+    };
+  }, []);
+
   // Healthy post-update health check cleared recovery — resume normal initialization.
   useEffect(() => {
     const unlistenPromise = listen("update-recovery-complete", () => {
@@ -493,6 +744,7 @@ function App() {
   const [startWithWindows, setStartWithWindows] = useState(false);
   const [minimizeToTray, setMinimizeToTray] = useState(true);
   const [hardwareAcceleration, setHardwareAcceleration] = useState(true);
+  const [matchDeviceSampleRateOnStartup, setMatchDeviceSampleRateOnStartup] = useState(true);
   const [uiScale, setUiScale] = useState(100);
 
   const isProActive = licenseInfo.is_pro;
@@ -516,6 +768,7 @@ function App() {
     });
     setEdges((eds) => eds.filter((edge) => edge.source !== id && edge.target !== id));
   }, []);
+
 
   const openEditor = useCallback((id: string, name?: string) => {
     runCommand(async () => {
@@ -671,42 +924,196 @@ function App() {
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<PatchNodeData>>([
     {
-      id: "asio-input",
+      id: "device-input-1",
       type: "patch",
       position: { x: 50, y: 180 },
       draggable: true,
       deletable: false,
       data: {
-        label: "ASIO Input",
+        label: "Device Input",
         type: "input",
         channels: 2,
         portType: "stereo",
         selectedChannels: [0, 1],
+        device_binding: { mode: "stereo", channels: [0, 1] },
         driverName: initialDeviceState.driver_name,
       },
     },
     {
-      id: "asio-output",
+      id: "device-output-1",
       type: "patch",
       position: { x: 820, y: 180 },
       draggable: true,
       deletable: false,
       data: {
-        label: "ASIO Output",
+        label: "Device Output",
         type: "output",
         channels: 2,
         portType: "stereo",
         selectedChannels: [0, 1],
+        device_binding: { mode: "stereo", channels: [0, 1] },
         driverName: initialDeviceState.driver_name,
       },
     },
   ]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
+  // Synchronous mirrors used by native-event handlers. In particular, a
+  // successful audio-session ACK is the first point at which restored plugin
+  // IDs are guaranteed to exist in the native cache.
+  const nodesRef = useRef(nodes);
+  const edgesRef = useRef(edges);
+
+  useEffect(() => {
+    nodesRef.current = nodes;
+  }, [nodes]);
+
+  useEffect(() => {
+    edgesRef.current = edges;
+  }, [edges]);
+
+  /**
+   * Adopt bindings the device picker rebound during a switch. Called only
+   * after the engine accepted them, so a rejected apply never rewrites the
+   * canvas. Widths follow the binding so serializeGraph re-derives the
+   * per-channel connections correctly.
+   */
+  const applyBindingRemap = useCallback((bindings: Record<string, DeviceBinding>) => {
+    setNodes((current) => current.map((node) => {
+      const binding = bindings[node.id];
+      if (!binding) return node;
+      return {
+        ...node,
+        data: {
+          ...node.data,
+          device_binding: { mode: binding.mode, channels: [...binding.channels] },
+          selectedChannels: [...binding.channels],
+          portType: binding.mode,
+          channels: binding.channels.length,
+        },
+      };
+    }));
+  }, [setNodes]);
+
+  const deleteIoNode = useCallback((id: string) => {
+    const node = nodes.find((candidate) => candidate.id === id);
+    if (!node || (node.data.type !== "input" && node.data.type !== "output")) return;
+    const sameKindCount = nodes.filter((candidate) => candidate.data.type === node.data.type).length;
+    if (sameKindCount <= 1) {
+      showToast(`the graph must keep at least one ${node.data.type} node`, { type: "warning" });
+      return;
+    }
+    setNodes((current) => current.filter((candidate) => candidate.id !== id));
+    setEdges((current) => current.filter((edge) => edge.source !== id && edge.target !== id));
+  }, [nodes, setEdges, setNodes, showToast]);
+
+  const addIoNode = useCallback(async (kind: "input" | "output", position: FlowPosition) => {
+    const existingCount = nodes.filter((node) => node.data.type === kind).length;
+    if (!isProActive && existingCount >= FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION) {
+      await showDialogAlert({
+        title: "system // pro feature",
+        message: FREE_TIER_IO_UPSELL_MESSAGE,
+        confirmLabel: "ok",
+      });
+      setActiveTab("license");
+      setSettingsOpen(true);
+      return;
+    }
+
+    setNodes((current) => {
+      const configuredNames = kind === "input"
+        ? deviceCapabilities?.input_channel_names
+        : deviceCapabilities?.output_channel_names;
+      const boundChannels = current
+        .filter((node) => node.data.type === kind)
+        .flatMap((node) => nodeBinding(node)?.channels ?? []);
+      const channelCount = configuredNames?.length ?? Math.max(2, ...boundChannels.map((channel) => channel + 1));
+      const occupied = new Set(
+        kind === "output"
+          ? current.filter((node) => node.data.type === "output").flatMap((node) => nodeBinding(node)?.channels ?? [])
+          : [],
+      );
+
+      let binding: DeviceBinding | null = null;
+      for (let channel = 0; channel + 1 < channelCount; channel += 2) {
+        if (kind === "input" || (!occupied.has(channel) && !occupied.has(channel + 1))) {
+          binding = { mode: "stereo", channels: [channel, channel + 1] };
+          break;
+        }
+      }
+      if (!binding) {
+        const mono = Array.from({ length: channelCount }, (_, channel) => channel)
+          .find((channel) => kind === "input" || !occupied.has(channel));
+        if (mono !== undefined) binding = { mode: "mono", channels: [mono] };
+      }
+      if (!binding) {
+        showToast("all available output channels are already owned", { type: "warning" });
+        return current;
+      }
+
+      const ordinal = current.filter((node) => node.data.type === kind).length + 1;
+      const id = `device-${kind}-${Date.now()}-${nextIoNodeId.current++}`;
+      return [...current, {
+        id,
+        type: "patch",
+        position,
+        draggable: true,
+        deletable: true,
+        data: {
+          label: `Device ${kind === "input" ? "Input" : "Output"} ${ordinal}`,
+          type: kind,
+          channels: binding.channels.length,
+          portType: binding.mode,
+          selectedChannels: [...binding.channels],
+          device_binding: binding,
+          driverName: deviceState.driver_name,
+        },
+      }];
+    });
+  }, [deviceCapabilities, deviceState.driver_name, isProActive, nodes, setNodes, showDialogAlert, showToast]);
+  const bindingErrors = useMemo(
+    () => validateIoBindings(nodes, deviceCapabilities),
+    [nodes, deviceCapabilities],
+  );
+  const hasInvalidBindings = bindingErrors.size > 0;
+  const currentDeviceAffinity = useMemo<DeviceAffinity | undefined>(() => {
+    const config = settingsRef.current.audio_device;
+    const layoutFingerprint = deviceCapabilities?.layout_fingerprint ?? config?.last_layout_fingerprint;
+    if (!config || !layoutFingerprint) return undefined;
+    return {
+      backend: config.backend,
+      juce_type_name: config.juce_type_name,
+      input_endpoint_id: config.input_endpoint_id,
+      output_endpoint_id: config.output_endpoint_id,
+      container_id: config.container_id,
+      input_endpoint_name: config.input_endpoint_name,
+      output_endpoint_name: config.output_endpoint_name,
+      layout_fingerprint: layoutFingerprint,
+    };
+  }, [deviceCapabilities?.layout_fingerprint, selectedDevice]);
+  const currentDeviceAffinityRef = useRef(currentDeviceAffinity);
+
+  useEffect(() => {
+    currentDeviceAffinityRef.current = currentDeviceAffinity;
+  }, [currentDeviceAffinity]);
+
+  useEffect(() => {
+    setNodes((current) => {
+      let changed = false;
+      const next = current.map((node) => {
+        if (node.data.type !== "input" && node.data.type !== "output") return node;
+        const bindingError = bindingErrors.get(node.id);
+        if (node.data.bindingError === bindingError) return node;
+        changed = true;
+        return { ...node, data: { ...node.data, bindingError } };
+      });
+      return changed ? next : current;
+    });
+  }, [bindingErrors, setNodes]);
 
   // Dirty-tracking baseline: fingerprint the initial canvas once. Null-guarded so
   // the empty dep array stays a one-shot even under StrictMode double-invoke.
   useEffect(() => {
-    baselineFingerprintRef.current ??= presetFingerprint(nodes, edges);
+    baselineFingerprintRef.current ??= presetFingerprint(nodes, edges, currentDeviceAffinity);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -716,14 +1123,17 @@ function App() {
    */
   const isPresetDirty = useCallback(() =>
     paramsDirtyRef.current ||
-    (baselineFingerprintRef.current !== null && presetFingerprint(nodes, edges) !== baselineFingerprintRef.current),
-  [nodes, edges]);
+    (baselineFingerprintRef.current !== null && presetFingerprint(nodes, edges, currentDeviceAffinity) !== baselineFingerprintRef.current),
+  [nodes, edges, currentDeviceAffinity]);
 
   /**
    * Reset the canvas to the blank slate: drop all plugin nodes (with the same
-   * parameterStore/meterStore cleanup as deletePlugin) and every edge, keep the
-   * I/O nodes and their channel config, and snap them back to default positions.
-   * The debounced set_graph effect tears down engine-side plugins on its own.
+   * parameterStore/meterStore cleanup as deletePlugin) and every edge, and
+   * collapse multi-I/O back to a single input and output at their default
+   * positions. The survivor keeps its identity and channel binding — a binding
+   * is device configuration, not routing — but reverts to the canonical
+   * un-numbered label and the undeletable last-node status the boot graph uses.
+   * The debounced session-apply effect tears down engine-side plugins on its own.
    */
   const clearCanvasToBlank = useCallback(() => {
     // Clean sub-stores for removed plugin nodes (same pattern as deletePlugin).
@@ -734,16 +1144,32 @@ function App() {
         meterStore.unsubscribe(`${node.id}:${param.id}`);
       });
     });
-    // Blank slate: keep I/O nodes (and their channel config), reset positions to defaults.
-    const blankNodes = nodes
-      .filter((n) => n.data.type === "input" || n.data.type === "output")
-      .map((n) => ({ ...n, position: { x: n.data.type === "input" ? 50 : 820, y: 180 } }));
+    // The first node of each kind survives. Restored presets mark every I/O
+    // node `deletable: false` (graphUtils), so array order — the same order
+    // that drives the ordinal labels — is the only stable way to pick one.
+    const keepFirst = (kind: "input" | "output", position: FlowPosition) => {
+      const node = nodes.find((candidate) => candidate.data.type === kind);
+      if (!node) return [];
+      return [{
+        ...node,
+        position,
+        deletable: false,
+        data: {
+          ...node.data,
+          label: kind === "input" ? "Device Input" : "Device Output",
+        },
+      }];
+    };
+    const blankNodes = [
+      ...keepFirst("input", { x: 50, y: 180 }),
+      ...keepFirst("output", { x: 820, y: 180 }),
+    ];
     setNodes(blankNodes);
     setEdges([]);
-    baselineFingerprintRef.current = presetFingerprint(blankNodes, []);
+    baselineFingerprintRef.current = presetFingerprint(blankNodes, [], currentDeviceAffinity);
     paramsDirtyRef.current = false;
     setPresetLoadedEpoch((epoch) => epoch + 1); // re-fit view on the blank canvas
-  }, [nodes, setNodes, setEdges]);
+  }, [nodes, setNodes, setEdges, currentDeviceAffinity]);
 
   useEffect(() => {
     let edgesChanged = false;
@@ -751,9 +1177,9 @@ function App() {
 
     // 1. Compute reachable from Input
     const reachableFromInput = new Set<string>();
-    const inputNode = nodes.find((n) => n.data.type === "input");
-    if (inputNode) {
-      reachableFromInput.add(inputNode.id);
+    const inputNodes = nodes.filter((n) => n.data.type === "input");
+    if (inputNodes.length > 0) {
+      inputNodes.forEach((node) => reachableFromInput.add(node.id));
       let changed = true;
       while (changed) {
         changed = false;
@@ -768,9 +1194,9 @@ function App() {
 
     // 2. Compute can reach Output
     const canReachOutput = new Set<string>();
-    const outputNode = nodes.find((n) => n.data.type === "output");
-    if (outputNode) {
-      canReachOutput.add(outputNode.id);
+    const outputNodes = nodes.filter((n) => n.data.type === "output");
+    if (outputNodes.length > 0) {
+      outputNodes.forEach((node) => canReachOutput.add(node.id));
       let changed = true;
       while (changed) {
         changed = false;
@@ -786,7 +1212,7 @@ function App() {
     const newNodes = nodes.map((node) => {
       // Only plugin nodes use the isRouted flag for their LED
       if (node.data.type !== "plugin") return node;
-      const routed = reachableFromInput.has(node.id) || canReachOutput.has(node.id);
+      const routed = reachableFromInput.has(node.id) && canReachOutput.has(node.id);
       if (node.data.isRouted !== routed) {
         nodesChanged = true;
         return { ...node, data: { ...node.data, isRouted: routed } };
@@ -919,8 +1345,30 @@ function App() {
     });
   }, []);
 
-  const handlePaneContextMenu = useCallback((event: GraphContextMenuEvent) => {
+  /**
+   * Pane context menu, owned here rather than via React Flow's
+   * `onPaneContextMenu`.
+   *
+   * Right-drag pans (panOnDrag: [2]), and React Flow only emits the pane
+   * context menu when the viewport transform never changed during the gesture
+   * — a single pixel of movement counts as a pan and swallows the menu. That
+   * is unusable with an unsteady hand, so we read the raw `contextmenu` event
+   * (which the browser always fires) and apply a real distance threshold.
+   *
+   * Only the pane background is handled: nodes and edges keep their own
+   * handlers, and overlay controls keep the browser default.
+   */
+  const handlePaneContextMenu = useCallback((event: ReactMouseEvent) => {
+    const pane = flowContainerRef.current?.querySelector(".react-flow__pane");
+    if (!pane || event.target !== pane) return;
     if (isEditableContextTarget(event.target)) return;
+
+    const press = rightPressOriginRef.current;
+    rightPressOriginRef.current = null;
+    if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > PANE_DRAG_THRESHOLD_PX) {
+      return; // a deliberate pan, not a click
+    }
+
     event.preventDefault();
     if (!reactFlowInstance) return;
 
@@ -934,6 +1382,44 @@ function App() {
       flowPosition: flowPos,
     });
   }, [reactFlowInstance]);
+
+  /**
+   * Pan dead zone.
+   *
+   * d3-zoom (via React Flow) translates the viewport on every pixel of a
+   * right-drag, so hand tremor visibly drifts the canvas even when the gesture
+   * is meant as a click. d3-zoom binds `mousemove.zoom` on the window with
+   * capture: true (d3-zoom/src/zoom.js), so this listener must also be on the
+   * window in the capture phase, and must stop *immediate* propagation —
+   * plain stopPropagation does not reach listeners on the same node. Being
+   * registered at mount puts this ahead of d3's, which binds per gesture.
+   *
+   * Past the threshold the event is released untouched and d3-zoom resumes
+   * ownership of the gesture, applying the full delta from the press point.
+   */
+  useEffect(() => {
+    const onMouseMove = (event: MouseEvent) => {
+      if (!panDeadZoneRef.current) return;
+      const origin = rightPressOriginRef.current;
+      if (!origin) return;
+      if (Math.hypot(event.clientX - origin.x, event.clientY - origin.y) <= PANE_DRAG_THRESHOLD_PX) {
+        event.stopImmediatePropagation();
+        return;
+      }
+      panDeadZoneRef.current = false;
+    };
+    const leaveDeadZone = () => {
+      panDeadZoneRef.current = false;
+    };
+    window.addEventListener("mousemove", onMouseMove, true);
+    window.addEventListener("mouseup", leaveDeadZone, true);
+    window.addEventListener("blur", leaveDeadZone);
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove, true);
+      window.removeEventListener("mouseup", leaveDeadZone, true);
+      window.removeEventListener("blur", leaveDeadZone);
+    };
+  }, []);
 
   const handleSidebarPluginContextMenu = useCallback((event: ReactMouseEvent, plugin: PluginLibraryItem) => {
     event.preventDefault();
@@ -954,7 +1440,9 @@ function App() {
     if (!settingsHydrated.current) return;
     const prev = settingsRef.current;
     const next: SettingsUpdate = {
-      selected_device: patch.selected_device ?? prev.selected_device,
+      $schema: prev.$schema,
+      schema_version: 2,
+      audio_device: prev.audio_device ?? null,
       preferences: {
         ...prev.preferences,
         ...(patch.preferences ?? {}),
@@ -968,11 +1456,12 @@ function App() {
       const saved = await invoke<AppSettings>("update_settings", { next });
       settingsRef.current = saved;
       // Keep UI in sync with server-side clamp/normalize.
-      setSelectedDevice(saved.selected_device);
+      if (saved.audio_device?.display_name) setSelectedDevice(saved.audio_device.display_name);
       setUiScale(saved.preferences.ui_scale);
       setStartWithWindows(saved.preferences.start_with_windows);
       setMinimizeToTray(saved.preferences.minimize_to_system_tray);
       setHardwareAcceleration(saved.preferences.hardware_acceleration);
+      setMatchDeviceSampleRateOnStartup(saved.preferences.match_device_sample_rate_on_startup !== false);
       setPluginDirs(saved.plugin_directories);
       setTutorialState(saved.tutorial ?? DEFAULT_TUTORIAL_STATE);
     } catch (e) {
@@ -1000,22 +1489,24 @@ function App() {
     setupWizardOpen: showSetupWizard === true,
   });
 
-  const handleSavePortConfig = useCallback((nodeId: string, portType: "mono" | "stereo", selectedChannels: number[]) => {
+  const handleSavePortConfig = useCallback((nodeId: string, binding: DeviceBinding) => {
     // Single stereo/mono port per side — the handle id is always "out-stereo" (input node) or "in-stereo" (output node).
-    const activeHandle = nodeId === "asio-input" ? "out-stereo" : "in-stereo";
+    const configuredNode = nodes.find((node) => node.id === nodeId);
+    if (!configuredNode) return;
+    const activeHandle = configuredNode.data.type === "input" ? "out-stereo" : "in-stereo";
     const activeHandles = new Set<string>([activeHandle]);
 
     setNodes((nds) =>
       nds.map((node) => {
         if (node.id === nodeId) {
-          const channels = Math.max(...selectedChannels) + 1;
           return {
             ...node,
             data: {
               ...node.data,
-              portType,
-              selectedChannels,
-              channels,
+              portType: binding.mode,
+              selectedChannels: [...binding.channels],
+              device_binding: { mode: binding.mode, channels: [...binding.channels] },
+              channels: binding.channels.length,
             },
           };
         }
@@ -1037,12 +1528,35 @@ function App() {
     );
 
     setPortConfigNodeId(null);
-    tutorial.notifyPortSaved(nodeId, selectedChannels.length);
-  }, [setNodes, setEdges, tutorial]);
+    if (configuredNode.data.type === "input" || configuredNode.data.type === "output") {
+      tutorial.notifyPortSaved(configuredNode.data.type, binding.channels.length);
+    }
+  }, [nodes, setNodes, setEdges, tutorial]);
 
   const configNode = useMemo(() => {
     return nodes.find((n) => n.id === portConfigNodeId);
   }, [nodes, portConfigNodeId]);
+
+  const configChannelNames = useMemo(() => {
+    if (!configNode) return [];
+    const names = configNode.data.type === "input"
+      ? deviceCapabilities?.input_channel_names
+      : deviceCapabilities?.output_channel_names;
+    if (names && names.length > 0) return names;
+    const highestBound = Math.max(
+      1,
+      ...nodes
+        .filter((node) => node.data.type === configNode.data.type)
+        .flatMap((node) => nodeBinding(node)?.channels ?? []),
+    );
+    return genericChannelNames(highestBound + 1, configNode.data.type === "input" ? "input" : "output");
+  }, [configNode, deviceCapabilities, nodes]);
+
+  const occupiedOutputChannels = useMemo(() => new Set(
+    nodes
+      .filter((node) => node.data.type === "output" && node.id !== configNode?.id)
+      .flatMap((node) => nodeBinding(node)?.channels ?? []),
+  ), [configNode?.id, nodes]);
 
   useEffect(() => {
     const scale = uiScale / 100;
@@ -1059,6 +1573,27 @@ function App() {
   }, [uiScale]);
 
   useEffect(() => {
+    const unlistenCatalog = listen<{ revision: number; descriptors: DeviceDescriptor[] }>(
+      "audio-device-catalog",
+      ({ payload }) => {
+        setDeviceCatalog(payload);
+        const configured = settingsRef.current.audio_device;
+        if (!configured) return;
+        const descriptor = payload.descriptors.find((candidate) =>
+          candidate.duplex && configMatchesDescriptor(configured, candidate));
+        if (!descriptor) return;
+        capabilityProbeTargetRef.current = descriptor.catalog_id;
+        void invoke("probe_device", { descriptor }).catch(() => {});
+      },
+    );
+    const unlistenCapabilities = listen<DeviceCapabilities>(
+      "audio-device-capabilities",
+      ({ payload }) => {
+        if (capabilityProbeTargetRef.current === payload.catalog_id) {
+          setDeviceCapabilities(payload);
+        }
+      },
+    );
     const unlistenEngine = listen<EngineEvent>("engine-event", (event) => {
       const { kind, message } = event.payload;
       const label = eventLabels[kind] ?? `KIND_${kind}`;
@@ -1066,31 +1601,80 @@ function App() {
         console.log(`${new Date().toLocaleTimeString()} ${label}: ${message}`);
       }
       if (kind === 3) setTelemetry(parseJson<Telemetry>(message) ?? initialTelemetry);
-      if (kind === 6) {
-        const parsed = parseJson<string[]>(message);
-        if (parsed) {
-          setDevices(parsed);
-          // During first-run setup, never auto-pick the first enumerated driver —
-          // that would open ASIO before the user chooses (and toast open failures).
-          setSelectedDevice((current) => {
-            if (current.trim()) return current;
-            if (setupInProgressRef.current) return "";
-            return parsed[0] || "";
-          });
-        }
-      }
       if (kind === 7) {
         const parsed = parseJson<DeviceState>(message);
         if (parsed) {
           setDeviceState(parsed);
+          const sampleRateHz = Math.round(parsed.sample_rate);
+          const bufferSizeSamples = parsed.buffer_size;
+          const instabilityToastState = instabilityToastStateRef.current;
+          if (
+            sampleRateHz > 0
+            && bufferSizeSamples > 0
+            && (
+              instabilityToastState.sampleRateHz !== sampleRateHz
+              || instabilityToastState.bufferSizeSamples !== bufferSizeSamples
+            )
+          ) {
+            instabilityToastStateRef.current = {
+              sampleRateHz,
+              bufferSizeSamples,
+              emitted: false,
+            };
+          }
           // Suppress device-state error toasts during setup (user has not confirmed a driver yet).
           if (parsed.error_message && !setupInProgressRef.current) {
-            showToast(parsed.error_message.toLowerCase(), { type: "error" });
+            // A retry hint is authoritative even if an older/native edge
+            // reports status=Error. V26 is an informational running-format
+            // transition: the graph was muted and safely re-prepared. V17 is a
+            // stopped VoiceMeeter engine: muted, exact identity held, and
+            // recovered when the engine returns rather than on a retry clock,
+            // so it carries no delay yet is equally non-terminal. V33 is a
+            // split-bridge clock-drift notice: audio may glitch but the session
+            // keeps running, so it is a warning, not a terminal error. V34 is
+            // advisory runtime cadence telemetry: native rate-limits it to one
+            // warning per actual sample-rate/buffer change and keeps the user's
+            // selected session running.
+            const transitional =
+              parsed.error_code === "V26"
+              || parsed.error_code === "V17"
+              || parsed.error_code === "V33"
+              || parsed.error_code === "V34"
+              || parsed.retry_delay_ms != null;
+            // A non-retry Error is the state side of a result-bearing apply
+            // failure. The invoke caller owns its terminal presentation so a
+            // single native failure cannot become two identical toasts.
+            const terminalApplyError = parsed.status === "Error"
+              && parsed.retry_delay_ms == null;
+            const duplicateInstabilityWarning = parsed.error_code === "V34"
+              && instabilityToastStateRef.current.emitted;
+            const suppressToast = terminalApplyError || duplicateInstabilityWarning;
+            if (!suppressToast) {
+              showToast(parsed.error_message.toLowerCase(), {
+                type: transitional ? "warning" : "error",
+              });
+              if (parsed.error_code === "V34") {
+                instabilityToastStateRef.current.emitted = true;
+              }
+            }
           }
         }
       }
       if (kind === 5 && !setupInProgressRef.current) {
         showToast(message.toLowerCase(), { type: "error" });
+      }
+      if (kind === 2 && message.startsWith("audio session transaction applied:")) {
+        // apply_audio_session is result-bearing (WIN-11): its IPC promise
+        // resolves only after the complete native transaction commits. This
+        // ACK is still emitted after set_graph succeeds and the native plugin
+        // cache is ready, so parameter discovery is safe here.
+        nodesRef.current.forEach((node) => {
+          if (node.data.type === "plugin" && !node.data.params) {
+            invoke("get_plugin_params", { nodeId: node.id }).catch((error) =>
+              console.error("Rescan params failed:", error),
+            );
+          }
+        });
       }
       if (kind === 4) {
         // EVENT_WINDOW: Authoritative editor status sync from C++ engine (code 0 = open, 2 = closed, 1 = error).
@@ -1165,20 +1749,30 @@ function App() {
         }
       }
     });
+    const unlistenIoMeterUpdate = listen<EngineEvent>("io-meter-update", (event) => {
+      const parsed = parseJson<IoMeterFrame>(event.payload.message);
+      if (parsed) ioMeterStore.ingest(parsed);
+    });
+    const unlistenVoiceMeeter = listen<VoiceMeeterObservation>("voicemeeter-observation", (event) => {
+      setVoiceMeeterObservation((current) =>
+        !current || event.payload.observation_generation >= current.observation_generation
+          ? event.payload
+          : current,
+      );
+    });
     return () => {
+      unlistenCatalog.then((fn) => fn());
+      unlistenCapabilities.then((fn) => fn());
       unlistenEngine.then((fn) => fn());
       unlistenLatency.then((fn) => fn());
       unlistenPluginParams.then((fn) => fn());
       unlistenParameterChanged.then((fn) => fn());
       unlistenMeterUpdate.then((fn) => fn());
+      unlistenIoMeterUpdate.then((fn) => fn());
+      unlistenVoiceMeeter.then((fn) => fn());
     };
   }, []);
 
-
-  const handleSelectedDeviceChange = useCallback((device: string) => {
-    setSelectedDevice(device);
-    void persistSettings({ selected_device: device });
-  }, [persistSettings]);
 
   const handleStartWithWindowsChange = useCallback((checked: boolean) => {
     setStartWithWindows(checked);
@@ -1207,20 +1801,36 @@ function App() {
     void persistSettings({ preferences: { hardware_acceleration: checked } });
   }, [persistSettings]);
 
+  const handleMatchDeviceSampleRateOnStartupChange = useCallback((checked: boolean) => {
+    setMatchDeviceSampleRateOnStartup(checked);
+    void persistSettings({ preferences: { match_device_sample_rate_on_startup: checked } });
+  }, [persistSettings]);
+
   const handleUiScaleChange = useCallback((scale: number) => {
     setUiScale(scale);
     void persistSettings({ preferences: { ui_scale: scale } });
   }, [persistSettings]);
 
-  // Sync the ASIO driver name onto the ASIO Input/Output node data so the cards can display it.
+  // Sync the active driver name and muted state onto all device I/O node cards.
   useEffect(() => {
-    const driverName = deviceState.driver_name || (deviceState.status === "Running" ? selectedDevice : "No ASIO device open");
+    const driverName = displayedDeviceDriver(deviceState, selectedDevice);
+    // A held session keeps its driver name, so the cards would otherwise keep
+    // reading [ active ] while output is muted. A terminal Error also keeps a
+    // diagnostic name, but does not own a live session and must remain idle.
+    const sessionMuted = isHeldMutedSession(deviceState);
     setNodes((nds) => nds.map((node) =>
       (node.data.type === "input" || node.data.type === "output")
-        ? { ...node, data: { ...node.data, driverName } }
+        ? { ...node, data: { ...node.data, driverName, sessionMuted } }
         : node
     ));
-  }, [deviceState.driver_name, deviceState.status, selectedDevice, setNodes]);
+  }, [deviceState.driver_name, deviceState.status, deviceState.retry_delay_ms, selectedDevice, setNodes]);
+
+  // Meters are push-driven: an interrupted session simply stops delivering
+  // frames, leaving the last peaks frozen on the node and master meters as
+  // though audio were still flowing. Clear them whenever audio is not running.
+  useEffect(() => {
+    if (deviceState.status !== "Running") ioMeterStore.reset();
+  }, [deviceState.status]);
 
   // Sync plugin latencies to nodes
   useEffect(() => {
@@ -1233,35 +1843,11 @@ function App() {
     }));
   }, [pluginLatencies, setNodes]);
 
-  // Open selected ASIO device. CRITICAL: dependency key must be a stable string derived from channel selection (not the raw nodes array) to avoid infinite loops during telemetry/state updates.
-  const inputNode = nodes.find((n) => n.data.type === "input");
-  const outputNode = nodes.find((n) => n.data.type === "output");
-  const inputChannels = inputNode?.data.selectedChannels ?? [0, 1];
-  const outputChannels = outputNode?.data.selectedChannels ?? [0, 1];
-  const openDeviceKey = `${selectedDevice}|in${inputChannels.join(",")}|out${outputChannels.join(",")}`;
-
-  useEffect(() => {
-    // Do not open ASIO during first-run intro/wizard — no driver is confirmed yet.
-    if (setupInProgressRef.current || showSetupWizard === true) return;
-    if (engineRunning && selectedDevice.trim()) {
-      const payload = JSON.stringify({
-        device_name: selectedDevice,
-        input_channels: inputChannels,
-        output_channels: outputChannels,
-      });
-      console.log(`Opening ASIO device: ${selectedDevice} in_ch=[${inputChannels}] out_ch=[${outputChannels}]`);
-      invoke("open_device", { deviceName: payload }).catch((e) => {
-        console.error("Failed to open device:", e);
-        showToast("failed to open device: " + String(e), { type: "error" });
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openDeviceKey, engineRunning, showToast, showSetupWizard]);
-
-
   useEffect(() => {
     const initApp = async () => {
       try {
+        startupSampleRateMatchDoneRef.current = false;
+        setStartupVmObservationWaitExpired(false);
         // This is intentionally the first engine-adjacent call. Recovery mode is
         // backend-authoritative and must keep ASIO, presets, and the graph asleep.
         const status = await invoke<StartupStatus>("get_startup_status");
@@ -1278,13 +1864,14 @@ function App() {
           const settings = await invoke<AppSettings>("get_settings");
           settingsRef.current = settings;
           setTutorialState(settings.tutorial ?? DEFAULT_TUTORIAL_STATE);
-          const savedDevice = (settings.selected_device ?? "").trim();
+          const savedDevice = (settings.audio_device?.display_name ?? "").trim();
           if (savedDevice) setSelectedDevice(savedDevice);
           const prefs = settings.preferences ?? DEFAULT_APP_SETTINGS.preferences;
           setUiScale(Math.min(150, Math.max(75, Math.round(Number(prefs.ui_scale) || 100))));
           setStartWithWindows(!!prefs.start_with_windows);
           setMinimizeToTray(prefs.minimize_to_system_tray !== false);
           setHardwareAcceleration(prefs.hardware_acceleration !== false);
+          setMatchDeviceSampleRateOnStartup(prefs.match_device_sample_rate_on_startup !== false);
           if (Array.isArray(settings.plugin_directories) && settings.plugin_directories.length > 0) {
             setPluginDirs(settings.plugin_directories);
           }
@@ -1330,7 +1917,8 @@ function App() {
         }
         setEngineRunning(true);
         await invoke("enumerate_devices");
-        void checkForUpdate({ userInitiated: false });
+        // Startup probe retries on a fixed backoff when the quiet check fails.
+        checkForUpdateWithStartupRetry();
 
       } catch (e) {
         console.error("Failed to start audio engine:", e);
@@ -1342,7 +1930,7 @@ function App() {
     initApp();
     // tutorial.offerIfEligible is stable enough for one-shot hydrate; omit from deps to avoid re-init.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bootAttempt, checkForUpdate, showToast]);
+  }, [bootAttempt, checkForUpdateWithStartupRetry, showToast]);
 
   const runCommand = async (fn: () => Promise<unknown>) => {
     try {
@@ -1415,13 +2003,26 @@ function App() {
   }, []);
 
   const handleToggleEngine = () => runCommand(async () => {
+    // Either branch ends with the native session torn down or being rebuilt, so
+    // the previously committed request must no longer suppress a re-send.
+    lastAppliedSessionKeyRef.current = null;
     // Engine control thread runs for app lifetime; interactive toggle only opens/closes the device.
-    if (engineRunning) {
-
+    if (engineRunning && deviceState.status === "Running") {
       await invoke("close_device");
       setEngineRunning(false);
     } else {
-
+      if (hasInvalidBindings) {
+        showToast("fix invalid device channel bindings before starting audio", { type: "warning" });
+        return;
+      }
+      if (engineRunning) {
+        // The UI is stopped/disconnected while the process-lifetime control
+        // thread is still alive. Cancel its current reconnect generation, then
+        // rescan; the resulting capability revision re-applies this session.
+        // This makes one click on [ stopped ] retry instead of first acting as
+        // a hidden Stop click and requiring a second click.
+        await invoke("close_device");
+      }
       setEngineRunning(true);
       await invoke("enumerate_devices");
     }
@@ -1537,7 +2138,7 @@ function App() {
   const withLiveDriverName = useCallback((flowNodes: Node<PatchNodeData>[]) => {
     const driverName =
       deviceState.driver_name ||
-      (deviceState.status === "Running" ? selectedDevice : "No ASIO device open");
+      (deviceState.status === "Running" ? selectedDevice : "No audio device open");
     return flowNodes.map((node) =>
       node.data.type === "input" || node.data.type === "output"
         ? { ...node, data: { ...node.data, driverName } }
@@ -1589,9 +2190,12 @@ function App() {
     const preset = await invoke<string>("load_preset", { name });
     const restored = graphToFlow(preset);
     const nodesWithCallbacks = withLiveDriverName(attachPluginCallbacks(restored.nodes));
+    // Keep the event-side mirror current even if the native ACK races React's
+    // state commit after loading into an already-open session.
+    nodesRef.current = nodesWithCallbacks;
     setNodes(nodesWithCallbacks);
     setEdges(restored.edges);
-    baselineFingerprintRef.current = presetFingerprint(nodesWithCallbacks, restored.edges);
+    baselineFingerprintRef.current = presetFingerprint(nodesWithCallbacks, restored.edges, currentDeviceAffinity);
     paramsDirtyRef.current = false;
     // The engine emits parameter-changed events while applying restored state;
     // those must not count as user edits.
@@ -1602,14 +2206,7 @@ function App() {
     // Trigger fitting from an effect after React Flow has rendered and measured
     // the asynchronously restored nodes.
     setPresetLoadedEpoch((epoch) => epoch + 1);
-    nodesWithCallbacks.forEach((node) => {
-      if (node.data.type === "plugin") {
-        invoke("get_plugin_params", { nodeId: node.id }).catch((err) =>
-          console.error("Rescan params failed:", err),
-        );
-      }
-    });
-  }, [attachPluginCallbacks, withLiveDriverName, setNodes, setEdges]);
+  }, [attachPluginCallbacks, withLiveDriverName, setNodes, setEdges, currentDeviceAffinity]);
 
   const tutorialStatus = tutorial.state.status;
   const tutorialStep = tutorial.state.step;
@@ -1705,9 +2302,9 @@ function App() {
     return () => cancelAnimationFrame(frameId);
   }, [presetLoadedEpoch, reactFlowInstance, windowRevealed]);
 
-  // Guided tour: bring the camera to the step's canvas target. The guide locks
-  // pan/zoom, so a target sitting outside the viewport (e.g. 'asio output' when
-  // the user was zoomed into 'asio input') would otherwise be unreachable.
+  // Guided tour: bring the camera to the step's canvas target. Node kinds, not
+  // persisted IDs, identify I/O because presets and additional chains generate
+  // their own stable node IDs.
   useEffect(() => {
     if (tutorialStatus !== "active" || !reactFlowInstance) return;
     const frame = getStep(tutorialStep)?.frame;
@@ -1715,8 +2312,11 @@ function App() {
 
     const frameId = requestAnimationFrame(() => {
       reactFlowInstance.fitView({
-        nodes:
-          frame === "io" ? [{ id: IO_INPUT_ID }, { id: IO_OUTPUT_ID }] : undefined,
+        nodes: frame === "io"
+          ? nodes
+              .filter((node) => node.data.type === "input" || node.data.type === "output")
+              .map((node) => ({ id: node.id }))
+          : undefined,
         padding: 0.25,
         // Two nodes alone would otherwise fit at the 2x cap and read as a lurch.
         maxZoom: 1.2,
@@ -1724,7 +2324,7 @@ function App() {
       });
     });
     return () => cancelAnimationFrame(frameId);
-  }, [tutorialStatus, tutorialStep, reactFlowInstance]);
+  }, [tutorialStatus, tutorialStep, reactFlowInstance, nodes]);
 
   // `active_preset` is not persisted from here. The backend records it as part
   // of an authorized save, load, rename, or delete, so selection state in the UI
@@ -1770,20 +2370,35 @@ function App() {
    * user cancel of the name prompt or free-tier rejection. Failures throw so the
    * caller's runCommand surfaces the error toast.
    */
-  const savePresetFlow = useCallback(async (): Promise<boolean> => {
-    // Selected preset → overwrite in place. "no preset" → prompt for a new name.
-    let name = selectedPreset.trim();
+  /**
+   * `saveAs` branches the current canvas into a new preset instead of
+   * overwriting the selected one — the same write path, just always prompting.
+   */
+  const savePresetFlow = useCallback(async (options?: { saveAs?: boolean }): Promise<boolean> => {
+    const saveAs = options?.saveAs === true;
+    // Selected preset → overwrite in place. "no preset" or save-as → prompt.
+    let name = saveAs ? "" : selectedPreset.trim();
     if (!name) {
       const prompted = await showDialogPrompt({
         title: "system // preset",
-        message: "preset name",
-        defaultValue: "Default",
-        confirmLabel: "save",
+        message: saveAs ? "save the current graph as" : "preset name",
+        defaultValue: saveAs ? suggestPresetName(selectedPreset, presets) : "Default",
+        confirmLabel: saveAs ? "save as" : "save",
         cancelLabel: "cancel",
       });
       if (!prompted) return false;
       name = prompted.trim();
       if (!name) return false;
+      if (saveAs && presets.includes(name) && name !== selectedPreset) {
+        const overwrite = await showDialogConfirm({
+          title: "system // preset",
+          message: `a preset named ${name.toLowerCase()} already exists. overwrite it?`,
+          confirmLabel: "overwrite",
+          cancelLabel: "cancel",
+          danger: true,
+        });
+        if (!overwrite) return false;
+      }
     }
 
     // Free tier: reject if this would create a second preset file.
@@ -1799,9 +2414,9 @@ function App() {
 
     // Ensure last knob moves reach the engine before state capture.
     await flushPendingParams();
-    const uiGraph = serializeGraph(nodes, edges);
+    const uiGraph = serializeGraph(nodes, edges, currentDeviceAffinity);
 
-    // Graph is already live — do not set_graph before save (empty state rebuild
+    // Graph is already live — do not apply another session before save (empty state rebuild
     // stalled the control thread and raced param polling). save_preset is
     // fire-and-forget; completion arrives on "preset-saved".
     // Subscribe BEFORE invoke so we cannot miss a fast completion event.
@@ -1840,15 +2455,34 @@ function App() {
     await refreshPresets();
     setSelectedPreset(name);
     // The saved graph becomes the dirty-check baseline.
-    baselineFingerprintRef.current = presetFingerprint(nodes, edges);
+    baselineFingerprintRef.current = presetFingerprint(nodes, edges, currentDeviceAffinity);
     paramsDirtyRef.current = false;
     showToast(`preset saved: ${name.toLowerCase()}`, { type: "success" });
     tutorial.notifyPresetSaved();
     return true;
-  }, [selectedPreset, showDialogPrompt, isProActive, presets, flushPendingParams, nodes, edges, refreshPresets, showToast, tutorial]);
+  }, [selectedPreset, showDialogPrompt, showDialogConfirm, isProActive, presets, flushPendingParams, nodes, edges, currentDeviceAffinity, refreshPresets, showToast, tutorial]);
 
   const savePreset = () => runCommand(async () => {
     await savePresetFlow();
+  });
+
+  /**
+   * Branch the current graph into a new preset. The free-tier slot check runs
+   * before the prompt — asking for a name we would then have to reject is a
+   * worse experience than saying so up front.
+   */
+  const savePresetAs = () => runCommand(async () => {
+    if (!isProActive && presets.length >= 1) {
+      await showDialogAlert({
+        title: "system // pro feature",
+        message: FREE_TIER_PRESET_UPSELL_MESSAGE,
+        confirmLabel: "ok",
+      });
+      setActiveTab("license");
+      setSettingsOpen(true);
+      return;
+    }
+    await savePresetFlow({ saveAs: true });
   });
 
   /**
@@ -1977,12 +2611,20 @@ function App() {
     if (setupFinishing) return;
     setSetupFinishing(true);
 
-    const selected = draft.selectedDevice.trim();
+    // A device chosen in the wizard is an explicit user apply, not a restored
+    // cold-start session. Never rewrite that choice through the startup policy.
+    if (draft.audioDevice) startupSampleRateMatchDoneRef.current = true;
+
+    const selected = (draft.audioDevice?.display_name ?? draft.selectedDevice).trim();
     if (selected) setSelectedDevice(selected);
     setUiScale(draft.uiScale);
     setStartWithWindows(draft.startWithWindows);
     setMinimizeToTray(draft.minimizeToTray);
     setHardwareAcceleration(draft.hardwareAcceleration);
+    if (draft.deviceCapabilities) {
+      capabilityProbeTargetRef.current = draft.deviceCapabilities.catalog_id;
+      setDeviceCapabilities(draft.deviceCapabilities);
+    }
 
     const startTutorial = options?.startTutorial === true;
     const completedAt = new Date().toISOString();
@@ -1995,7 +2637,8 @@ function App() {
     const current = settingsRef.current;
     const next: SettingsUpdate = {
       $schema: current.$schema,
-      selected_device: selected || current.selected_device || "",
+      schema_version: 2,
+      audio_device: draft.audioDevice ?? current.audio_device ?? null,
       preferences: {
         ...current.preferences,
         ui_scale: draft.uiScale,
@@ -2021,11 +2664,12 @@ function App() {
       }
       const saved = await invoke<AppSettings>("update_settings", { next });
       settingsRef.current = saved;
-      setSelectedDevice(saved.selected_device);
+      if (saved.audio_device?.display_name) setSelectedDevice(saved.audio_device.display_name);
       setUiScale(saved.preferences.ui_scale);
       setStartWithWindows(saved.preferences.start_with_windows);
       setMinimizeToTray(saved.preferences.minimize_to_system_tray);
       setHardwareAcceleration(saved.preferences.hardware_acceleration);
+      setMatchDeviceSampleRateOnStartup(saved.preferences.match_device_sample_rate_on_startup !== false);
       setPluginDirs(saved.plugin_directories);
       setTutorialState(saved.tutorial ?? DEFAULT_TUTORIAL_STATE);
     } catch (e) {
@@ -2033,7 +2677,7 @@ function App() {
       showToast("failed to save setup: " + String(e).toLowerCase(), { type: "error" });
       // Still dismiss so the user is not trapped; they can re-open settings.
       // active_preset is backend-owned, so the last known value carries over.
-      settingsRef.current = { ...next, active_preset: current.active_preset };
+      settingsRef.current = { ...next, selected_device: "", active_preset: current.active_preset };
     } finally {
       setupInProgressRef.current = false;
       setShowSetupIntro(false);
@@ -2046,39 +2690,237 @@ function App() {
     }
   }, [setupFinishing, showToast, setTutorialState, tutorial]);
 
-  const nodesRef = useRef(nodes);
-  const edgesRef = useRef(edges);
+  const graphSig = useMemo(
+    () => graphSignature(nodes, edges, currentDeviceAffinity),
+    [nodes, edges, currentDeviceAffinity],
+  );
 
+  // VoiceMeeter Remote begins polling only after an Insert capability probe.
+  // Give it a bounded window to report A1's live clock; if discovery is not
+  // available, retain the existing native-open fallback.
   useEffect(() => {
-    nodesRef.current = nodes;
-  }, [nodes]);
-
-  useEffect(() => {
-    edgesRef.current = edges;
-  }, [edges]);
-
-  const graphSig = useMemo(() => graphSignature(nodes, edges), [nodes, edges]);
-
-  useEffect(() => {
-    if (!engineRunning) return;
+    const waitingForVoiceMeeter =
+      !startupSampleRateMatchDoneRef.current
+      && matchDeviceSampleRateOnStartup
+      && !startupVmObservationWaitExpired
+      && deviceCapabilities?.vm_profile != null
+      && (
+        voiceMeeterObservation == null
+        || (
+          voiceMeeterObservation.status === "connected"
+          && (
+            voiceMeeterObservation.option_sample_rate_hz <= 0
+            || voiceMeeterObservation.a1_sample_rate_hz == null
+          )
+        )
+      );
+    if (!waitingForVoiceMeeter) return;
     const handle = window.setTimeout(() => {
-      void invoke("set_graph", { graphJson: serializeGraph(nodesRef.current, edgesRef.current) })
-        .then(() => {
-          nodesRef.current.forEach((node) => {
-            if (node.data.type === "plugin" && !node.data.params) {
-              invoke("get_plugin_params", { nodeId: node.id }).catch(() => {});
-            }
-          });
-        })
-        .catch(() => {});
-    }, 700);
+      setStartupVmObservationWaitExpired(true);
+    }, 1500);
     return () => { window.clearTimeout(handle); };
-  }, [graphSig, engineRunning]);
+  }, [
+    matchDeviceSampleRateOnStartup,
+    startupVmObservationWaitExpired,
+    deviceCapabilities?.vm_profile,
+    voiceMeeterObservation?.status,
+    voiceMeeterObservation?.option_sample_rate_hz,
+    voiceMeeterObservation?.a1_sample_rate_hz,
+  ]);
+
+  useEffect(() => {
+    const configuredDevice = settingsRef.current.audio_device;
+    const capabilityRevision = deviceCapabilities?.capability_revision;
+    if (!engineRunning || hasInvalidBindings || !configuredDevice || !deviceCapabilities || capabilityRevision == null) return;
+
+    // V17: never send a session transaction into a stopped VoiceMeeter engine.
+    // The observation is part of this effect's dependencies because the startup
+    // rate decision reads it, so without this guard the engine stopping would
+    // itself schedule an apply — tearing down the session the native V17 gate is
+    // deliberately holding, and publishing a second identical V17 notice. Also
+    // covers "VoiceMeeter starts after PatchTray": no Insert open is attempted
+    // until the engine reports a live rate. When it does, the status flips back
+    // to connected, this effect re-runs, and any pending graph edit applies then.
+    const voiceMeeterEngineStopped =
+      deviceCapabilities.vm_profile != null
+      && voiceMeeterObservation != null
+      && (voiceMeeterObservation.status === "disconnected"
+        || voiceMeeterObservation.option_sample_rate_hz <= 0);
+    if (voiceMeeterEngineStopped) return;
+
+    const isStartupApply = !startupSampleRateMatchDoneRef.current;
+
+    // Never re-send a session PatchTray already applied. This effect re-runs
+    // whenever any dependency changes identity — capabilities, or a VoiceMeeter
+    // observation field such as A1's rate arriving late during startup — and a
+    // redundant transaction is not free: it tears the device down and reopens it
+    // through a full COM reload. After a VoiceMeeter recovery that meant a second
+    // teardown moments after the native reconnect had already restored audio.
+    // A real change (graph edit, device change, re-probe) alters this key and
+    // still applies. Cleared by the engine toggle, whose whole purpose is to
+    // rebuild a session the native side no longer holds.
+    const startupDecision = isStartupApply
+      ? resolveStartupSampleRate(
+          configuredDevice,
+          deviceCapabilities,
+          voiceMeeterObservation,
+          matchDeviceSampleRateOnStartup,
+          startupVmObservationWaitExpired,
+        )
+      : {
+          ready: true,
+          device: configuredDevice,
+          matched: false,
+          repairedUnsupportedBuffer: false,
+        };
+    if (!startupDecision.ready) return;
+    const startupFormatAdjusted =
+      startupDecision.matched || startupDecision.repairedUnsupportedBuffer;
+
+    const appliedKeyFor = (device: AudioDeviceConfig) => JSON.stringify({
+      device,
+      capabilityRevision,
+      graph: graphSig,
+    });
+
+    // Never re-send a session PatchTray already applied. This effect re-runs
+    // whenever any dependency changes identity — capabilities, or a VoiceMeeter
+    // observation field such as A1's rate arriving late while VoiceMeeter starts
+    // — and a redundant transaction is not free: it tears the device down and
+    // reopens it through a full COM reload. After a VoiceMeeter recovery that
+    // meant a second teardown moments after the native reconnect had already
+    // restored audio. A real change (graph edit, device change, re-probe) alters
+    // this key and still applies, and the engine toggle clears it because its
+    // whole purpose is to rebuild a session the native side no longer holds.
+    const appliedKey = appliedKeyFor(startupDecision.device);
+    if (!isStartupApply && lastAppliedSessionKeyRef.current === appliedKey) return;
+
+    let cancelled = false;
+    const handle = window.setTimeout(() => {
+      if (cancelled) return;
+      if (isStartupApply) {
+        startupSampleRateMatchDoneRef.current = true;
+      }
+
+      const graphPayload = JSON.parse(serializeGraph(
+        nodesRef.current,
+        edgesRef.current,
+        currentDeviceAffinityRef.current,
+      ));
+      const commitSuccessfulCandidate = async (candidate: AudioDeviceConfig) => {
+        if (cancelled) return;
+
+        // WIN-11: only a result-bearing success may suppress a later retry.
+        // The key must describe the candidate that actually committed.
+        lastAppliedSessionKeyRef.current = appliedKeyFor(candidate);
+        if (!isStartupApply) return;
+
+        const formatChanged = candidate.sample_rate_hz !== configuredDevice.sample_rate_hz
+          || candidate.buffer_size_samples !== configuredDevice.buffer_size_samples;
+        if (!startupFormatAdjusted && !formatChanged) return;
+
+        settingsRef.current = {
+          ...settingsRef.current,
+          audio_device: candidate,
+        };
+        const current = settingsRef.current;
+        const next: SettingsUpdate = {
+          $schema: current.$schema,
+          schema_version: 2,
+          audio_device: candidate,
+          preferences: current.preferences,
+          plugin_directories: current.plugin_directories,
+          setup: current.setup ?? DEFAULT_APP_SETTINGS.setup,
+          tutorial: current.tutorial ?? DEFAULT_APP_SETTINGS.tutorial,
+        };
+        try {
+          const saved = await invoke<AppSettings>("update_settings", { next });
+          if (cancelled) return;
+          settingsRef.current = saved;
+          setMatchDeviceSampleRateOnStartup(saved.preferences.match_device_sample_rate_on_startup !== false);
+          if (startupDecision.repairedUnsupportedBuffer) {
+            const savedBuffer = configuredDevice.buffer_size_samples === null
+              ? "device-default"
+              : `${configuredDevice.buffer_size_samples}-sample`;
+            const recoveredBuffer = candidate.buffer_size_samples === null
+              ? "device default"
+              : `${candidate.buffer_size_samples} samples`;
+            const recoveredRate = candidate.sample_rate_hz === null
+              ? "device default"
+              : `${candidate.sample_rate_hz}`;
+            showToast(
+              `the saved ${savedBuffer} format is no longer advertised by the driver; started at ${recoveredRate} hz / ${recoveredBuffer} and updated the saved device setting`,
+              { type: "warning" },
+            );
+          }
+        } catch (error) {
+          console.error("Failed to persist startup audio-format adjustment:", error);
+          if (!cancelled) {
+            showToast("started with an adjusted device format, but failed to save it", { type: "warning" });
+          }
+        }
+      };
+
+      const runStartupApply = async () => {
+        const candidate = startupDecision.device;
+        try {
+          await invoke("apply_audio_session", {
+            request: {
+              device: candidate,
+              capability_revision: capabilityRevision,
+              graph: graphPayload,
+            },
+          });
+          await commitSuccessfulCandidate(candidate);
+        } catch (error) {
+          if (cancelled) return;
+          const info = parseIpcError(error);
+          console.error("Failed to apply audio session:", info.message);
+          // Rust validation failures are serialized `{code,message}` strings.
+          // Surface the exact human copy, never the transport envelope.
+          showToast(info.message.toLowerCase(), { type: "error" });
+        }
+      };
+
+      void runStartupApply();
+    }, 700);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+  }, [
+    graphSig,
+    engineRunning,
+    hasInvalidBindings,
+    deviceCapabilities,
+    voiceMeeterObservation?.status,
+    voiceMeeterObservation?.option_sample_rate_hz,
+    voiceMeeterObservation?.a1_sample_rate_hz,
+    matchDeviceSampleRateOnStartup,
+    startupVmObservationWaitExpired,
+    showToast,
+  ]);
 
   const contextMenuItems = useMemo<ContextMenuItem[]>(() => {
     if (!contextMenu) return [];
 
     switch (contextMenu.type) {
+      case "preset-save": {
+        return [
+          { label: "preset", isHeader: true },
+          {
+            label: selectedPreset
+              ? `save to ${selectedPreset.toLowerCase()}`
+              : "save…",
+            onClick: savePreset,
+          },
+          {
+            label: "save as…",
+            onClick: savePresetAs,
+          },
+        ];
+      }
+
       case "edge": {
         return [
           { label: "connections / routing", isHeader: true },
@@ -2119,6 +2961,23 @@ function App() {
               toggleBypass(node.id);
             },
           },
+          {
+            label: "reload plugin",
+            onClick: async () => {
+              const ok = await showDialogConfirm({
+                title: "reload plugin",
+                message: "this slot will briefly mute and its editor will close while state is restored at the current audio format.",
+                confirmLabel: "reload",
+                cancelLabel: "cancel",
+              });
+              if (!ok) return;
+              try {
+                await invoke("reload_plugin", { nodeId: node.id });
+              } catch (error) {
+                showToast("failed to reload plugin: " + String(error), { type: "error" });
+              }
+            },
+          },
           { isDivider: true },
           {
             label: "delete node",
@@ -2134,6 +2993,7 @@ function App() {
       case "io-node": {
         const node = nodes.find((n) => n.id === contextMenu.targetId);
         if (!node) return [];
+        const sameKindCount = nodes.filter((candidate) => candidate.data.type === node.data.type).length;
         return [
           { label: `${node.data.label.toLowerCase()}`, isHeader: true },
           {
@@ -2144,11 +3004,18 @@ function App() {
             },
           },
           {
-            label: "open settings (asio)",
+            label: "open audio settings",
             onClick: () => {
               setSettingsOpen(true);
               setActiveTab("audio");
             },
+          },
+          { isDivider: true },
+          {
+            label: sameKindCount <= 1 ? `keep last ${node.data.type}` : "delete node",
+            danger: true,
+            disabled: sameKindCount <= 1,
+            onClick: () => { deleteIoNode(node.id); },
           },
         ];
       }
@@ -2168,6 +3035,34 @@ function App() {
                 });
               },
             })) : [{ label: "no plugins available", disabled: true }],
+          },
+          {
+            label: `add device input${
+              !isProActive
+              && nodes.filter((node) => node.data.type === "input").length >= FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION
+                ? " [pro]"
+                : ""
+            }`,
+            onClick: () => {
+              void addIoNode("input", {
+                x: contextMenu.flowPosition.x - 96,
+                y: contextMenu.flowPosition.y - 60,
+              });
+            },
+          },
+          {
+            label: `add device output${
+              !isProActive
+              && nodes.filter((node) => node.data.type === "output").length >= FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION
+                ? " [pro]"
+                : ""
+            }`,
+            onClick: () => {
+              void addIoNode("output", {
+                x: contextMenu.flowPosition.x - 96,
+                y: contextMenu.flowPosition.y - 60,
+              });
+            },
           },
           { isDivider: true },
           {
@@ -2193,9 +3088,16 @@ function App() {
             label: "clear routing graph",
             danger: true,
             onClick: async () => {
+              // Extra I/O nodes are destroyed too, so name them in the prompt
+              // rather than letting the user discover it afterwards.
+              const extraIoNodes =
+                Math.max(0, nodes.filter((node) => node.data.type === "input").length - 1) +
+                Math.max(0, nodes.filter((node) => node.data.type === "output").length - 1);
               const ok = await showDialogConfirm({
                 title: "system // warning",
-                message: "are you sure you want to clear the routing graph? this will delete all plugin instances and connections.",
+                message: extraIoNodes > 0
+                  ? `are you sure you want to clear the routing graph? this will delete all plugin instances and connections, and remove ${extraIoNodes} extra device i/o node${extraIoNodes === 1 ? "" : "s"} — one input and one output are kept.`
+                  : "are you sure you want to clear the routing graph? this will delete all plugin instances and connections.",
                 confirmLabel: "clear graph",
                 cancelLabel: "cancel",
                 danger: true
@@ -2248,6 +3150,7 @@ function App() {
   }, [
     contextMenu,
     nodes,
+    isProActive,
     filteredPlugins,
     showMiniMap,
     reactFlowInstance,
@@ -2256,12 +3159,17 @@ function App() {
     toggleConfigure,
     toggleBypass,
     deletePlugin,
+    deleteIoNode,
+    addIoNode,
     addPluginByPath,
     showDialogConfirm,
     handleTogglePluginDisabled,
     setEdges,
     setNodes,
     clearCanvasToBlank,
+    selectedPreset,
+    savePreset,
+    savePresetAs,
     confirm,
   ]);
 
@@ -2292,6 +3200,11 @@ function App() {
         onPresetChange={handlePresetChange}
         onLoadPreset={loadPreset}
         onSavePreset={savePreset}
+        onOpenSaveMenu={(anchor) => {
+          setContextMenu((current) =>
+            current?.type === "preset-save" ? null : { type: "preset-save", ...anchor });
+        }}
+        saveMenuOpen={contextMenu?.type === "preset-save"}
         onRenamePreset={renamePreset}
         onDeletePreset={deletePreset}
         onToggleTheme={() => { setTheme(theme === "dark" ? "light" : "dark"); }}
@@ -2313,6 +3226,7 @@ function App() {
           filteredPlugins={filteredPlugins}
           onAddPluginByPath={addPluginByPath}
           onToggleEngine={handleToggleEngine}
+          startDisabled={!statusRunning && hasInvalidBindings}
           isScanning={isScanning}
           onRefreshPlugins={scanPlugins}
           inputGain={inputGain}
@@ -2327,6 +3241,15 @@ function App() {
           className="min-w-0 flex-1 speaker-grill relative"
           onDragOver={onDragOver}
           onDrop={onDrop}
+          // Capture phase: React Flow's pane starts its own gesture handling on
+          // pointerdown, so record the origin before anything can stop the event.
+          onPointerDownCapture={(event) => {
+            if (event.button === 2) {
+              rightPressOriginRef.current = { x: event.clientX, y: event.clientY };
+              panDeadZoneRef.current = true;
+            }
+          }}
+          onContextMenu={handlePaneContextMenu}
         >
           <ReactFlow
             nodes={nodes}
@@ -2339,7 +3262,9 @@ function App() {
             onReconnectEnd={onReconnectEnd}
             onEdgeContextMenu={onEdgeContextMenu}
             onNodeContextMenu={handleNodeContextMenu}
-            onPaneContextMenu={handlePaneContextMenu}
+            // No onPaneContextMenu: React Flow gates it on "the viewport never
+            // moved", which one pixel of hand tremor defeats. The container's
+            // own onContextMenu applies a real threshold instead.
             edgesReconnectable={true}
             reconnectRadius={8}
             nodeTypes={nodeTypes}
@@ -2352,7 +3277,24 @@ function App() {
             onNodeDragStart={() => {
               userMovedCamera.current = true;
             }}
+            // At/below 60% zoom a 1px border lands on a fractional device pixel
+            // and blends with the card (the orange turns muddy). Flag the container
+            // so CSS can double the border width back onto whole pixels. Plain DOM
+            // toggle, no re-render; idempotent across gestures and programmatic fits.
+            onMove={(_, viewport) => {
+              flowContainerRef.current?.classList.toggle('rf-zoomed-out', viewport.zoom <= 0.6);
+            }}
+            // Left-drag on empty pane owns the marquee; pan lives on the right
+            // mouse button (see DEFAULT_FLOW_INTERACTION). Right-click without
+            // dragging still opens the pane/node context menus, and dragging a
+            // selected node moves the whole selection (React Flow built-in).
             panOnDrag={tutorial.flowInteraction.panOnDrag}
+            selectionOnDrag={tutorial.flowInteraction.selectionOnDrag}
+            selectionMode={SelectionMode.Partial}
+            multiSelectionKeyCode={["Shift", "Meta", "Control"]}
+            // Backspace would remove selected nodes through onNodesChange and
+            // bypass our delete cleanup — deletion stays on the context menu.
+            deleteKeyCode={null}
             zoomOnScroll={tutorial.flowInteraction.zoomOnScroll}
             zoomOnPinch={tutorial.flowInteraction.zoomOnPinch}
             zoomOnDoubleClick={tutorial.flowInteraction.zoomOnDoubleClick}
@@ -2443,8 +3385,8 @@ function App() {
       {/* Wizard over dimmed live canvas (initial app state) after intro dismiss. */}
       {showSetupWizard === true && !showSetupIntro && (
         <SetupWizard
-          devices={devices}
           initialDevice={selectedDevice}
+          sessionGraphJson={serializeGraph(nodes, edges, currentDeviceAffinity)}
           initialUiScale={uiScale}
           initialStartWithWindows={startWithWindows}
           initialMinimizeToTray={minimizeToTray}
@@ -2468,10 +3410,46 @@ function App() {
           activeTab={activeTab}
           onActiveTabChange={setActiveTab}
           isProActive={isProActive}
-          devices={devices}
-          selectedDevice={selectedDevice}
-          onSelectedDeviceChange={handleSelectedDeviceChange}
+          sessionGraphJson={serializeGraph(nodes, edges, currentDeviceAffinity)}
+          deviceCatalog={deviceCatalog}
+          deviceCapabilities={probedDeviceCapabilities}
+          onBindingsRemapped={applyBindingRemap}
+          onDeviceApplied={(config, capabilities) => {
+            // Manual Settings applies always win over the one-shot startup policy.
+            startupSampleRateMatchDoneRef.current = true;
+            // DevicePicker owns and awaits this result-bearing transaction. Mark
+            // that exact committed request so the debounced graph effect does
+            // not tear it down and submit the same manual session a second time.
+            const committedLayoutFingerprint = capabilities.layout_fingerprint ?? config.last_layout_fingerprint;
+            const committedAffinity = committedLayoutFingerprint
+              ? {
+                  backend: config.backend,
+                  juce_type_name: config.juce_type_name,
+                  input_endpoint_id: config.input_endpoint_id,
+                  output_endpoint_id: config.output_endpoint_id,
+                  container_id: config.container_id,
+                  input_endpoint_name: config.input_endpoint_name,
+                  output_endpoint_name: config.output_endpoint_name,
+                  layout_fingerprint: committedLayoutFingerprint,
+                }
+              : undefined;
+            lastAppliedSessionKeyRef.current = JSON.stringify({
+              device: config,
+              capabilityRevision: capabilities.capability_revision,
+              graph: graphSignature(nodesRef.current, edgesRef.current, committedAffinity),
+            });
+            settingsRef.current = {
+              ...settingsRef.current,
+              audio_device: config,
+            };
+            capabilityProbeTargetRef.current = capabilities.catalog_id;
+            setDeviceCapabilities(capabilities);
+            setSelectedDevice(config.display_name);
+          }}
           deviceState={deviceState}
+          voiceMeeterObservation={voiceMeeterObservation}
+          matchDeviceSampleRateOnStartup={matchDeviceSampleRateOnStartup}
+          onMatchDeviceSampleRateOnStartupChange={handleMatchDeviceSampleRateOnStartupChange}
           startWithWindows={startWithWindows}
           onStartWithWindowsChange={handleStartWithWindowsChange}
           minimizeToTray={minimizeToTray}
@@ -2510,8 +3488,10 @@ function App() {
       {configNode && (
         <PortConfigDialog
           node={configNode}
+          channelNames={configChannelNames}
+          occupiedOutputChannels={occupiedOutputChannels}
           onClose={() => { setPortConfigNodeId(null); }}
-          onSave={(portType, selectedChannels) => handleSavePortConfig(configNode.id, portType, selectedChannels)}
+          onSave={(binding) => handleSavePortConfig(configNode.id, binding)}
         />
       )}
 
@@ -2540,6 +3520,7 @@ function App() {
         onRetryCheck={() => {
           void checkForUpdate({ userInitiated: true });
         }}
+        onInstallUpdate={installUpdate}
         onDismiss={() => {
           setUpdateUi((current) => ({ ...current, dismissed: true }));
         }}
@@ -2562,259 +3543,5 @@ function App() {
   );
 }
 
-function PortConfigDialog({
-  node,
-  onClose,
-  onSave,
-}: {
-  node: Node<PatchNodeData>;
-  onClose: () => void;
-  onSave: (portType: "mono" | "stereo", selectedChannels: number[]) => void;
-}) {
-  const [portType, setPortType] = useState<"mono" | "stereo">(
-    node.data.portType ?? "stereo"
-  );
-  const [selectedChannels, setSelectedChannels] = useState<number[]>(
-    node.data.selectedChannels ?? [0, 1]
-  );
-
-  const handlePortTypeChange = (type: "mono" | "stereo") => {
-    setPortType(type);
-    if (type === "mono") {
-      setSelectedChannels([selectedChannels[0] ?? 0]);
-    } else {
-      const first = selectedChannels[0] ?? 0;
-      const second = first === 7 ? 6 : first + 1;
-      setSelectedChannels([first, second]);
-    }
-  };
-
-  const handleToggleChannel = (ch: number) => {
-    if (portType === "mono") {
-      if (selectedChannels.includes(ch)) {
-        setSelectedChannels([]);
-      } else {
-        setSelectedChannels([ch]);
-      }
-    } else {
-      const isL = ch % 2 === 0;
-      if (selectedChannels.includes(ch)) {
-        setSelectedChannels(selectedChannels.filter((c) => c !== ch));
-      } else {
-        const otherChannels = selectedChannels.filter((c) => (c % 2 === 0) !== isL);
-        const newSelection = [...otherChannels, ch].sort((a, b) => a - b);
-        setSelectedChannels(newSelection);
-      }
-    }
-  };
-
-  const handleSave = () => {
-    onSave(portType, selectedChannels);
-  };
-
-  const selectedLCh = selectedChannels.find((c) => c % 2 === 0);
-  const selectedRCh = selectedChannels.find((c) => c % 2 !== 0);
-  const activeCh = selectedChannels[0];
-
-  // z-[130]: above tutorial viewfinder/coach (z-120/121) so the dialog is not covered by the hint frame
-  return (
-    <div className="fixed inset-0 z-[130] flex items-center justify-center bg-black/75 p-6">
-      <div data-tour="port-config-dialog" className="w-full max-w-md max-h-[calc(100%-4rem)] overflow-hidden flex flex-col border border-[#e5e5e5]/20 bg-[#0f0e12] select-none font-mono text-[11px] tracking-[0.08em] font-light lowercase text-[#b2b2b2] motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-95 motion-safe:duration-150">
-        {/* Header */}
-        <div className="h-10 shrink-0 border-b border-[#e5e5e5]/20 flex items-center justify-between px-5">
-          <span className="text-[11px] text-white">
-            configure {node.data.label.toLowerCase()} ports
-          </span>
-          <button
-            onClick={onClose}
-            className="text-[#b2b2b2] hover:text-white transition-colors cursor-pointer text-[12px] p-1 font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-          >
-            [×]
-          </button>
-        </div>
-
-        {/* Content Body */}
-        <div className="p-6 flex flex-col gap-6 bg-[#0f0e12] overflow-y-auto min-h-0">
-          
-          {/* Mode Selection */}
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center gap-2 select-none">
-              <span className="text-[10px] text-[#b2b2b2]">mode</span>
-              <div className="flex-1 h-[1px] bg-[#e5e5e5]/10" />
-            </div>
-            <div className="flex gap-6">
-              <button
-                type="button"
-                onClick={() => { handlePortTypeChange("mono"); }}
-                className={`relative pb-1.5 text-[11px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
-                  portType === "mono" ? "text-[#ff6600] font-normal" : "text-[#b2b2b2] hover:text-white"
-                }`}
-              >
-                mono
-                {portType === "mono" && (
-                  <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#ff6600]" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => { handlePortTypeChange("stereo"); }}
-                className={`relative pb-1.5 text-[11px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
-                  portType === "stereo" ? "text-[#ff6600] font-normal" : "text-[#b2b2b2] hover:text-white"
-                }`}
-              >
-                stereo
-                {portType === "stereo" && (
-                  <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#ff6600]" />
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* Channels Grid */}
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center gap-2 select-none">
-              <span className="text-[10px] text-[#b2b2b2]">channels</span>
-              <div className="flex-1 h-[1px] bg-[#e5e5e5]/10" />
-            </div>
-
-            <div className="border border-[#e5e5e5]/20 bg-[#070709] w-full">
-              {/* L Row */}
-              <div className="grid grid-cols-4 border-b border-[#e5e5e5]/20">
-                {[0, 1, 2, 3].map((insertIndex) => {
-                  const chL = insertIndex * 2;
-                  const nameL = channelNames[chL] || `ch ${chL + 1}`;
-                  const isSelected = selectedChannels.includes(chL);
-                  return (
-                    <div
-                      key={`L-${insertIndex}`}
-                      className="flex flex-col items-center justify-center py-4 border-r border-[#e5e5e5]/20 last:border-r-0"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => { handleToggleChannel(chL); }}
-                        title={nameL}
-                        className="w-10 h-10 rounded-none border border-neutral-700 hover:border-neutral-200 flex items-center justify-center transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-                        style={{
-                          backgroundColor: "transparent",
-                          borderColor: isSelected ? "#ffffff" : undefined,
-                        }}
-                      >
-                        {isSelected && (
-                          <div className="w-2.5 h-2.5 rounded-none bg-white" />
-                        )}
-                      </button>
-                      <span className="text-[9px] mt-1.5 text-[#b2b2b2] select-none">l</span>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* R Row */}
-              <div className="grid grid-cols-4 border-b border-[#e5e5e5]/20">
-                {[0, 1, 2, 3].map((insertIndex) => {
-                  const chR = insertIndex * 2 + 1;
-                  const nameR = channelNames[chR] || `ch ${chR + 1}`;
-                  const isSelected = selectedChannels.includes(chR);
-                  return (
-                    <div
-                      key={`R-${insertIndex}`}
-                      className="flex flex-col items-center justify-center py-4 border-r border-[#e5e5e5]/20 last:border-r-0"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => { handleToggleChannel(chR); }}
-                        title={nameR}
-                        className="w-10 h-10 rounded-none border border-neutral-700 hover:border-neutral-200 flex items-center justify-center transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-                        style={{
-                          backgroundColor: "transparent",
-                          borderColor: isSelected ? "#ff6600" : undefined,
-                        }}
-                      >
-                        {isSelected && (
-                          <div className="w-2.5 h-2.5 rounded-none bg-[#ff6600]" />
-                        )}
-                      </button>
-                      <span className="text-[9px] mt-1.5 text-[#b2b2b2] select-none">r</span>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Pair Numbers Row */}
-              <div className="grid grid-cols-4 bg-[#0a0a0c]">
-                {[1, 2, 3, 4].map((num) => (
-                  <div
-                    key={`num-${num}`}
-                    className="flex items-center justify-center py-2 text-[10px] text-[#b2b2b2] border-r border-[#e5e5e5]/20 last:border-r-0 font-normal select-none"
-                  >
-                    {num}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {/* OLED Readout */}
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center gap-2 select-none">
-              <span className="text-[10px] text-[#b2b2b2]">readout</span>
-              <div className="flex-1 h-[1px] bg-[#e5e5e5]/10" />
-            </div>
-
-            <div className="w-full bg-[#000000] border border-[#e5e5e5]/15 p-3 select-none flex flex-col gap-1 text-[11px] text-[#00ff66] font-mono lowercase">
-              {portType === "stereo" ? (
-                <>
-                  <div className="flex items-center gap-2">
-                    <span className="opacity-50">ch l:</span>
-                    <span>
-                      {selectedLCh !== undefined ? (channelNames[selectedLCh] || `ch ${selectedLCh + 1}`).toLowerCase() : "--- unassigned ---"}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="opacity-50">ch r:</span>
-                    <span>
-                      {selectedRCh !== undefined ? (channelNames[selectedRCh] || `ch ${selectedRCh + 1}`).toLowerCase() : "--- unassigned ---"}
-                    </span>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="flex items-center gap-2">
-                    <span className="opacity-50">mono:</span>
-                    <span>
-                      {activeCh !== undefined ? (channelNames[activeCh] || `ch ${activeCh + 1}`).toLowerCase() : "--- unassigned ---"}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2 opacity-35">
-                    <span className="opacity-50">aux:</span>
-                    <span>floating</span>
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-
-        </div>
-
-        {/* Footer */}
-        <div className="h-14 border-t border-[#e5e5e5]/20 flex items-center justify-end px-5 gap-5 bg-[#0f0e12]">
-          <button
-            onClick={onClose}
-            className="text-[#b2b2b2] hover:text-white transition-colors cursor-pointer text-[11px] font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-          >
-            [ cancel ]
-          </button>
-          <button
-            onClick={handleSave}
-            className="text-[#ff6600] hover:text-white transition-colors cursor-pointer text-[11px] font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-          >
-            [ save ]
-          </button>
-        </div>
-
-      </div>
-    </div>
-  );
-}
 
 export default App;

@@ -69,6 +69,31 @@ bool engine_poll_event(AudioEngine& engine, EngineEvent& out) {
     }
 }
 
+// WIN-11: drains one terminal apply-transaction result from the dedicated
+// non-droppable queue. Status is converted to the pinned 0/1/2 wire values
+// (applied/failed/superseded); every other field is copied exactly. No C++
+// exception may unwind across the boundary — match the existing bridge policy
+// and report any failure as "no result available".
+bool engine_poll_apply_result(AudioEngine& engine, EngineApplyResult& out) {
+    try {
+        ApplyResult native;
+        if (!engine.poll_apply_result(native)) {
+            return false;
+        }
+        out.request_id = native.request_id;
+        out.session_generation = native.session_generation;
+        out.status = static_cast<std::uint8_t>(native.status);
+        out.active_session_available = native.active_session_available;
+        out.rollback_attempted = native.rollback_attempted;
+        out.rollback_succeeded = native.rollback_succeeded;
+        out.error_code = rust::String(native.error_code);
+        out.error_message = rust::String(native.error_message);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool engine_is_running(const AudioEngine& engine) {
     try {
         return engine.is_running();

@@ -46,7 +46,7 @@ export function StatusBar({
       y: event.clientY,
       items: [
         { isHeader: true, label: "device status" },
-        { label: "open settings (asio)", onClick: () => onOpenSettings?.() },
+        { label: "open settings", onClick: () => onOpenSettings?.() },
       ],
     });
   };

@@ -1,8 +1,13 @@
+use crate::audio_config::{
+    AudioDeviceConfig, DeviceCapabilities, DeviceDescriptor, VmObservability,
+    VoiceMeeterObservation,
+};
 use crate::bridge::ffi;
 use crate::license_manager;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Must not exceed the native per-command payload limit. Native validation is
@@ -12,8 +17,8 @@ pub const MAX_ENGINE_COMMAND_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const NATIVE_COMMAND_REJECTED_MESSAGE: &str =
     "native engine rejected command: queue count or payload-byte limit reached";
 
-pub(crate) const UNAUTHORIZED_GRAPH_MESSAGE: &str =
-    "graph commands must be authorized; use apply_authorized_graph";
+pub(crate) const UNAUTHORIZED_SESSION_MESSAGE: &str =
+    "audio session commands must be authorized; use apply_authorized_session";
 
 /// Command-kind discriminants shared (by value) with the C++ control thread.
 ///
@@ -36,7 +41,129 @@ pub mod cmd_kind {
     pub const GET_GRAPH: u32 = 15;
     pub const GET_PLUGIN_PARAMS: u32 = 16;
     pub const SET_PARAM: u32 = 17;
+    pub const PROBE_DEVICE: u32 = 18;
+    pub const APPLY_AUDIO_SESSION: u32 = 19;
+    pub const RELOAD_PLUGIN: u32 = 20;
+    pub const SET_VOICEMEETER_ENGINE_STATE: u32 = 21;
 }
+
+/// Runtime mirror of the EVENT_DEVICE_CATALOG (kind 16) payload (spec §5.1).
+///
+/// The serde shape is the pinned wire contract — `{ "revision": number,
+/// "descriptors": DeviceDescriptor[] }` — so the event pump can re-emit the
+/// cached value to the frontend as `audio-device-catalog` without re-shaping.
+/// `revision` is a process-local monotonic token; the pump replaces the cache
+/// only for newer (or equal) revisions and drops older ones as stale.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCatalogCache {
+    pub revision: u64,
+    pub descriptors: Vec<DeviceDescriptor>,
+}
+
+/// Complete Phase 2 device + graph transaction. No caller may independently
+/// claim channel masks; they are derived from every I/O binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyAudioSessionRequest {
+    pub device: AudioDeviceConfig,
+    /// Capability revision captured at preflight (spec §3.2). When `Some`, the
+    /// Rust gate matches it against the cached capabilities for the resolved
+    /// catalog id (V27); `None` skips the Rust check and native open
+    /// revalidation stays authoritative.
+    pub capability_revision: Option<u64>,
+    pub graph: serde_json::Value,
+}
+
+/// Terminal status of one native apply transaction (WIN-11). Mirrors the
+/// pinned `0/1/2` wire values in `ffi::EngineApplyResult`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeApplyStatus {
+    Applied,
+    Failed,
+    Superseded,
+}
+
+/// Parsed terminal result of one accepted `APPLY_AUDIO_SESSION` transaction
+/// (WIN-11). Delivered through the dedicated non-droppable native queue and
+/// correlated by `request_id` — the exact `EngineCommand.id` Rust supplied.
+#[derive(Debug, Clone)]
+pub struct NativeApplyResult {
+    pub request_id: u64,
+    /// Zero is legitimate: validation failures complete before the native
+    /// side allocates a transaction generation.
+    pub session_generation: u64,
+    pub status: NativeApplyStatus,
+    pub active_session_available: bool,
+    pub rollback_attempted: bool,
+    pub rollback_succeeded: bool,
+    pub error_code: String,
+    pub error_message: String,
+}
+
+impl NativeApplyResult {
+    /// Convert the FFI wire struct. Unknown status discriminants are rejected
+    /// and logged — never reinterpreted as success (WIN-11 §B1).
+    pub fn from_ffi(raw: ffi::EngineApplyResult) -> Option<Self> {
+        let status = match raw.status {
+            0 => NativeApplyStatus::Applied,
+            1 => NativeApplyStatus::Failed,
+            2 => NativeApplyStatus::Superseded,
+            other => {
+                eprintln!(
+                    "state: dropping apply result for request {} with unknown status discriminant {other}",
+                    raw.request_id
+                );
+                return None;
+            }
+        };
+        Some(Self {
+            request_id: raw.request_id,
+            session_generation: raw.session_generation,
+            status,
+            active_session_available: raw.active_session_available,
+            rollback_attempted: raw.rollback_attempted,
+            rollback_succeeded: raw.rollback_succeeded,
+            error_code: raw.error_code,
+            error_message: raw.error_message,
+        })
+    }
+}
+
+/// Structured IPC error for a failed/superseded native apply result: JSON
+/// `{ "code", "message" }` carrying the native machine code and human detail
+/// verbatim, matching the frontend's `parseIpcError` contract.
+fn native_apply_error(result: &NativeApplyResult) -> String {
+    serde_json::json!({
+        "code": result.error_code,
+        "message": result.error_message,
+    })
+    .to_string()
+}
+
+/// Map a terminal native result onto the IPC waiter outcome (WIN-11 §B2):
+/// `Ok(())` only for `Applied`; failed and superseded results become
+/// structured errors carrying the native code/message.
+fn apply_result_outcome(result: NativeApplyResult) -> Result<(), String> {
+    match result.status {
+        NativeApplyStatus::Applied => Ok(()),
+        NativeApplyStatus::Failed | NativeApplyStatus::Superseded => {
+            Err(native_apply_error(&result))
+        }
+    }
+}
+
+/// A registered in-flight apply transaction awaiting its terminal native
+/// result (WIN-11). Keyed in `EngineState::pending_applies` by the request ID
+/// that correlates the native `ApplyResult`. The sender's `Err` variant is
+/// reserved for the pump-shutdown orphan guard; native failed/superseded
+/// results travel as `Ok` and are mapped to IPC errors by the waiter.
+pub struct PendingApply {
+    pub request: ApplyAudioSessionRequest,
+    pub sender: std::sync::mpsc::SyncSender<Result<NativeApplyResult, String>>,
+}
+
+/// Reported to every still-registered waiter when the event pump exits before
+/// the native transaction delivered a result (WIN-11 §B4 orphan guard).
+pub const ENGINE_STOPPED_APPLY_MESSAGE: &str = "audio engine stopped before apply completed";
 
 /// Tauri state managing the C++ AudioEngine instance and background threads.
 pub struct EngineState {
@@ -48,6 +175,30 @@ pub struct EngineState {
     pub open_editors: Mutex<std::collections::HashSet<String>>,
     /// Shared authoritative gate for recovery and deterministic shutdown.
     pub lifecycle: Arc<ApplicationLifecycle>,
+    /// Runtime device catalog (spec §5.1), refreshed by the event pump from
+    /// EVENT_DEVICE_CATALOG (kind 16) before the payload is re-emitted. The
+    /// apply/probe gates validate against this cache (V27/V28).
+    pub device_catalog: RwLock<DeviceCatalogCache>,
+    /// Last probed device capabilities from EVENT_DEVICE_CAPABILITIES
+    /// (kind 17), correlated by `DeviceCapabilities::catalog_id`. Advisory:
+    /// native open revalidates everything (spec §3.2).
+    pub device_capabilities: RwLock<Option<DeviceCapabilities>>,
+    /// Changed-only Remote observation. Runtime only; never persisted.
+    pub voicemeeter_observation: RwLock<Option<VoiceMeeterObservation>>,
+    /// The request for the currently committed native session (WIN-11 §B3).
+    /// Committed/retained/cleared by the event-pump apply-result coordinator —
+    /// never at enqueue time — so it always describes a session the native
+    /// side actually committed. Consumed by preset loading as the base
+    /// session request.
+    pub session_request: RwLock<Option<ApplyAudioSessionRequest>>,
+    /// Monotonic source of nonzero correlation IDs for apply commands
+    /// (WIN-11). Zero is reserved for legacy/non-correlated commands.
+    pub next_command_id: AtomicU64,
+    /// In-flight apply waiters keyed by request ID (WIN-11). Registered
+    /// before enqueue; the event pump removes and resolves the entry when the
+    /// native `ApplyResult` arrives, and fails every remaining entry on
+    /// shutdown.
+    pub pending_applies: Mutex<HashMap<u64, PendingApply>>,
 }
 
 impl Drop for EngineState {
@@ -180,28 +331,224 @@ pub fn enqueue_engine_command(
     kind: u32,
     payload: String,
 ) -> Result<(), String> {
-    // A graph carries an entitlement decision, so it may not be enqueued
-    // through the generic path. `apply_authorized_graph` is the only way in.
-    // This gate is what the removed generic `send_command` IPC bridge used to
-    // walk straight past.
-    if kind == cmd_kind::SET_GRAPH {
-        return Err(UNAUTHORIZED_GRAPH_MESSAGE.to_owned());
+    // A complete session carries the device, masks, graph, capability revision,
+    // and entitlement decision together. It may not use the generic path.
+    if kind == cmd_kind::APPLY_AUDIO_SESSION {
+        return Err(UNAUTHORIZED_SESSION_MESSAGE.to_owned());
     }
     enqueue(state, kind, payload, 0)
 }
 
-/// Authorizes a routing graph against the current entitlement and hands it to
-/// the engine together with the effective plug-in node limit. This is the single
-/// entry point for canvas updates, preset loads, startup restoration, and any
-/// future graph source.
-pub fn apply_authorized_graph(
+/// Wire payload for `SET_VOICEMEETER_ENGINE_STATE` (V17). The native side keys
+/// off `observability` alone; the rate is carried for engine-log diagnostics.
+///
+/// `Disconnected` is the only value that gates the session: it means the Remote
+/// module is usable but reports `Option.sr == 0`, a failed login, or a failed
+/// parameter read. `Unavailable` means Remote itself could not be used, which is
+/// not evidence about the engine and must leave the generic callback watchdog as
+/// the only authority.
+pub fn voicemeeter_engine_state_payload(
+    observability: VmObservability,
+    option_sample_rate_hz: u32,
+) -> String {
+    serde_json::json!({
+        "observability": observability,
+        "option_sample_rate_hz": option_sample_rate_hz,
+    })
+    .to_string()
+}
+
+/// Pushes the latest VoiceMeeter Remote observability to the native session gate
+/// (V17). The Insert ASIO driver keeps calling back while the VoiceMeeter engine
+/// is stopped, so this observation is the only signal that can mute the session.
+/// Callers must send transitions only, never every poll.
+pub fn push_voicemeeter_engine_state(
+    state: &EngineState,
+    observability: VmObservability,
+    option_sample_rate_hz: u32,
+) -> Result<(), String> {
+    enqueue(
+        state,
+        cmd_kind::SET_VOICEMEETER_ENGINE_STATE,
+        voicemeeter_engine_state_payload(observability, option_sample_rate_hz),
+        0,
+    )
+}
+
+/// Allocate the next nonzero apply correlation ID (WIN-11 §B1). Zero is
+/// reserved for legacy/non-correlated commands; if the counter wraps to zero
+/// it is advanced again.
+fn allocate_command_id(state: &EngineState) -> u64 {
+    loop {
+        let id = state.next_command_id.fetch_add(1, Ordering::AcqRel);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// Single authorization chokepoint for every runnable audio session source.
+/// The graph is parsed/validated once in Rust, the entitlement-derived plug-in
+/// limit travels across FFI, and native repeats the safety checks before any
+/// plug-in construction or device publication.
+///
+/// WIN-11: result-bearing. Registers a waiter keyed by a fresh nonzero
+/// request ID, enqueues the command, and returns only after the event pump
+/// delivers the terminal native `ApplyResult` for that ID — `Ok(())` only
+/// when the complete device+graph transaction committed. `session_request` is
+/// deliberately NOT written here: the pump's result coordinator
+/// commits/retains/clears it before waking this waiter (§B3), which stays
+/// correct even if the frontend drops its IPC future after native accepted
+/// the command.
+pub async fn apply_authorized_session(
     state: &EngineState,
     license: &AppLicenseState,
-    graph_json: String,
+    request: ApplyAudioSessionRequest,
+    capabilities: Option<&DeviceCapabilities>,
+    preserve_plugin_instances: bool,
 ) -> Result<(), String> {
-    let max_plugin_nodes =
-        crate::graph_policy::authorize_graph(&graph_json, has_pro_license(license))?;
-    enqueue(state, cmd_kind::SET_GRAPH, graph_json, max_plugin_nodes)
+    let max_plugin_nodes = crate::graph_policy::authorize_session_graph(
+        &request.graph,
+        has_pro_license(license),
+        capabilities,
+    )?;
+    let mut payload_value = serde_json::to_value(&request).map_err(|e| e.to_string())?;
+    payload_value["preserve_plugin_instances"] = serde_json::Value::Bool(preserve_plugin_instances);
+    let payload = serde_json::to_string(&payload_value).map_err(|e| e.to_string())?;
+
+    // Register BEFORE enqueue so a very fast native completion cannot outrun
+    // the waiter (§B1). The capacity-1 channel makes the pump's send
+    // non-blocking even if the IPC future was already dropped.
+    let request_id = allocate_command_id(state);
+    let (sender, receiver) =
+        std::sync::mpsc::sync_channel::<Result<NativeApplyResult, String>>(1);
+    state
+        .pending_applies
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(
+            request_id,
+            PendingApply {
+                request: request.clone(),
+                sender,
+            },
+        );
+
+    if let Err(error) = enqueue_with_id(
+        state,
+        cmd_kind::APPLY_AUDIO_SESSION,
+        request_id,
+        payload,
+        max_plugin_nodes,
+    ) {
+        // Never accepted: remove the waiter so a stray result carrying this
+        // ID cannot resolve it later, and report the enqueue failure now.
+        if let Ok(mut pending) = state.pending_applies.lock() {
+            pending.remove(&request_id);
+        }
+        return Err(error);
+    }
+
+    // No engine, pending-map, settings, or session_request lock is held
+    // across the wait: the transaction can take several seconds (a
+    // WASAPI-exclusive cadence re-probe). There is deliberately no finite
+    // timeout — a naive timeout could fail the IPC while native is still
+    // inside a driver call and later commits (plan timeout policy; UI-08
+    // adds cancellation).
+    let received = tauri::async_runtime::spawn_blocking(move || receiver.recv())
+        .await
+        .map_err(|e| format!("{ENGINE_STOPPED_APPLY_MESSAGE}: {e}"))?;
+
+    match received {
+        Ok(Ok(result)) => apply_result_outcome(result),
+        // Pump-shutdown orphan guard delivered the failure.
+        Ok(Err(message)) => Err(message),
+        // Sender dropped without a result: still an orphan, never success.
+        Err(_) => Err(ENGINE_STOPPED_APPLY_MESSAGE.to_owned()),
+    }
+}
+
+/// Event-pump apply-result coordinator (WIN-11 §B4). Converts one drained
+/// native result, removes the matching waiter, applies the `session_request`
+/// commit/retain/clear rule (§B3) BEFORE waking the waiter, then delivers the
+/// result. Unknown request IDs and unknown status discriminants are logged
+/// and discarded without mutating committed state or waking anyone.
+pub fn resolve_pending_apply(state: &EngineState, raw: ffi::EngineApplyResult) {
+    let Some(result) = NativeApplyResult::from_ffi(raw) else {
+        return;
+    };
+    let pending = state
+        .pending_applies
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&result.request_id));
+    let Some(pending) = pending else {
+        eprintln!(
+            "state: discarding apply result for unregistered request id {}",
+            result.request_id
+        );
+        return;
+    };
+
+    // Commit state before waking the waiter: a successful IPC return implies
+    // Rust's committed session state is already current.
+    if let Ok(mut slot) = state.session_request.write() {
+        match result.status {
+            // Applied: the candidate is now the committed session.
+            NativeApplyStatus::Applied => *slot = Some(pending.request.clone()),
+            // Failed: retain the previous request while native still owns a
+            // live session (rollback case); clear it when no session remains
+            // (first-ever failure or failed rollback).
+            NativeApplyStatus::Failed => {
+                if !result.active_session_available {
+                    *slot = None;
+                }
+            }
+            // Superseded: a newer request owns eventual state — never mutate.
+            NativeApplyStatus::Superseded => {}
+        }
+    }
+
+    if result.status != NativeApplyStatus::Applied {
+        // Diagnostics: the IPC error carries code/message; the log adds the
+        // transaction generation and rollback outcome for postmortems.
+        eprintln!(
+            "state: apply request {} (generation {}) completed {:?}: active_session_available={} rollback_attempted={} rollback_succeeded={} code={}",
+            result.request_id,
+            result.session_generation,
+            result.status,
+            result.active_session_available,
+            result.rollback_attempted,
+            result.rollback_succeeded,
+            result.error_code,
+        );
+    }
+
+    // Every native terminal result travels as Ok; the waiter maps failed/
+    // superseded onto structured IPC errors. A send error only means the IPC
+    // future was dropped (window closed) — the commit above stays
+    // authoritative.
+    let _ = pending.sender.send(Ok(result));
+}
+
+/// Pump-shutdown orphan guard (WIN-11 §B4): fail every still-registered
+/// waiter without committing any candidate request. Native shutdown normally
+/// produces `apply_cancelled` results before this runs; this drain is the
+/// final guarantee that no IPC waiter blocks forever.
+pub fn fail_all_pending_applies(state: &EngineState) {
+    let drained = state
+        .pending_applies
+        .lock()
+        .map(|mut map| map.drain().collect::<Vec<_>>())
+        .unwrap_or_default();
+    for (request_id, pending) in drained {
+        eprintln!(
+            "state: failing orphaned apply waiter for request id {request_id}: engine pump exited"
+        );
+        let _ = pending
+            .sender
+            .send(Err(ENGINE_STOPPED_APPLY_MESSAGE.to_owned()));
+    }
 }
 
 fn enqueue(
@@ -210,11 +557,24 @@ fn enqueue(
     payload: String,
     max_plugin_nodes: u32,
 ) -> Result<(), String> {
+    enqueue_with_id(state, kind, 0, payload, max_plugin_nodes)
+}
+
+/// Like `enqueue` with an explicit command ID. Only the apply transaction
+/// path supplies a nonzero ID (WIN-11); every other command is
+/// non-correlated and uses zero.
+fn enqueue_with_id(
+    state: &EngineState,
+    kind: u32,
+    id: u64,
+    payload: String,
+    max_plugin_nodes: u32,
+) -> Result<(), String> {
     validate_engine_command_payload_size(payload.len())?;
     state.lifecycle.ensure_engine_work_allowed()?;
     let cmd = ffi::EngineCommand {
         kind,
-        id: 0,
+        id,
         payload,
         max_plugin_nodes,
     };
@@ -248,6 +608,30 @@ mod tests {
     }
 
     #[test]
+    fn voicemeeter_engine_state_payload_matches_the_native_gate_contract() {
+        // The native side compares `observability` against the exact wire string
+        // "disconnected"; serde snake_case is what produces it.
+        let stopped = voicemeeter_engine_state_payload(VmObservability::Disconnected, 0);
+        assert_eq!(
+            stopped,
+            r#"{"observability":"disconnected","option_sample_rate_hz":0}"#
+        );
+
+        // Neither of the other two states may read as "disconnected", or a
+        // running session would be muted with no way to recover.
+        let live = voicemeeter_engine_state_payload(VmObservability::Connected, 48_000);
+        assert_eq!(
+            live,
+            r#"{"observability":"connected","option_sample_rate_hz":48000}"#
+        );
+        let unavailable = voicemeeter_engine_state_payload(VmObservability::Unavailable, 0);
+        assert_eq!(
+            unavailable,
+            r#"{"observability":"unavailable","option_sample_rate_hz":0}"#
+        );
+    }
+
+    #[test]
     fn command_payload_limit_uses_utf8_bytes_and_accepts_the_boundary() {
         assert_eq!(MAX_ENGINE_COMMAND_PAYLOAD_BYTES, 16 * 1024 * 1024);
         assert!(validate_engine_command_payload_size(MAX_ENGINE_COMMAND_PAYLOAD_BYTES).is_ok());
@@ -268,45 +652,31 @@ mod tests {
             event_pump: Mutex::new(None),
             open_editors: Mutex::new(std::collections::HashSet::new()),
             lifecycle: Arc::new(ApplicationLifecycle::new(false)),
+            device_catalog: RwLock::new(DeviceCatalogCache::default()),
+            device_capabilities: RwLock::new(None),
+            voicemeeter_observation: RwLock::new(None),
+            session_request: RwLock::new(None),
+            next_command_id: AtomicU64::new(1),
+            pending_applies: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Regression test for the removed generic `send_command` IPC bridge, which
-    /// mapped the string `"set_graph"` onto `cmd_kind::SET_GRAPH` and forwarded
-    /// the payload without ever consulting the license.
     #[test]
-    fn the_generic_enqueue_path_refuses_to_carry_a_graph() {
+    fn the_generic_enqueue_path_refuses_to_carry_a_session() {
         let state = detached_state();
-        let graph = r#"{"nodes":[],"connections":[]}"#.to_string();
-        let error = enqueue_engine_command(&state, cmd_kind::SET_GRAPH, graph).unwrap_err();
-        assert_eq!(error, UNAUTHORIZED_GRAPH_MESSAGE);
+        let error = enqueue_engine_command(&state, cmd_kind::APPLY_AUDIO_SESSION, "{}".to_string())
+            .unwrap_err();
+        assert_eq!(error, UNAUTHORIZED_SESSION_MESSAGE);
     }
 
-    /// The gate is specific to graphs; unrelated commands still flow through
+    /// The gate is specific to complete sessions; unrelated commands still flow through
     /// (this one fails later, at the uninitialized engine, not at the gate).
     #[test]
-    fn other_command_kinds_are_not_blocked_by_the_graph_gate() {
+    fn other_command_kinds_are_not_blocked_by_the_session_gate() {
         let state = detached_state();
         let error = enqueue_engine_command(&state, cmd_kind::PING, String::new()).unwrap_err();
-        assert_ne!(error, UNAUTHORIZED_GRAPH_MESSAGE);
+        assert_ne!(error, UNAUTHORIZED_SESSION_MESSAGE);
         assert!(error.contains("engine not initialized"));
-    }
-
-    /// A Free installation cannot reach the engine with an over-limit graph even
-    /// through the authorized entry point.
-    #[test]
-    fn authorized_graph_path_still_enforces_the_free_tier_limit() {
-        let state = detached_state();
-        let license = AppLicenseState {
-            state: RwLock::new(None),
-            license_path: PathBuf::new(),
-        };
-        let nodes: Vec<String> = (0..5)
-            .map(|i| format!(r#"{{"id":"p{i}","type":"plugin","path":"c:/p{i}.vst3"}}"#))
-            .collect();
-        let graph = format!(r#"{{"nodes":[{}],"connections":[]}}"#, nodes.join(","));
-        let error = apply_authorized_graph(&state, &license, graph).unwrap_err();
-        assert!(error.contains("Free tier is limited to 4 VST3 nodes"));
     }
 
     #[test]
@@ -316,5 +686,424 @@ mod tests {
             native_command_result(false).unwrap_err(),
             NATIVE_COMMAND_REJECTED_MESSAGE
         );
+    }
+
+    #[test]
+    fn new_command_discriminants_do_not_move_existing_values() {
+        // Pinned with AudioEngine.cpp (spec §4.2 item 3, §9 Phase 1).
+        assert_eq!(cmd_kind::ENUMERATE_DEVICES, 3);
+        assert_eq!(cmd_kind::OPEN_DEVICE, 4);
+        assert_eq!(cmd_kind::CLOSE_DEVICE, 5);
+        assert_eq!(cmd_kind::SET_PARAM, 17);
+        assert_eq!(cmd_kind::PROBE_DEVICE, 18);
+        assert_eq!(cmd_kind::APPLY_AUDIO_SESSION, 19);
+    }
+
+    #[test]
+    fn device_catalog_cache_defaults_to_empty_revision_zero() {
+        let cache = DeviceCatalogCache::default();
+        assert_eq!(cache.revision, 0);
+        assert!(cache.descriptors.is_empty());
+    }
+
+    /// The cache serde shape IS the EVENT_DEVICE_CATALOG payload and the
+    /// `audio-device-catalog` re-emit (spec §5.1); field names are pinned.
+    #[test]
+    fn device_catalog_cache_serializes_with_pinned_field_names() {
+        let cache = DeviceCatalogCache {
+            revision: 3,
+            descriptors: vec![DeviceDescriptor {
+                catalog_id: "sha256:abc".to_string(),
+                backend: crate::audio_config::DeviceBackend::Asio,
+                juce_type_name: "ASIO".to_string(),
+                display_name: "Driver X".to_string(),
+                input_endpoint_id: None,
+                output_endpoint_id: None,
+                container_id: None,
+                input_endpoint_name: Some("Driver X".to_string()),
+                output_endpoint_name: Some("Driver X".to_string()),
+                input_direct_sound_guid: None,
+                output_direct_sound_guid: None,
+                duplex: true,
+                unavailable_reason: None,
+            }],
+        };
+        let value = serde_json::to_value(&cache).expect("serialize");
+        assert_eq!(value["revision"], 3);
+        assert!(value["descriptors"].is_array());
+        assert_eq!(value["descriptors"][0]["catalog_id"], "sha256:abc");
+        let parsed: DeviceCatalogCache =
+            serde_json::from_value(value).expect("deserialize round-trip");
+        assert_eq!(parsed, cache);
+    }
+
+    /// The apply DTO is pinned as `{ "device": ..., "capability_revision":
+    /// ..., "graph": ... }` on both the Tauri command argument and native payload.
+    #[test]
+    fn apply_audio_session_request_uses_pinned_payload_shape() {
+        let request = ApplyAudioSessionRequest {
+            device: AudioDeviceConfig {
+                backend: crate::audio_config::DeviceBackend::Asio,
+                juce_type_name: "ASIO".to_string(),
+                display_name: "Driver X".to_string(),
+                input_endpoint_id: None,
+                output_endpoint_id: None,
+                container_id: None,
+                input_endpoint_name: Some("Driver X".to_string()),
+                output_endpoint_name: Some("Driver X".to_string()),
+                sample_rate_hz: Some(48_000),
+                buffer_size_samples: Some(256),
+                auto_reconnect: true,
+                last_layout_fingerprint: None,
+            },
+            capability_revision: Some(7),
+            graph: serde_json::json!({"nodes": [], "connections": []}),
+        };
+        let value = serde_json::to_value(&request).expect("serialize");
+        assert!(value.get("device").is_some());
+        assert!(value.get("graph").is_some());
+        assert_eq!(value["capability_revision"], 7);
+        let parsed: ApplyAudioSessionRequest =
+            serde_json::from_value(value).expect("deserialize round-trip");
+        assert_eq!(parsed, request);
+
+        // A null revision round-trips as an explicit JSON null.
+        let without_revision = ApplyAudioSessionRequest {
+            capability_revision: None,
+            ..request
+        };
+        let value = serde_json::to_value(&without_revision).expect("serialize");
+        assert!(value["capability_revision"].is_null());
+    }
+
+    /// The session-request slot holds exactly what was last accepted for
+    /// apply; it starts empty until the first successful apply.
+    #[test]
+    fn session_request_state_starts_empty() {
+        let state = detached_state();
+        assert!(state.session_request.read().expect("read").is_none());
+        assert_eq!(
+            state.device_catalog.read().expect("read").revision,
+            0,
+            "catalog cache starts at revision 0"
+        );
+        assert!(state.device_capabilities.read().expect("read").is_none());
+    }
+
+    /* ─── WIN-11 apply-result coordinator ─────────────────────────────── */
+
+    /// A minimal runnable session request: one stereo input + one stereo
+    /// output, exactly the graph the picker submits. Named by display name so
+    /// tests can tell committed requests apart.
+    fn sample_request(name: &str) -> ApplyAudioSessionRequest {
+        ApplyAudioSessionRequest {
+            device: AudioDeviceConfig {
+                backend: crate::audio_config::DeviceBackend::Asio,
+                juce_type_name: "ASIO".to_string(),
+                display_name: name.to_string(),
+                input_endpoint_id: None,
+                output_endpoint_id: None,
+                container_id: None,
+                input_endpoint_name: Some(name.to_string()),
+                output_endpoint_name: Some(name.to_string()),
+                sample_rate_hz: Some(48_000),
+                buffer_size_samples: Some(256),
+                auto_reconnect: true,
+                last_layout_fingerprint: None,
+            },
+            capability_revision: None,
+            graph: serde_json::json!({
+                "nodes": [
+                    { "id": "device-input-1", "type": "input", "num_inputs": 0, "num_outputs": 2,
+                      "device_binding": { "mode": "stereo", "channels": [0, 1] } },
+                    { "id": "device-output-1", "type": "output", "num_inputs": 2, "num_outputs": 0,
+                      "device_binding": { "mode": "stereo", "channels": [0, 1] } },
+                ],
+                "connections": [],
+            }),
+        }
+    }
+
+    fn ffi_result(
+        request_id: u64,
+        status: u8,
+        active_session_available: bool,
+    ) -> ffi::EngineApplyResult {
+        ffi::EngineApplyResult {
+            request_id,
+            session_generation: 0,
+            status,
+            active_session_available,
+            rollback_attempted: false,
+            rollback_succeeded: false,
+            error_code: String::new(),
+            error_message: String::new(),
+        }
+    }
+
+    fn register_pending(
+        state: &EngineState,
+        id: u64,
+        request: ApplyAudioSessionRequest,
+    ) -> std::sync::mpsc::Receiver<Result<NativeApplyResult, String>> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        state
+            .pending_applies
+            .lock()
+            .expect("lock")
+            .insert(id, PendingApply { request, sender });
+        receiver
+    }
+
+    fn committed_name(state: &EngineState) -> Option<String> {
+        state
+            .session_request
+            .read()
+            .expect("read")
+            .as_ref()
+            .map(|request| request.device.display_name.clone())
+    }
+
+    #[test]
+    fn applied_commits_request_before_waiter_wakes() {
+        let state = detached_state();
+        let receiver = register_pending(&state, 1, sample_request("B"));
+
+        resolve_pending_apply(&state, ffi_result(1, 0, true));
+
+        // The waiter can only observe the channel after the coordinator sent,
+        // and the coordinator commits before sending: a successful receive
+        // therefore implies session_request is already B.
+        let result = receiver.recv().expect("delivered").expect("native result");
+        assert_eq!(result.status, NativeApplyStatus::Applied);
+        assert!(apply_result_outcome(result).is_ok());
+        assert_eq!(committed_name(&state).as_deref(), Some("B"));
+        assert!(state.pending_applies.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn failed_with_rollback_retains_previous_request() {
+        let state = detached_state();
+        *state.session_request.write().expect("write") = Some(sample_request("A"));
+        let receiver = register_pending(&state, 2, sample_request("B"));
+
+        let mut raw = ffi_result(2, 1, true);
+        raw.rollback_attempted = true;
+        raw.rollback_succeeded = true;
+        raw.error_code = "device_open_failed".to_string();
+        raw.error_message = "endpoint is held by another driver".to_string();
+        resolve_pending_apply(&state, raw);
+
+        let result = receiver.recv().expect("delivered").expect("native result");
+        let outcome = apply_result_outcome(result);
+        let error = outcome.expect_err("failed result wakes the waiter with Err");
+        // The structured IPC error preserves the native code and message.
+        assert!(error.contains("device_open_failed"));
+        assert!(error.contains("endpoint is held by another driver"));
+        // Line 1 rollback case: the previous committed request is retained.
+        assert_eq!(committed_name(&state).as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn first_failure_clears_session_request() {
+        let state = detached_state();
+        assert!(committed_name(&state).is_none());
+        let receiver = register_pending(&state, 3, sample_request("B"));
+
+        resolve_pending_apply(&state, ffi_result(3, 1, false));
+
+        let result = receiver.recv().expect("delivered").expect("native result");
+        assert!(apply_result_outcome(result).is_err());
+        assert!(committed_name(&state).is_none());
+    }
+
+    #[test]
+    fn rollback_failure_clears_stale_request() {
+        let state = detached_state();
+        *state.session_request.write().expect("write") = Some(sample_request("A"));
+        let receiver = register_pending(&state, 4, sample_request("B"));
+
+        let mut raw = ffi_result(4, 1, false);
+        raw.rollback_attempted = true;
+        raw.rollback_succeeded = false;
+        raw.error_message =
+            "candidate failed | rollback of the previous session failed: reopen error".to_string();
+        resolve_pending_apply(&state, raw);
+
+        let result = receiver.recv().expect("delivered").expect("native result");
+        assert!(apply_result_outcome(result).is_err());
+        // No active session remains: the stale request must be cleared.
+        assert!(committed_name(&state).is_none());
+    }
+
+    #[test]
+    fn superseded_result_does_not_mutate_committed_request() {
+        let state = detached_state();
+        *state.session_request.write().expect("write") = Some(sample_request("A"));
+        let receiver = register_pending(&state, 5, sample_request("B"));
+
+        let mut raw = ffi_result(5, 2, false);
+        raw.error_code = "apply_superseded".to_string();
+        raw.error_message = "superseded by a newer apply generation".to_string();
+        resolve_pending_apply(&state, raw);
+
+        let result = receiver.recv().expect("delivered").expect("native result");
+        assert_eq!(result.status, NativeApplyStatus::Superseded);
+        let error = apply_result_outcome(result).expect_err("superseded is an IPC error");
+        assert!(error.contains("apply_superseded"));
+        // A newer request owns eventual state: A stays committed.
+        assert_eq!(committed_name(&state).as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn unknown_result_id_cannot_commit_another_request() {
+        let state = detached_state();
+        let receiver = register_pending(&state, 1, sample_request("B"));
+
+        // An applied result for an ID nobody registered must be discarded.
+        resolve_pending_apply(&state, ffi_result(999, 0, true));
+
+        assert!(
+            state
+                .pending_applies
+                .lock()
+                .expect("lock")
+                .contains_key(&1),
+            "the registered waiter must survive an unrelated result"
+        );
+        assert!(committed_name(&state).is_none());
+        assert!(receiver.try_recv().is_err(), "waiter must not be woken");
+    }
+
+    #[test]
+    fn unknown_status_discriminant_is_rejected_not_reinterpreted() {
+        assert!(NativeApplyResult::from_ffi(ffi_result(1, 3, true)).is_none());
+        assert!(NativeApplyResult::from_ffi(ffi_result(1, 255, false)).is_none());
+
+        let state = detached_state();
+        let receiver = register_pending(&state, 5, sample_request("B"));
+        resolve_pending_apply(&state, ffi_result(5, 3, true));
+        // The waiter stays registered and unwoken; nothing was committed.
+        assert!(state.pending_applies.lock().expect("lock").contains_key(&5));
+        assert!(committed_name(&state).is_none());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn native_error_strings_survive_result_conversion() {
+        let mut raw = ffi_result(9, 1, false);
+        raw.session_generation = 42;
+        raw.rollback_attempted = true;
+        raw.error_code = "exclusive_cadence_unsafe".to_string();
+        raw.error_message = "cadence probe failed at 22050 Hz".to_string();
+
+        let parsed = NativeApplyResult::from_ffi(raw).expect("valid discriminant");
+        assert_eq!(parsed.request_id, 9);
+        assert_eq!(parsed.session_generation, 42);
+        assert_eq!(parsed.status, NativeApplyStatus::Failed);
+        assert!(parsed.rollback_attempted);
+        assert!(!parsed.rollback_succeeded);
+        assert_eq!(parsed.error_code, "exclusive_cadence_unsafe");
+        assert_eq!(parsed.error_message, "cadence probe failed at 22050 Hz");
+
+        // Generation zero is legitimate (validation failures before
+        // generation allocation) and must round-trip.
+        let zero_gen = NativeApplyResult::from_ffi(ffi_result(10, 1, false)).expect("valid");
+        assert_eq!(zero_gen.session_generation, 0);
+    }
+
+    #[test]
+    fn event_pump_shutdown_fails_all_pending_waiters() {
+        let state = detached_state();
+        *state.session_request.write().expect("write") = Some(sample_request("A"));
+        let r1 = register_pending(&state, 1, sample_request("B"));
+        let r2 = register_pending(&state, 2, sample_request("C"));
+        let r3 = register_pending(&state, 3, sample_request("D"));
+
+        fail_all_pending_applies(&state);
+
+        for receiver in [r1, r2, r3] {
+            let error = receiver
+                .recv()
+                .expect("delivered")
+                .expect_err("orphaned waiters fail");
+            assert_eq!(error, ENGINE_STOPPED_APPLY_MESSAGE);
+        }
+        assert!(state.pending_applies.lock().expect("lock").is_empty());
+        // No candidate request may be committed by the shutdown drain.
+        assert_eq!(committed_name(&state).as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn command_ids_are_nonzero_and_monotonic() {
+        let state = detached_state();
+        let first = allocate_command_id(&state);
+        let second = allocate_command_id(&state);
+        let third = allocate_command_id(&state);
+        assert_ne!(first, 0, "zero is reserved for non-correlated commands");
+        assert_eq!(second, first + 1);
+        assert_eq!(third, second + 1);
+    }
+
+    #[test]
+    fn command_id_allocation_skips_zero_on_wrap() {
+        let state = detached_state();
+        state.next_command_id.store(u64::MAX, Ordering::SeqCst);
+        assert_eq!(allocate_command_id(&state), u64::MAX);
+        // The counter wrapped to the reserved zero; allocation must skip it.
+        assert_eq!(allocate_command_id(&state), 1);
+    }
+
+    #[test]
+    fn enqueue_rejection_removes_the_pending_entry() {
+        let state = detached_state();
+        let license = AppLicenseState {
+            state: RwLock::new(None),
+            license_path: PathBuf::new(),
+        };
+        // The detached state has no engine, so enqueue fails after the waiter
+        // was registered — the registration must be rolled back.
+        let error = tauri::async_runtime::block_on(apply_authorized_session(
+            &state,
+            &license,
+            sample_request("B"),
+            None,
+            true,
+        ))
+        .expect_err("engine not initialized");
+        assert!(error.contains("engine not initialized"));
+        assert!(state.pending_applies.lock().expect("lock").is_empty());
+        assert!(committed_name(&state).is_none());
+    }
+
+    #[test]
+    fn waiter_blocks_without_holding_any_coordinator_lock() {
+        // The apply path waits via spawn_blocking(recv) with no locks held.
+        // This reproduces that exact wait shape and proves the main thread
+        // can take every coordinator lock while the waiter is blocked; if the
+        // production wait held any of them, this would deadlock.
+        let state = Arc::new(detached_state());
+        let receiver = register_pending(&state, 4, sample_request("B"));
+        let waiter = std::thread::spawn(move || {
+            tauri::async_runtime::block_on(async move {
+                tauri::async_runtime::spawn_blocking(move || receiver.recv()).await
+            })
+        });
+        // Let the waiter reach the blocking recv, then take every lock the
+        // apply path touches and hold them briefly.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        {
+            let _engine = state.engine.lock().expect("engine lock");
+            let _session = state.session_request.write().expect("session lock");
+            let _pending = state.pending_applies.lock().expect("pending lock");
+        }
+        resolve_pending_apply(&state, ffi_result(4, 0, true));
+        let received = waiter
+            .join()
+            .expect("waiter joined")
+            .expect("spawn_blocking completed")
+            .expect("delivered")
+            .expect("native result");
+        assert_eq!(received.status, NativeApplyStatus::Applied);
     }
 }

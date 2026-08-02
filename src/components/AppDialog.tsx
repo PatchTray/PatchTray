@@ -49,7 +49,10 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
   const secondaryBtnRef = useRef<HTMLButtonElement>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
 
+  const closeTimerRef = useRef<number | null>(null);
+
   const finishClose = useCallback(() => {
+    closeTimerRef.current = null;
     setDialog(null);
     setClosing(false);
   }, []);
@@ -64,8 +67,21 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
       return;
     }
     setClosing(true);
-    window.setTimeout(finishClose, 110);
+    closeTimerRef.current = window.setTimeout(finishClose, 110);
   }, [finishClose]);
+
+  /**
+   * Chained dialogs — a prompt that resolves straight into a confirm — open
+   * inside the previous one's 110ms exit window. Without cancelling that
+   * pending unmount, it fires late and wipes the dialog that just opened.
+   */
+  const cancelPendingClose = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setClosing(false);
+  }, []);
 
   const handleConfirm = useCallback(() => {
     if (!dialog) return;
@@ -161,6 +177,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
   const showAlert = useCallback((options: DialogOptions | string) => {
     return new Promise<void>((resolve) => {
       const opts = normalizeOptions(options, "system // alert");
+      cancelPendingClose();
       setDialog({
         type: "alert",
         confirmLabel: opts.confirmLabel || "ok",
@@ -168,11 +185,12 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
         ...opts,
       });
     });
-  }, []);
+  }, [cancelPendingClose]);
 
   const showConfirm = useCallback((options: DialogOptions | string) => {
     return new Promise<boolean>((resolve) => {
       const opts = normalizeOptions(options, "system // confirm");
+      cancelPendingClose();
       setDialog({
         type: "confirm",
         confirmLabel: opts.confirmLabel || "yes",
@@ -181,11 +199,12 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
         ...opts,
       });
     });
-  }, []);
+  }, [cancelPendingClose]);
 
   const showPrompt = useCallback((options: DialogOptions | string) => {
     return new Promise<string | null>((resolve) => {
       const opts = normalizeOptions(options, "system // prompt");
+      cancelPendingClose();
       setDialog({
         type: "prompt",
         confirmLabel: opts.confirmLabel || "ok",
@@ -194,11 +213,12 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
         ...opts,
       });
     });
-  }, []);
+  }, [cancelPendingClose]);
 
   const showChoice = useCallback((options: ChoiceDialogOptions | string) => {
     return new Promise<"confirm" | "secondary" | "cancel">((resolve) => {
       const opts = normalizeOptions(options, "system // choice") as ChoiceDialogOptions;
+      cancelPendingClose();
       setDialog({
         type: "choice",
         confirmLabel: opts.confirmLabel || "confirm",
@@ -209,7 +229,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
         ...opts,
       });
     });
-  }, []);
+  }, [cancelPendingClose]);
 
   const contextValue = useMemo(() => ({
     alert: showAlert,

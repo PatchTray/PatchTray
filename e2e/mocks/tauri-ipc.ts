@@ -47,12 +47,14 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     set_minimize_to_tray: () => null,
     get_settings: () => ({
       $schema: "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
-      selected_device: "",
+      schema_version: 2,
+      audio_device: null,
       preferences: {
         ui_scale: 100,
         start_with_windows: false,
         minimize_to_system_tray: true,
         hardware_acceleration: true,
+        match_device_sample_rate_on_startup: true,
       },
       plugin_directories: ["C:\\\\Program Files\\\\Common Files\\\\VST3"],
       // E2E defaults to completed so existing browser tests never open the wizard.
@@ -73,12 +75,14 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     // carried over from state the frontend cannot write.
     update_settings: (args) => (args?.next ? { ...args.next, active_preset: "" } : {
       $schema: "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
-      selected_device: "",
+      schema_version: 2,
+      audio_device: null,
       preferences: {
         ui_scale: 100,
         start_with_windows: false,
         minimize_to_system_tray: true,
         hardware_acceleration: true,
+        match_device_sample_rate_on_startup: true,
       },
       plugin_directories: ["C:\\\\Program Files\\\\Common Files\\\\VST3"],
       setup: {
@@ -94,8 +98,42 @@ export const setupTauriMocks = `(function setupTauriMocks() {
       },
       active_preset: "",
     }),
-    enumerate_devices: () => null,
-    open_device: () => null,
+    // General Device I/O (Phase 1): the scan answer is asynchronous — the
+    // catalog arrives as an 'audio-device-catalog' event. The default catalog
+    // is empty; tests populate it via emitMockEvent('audio-device-catalog', …).
+    enumerate_devices: () => {
+      setTimeout(() => {
+        if (typeof window.__TAURI_MOCK_EMIT__ === "function") {
+          window.__TAURI_MOCK_EMIT__("audio-device-catalog", { revision: 1, descriptors: [] });
+        }
+      }, 0);
+      return null;
+    },
+    // Lazy probe (§3.2): answers with generic stereo capabilities echoing the
+    // probed descriptor's catalog_id, emitted as 'audio-device-capabilities'.
+    probe_device: (args) => {
+      const descriptor = (args && args.descriptor) || {};
+      setTimeout(() => {
+        if (typeof window.__TAURI_MOCK_EMIT__ === "function") {
+          window.__TAURI_MOCK_EMIT__("audio-device-capabilities", {
+            catalog_id: descriptor.catalog_id || "",
+            capability_revision: 1,
+            input_channel_names: ["Input 1", "Input 2"],
+            output_channel_names: ["Output 1", "Output 2"],
+            sample_rates_hz: [44100, 48000],
+            buffer_sizes_samples: [128, 256, 512],
+            default_sample_rate_hz: 48000,
+            default_buffer_size_samples: 256,
+            has_control_panel: true,
+            vm_profile: null,
+            vm_observability: "unavailable",
+            layout_fingerprint: "mock-fingerprint",
+          });
+        }
+      }, 0);
+      return null;
+    },
+    apply_audio_session: () => null,
     close_device: () => null,
     load_plugin: () => null,
     get_plugin_state: () => null,
@@ -104,9 +142,8 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     set_param: () => null,
     open_plugin_editor: () => null,
     close_plugin_editor: () => null,
-    set_graph: () => null,
     save_preset: () => null,
-    load_preset: () => '{"nodes":[],"edges":[]}',
+    load_preset: () => '{"nodes":[],"connections":[]}',
     list_presets: () => ["Default", "Vocal Chain", "Guitar Rig"],
     delete_preset: () => null,
     rename_preset: () => null,

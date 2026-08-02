@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Telemetry } from "../types";
+import { ioMeterStore } from "../stores/ioMeterStore";
 
 interface IOPanelProps {
   telemetry: Telemetry;
@@ -98,6 +99,25 @@ export function IOPanel({
       setOutClipped(true);
     }
   }, [telemetry]);
+
+  // Phase 4 master view: max peak/RMS over every active hardware channel.
+  // Store callbacks mutate animation targets directly; React only participates
+  // when a clip indicator latches.
+  useEffect(() => {
+    const input = ioMeterStore.subscribeAggregate("input", (value) => {
+      const s = animState.current;
+      s.targetInPeakL = s.targetInPeakR = ampToDb(value.peak);
+      s.targetInRmsL = s.targetInRmsR = ampToDb(value.rms);
+      if (value.clipped) setInClipped(true);
+    });
+    const output = ioMeterStore.subscribeAggregate("output", (value) => {
+      const s = animState.current;
+      s.targetOutPeakL = s.targetOutPeakR = ampToDb(value.peak);
+      s.targetOutRmsL = s.targetOutRmsR = ampToDb(value.rms);
+      if (value.clipped) setOutClipped(true);
+    });
+    return () => { input(); output(); };
+  }, []);
 
 
   useEffect(() => {

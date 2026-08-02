@@ -15,6 +15,7 @@ pub fn inject_preset_schema(value: &mut serde_json::Value) {
             "$schema".to_string(),
             serde_json::Value::String(PRESET_SCHEMA_URL.to_string()),
         );
+        obj.insert("schema_version".to_string(), serde_json::Value::from(2));
     }
 }
 
@@ -97,6 +98,7 @@ pub fn preset_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{}.json", encode_preset_filename(name)))
 }
 
+#[allow(dead_code)]
 pub fn vst3_node_count(graph_json: &str) -> Result<usize, String> {
     let graph: serde_json::Value = serde_json::from_str(graph_json).map_err(|e| e.to_string())?;
     Ok(graph
@@ -112,7 +114,8 @@ pub fn vst3_node_count(graph_json: &str) -> Result<usize, String> {
 }
 
 pub fn merge_ui_graph(engine_graph: &str, ui_graph: &str) -> Result<String, String> {
-    let mut engine: serde_json::Value = serde_json::from_str(engine_graph).map_err(|e| e.to_string())?;
+    let mut engine: serde_json::Value =
+        serde_json::from_str(engine_graph).map_err(|e| e.to_string())?;
     let ui: serde_json::Value = serde_json::from_str(ui_graph).map_err(|e| e.to_string())?;
 
     let ui_nodes = ui
@@ -120,6 +123,10 @@ pub fn merge_ui_graph(engine_graph: &str, ui_graph: &str) -> Result<String, Stri
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+
+    if let Some(affinity) = ui.get("device_affinity").cloned() {
+        engine["device_affinity"] = affinity;
+    }
 
     if let Some(nodes) = engine.get_mut("nodes").and_then(|v| v.as_array_mut()) {
         for node in nodes {
@@ -139,6 +146,9 @@ pub fn merge_ui_graph(engine_graph: &str, ui_graph: &str) -> Result<String, Stri
                 }
                 if let Some(selected_channels) = ui_node.get("selectedChannels").cloned() {
                     node["selectedChannels"] = selected_channels;
+                }
+                if let Some(device_binding) = ui_node.get("device_binding").cloned() {
+                    node["device_binding"] = device_binding;
                 }
                 if let Some(param_pages) = ui_node.get("paramPages").cloned() {
                     node["paramPages"] = param_pages;
@@ -193,6 +203,29 @@ mod tests {
         assert_eq!(v["nodes"][0]["pluginLabel"], "My Cool Plugin");
         assert_eq!(v["nodes"][0]["x"], 10.0);
         assert_eq!(v["nodes"][0]["path"], "C:/x/MyPlugin.vst3");
+    }
+
+    #[test]
+    fn merge_ui_graph_persists_device_affinity() {
+        let engine = r#"{"nodes":[],"connections":[]}"#;
+        let ui = r#"{
+            "device_affinity": {
+                "backend": "asio",
+                "juce_type_name": "ASIO",
+                "input_endpoint_id": null,
+                "output_endpoint_id": null,
+                "container_id": null,
+                "input_endpoint_name": "Multi I/O Test Device",
+                "output_endpoint_name": "Multi I/O Test Device",
+                "layout_fingerprint": "layout-a"
+            },
+            "nodes": [],
+            "connections": []
+        }"#;
+        let out = merge_ui_graph(engine, ui).expect("merge");
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["schema_version"], 2);
+        assert_eq!(value["device_affinity"]["layout_fingerprint"], "layout-a");
     }
 
     #[test]

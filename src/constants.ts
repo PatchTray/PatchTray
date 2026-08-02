@@ -1,17 +1,10 @@
-export const inputChannels = 8;
-export const outputChannels = 8;
 export const FREE_TIER_VST3_NODE_LIMIT = 4;
+export const FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION = 1;
+export const FREE_TIER_IO_UPSELL_MESSAGE =
+  "free tier includes 1 device input node and 1 device output node. unlock pro to add additional i/o nodes";
 
-export const channelNames = [
-  "VM-Insert #1 L (Strip 1 Left)",
-  "VM-Insert #1 R (Strip 1 Right)",
-  "VM-Insert #2 L (Strip 2 Left)",
-  "VM-Insert #2 R (Strip 2 Right)",
-  "VM-Insert #3 L (Strip 3 Left)",
-  "VM-Insert #3 R (Strip 3 Right)",
-  "VM-Insert #4 L (Strip 4 Left)",
-  "VM-Insert #4 R (Strip 4 Right)",
-];
+export const FREE_TIER_PRESET_UPSELL_MESSAGE =
+  "free tier includes 1 preset slot. unlock pro to save variants alongside the preset you already have";
 
 export const eventLabels: Record<number, string> = {
   1: "STATUS",

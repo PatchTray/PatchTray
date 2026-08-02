@@ -60,13 +60,17 @@ add_library(patchtray_engine STATIC
   src/AudioEngine.cpp
   src/AudioEngineCallback.cpp
   src/CrashHandler.cpp
+  src/engine/AudioEngineCadenceProbe.cpp
   src/engine/AudioEngineDevice.cpp
   src/engine/AudioEngineEditor.cpp
   src/engine/AudioEngineGraph.cpp
   src/engine/AudioEngineParameters.cpp
   src/engine/AudioEnginePlugin.cpp
+  src/engine/AudioEngineSession.cpp
+  src/engine/AudioEngineSplitDuplex.cpp
   src/engine/AudioEngineTelemetry.cpp
   src/engine/Diagnostics.cpp
+  src/engine/WindowsEndpointIdentity.cpp
   src/JsonUtils.cpp
   src/ParameterDiscovery.cpp
   src/PluginEditorWindow.cpp
@@ -87,6 +91,14 @@ target_link_libraries(patchtray_engine
     juce::juce_audio_formats
     juce::juce_audio_processors
 )
+
+# cfgmgr32 resolves the CM_Locate_DevNodeW / CM_Get_Parent / CM_Get_Device_IDW
+# parent-devnode walk in WindowsEndpointIdentity.cpp (device_parent). Linked
+# PUBLIC so the test runner, which links only this static archive, inherits it
+# as well; the source also carries a #pragma comment(lib) for standalone TUs.
+if(WIN32)
+  target_link_libraries(patchtray_engine PUBLIC cfgmgr32)
+endif()
 
 target_compile_definitions(patchtray_engine
   PRIVATE
@@ -120,7 +132,15 @@ endif()
 # definitions as the production sources.  The tiny executable below links only
 # patchtray_engine, avoiding a second copy of JUCE's INTERFACE module sources.
 if(PATCHTRAY_BUILD_TESTS)
-  target_sources(patchtray_engine PRIVATE tests/NativeTests.cpp)
+  target_sources(patchtray_engine PRIVATE
+    tests/NativeTests.cpp
+    tests/EndpointIdentityTests.cpp
+    tests/SplitDuplexSessionTests.cpp
+    tests/DeviceCatalogTests.cpp
+    tests/ExclusiveCadenceProbeTests.cpp
+    tests/ApplyResultTests.cpp
+    tests/FakeAudioDevice.h
+  )
   target_compile_definitions(patchtray_engine PRIVATE
     PATCHTRAY_NATIVE_TESTS=1
     PATCHTRAY_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
