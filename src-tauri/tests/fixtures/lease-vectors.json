@@ -1,0 +1,135 @@
+{
+  "schema": 1,
+  "generated_by": "npm run vectors:emit",
+  "warning": "TEST ONLY. This keypair is public. Never use it in any environment.",
+  "public_key_hex": "463d087a6a3a2d7e851fefae3b15d708e311509e5b4deedbf5e160ab5d647724",
+  "domain_prefix": "PatchTray-Lease-v1.",
+  "evaluate_at": 1782950460,
+  "cases": [
+    {
+      "name": "valid_active_perpetual",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.MDL5RDnPmX9gSBZZWn1F5itZ6jaMfWYXLTDNzMVEZdzflsr0n_cOo-hSlSxUyOQXGIEvgMSpVayUcmQwkK6GAg",
+      "valid": true,
+      "expect": {
+        "lid": "lic_00000000-0000-4000-8000-000000000001",
+        "ent": "pro",
+        "exp": 1785542400,
+        "lexp": null
+      }
+    },
+    {
+      "name": "valid_expiring_license_exp_clamped_to_lexp",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzMDM2ODAwLCJleHAiOjE3ODMwMzY4MDAsImxleHAiOjE3ODMwMzY4MDB9.Oag6E5lJ6peogI3dQWTmzbgjKa2wGk0XJLOzuMeqPYnYEeWxPYdvGHLgRFM4hxy4XrFaROkrtWQCHzneOomCBw",
+      "valid": true,
+      "expect": {
+        "lexp": 1783036800,
+        "exp": 1783036800
+      },
+      "note": "exp must be clamped to the license expiry when that is sooner"
+    },
+    {
+      "name": "tampered_payload_field",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.MDL5RDnPmX9gSBZZWn1F5itZ6jaMfWYXLTDNzMVEZdzflsr0n_cOo-hSlSxUyOQXGIEvgMSpVayUcmQwkK6GAg",
+      "valid": false,
+      "reason": "signature",
+      "note": "valid JSON, valid structure, wrong signature"
+    },
+    {
+      "name": "corrupted_payload_bytes",
+      "lease": "eyJ2IjoxLCJraWUiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.MDL5RDnPmX9gSBZZWn1F5itZ6jaMfWYXLTDNzMVEZdzflsr0n_cOo-hSlSxUyOQXGIEvgMSpVayUcmQwkK6GAg",
+      "valid": false,
+      "reason": "malformed",
+      "note": "rejected at parse, before signature verification"
+    },
+    {
+      "name": "tampered_signature_byte",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.MTL5RDnPmX9gSBZZWn1F5itZ6jaMfWYXLTDNzMVEZdzflsr0n_cOo-hSlSxUyOQXGIEvgMSpVayUcmQwkK6GAg",
+      "valid": false,
+      "reason": "signature"
+    },
+    {
+      "name": "truncated_signature",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.MTL5RDnPmX9gSBZZWn1F5itZ6jaMfWYXLTDNzMVEZdw",
+      "valid": false,
+      "reason": "malformed",
+      "note": "Ed25519 signatures are always 64 bytes"
+    },
+    {
+      "name": "three_parts_jws_style",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.MDL5RDnPmX9gSBZZWn1F5itZ6jaMfWYXLTDNzMVEZdzflsr0n_cOo-hSlSxUyOQXGIEvgMSpVayUcmQwkK6GAg.extra",
+      "valid": false,
+      "reason": "malformed",
+      "note": "this is not JWS; exactly two parts"
+    },
+    {
+      "name": "missing_signature_part",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9",
+      "valid": false,
+      "reason": "malformed"
+    },
+    {
+      "name": "signed_by_wrong_key",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.eCr7dvC5KM0m4vvRvcr3XJa3aOIyJeLKWzHAtXIEcg2JtvFrrusI6GKFdL_fKXhc9V07_dIn7fQYcgLvCLP8BA",
+      "valid": false,
+      "reason": "signature",
+      "note": "correctly formed, but not signed by a trusted key"
+    },
+    {
+      "name": "missing_domain_prefix",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.pPsE7dzgl4JRLYW7VYGOGbm6SEZe4EswlOE_SgW7SkDYrgRp-Wjyv5ra7TytHG5DkuRqKHsV1YQAr04z1BM4Dw",
+      "valid": false,
+      "reason": "signature"
+    },
+    {
+      "name": "unknown_kid",
+      "lease": "eyJ2IjoxLCJraWQiOiJub3QtYS10cnVzdGVkLWtleSIsImxpZCI6ImxpY18wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJhaWQiOiJhY3RfMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwiZW50IjoicHJvIiwiZGV2IjoiOWE3ZjNjMmUxZDBiOGE1ZjRlM2QyYzFiMGE5ZjhlN2Q2YzViNGEzOTI4MTcwNmY1ZTRkM2MyYjFhMDkxODI3MyIsIm1heCI6Miwic3QiOiJhY3RpdmUiLCJpYXQiOjE3ODI5NTA0MDAsInJlZiI6MTc4MzU1NTIwMCwiZXhwIjoxNzg1NTQyNDAwLCJsZXhwIjpudWxsfQ.cYWgleT7Hxw2Zke5FTRU52tJkVZy7dQ2WPno9CElAa5-W078Kx2OnEwIxoouKz5VLyEb9531JUn20gek-5xrAQ",
+      "valid": false,
+      "reason": "unknown_kid",
+      "note": "must be rejected before any signature work"
+    },
+    {
+      "name": "expired_lease",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc3Nzc2NjQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODI5NTAzOTksImxleHAiOm51bGx9.RolAuAmujaN9Pk-RLDf-Hsbu6_UV-Bx3TBB5REshhUPBgJ7G0X2xUM-s01lAw8u7ji4Yexqy85RZhN50-GFoCw",
+      "valid": false,
+      "reason": "expired"
+    },
+    {
+      "name": "license_expiry_passed",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOjE3ODI5NTAzOTl9.iet0D7YpO_RtCI38KEY1Ixrt8HySWZHJ5oY0z0EedVxd57GO8E8iaOzU-mHZC9jv6Ao8f9Pd8HXs0Z7HFhWvDA",
+      "valid": false,
+      "reason": "expired"
+    },
+    {
+      "name": "status_revoked",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6InJldm9rZWQiLCJpYXQiOjE3ODI5NTA0MDAsInJlZiI6MTc4MzU1NTIwMCwiZXhwIjoxNzg1NTQyNDAwLCJsZXhwIjpudWxsfQ.OOJ4vlDP2eLIJ3AKq-7Wz_0BtfSRGeAcQVn3RCCCJR8lUn1Jm0yI-Ye17j0wnMPWXHNwU9fxR9YWqD7yWIvwDg",
+      "valid": false,
+      "reason": "status"
+    },
+    {
+      "name": "status_suspended",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6InN1c3BlbmRlZCIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.2iKd61WVNHBtS0GxB130gZTqDeax-5f5_325VfDjsmt96b9z2IAS3A5xvYleFSe_CrAtPzysztsnD4MGLv_fDA",
+      "valid": false,
+      "reason": "status"
+    },
+    {
+      "name": "entitlement_not_pro",
+      "lease": "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJmcmVlIiwiZGV2IjoiOWE3ZjNjMmUxZDBiOGE1ZjRlM2QyYzFiMGE5ZjhlN2Q2YzViNGEzOTI4MTcwNmY1ZTRkM2MyYjFhMDkxODI3MyIsIm1heCI6Miwic3QiOiJhY3RpdmUiLCJpYXQiOjE3ODI5NTA0MDAsInJlZiI6MTc4MzU1NTIwMCwiZXhwIjoxNzg1NTQyNDAwLCJsZXhwIjpudWxsfQ.nN3AH0ykhEKP9aCAAbCMXBqroHZbR5VPX24SvUlOSbGJ0Uy1gu8XEiID2FAtvpEIdaNRv-F13cRwvduet36YBw",
+      "valid": false,
+      "reason": "entitlement"
+    },
+    {
+      "name": "schema_version_2",
+      "lease": "eyJ2IjoyLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.7-dAj6sTUY4mCMI9QVhclb__jc0eq5pRiGaDyOAkKUEscnC78S6WkLsK0cq3lEwVICQVWCGHASVTbdEJgtnnCg",
+      "valid": false,
+      "reason": "version",
+      "note": "an older client must refuse a newer schema rather than guess"
+    }
+  ],
+  "key_normalization": [
+    {
+      "input": "PT-4J7QX-8NMD2-KW9R6-CV5HF-3TZB1-YE7WA-QP2NK-M8XVC",
+      "ok": null,
+      "note": "illustrative only; the generated fixtures live in the unit tests"
+    }
+  ]
+}
