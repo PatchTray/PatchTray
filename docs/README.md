@@ -8,12 +8,10 @@ document or automated test.
 
 ## Audio and routing
 
-- [`handoff/general-device-io.md`](handoff/general-device-io.md) — active
-  continuation state; remove after UPD-01/UPD-02 pass and the feature lands.
 - [`general-device-io-plan.md`](general-device-io-plan.md) — architecture,
   persistence schemas, backend rules, error contracts, and release criteria.
 - [`general-device-io-checklist.md`](general-device-io-checklist.md) — concise
-  acceptance record and the remaining manual checks.
+  acceptance record and automated verification results.
 - [`wasapi-exclusive-advisory-cadence-policy.md`](wasapi-exclusive-advisory-cadence-policy.md)
   — current authority for WASAPI Exclusive buffer and instability behavior.
 - [`voicemeeter-audio-pipeline.html`](voicemeeter-audio-pipeline.html) — visual
