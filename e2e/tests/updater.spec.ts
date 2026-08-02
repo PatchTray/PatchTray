@@ -127,10 +127,24 @@ async function waitForUpdatePanel(page: Page) {
   return panel;
 }
 
-/** Open the update available action from the status bar into Settings. */
+/**
+ * Verify update availability is card-first, then dismiss the card to reveal
+ * the persistent status-bar action.
+ */
+async function dismissAvailableUpdateCard(page: Page) {
+  const updatePanel = page.locator('aside[aria-label="update status"]');
+  const statusButton = page.getByRole('button', { name: 'update 0.2.0 available' });
+
+  await expect(updatePanel).toBeVisible({ timeout: 15000 });
+  await expect(statusButton).not.toBeVisible();
+  await updatePanel.getByRole('button', { name: 'dismiss' }).click();
+  await expect(updatePanel).not.toBeVisible();
+  await expect(statusButton).toBeVisible();
+}
+
+/** Click the revealed update action and return the About settings panel. */
 async function openAvailableUpdateSettings(page: Page) {
   const statusButton = page.getByRole('button', { name: 'update 0.2.0 available' });
-  await expect(statusButton).toBeVisible({ timeout: 15000 });
   await statusButton.click();
 
   const updatesPanel = page.locator('#settings-panel-about');
@@ -180,7 +194,12 @@ test.describe('Updater / Recovery UI', () => {
     const updatesPanel = page.locator('#settings-panel-about');
     await expect(updatesPanel).toContainText('update available');
     await expect(updatesPanel).toContainText('patchtray 0.2.0');
-    await expect(page.getByRole('button', { name: 'update 0.2.0 available' })).toBeVisible();
+    await dismissAvailableUpdateCard(page);
+
+    // A user-initiated recheck re-arms the card-first experience, even after
+    // the previous availability card was dismissed.
+    await page.getByRole('button', { name: 'check for updates' }).click();
+    await dismissAvailableUpdateCard(page);
   });
 });
 
@@ -191,10 +210,12 @@ test.describe('Update available', () => {
   test('status bar action opens update settings', async ({ page }) => {
     await waitForBootShieldGone(page);
 
-    // Availability no longer opens a floating canvas notice.
-    await expect(page.locator('aside[aria-label="update status"]')).not.toBeVisible();
+    await dismissAvailableUpdateCard(page);
 
     const updatesPanel = await openAvailableUpdateSettings(page);
+
+    // Verify Settings opens directly on About.
+    await expect(page.getByRole('tab', { name: 'about' })).toHaveAttribute('aria-selected', 'true');
 
     // Verify version 0.2.0 is shown.
     await expect(updatesPanel.locator('text=0.2.0')).toBeVisible();
@@ -208,6 +229,9 @@ test.describe('Update available', () => {
     await expect(updatesPanel.locator('button', { hasText: 'install update' })).toBeVisible();
     await expect(updatesPanel.locator('button', { hasText: 'check for updates' })).toBeVisible();
 
+    // Opening Settings does not consume the persistent status action.
+    await expect(page.getByRole('button', { name: 'update 0.2.0 available' })).toBeVisible();
+
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'update-available.png') });
   });
 });
@@ -219,11 +243,18 @@ test.describe('Update install', () => {
   test('progress and installing state', async ({ page }) => {
     await waitForBootShieldGone(page);
 
+    await dismissAvailableUpdateCard(page);
     const updatesPanel = await openAvailableUpdateSettings(page);
+
+    const statusButton = page.getByRole('button', { name: 'update 0.2.0 available' });
+    await expect(statusButton).toBeVisible();
 
     const installButton = updatesPanel.locator('button', { hasText: 'install update' });
     await expect(installButton).toBeVisible();
     await installButton.click();
+
+    // Installation owns the update UI from this point onward.
+    await expect(statusButton).not.toBeVisible();
 
     // Installation progress remains a high-visibility system notice.
     const updatePanel = await waitForUpdatePanel(page);
@@ -235,7 +266,6 @@ test.describe('Update install', () => {
       downloaded_bytes: 500000,
       total_bytes: 1000000,
     });
-    await page.waitForTimeout(300);
 
     // Verify progress bar is visible and shows 50%.
     const progressbar = page.locator('[role="progressbar"]');
@@ -252,7 +282,6 @@ test.describe('Update install', () => {
       downloaded_bytes: 1000000,
       total_bytes: 1000000,
     });
-    await page.waitForTimeout(300);
 
     // Verify progress shows 100%.
     await expect(progressbar).toHaveAttribute('aria-valuenow', '100');
@@ -262,7 +291,6 @@ test.describe('Update install', () => {
       phase: 'verifying',
       version: '0.2.0',
     });
-    await page.waitForTimeout(300);
     await expect(page.locator('text=verifying download')).toBeVisible();
 
     // Preparing phase.
@@ -270,7 +298,6 @@ test.describe('Update install', () => {
       phase: 'preparing',
       version: '0.2.0',
     });
-    await page.waitForTimeout(300);
     await expect(page.locator('text=preparing safe shutdown')).toBeVisible();
 
     // Installing phase.
@@ -278,7 +305,6 @@ test.describe('Update install', () => {
       phase: 'installing',
       version: '0.2.0',
     });
-    await page.waitForTimeout(300);
     await expect(page.locator('text=starting installer')).toBeVisible();
 
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'update-installing.png') });
@@ -292,6 +318,7 @@ test.describe('Update error', () => {
   test('error panel shows', async ({ page }) => {
     await waitForBootShieldGone(page);
 
+    await dismissAvailableUpdateCard(page);
     const updatesPanel = await openAvailableUpdateSettings(page);
 
     const installButton = updatesPanel.locator('button', { hasText: 'install update' });
@@ -305,7 +332,6 @@ test.describe('Update error', () => {
       phase: 'error',
       error: 'download failed: network timeout',
     });
-    await page.waitForTimeout(300);
 
     // Verify error panel appears with the error message.
     await expect(updatePanel.locator('text=update could not finish')).toBeVisible();

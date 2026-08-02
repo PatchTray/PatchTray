@@ -1,7 +1,7 @@
 # General Device I/O Regression Checklist
 
-**Status:** Device I/O acceptance complete; updater UX checks remain
-**Last consolidated:** 2026-08-01
+**Status:** Complete
+**Last consolidated:** 2026-08-02
 **Feature branch:** `feat/general-device-io`
 **Detailed design:** [`general-device-io-plan.md`](general-device-io-plan.md)
 **Current cadence contract:** [`wasapi-exclusive-advisory-cadence-policy.md`](wasapi-exclusive-advisory-cadence-policy.md)
@@ -144,10 +144,10 @@ and automatic recovery policies.
 - [x] CAD-07 — **PASS:** raw WASAPI discontinuity counters remain diagnostic-only.
 - [x] CAD-08 — **PASS:** 48 kHz / 480 samples is clean on the Focusrite rig; lower buffers may audibly degrade and remain under user control.
 
-## 12. Remaining updater UX checks
+## 12. Updater UX checks
 
-- [ ] UPD-01 — **OPEN:** implement and verify the agreed A→B update flow: show a dismissible floating update card first; after dismissal, keep only the status-bar update action until installation. Update the stale E2E assertion to cover card visible → dismiss → card gone while status action remains.
-- [ ] UPD-02 — **OPEN:** click the status-bar action and verify Settings → About opens with version, release notes, Check, and Install controls.
+- [x] UPD-01 — **PASS:** an available update shows the dismissible floating card first; dismissal reveals the persistent status-bar action, a user recheck re-arms the card, and installation removes the action.
+- [x] UPD-02 — **PASS:** the revealed status-bar action opens Settings → About with version, release notes, Check, and Install controls.
 
 ## Durable regression contracts
 
@@ -163,7 +163,12 @@ Keep these invariants covered when changing device/session code:
 
 ## Last recorded automated verification
 
+- Updater Chromium E2E (`npm run e2e -- e2e/tests/updater.spec.ts`): **9/9 PASS**.
+- TypeScript compile and Vite production build (`npm run build`): **PASS**.
+- Whitespace validation (`git diff --check`): **PASS**.
+
+Previously recorded device I/O acceptance:
+
 - Native C++ Release build and complete native test suite: **PASS**.
 - Rust test suite: **PASS**; hardware-only tests ignored as designed.
-- TypeScript compile and Vite production build: **PASS**.
 - Focused Chromium device-picker and startup coverage, including advisory cadence and toast-rate limiting: **29/29 PASS**.

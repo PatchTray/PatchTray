@@ -3354,7 +3354,7 @@ function App() {
         pluginLatencyMs={pluginLatencyMs}
         hardwareLatencyMs={hardwareLatencyMs}
         onOpenSettings={() => { setSettingsOpen(true); }}
-        updateVersion={updateUi.phase === "available" ? updateUi.version : undefined}
+        updateVersion={updateUi.phase === "available" && updateUi.dismissed ? updateUi.version : undefined}
         onOpenUpdates={() => {
           setActiveTab("about");
           setSettingsOpen(true);
