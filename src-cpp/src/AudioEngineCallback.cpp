@@ -117,9 +117,11 @@ void apply_gain_and_meter(float* data,
 }  // namespace
 
 AudioEngineCallback::AudioEngineCallback(TelemetryFIFO<4096>& telemetry_fifo,
+                                         IOMeterFIFO<128>& io_meter_fifo,
                                          std::atomic<double>& input_gain,
                                          std::atomic<double>& output_gain)
     : telemetry_fifo_(telemetry_fifo),
+      io_meter_fifo_(io_meter_fifo),
       input_gain_(input_gain),
       output_gain_(output_gain) {}
 
@@ -129,6 +131,23 @@ void AudioEngineCallback::set_active_plugin(juce::AudioPluginInstance* plugin) n
 
 void AudioEngineCallback::set_graph_snapshot(GraphSnapshot* snapshot) noexcept {
     graph_snapshot_.store(snapshot, std::memory_order_release);
+}
+
+void AudioEngineCallback::set_session_ready(bool ready) noexcept {
+    session_ready_.store(ready, std::memory_order_release);
+}
+
+bool AudioEngineCallback::session_ready() const noexcept {
+    return session_ready_.load(std::memory_order_acquire);
+}
+
+void AudioEngineCallback::set_device_layout(const DeviceIoLayout& layout) noexcept {
+    // Session publication is quiesced while this fixed storage is replaced.
+    layout_generation_ = layout.generation;
+    input_absolute_count_ = std::min<int>(layout.active_input_channels.size(), input_absolute_channels_.size());
+    output_absolute_count_ = std::min<int>(layout.active_output_channels.size(), output_absolute_channels_.size());
+    for (int i = 0; i < input_absolute_count_; ++i) input_absolute_channels_[i] = layout.active_input_channels[i];
+    for (int i = 0; i < output_absolute_count_; ++i) output_absolute_channels_[i] = layout.active_output_channels[i];
 }
 
 void AudioEngineCallback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
@@ -141,6 +160,9 @@ void AudioEngineCallback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
     output_channels_.store(device != nullptr ? device->getActiveOutputChannels().countNumberOfSetBits() : 0,
                              std::memory_order_release);
     xrun_count_.store(0, std::memory_order_release);
+    device_error_.store(false, std::memory_order_release);
+    last_callback_time_ms_.store(static_cast<std::uint64_t>(juce::Time::currentTimeMillis()),
+                                 std::memory_order_release);
     // Note: do NOT reset telemetry_fifo_ here. Resetting the FIFO on every
     // device start wipes pending telemetry records before the control thread
     // can consume them, causing publish_telemetry to see count==0.
@@ -149,17 +171,27 @@ void AudioEngineCallback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
     // If this never logs while isPlaying()==true, JUCE started the device
     // stream but never wired up our AudioIODeviceCallback (H1/H5).
     const auto prev_cb = callback_count_.load(std::memory_order_relaxed);
+    const auto start_generation =
+        start_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
     about_to_start_called_.store(true, std::memory_order_release);
     stopped_called_.store(false, std::memory_order_release);
-    dbg_logf("audioDeviceAboutToStart: device=%p sr=%.1f bs=%d inCh=%d outCh=%d prev_callback_count=%llu",
+    dbg_logf("audioDeviceAboutToStart: device=%p sr=%.1f bs=%d inCh=%d outCh=%d prev_callback_count=%llu start_gen=%llu",
              static_cast<void*>(device), sr, bs,
              device != nullptr ? device->getActiveInputChannels().countNumberOfSetBits() : 0,
              device != nullptr ? device->getActiveOutputChannels().countNumberOfSetBits() : 0,
-             static_cast<unsigned long long>(prev_cb));
+             static_cast<unsigned long long>(prev_cb),
+             static_cast<unsigned long long>(start_generation));
     pg_count_.store(0, std::memory_order_relaxed);
 }
 
 void AudioEngineCallback::audioDeviceStopped() {
+    // This callback is JUCE's earliest authoritative stream-transition
+    // signal. Mute before publishing any other lifecycle state so a driver
+    // that immediately calls audioDeviceAboutToStart at a new format cannot
+    // process even one buffer through plug-ins prepared for the old format.
+    // The message thread explicitly re-enables the session only after every
+    // hosted instance has completed its in-place reprepare.
+    session_ready_.store(false, std::memory_order_release);
     sample_rate_.store(0.0, std::memory_order_release);
     buffer_size_.store(0, std::memory_order_release);
     input_channels_.store(0, std::memory_order_release);
@@ -176,12 +208,26 @@ void AudioEngineCallback::audioDeviceStopped() {
              static_cast<unsigned long long>(cb));
 }
 
+void AudioEngineCallback::audioDeviceError(const juce::String&) {
+    // A driver error may be followed by callbacks before the control-thread
+    // watchdog observes it. Apply the same immediate transition mute as the
+    // normal stopped lifecycle.
+    session_ready_.store(false, std::memory_order_release);
+    device_error_.store(true, std::memory_order_release);
+}
+
 void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
                                                            int numInputChannels,
                                                            float* const* outputChannelData,
                                                            int numOutputChannels,
                                                            int numSamples,
                                                            const juce::AudioIODeviceCallbackContext&) {
+    // FTZ/DAZ floating-point mode is thread-local on Windows. Enabling it in
+    // the engine constructor affects the message thread only; hosted VST DSP
+    // runs here on the ASIO callback thread. Reverb/delay/modulation tails can
+    // otherwise enter the denormal range, stall the callback, and crackle even
+    // though direct Input -> Output routing stays clean.
+    const juce::ScopedNoDenormals no_denormals;
     const auto start = juce::Time::getHighResolutionTicks();
     // RISK 2: acq_rel (not relaxed) so the two-phase quiesce in set_graph has a
     // formal happens-before relationship on non-TSO targets (e.g. ARM64 Windows).
@@ -210,6 +256,20 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     const auto input_gain = static_cast<float>(input_gain_.load(std::memory_order_relaxed));
     const auto output_gain = static_cast<float>(output_gain_.load(std::memory_order_relaxed));
 
+    // A session transaction removes publication authority before changing a
+    // device, layout, format, or graph. Silence is mandatory here: falling
+    // through to the legacy no-graph passthrough would expose live hardware
+    // while the snapshot and dense callback layout disagree.
+    if (!session_ready_.load(std::memory_order_acquire)) {
+        for (int ch = 0; ch < numOutputChannels; ++ch) {
+            if (auto* out = outputChannelData != nullptr ? outputChannelData[ch] : nullptr) {
+                juce::FloatVectorOperations::clear(out, numSamples);
+            }
+        }
+        completed_callback_count_.store(n, std::memory_order_release);
+        return;
+    }
+
     double in_peak_l = 0.0;
     double in_peak_r = 0.0;
     double in_rms_l = 0.0;
@@ -218,6 +278,16 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     const auto* input_r = inputChannelData != nullptr && numInputChannels > 1 ? inputChannelData[1] : nullptr;
     meter_channel(input_l, numSamples, in_peak_l, in_rms_l);
     meter_channel(input_r, numSamples, in_peak_r, in_rms_r);
+    IOMeterRecord io_meters{};
+    io_meters.layout_generation = layout_generation_;
+    io_meters.input_count = static_cast<std::uint32_t>(std::min(input_absolute_count_, numInputChannels));
+    io_meters.output_count = static_cast<std::uint32_t>(std::min(output_absolute_count_, numOutputChannels));
+    for (std::uint32_t slot = 0; slot < io_meters.input_count; ++slot) {
+        double peak = 0.0, rms = 0.0;
+        meter_channel(inputChannelData != nullptr ? inputChannelData[slot] : nullptr, numSamples, peak, rms);
+        io_meters.inputs[slot] = IOMeterValue{input_absolute_channels_[slot], static_cast<float>(peak),
+                                              static_cast<float>(rms), peak >= 1.0};
+    }
 
     // --- Diagnostic: log input buffer state on first few callbacks. ---
     // If input_l/input_r are null, the ASIO driver isn't providing input
@@ -323,6 +393,13 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
         } else {
             apply_gain(out, numSamples, output_gain);
         }
+        if (ch < output_absolute_count_) {
+            double peak = 0.0, rms = 0.0;
+            meter_channel(out, numSamples, peak, rms);
+            io_meters.outputs[static_cast<std::size_t>(ch)] =
+                IOMeterValue{output_absolute_channels_[static_cast<std::size_t>(ch)],
+                             static_cast<float>(peak), static_cast<float>(rms), peak >= 1.0};
+        }
     }
 
     const auto end = juce::Time::getHighResolutionTicks();
@@ -343,6 +420,7 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     const bool pushed = telemetry_fifo_.push(TelemetryRecord{cpu_load, headroom_us, xrun,
                                           in_peak_l, in_peak_r, in_rms_l, in_rms_r,
                                           out_peak_l, out_peak_r, out_rms_l, out_rms_r});
+    io_meter_fifo_.push(io_meters); // bounded drop-new policy; never blocks audio
     // --- Diagnostic: log the first push and any FIFO-full drops. ---
     // If the first push logs but publish_telemetry still sees count==0, the
     // FIFO pop side is broken. If pushes start failing (FIFO full), the
@@ -359,6 +437,7 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     } else if (n == 1) {
         RT_DBG_LOG("telemetry_fifo: first push OK");
     }
+    completed_callback_count_.store(n, std::memory_order_release);
 }
 
 std::uint64_t AudioEngineCallback::xrun_count() const noexcept {
@@ -376,6 +455,14 @@ bool AudioEngineCallback::about_to_start_called() const noexcept {
 
 bool AudioEngineCallback::stopped_called() const noexcept {
     return stopped_called_.load(std::memory_order_acquire);
+}
+
+std::uint64_t AudioEngineCallback::start_generation() const noexcept {
+    return start_generation_.load(std::memory_order_acquire);
+}
+
+bool AudioEngineCallback::consume_device_error() noexcept {
+    return device_error_.exchange(false, std::memory_order_acq_rel);
 }
 
 std::uint64_t AudioEngineCallback::last_callback_time_ms() const noexcept {
@@ -402,6 +489,10 @@ std::uint64_t AudioEngineCallback::completed_graph_generation() const noexcept {
     return completed_graph_generation_.load(std::memory_order_acquire);
 }
 
+std::uint64_t AudioEngineCallback::completed_callback_count() const noexcept {
+    return completed_callback_count_.load(std::memory_order_acquire);
+}
+
 void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                                         const float* const* inputChannelData,
                                         int numInputChannels,
@@ -423,7 +514,7 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
     const auto pg_n = pg_count_.fetch_add(1, std::memory_order_relaxed) + 1;
     if (pg_n == 1) {
         RT_DBG_LOGF("process_graph FIRST CALL: nodes=%zu routes=%zu numIn=%d numOut=%d numSamples=%d",
-                    graph.nodes.size(), graph.device_output_routes.size(),
+                    graph.nodes.size(), graph.compiled_device_outputs.size(),
                     numInputChannels, numOutputChannels, numSamples);
     }
 
@@ -446,12 +537,14 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                 RT_DBG_LOGF("  input node[%zu]: copying min(numIn=%d, num_out=%d) channels",
                             i, numInputChannels, node.num_outputs);
             }
-            for (int ch = 0; ch < std::min(numInputChannels, node.num_outputs); ++ch) {
-                if (inputChannelData != nullptr && inputChannelData[ch] != nullptr) {
-                    copy_with_gain(out_buf.getWritePointer(ch), inputChannelData[ch], workSamples, input_gain);
+            const auto& slots = graph.compiled_input_slots[i];
+            for (int ch = 0; ch < node.num_outputs && ch < static_cast<int>(slots.size()); ++ch) {
+                const int slot = slots[static_cast<std::size_t>(ch)];
+                if (slot >= 0 && slot < numInputChannels && inputChannelData != nullptr && inputChannelData[slot] != nullptr) {
+                    copy_with_gain(out_buf.getWritePointer(ch), inputChannelData[slot], workSamples, input_gain);
                 } else if (pg_n == 1) {
-                    RT_DBG_LOGF("  input node[%zu]: ch%d inputChannelData is NULL — no signal copied",
-                                i, ch);
+                    RT_DBG_LOGF("  input node[%zu]: local ch%d dense slot %d unavailable",
+                                i, ch, slot);
                 }
             }
             continue;
@@ -488,19 +581,21 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
         }
     }
 
-    for (const auto& route : graph.device_output_routes) {
-        if (outputChannelData == nullptr || route.target_channel >= numOutputChannels ||
-            outputChannelData[route.target_channel] == nullptr) {
+    for (const auto& output : graph.compiled_device_outputs) {
+        if (outputChannelData == nullptr || output.callback_slot < 0 ||
+            output.callback_slot >= numOutputChannels ||
+            outputChannelData[output.callback_slot] == nullptr ||
+            output.node >= graph.output_buffers.size()) {
             continue;
         }
-        auto& src = *graph.output_buffers[route.source_node];
+        auto& src = *graph.output_buffers[output.node];
+        if (output.local_channel < 0 || output.local_channel >= src.getNumChannels()) {
+            continue;
+        }
         const int workSamples = std::min(numSamples, src.getNumSamples());
-        // The output buffers were cleared before graph processing.  Add each
-        // compiled route so fan-in to the same device channel is mixed, just
-        // like fan-in to an intermediate node's input buffer.
         juce::FloatVectorOperations::add(
-            outputChannelData[route.target_channel],
-            src.getReadPointer(route.source_channel), workSamples);
+            outputChannelData[output.callback_slot],
+            src.getReadPointer(output.local_channel), workSamples);
     }
 }
 

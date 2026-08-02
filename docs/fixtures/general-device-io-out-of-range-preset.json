@@ -1,0 +1,49 @@
+{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "mv26-input",
+      "type": "input",
+      "path": "",
+      "state": "",
+      "x": 80,
+      "y": 180,
+      "bypassed": false,
+      "num_inputs": 0,
+      "num_outputs": 2,
+      "device_binding": {
+        "mode": "stereo",
+        "channels": [34, 35]
+      }
+    },
+    {
+      "id": "mv26-output",
+      "type": "output",
+      "path": "",
+      "state": "",
+      "x": 760,
+      "y": 180,
+      "bypassed": false,
+      "num_inputs": 2,
+      "num_outputs": 0,
+      "device_binding": {
+        "mode": "stereo",
+        "channels": [0, 1]
+      }
+    }
+  ],
+  "connections": [
+    {
+      "source": "mv26-input",
+      "source_channel": 0,
+      "target": "mv26-output",
+      "target_channel": 0
+    },
+    {
+      "source": "mv26-input",
+      "source_channel": 1,
+      "target": "mv26-output",
+      "target_channel": 1
+    }
+  ]
+}

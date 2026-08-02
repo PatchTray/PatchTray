@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/preset.schema.json",
   "title": "PatchTray Preset Graph",
-  "description": "Routing graph + plugin state document stored at %APPDATA%/io.patchtray.desktop/presets/<name>.json. Engine fields (path, state, channel counts, latency) come from C++ capture; UI fields (layout, portType, param grid) are merged from the frontend.",
+  "description": "Routing graph + plugin state document stored at %APPDATA%/io.patchtray.desktop/presets/<name>.json. Engine fields (path, state, channel counts, latency) come from C++ capture; UI fields (layout, portType, param grid) are merged from the frontend.\n\nGraph version 2 (General Device I/O — docs/general-device-io-plan.md §5.3): documents with schema_version=2 carry a top-level device_affinity object and a device_binding on every input/output node. device_affinity warns about semantic reuse; it does not override the global selected device. Unversioned (v1) presets remain valid: legacy portType/selectedChannels are accepted as deprecated read compatibility and are mapped to device_binding on load without rebasing (missing legacy channels default to [0,1], matching current behavior); loading does not rewrite the user's file, and the migrated in-memory graph is saved as v2 on the next explicit save.",
   "type": "object",
   "additionalProperties": true,
   "required": ["nodes", "connections"],
@@ -12,9 +12,18 @@
       "format": "uri",
       "description": "JSON Schema URL for editor validation (optional at runtime; written by the app on save)."
     },
+    "schema_version": {
+      "type": "integer",
+      "enum": [1, 2],
+      "description": "Graph persistence format version. Absent = v1 (legacy portType/selectedChannels on I/O nodes). 2 = device_affinity + per-node device_binding (General Device I/O §5.3)."
+    },
+    "device_affinity": {
+      "$ref": "#/$defs/deviceAffinity",
+      "description": "§5.3 device affinity for this preset. Warns about semantic reuse; does NOT override the global selected device. Required when schema_version=2."
+    },
     "nodes": {
       "type": "array",
-      "description": "Graph nodes (ASIO I/O + VST3 plugins).",
+      "description": "Graph nodes (device I/O + VST3 plugins).",
       "minItems": 0,
       "items": {
         "$ref": "#/$defs/node"
@@ -34,6 +43,46 @@
       "description": "Total reported graph latency in samples. Present when saved via engine merge path; may be omitted on UI-fallback saves."
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema_version": { "const": 2 }
+        },
+        "required": ["schema_version"]
+      },
+      "then": {
+        "required": ["device_affinity"],
+        "description": "§5.3 rule 1: in v2 graphs, only input/output nodes may contain device_binding, and each must contain it.",
+        "properties": {
+          "nodes": {
+            "items": {
+              "allOf": [
+                {
+                  "if": {
+                    "properties": { "type": { "enum": ["input", "output"] } },
+                    "required": ["type"]
+                  },
+                  "then": {
+                    "required": ["device_binding"]
+                  }
+                },
+                {
+                  "if": {
+                    "properties": { "type": { "const": "plugin" } },
+                    "required": ["type"]
+                  },
+                  "then": {
+                    "not": { "required": ["device_binding"] }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "nodeType": {
       "type": "string",
@@ -43,7 +92,169 @@
     "portType": {
       "type": "string",
       "enum": ["mono", "stereo"],
-      "description": "UI port width for I/O nodes (UI-only; merged onto engine graph)."
+      "deprecated": true,
+      "description": "DEPRECATED (v1): UI port width for I/O nodes. Accepted on load and mapped to device_binding without rebasing; v2 saves write device_binding instead."
+    },
+    "deviceBackend": {
+      "type": "string",
+      "enum": ["asio", "wasapi_shared", "wasapi_exclusive", "wasapi_low_latency", "direct_sound"],
+      "description": "Stable PatchTray backend enum (§3.1). Kernel Streaming and any other value is unsupported (validation V2)."
+    },
+    "juceTypeName": {
+      "type": "string",
+      "enum": ["ASIO", "Windows Audio", "Windows Audio (Exclusive Mode)", "Windows Audio (Low Latency Mode)", "DirectSound"],
+      "description": "Exact JUCE 8.0.14 AudioIODeviceType name; must match the backend per the §3.1 mapping."
+    },
+    "deviceAffinity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "juce_type_name",
+        "input_endpoint_id",
+        "output_endpoint_id",
+        "container_id",
+        "input_endpoint_name",
+        "output_endpoint_name",
+        "layout_fingerprint"
+      ],
+      "description": "§5.3 device affinity recorded with the preset. Endpoint IDs + container ID identify WASAPI/DirectSound devices; ASIO uses its exact driver name. Names are convenience copies only.",
+      "properties": {
+        "backend": {
+          "$ref": "#/$defs/deviceBackend"
+        },
+        "juce_type_name": {
+          "$ref": "#/$defs/juceTypeName",
+          "description": "Exact JUCE type name; cross-type combinations with backend are rejected by the if/then rules below."
+        },
+        "input_endpoint_id": {
+          "type": ["string", "null"],
+          "maxLength": 512,
+          "description": "IMMDevice ID for the capture endpoint (identity, not display). Null for ASIO."
+        },
+        "output_endpoint_id": {
+          "type": ["string", "null"],
+          "maxLength": 512,
+          "description": "IMMDevice ID for the render endpoint (identity, not display). Null for ASIO."
+        },
+        "container_id": {
+          "type": ["string", "null"],
+          "maxLength": 128,
+          "description": "PKEY_Device_ContainerId GUID pairing the split-backend endpoint pair. Null for ASIO."
+        },
+        "input_endpoint_name": {
+          "type": ["string", "null"],
+          "maxLength": 256,
+          "description": "Presentation name / current JUCE create token for the input side. For ASIO, the exact driver name."
+        },
+        "output_endpoint_name": {
+          "type": ["string", "null"],
+          "maxLength": 256,
+          "description": "Presentation name / current JUCE create token for the output side. For ASIO, the exact driver name."
+        },
+        "layout_fingerprint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Fingerprint of the device channel layout at save time (e.g. \"sha256:...\"); affinity metadata, not identity."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "backend": { "const": "asio" } },
+            "required": ["backend"]
+          },
+          "then": {
+            "properties": { "juce_type_name": { "const": "ASIO" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "backend": { "const": "wasapi_shared" } },
+            "required": ["backend"]
+          },
+          "then": {
+            "properties": { "juce_type_name": { "const": "Windows Audio" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "backend": { "const": "wasapi_exclusive" } },
+            "required": ["backend"]
+          },
+          "then": {
+            "properties": { "juce_type_name": { "const": "Windows Audio (Exclusive Mode)" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "backend": { "const": "wasapi_low_latency" } },
+            "required": ["backend"]
+          },
+          "then": {
+            "properties": { "juce_type_name": { "const": "Windows Audio (Low Latency Mode)" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "backend": { "const": "direct_sound" } },
+            "required": ["backend"]
+          },
+          "then": {
+            "properties": { "juce_type_name": { "const": "DirectSound" } }
+          }
+        }
+      ]
+    },
+    "deviceBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "channels"],
+      "description": "§5.3 per-I/O-node device channel binding. channels are unique, ascending, absolute, zero-based device indices. mono = exactly one channel; stereo = exactly two ADJACENT channels [2n, 2n+1] — reversed or cross-pair bindings are invalid. EXPRESSIVENESS GAP: adjacency ([2n,2n+1]) and ascending order cannot be expressed in JSON Schema draft 2020-12; this schema enforces item count (1 for mono, 2 for stereo), uniqueness, and non-negativity only. Adjacency/order and the §5.3 rule-4 invariant (num_outputs of input / num_inputs of output equal binding length) are enforced in Rust (src-tauri/src/audio_config.rs) and frontend preflight.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["mono", "stereo"],
+          "description": "Binding width: mono = 1 channel; stereo = 2 adjacent channels [2n, 2n+1]."
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uniqueItems": true,
+          "minItems": 1,
+          "maxItems": 2,
+          "description": "Unique, ascending, absolute zero-based device channel indices. Count must match mode (1 mono / 2 stereo); stereo adjacency [2n,2n+1] is enforced in code, not here.",
+          "examples": [[0], [2, 3]]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "mode": { "const": "mono" } },
+            "required": ["mode"]
+          },
+          "then": {
+            "properties": {
+              "channels": { "minItems": 1, "maxItems": 1 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "mode": { "const": "stereo" } },
+            "required": ["mode"]
+          },
+          "then": {
+            "properties": {
+              "channels": { "minItems": 2, "maxItems": 2 }
+            }
+          }
+        }
+      ]
     },
     "node": {
       "type": "object",
@@ -53,7 +264,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "Unique node id (e.g. \"asio-input\", \"asio-output\", \"plugin-<timestamp>\")."
+          "description": "Unique node id (e.g. \"device-input\", \"device-output\", \"plugin-<timestamp>\")."
         },
         "type": {
           "$ref": "#/$defs/nodeType"
@@ -74,12 +285,12 @@
         "num_inputs": {
           "type": "integer",
           "minimum": 0,
-          "description": "Input channel count. Input nodes typically use 0; plugins/I/O use selected channel counts."
+          "description": "Input channel count. Input nodes typically use 0; plugins/I/O use selected channel counts. For output nodes in v2 graphs this equals device_binding channel count (§5.3 rule 4; enforced in code)."
         },
         "num_outputs": {
           "type": "integer",
           "minimum": 0,
-          "description": "Output channel count. Output nodes typically use 0; plugins/I/O use selected channel counts."
+          "description": "Output channel count. Output nodes typically use 0; plugins/I/O use selected channel counts. For input nodes in v2 graphs this equals device_binding channel count (§5.3 rule 4; enforced in code)."
         },
         "x": {
           "type": "number",
@@ -89,12 +300,17 @@
           "type": "number",
           "description": "Canvas Y position (UI layout)."
         },
+        "device_binding": {
+          "$ref": "#/$defs/deviceBinding",
+          "description": "§5.3 device channel binding. Required on input/output nodes when the graph is schema_version=2 (see top-level allOf); forbidden on plugin nodes."
+        },
         "portType": {
           "$ref": "#/$defs/portType"
         },
         "selectedChannels": {
           "type": "array",
-          "description": "Hardware channel indices selected for ASIO I/O nodes (UI-only).",
+          "deprecated": true,
+          "description": "DEPRECATED (v1): hardware channel indices selected for I/O nodes (UI-only). Accepted on load and mapped to device_binding without rebasing (missing legacy channels default to [0,1]); v2 saves write device_binding instead.",
           "items": {
             "type": "integer",
             "minimum": 0
@@ -260,6 +476,37 @@
         }
       ],
       "latency_samples": 512
+    },
+    {
+      "$schema": "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/preset.schema.json",
+      "schema_version": 2,
+      "device_affinity": {
+        "backend": "asio",
+        "juce_type_name": "ASIO",
+        "input_endpoint_id": null,
+        "output_endpoint_id": null,
+        "container_id": null,
+        "input_endpoint_name": "Voicemeeter Potato Insert Virtual ASIO",
+        "output_endpoint_name": "Voicemeeter Potato Insert Virtual ASIO",
+        "layout_fingerprint": "sha256:..."
+      },
+      "nodes": [
+        {
+          "id": "input-a",
+          "type": "input",
+          "num_inputs": 0,
+          "num_outputs": 2,
+          "device_binding": { "mode": "stereo", "channels": [2, 3] }
+        },
+        {
+          "id": "output-a",
+          "type": "output",
+          "num_inputs": 2,
+          "num_outputs": 0,
+          "device_binding": { "mode": "stereo", "channels": [2, 3] }
+        }
+      ],
+      "connections": []
     }
   ]
 }

@@ -1,6 +1,3 @@
-export const IO_INPUT_ID = "asio-input";
-export const IO_OUTPUT_ID = "asio-output";
-
 export const TOUR = {
   configureChannels: "configure-channels",
   portConfigDialog: "port-config-dialog",
@@ -15,10 +12,7 @@ export function queryTour(attr: string): Element | null {
   return document.querySelector(`[data-tour="${attr}"]`);
 }
 
-export function queryNodeById(id: string): Element | null {
+export function queryNodeByKind(kind: "input" | "output"): Element | null {
   if (typeof document === "undefined") return null;
-  return (
-    document.querySelector(`.react-flow__node[data-id="${id}"]`) ||
-    document.querySelector(`[data-id="${id}"]`)
-  );
+  return document.querySelector(`[data-node-kind="${kind}"]`);
 }

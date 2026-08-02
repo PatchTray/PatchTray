@@ -1,5 +1,23 @@
 extern int patchtray_run_native_tests();
+extern int patchtray_run_endpoint_identity_tests();
+extern int patchtray_run_split_duplex_session_tests();
+extern int patchtray_run_device_catalog_tests();
+extern int patchtray_run_exclusive_cadence_probe_tests();
+extern int patchtray_run_apply_result_tests();
 
 int main() {
-    return patchtray_run_native_tests();
+    // Run every suite even when an earlier one fails so one CTest invocation
+    // reports all failures at once.
+    const int native = patchtray_run_native_tests();
+    const int endpoint_identity = patchtray_run_endpoint_identity_tests();
+    const int split_duplex_session = patchtray_run_split_duplex_session_tests();
+    const int device_catalog = patchtray_run_device_catalog_tests();
+    const int exclusive_cadence_probe =
+        patchtray_run_exclusive_cadence_probe_tests();
+    const int apply_result = patchtray_run_apply_result_tests();
+    return (native == 0 && endpoint_identity == 0 && split_duplex_session == 0 &&
+            device_catalog == 0 && exclusive_cadence_probe == 0 &&
+            apply_result == 0)
+               ? 0
+               : 1;
 }

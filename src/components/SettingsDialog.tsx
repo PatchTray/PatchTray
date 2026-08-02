@@ -9,12 +9,23 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 
 import type {
+  AudioDeviceConfig,
+  DeviceBinding,
+  DeviceCatalogSnapshot,
+  DeviceCapabilities,
   DeviceState,
   LicenseInfo,
   LicenseRecoveryRequestResult,
   PluginLibraryItem,
+  VoiceMeeterObservation,
 } from "../types";
-import { FREE_TIER_VST3_NODE_LIMIT } from "../constants";
+import {
+  FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION,
+  FREE_TIER_VST3_NODE_LIMIT,
+} from "../constants";
+import { isHeldMutedSession } from "../audio/deviceSessionPresentation";
+import { DevicePicker } from "./DevicePicker";
+import { PanelSection, SwitchField } from "./controls/SettingsFields";
 import type { UpdateUiState } from "./UpdateUi";
 import { LicensesDialog } from "./LicensesDialog";
 import appIcon from "../../src-tauri/icons/32x32.png";
@@ -25,10 +36,15 @@ type SettingsDialogProps = {
   activeTab: SettingsTab;
   onActiveTabChange: (tab: SettingsTab) => void;
   isProActive: boolean;
-  devices: string[];
-  selectedDevice: string;
-  onSelectedDeviceChange: (device: string) => void;
+  sessionGraphJson: string;
+  deviceCatalog?: DeviceCatalogSnapshot | null;
+  deviceCapabilities?: DeviceCapabilities | null;
+  onDeviceApplied?: (config: AudioDeviceConfig, capabilities: DeviceCapabilities) => void;
+  onBindingsRemapped?: (bindings: Record<string, DeviceBinding>) => void;
   deviceState: DeviceState;
+  voiceMeeterObservation?: VoiceMeeterObservation | null;
+  matchDeviceSampleRateOnStartup: boolean;
+  onMatchDeviceSampleRateOnStartupChange: (checked: boolean) => void;
   startWithWindows: boolean;
   onStartWithWindowsChange: (checked: boolean) => void;
   minimizeToTray: boolean;
@@ -59,7 +75,7 @@ type SettingsDialogProps = {
 };
 
 const TABS: { id: SettingsTab; label: string }[] = [
-  { id: "audio", label: "audio device (asio)" },
+  { id: "audio", label: "audio device" },
   { id: "preferences", label: "preferences" },
   { id: "plugins", label: "plugins" },
   { id: "license", label: "license & pro tiers" },
@@ -70,10 +86,10 @@ export function SettingsDialog({
   activeTab,
   onActiveTabChange,
   isProActive,
-  devices,
-  selectedDevice,
-  onSelectedDeviceChange,
   deviceState,
+  voiceMeeterObservation,
+  matchDeviceSampleRateOnStartup,
+  onMatchDeviceSampleRateOnStartupChange,
   startWithWindows,
   onStartWithWindowsChange,
   minimizeToTray,
@@ -101,6 +117,11 @@ export function SettingsDialog({
   onCheckForUpdates,
   onInstallUpdate,
   onReplayGuide,
+  sessionGraphJson,
+  deviceCatalog,
+  deviceCapabilities,
+  onDeviceApplied,
+  onBindingsRemapped,
 }: SettingsDialogProps) {
   const tabRefs = useRef<Record<SettingsTab, HTMLButtonElement | null>>({
     audio: null,
@@ -150,9 +171,9 @@ export function SettingsDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-dialog-title"
-        className="w-full max-w-3xl min-h-[480px] max-h-[calc(100%-4rem)] flex flex-col border border-[#e5e5e5]/15 bg-[#0f0e12] overflow-hidden motion-safe:animate-[impeccable-dialog-in_150ms_cubic-bezier(0.16,1,0.3,1)]"
+        className="w-full max-w-[68rem] min-h-[480px] max-h-[calc(100%-4rem)] flex flex-col border border-[#e5e5e5]/15 bg-[#0f0e12] overflow-hidden motion-safe:animate-[impeccable-dialog-in_150ms_cubic-bezier(0.16,1,0.3,1)]"
       >
-        <div className="h-11 border-b border-[#e5e5e5]/10 bg-[#0a090d] flex items-center justify-between px-4 select-none">
+        <div className="h-11 shrink-0 border-b border-[#e5e5e5]/10 bg-[#0a090d] flex items-center justify-between px-4 select-none">
           <div className="flex items-center gap-2">
             <span
               id="settings-dialog-title"
@@ -231,20 +252,30 @@ export function SettingsDialog({
             </div>
           </aside>
 
+          {/* @container so the audio panel can fold its inspector rail back
+              under the catalog when the dialog is too narrow to split. */}
           <main
-            className="flex-1 overflow-y-auto p-6 bg-[#0f0e12] text-[#f5f5f5] lowercase tracking-tight"
+            className={`@container flex-1 min-h-0 bg-[#0f0e12] text-[#f5f5f5] lowercase tracking-tight ${
+              activeTab === "audio" ? "overflow-hidden" : "overflow-y-auto p-6"
+            }`}
           >
             {activeTab === "audio" && (
               <div
                 role="tabpanel"
                 id="settings-panel-audio"
                 aria-labelledby="settings-tab-audio"
+                className="flex h-full flex-col overflow-y-auto @2xl:min-h-0 @2xl:overflow-hidden"
               >
                 <AudioSettings
-                  devices={devices}
-                  selectedDevice={selectedDevice}
-                  onSelectedDeviceChange={onSelectedDeviceChange}
                   deviceState={deviceState}
+                  voiceMeeterObservation={voiceMeeterObservation}
+                  sessionGraphJson={sessionGraphJson}
+                  deviceCatalog={deviceCatalog}
+                  deviceCapabilities={deviceCapabilities}
+                  onDeviceApplied={onDeviceApplied}
+                  onBindingsRemapped={onBindingsRemapped}
+                  matchDeviceSampleRateOnStartup={matchDeviceSampleRateOnStartup}
+                  onMatchDeviceSampleRateOnStartupChange={onMatchDeviceSampleRateOnStartupChange}
                 />
               </div>
             )}
@@ -254,6 +285,7 @@ export function SettingsDialog({
                 role="tabpanel"
                 id="settings-panel-preferences"
                 aria-labelledby="settings-tab-preferences"
+                className="max-w-3xl"
               >
                 <PreferencesSettings
                   startWithWindows={startWithWindows}
@@ -274,6 +306,7 @@ export function SettingsDialog({
                 role="tabpanel"
                 id="settings-panel-plugins"
                 aria-labelledby="settings-tab-plugins"
+                className="max-w-3xl"
               >
                 <PluginsSettings
                   libraryPlugins={libraryPlugins}
@@ -291,6 +324,7 @@ export function SettingsDialog({
                 role="tabpanel"
                 id="settings-panel-license"
                 aria-labelledby="settings-tab-license"
+                className="max-w-3xl"
               >
                 <LicenseSettings
                   isProActive={isProActive}
@@ -310,6 +344,7 @@ export function SettingsDialog({
                 role="tabpanel"
                 id="settings-panel-about"
                 aria-labelledby="settings-tab-about"
+                className="max-w-3xl"
               >
                 <AboutSettings
                   currentVersion={currentVersion}
@@ -439,7 +474,7 @@ function AboutSettings({
     <div className="flex flex-col gap-6">
       <SectionHeader
         title="about patchtray"
-        description="low-latency vst3 host for voicemeeter asio inserts."
+        description="low-latency vst3 host for asio, windows audio, and directsound devices."
       />
 
       <SectionCard>
@@ -544,79 +579,126 @@ function Hairline() {
 }
 
 type AudioSettingsProps = {
-  devices: string[];
-  selectedDevice: string;
-  onSelectedDeviceChange: (device: string) => void;
   deviceState: DeviceState;
+  voiceMeeterObservation?: VoiceMeeterObservation | null;
+  sessionGraphJson: string;
+  deviceCatalog?: DeviceCatalogSnapshot | null;
+  deviceCapabilities?: DeviceCapabilities | null;
+  onDeviceApplied?: (config: AudioDeviceConfig, capabilities: DeviceCapabilities) => void;
+  onBindingsRemapped?: (bindings: Record<string, DeviceBinding>) => void;
+  matchDeviceSampleRateOnStartup: boolean;
+  onMatchDeviceSampleRateOnStartupChange: (checked: boolean) => void;
 };
 
+function voiceMeeterInsertWarnings(graphJson: string, observation?: VoiceMeeterObservation | null): string[] {
+  if (!observation || observation.status !== "connected") return [];
+  try {
+    const graph = JSON.parse(graphJson) as {
+      nodes?: Array<{ id: string; type: string; label?: string; device_binding?: { channels?: number[] } }>;
+      connections?: Array<{ target: string }>;
+    };
+    const connectedTargets = new Set((graph.connections ?? []).map((connection) => connection.target));
+    const returned = new Set<number>();
+    const warnings: string[] = [];
+    for (const node of graph.nodes ?? []) {
+      if (node.type !== "output" || !connectedTargets.has(node.id)) continue;
+      const channels = node.device_binding?.channels ?? [];
+      channels.forEach((channel) => returned.add(channel));
+      const disabled = channels.filter((channel) => !observation.patch_insert[channel]);
+      if (disabled.length) {
+        warnings.push(`PatchTray routes “${node.label ?? node.id}” to ${disabled.map((c) => c + 1).join("+")}, but VoiceMeeter PATCH INSERT is OFF. This chain is processing nothing.`);
+      }
+    }
+    const orphaned = observation.patch_insert
+      .map((enabled, channel) => enabled && !returned.has(channel) ? channel + 1 : null)
+      .filter((channel): channel is number => channel !== null);
+    if (orphaned.length) {
+      warnings.unshift(`VoiceMeeter PATCH INSERT is ON for ${orphaned.join("+")}, but PatchTray has no routed return. That strip is silent.`);
+    }
+    return warnings;
+  } catch {
+    return [];
+  }
+}
+
 function AudioSettings({
-  devices,
-  selectedDevice,
-  onSelectedDeviceChange,
   deviceState,
+  voiceMeeterObservation,
+  sessionGraphJson,
+  deviceCatalog,
+  deviceCapabilities,
+  onDeviceApplied,
+  onBindingsRemapped,
+  matchDeviceSampleRateOnStartup,
+  onMatchDeviceSampleRateOnStartupChange,
 }: AudioSettingsProps) {
+  const running = deviceState.status === "Running";
+  // An interrupted session still owns its exact device identity and bindings.
+  // Keep this card mounted so the VoiceMeeter engine state, the V17/V18
+  // warnings, and [ copy diagnostics ] stay reachable while audio is muted —
+  // that is precisely when a user needs them.
+  const interrupted = isHeldMutedSession(deviceState);
+  const vmWarnings = voiceMeeterInsertWarnings(sessionGraphJson, voiceMeeterObservation);
+  const diagnostics = JSON.stringify({ device: deviceState, voicemeeter: voiceMeeterObservation ?? "unavailable" }, null, 2);
   return (
-    <div className="flex flex-col gap-6">
-      <SectionHeader
-        title="audio device settings"
-        description="configure driver inputs and outputs. patchtray reads sample rate and buffer size from the driver."
-      />
-
-      <div className="grid grid-cols-12 gap-3">
-        <div className="flex flex-col gap-1.5 col-span-6">
-          <FieldLabel htmlFor="settings-asio-driver">asio driver</FieldLabel>
-          <select
-            id="settings-asio-driver"
-            value={selectedDevice}
-            onChange={(event) => { onSelectedDeviceChange(event.target.value); }}
-            className="w-full bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#f5f5f5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] focus:border-[#ff6600]/40 cursor-pointer"
-          >
-            {devices.length ? (
-              devices.map((device) => (
-                <option key={device} value={device}>
-                  {device.toLowerCase()}
-                </option>
-              ))
-            ) : (
-              <option value="">no devices</option>
-            )}
-          </select>
-        </div>
-
-        <div className="flex flex-col gap-1.5 col-span-3">
-          <FieldLabel htmlFor="settings-sample-rate">sample rate</FieldLabel>
-          <select
-            id="settings-sample-rate"
-            disabled
-            aria-label="sample rate, managed by the asio driver"
-            className="w-full bg-[#0a090d] border border-[#e5e5e5]/10 px-3 py-1.5 font-mono text-xs tracking-normal text-[#b2b2b2]/40 outline-none rounded-none cursor-not-allowed"
-          >
-            <option>
-              {deviceState.sample_rate ? `${deviceState.sample_rate} hz` : "driver default"}
-            </option>
-          </select>
-        </div>
-
-        <div className="flex flex-col gap-1.5 col-span-3">
-          <FieldLabel htmlFor="settings-buffer-size">buffer size</FieldLabel>
-          <select
-            id="settings-buffer-size"
-            disabled
-            aria-label="buffer size, managed by the asio driver"
-            className="w-full bg-[#0a090d] border border-[#e5e5e5]/10 px-3 py-1.5 font-mono text-xs tracking-normal text-[#b2b2b2]/40 outline-none rounded-none cursor-not-allowed"
-          >
-            <option>
-              {deviceState.buffer_size ? `${deviceState.buffer_size} samples` : "driver default"}
-            </option>
-          </select>
-        </div>
+    <div className="flex flex-col @2xl:h-full @2xl:min-h-0">
+      <div className="shrink-0 px-6 pt-6 pb-5">
+        <SectionHeader
+          title="audio device settings"
+          description="choose one complete input/output device session. capabilities are probed when you select a row."
+        />
       </div>
 
-      <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
-        // sample rate and buffer size are managed by your hardware's asio driver panel. open
-        // the driver panel to change them.
-      </p>
+      <DevicePicker
+        layout="split"
+        confirmLabel="[ apply device ]"
+        graphJson={sessionGraphJson}
+        initialCatalog={deviceCatalog}
+        initialCapabilities={deviceCapabilities}
+        voiceMeeterObservation={voiceMeeterObservation}
+        onApplied={onDeviceApplied}
+        onBindingsRemapped={onBindingsRemapped}
+        railOptions={
+          <SwitchField
+            compact
+            id="audio-match-device-rate-on-startup"
+            title="match device sample rate on startup"
+            description="on the next launch, use the device's current sample rate instead of requiring its last saved rate. enabled by default."
+            checked={matchDeviceSampleRateOnStartup}
+            onChange={onMatchDeviceSampleRateOnStartupChange}
+          />
+        }
+        railFooter={
+          (running || interrupted) && (
+            <PanelSection label="session">
+              <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+                // {running ? "currently open" : "muted, holding"}: {deviceState.driver_name || "unknown device"}
+                {deviceState.sample_rate ? ` · ${deviceState.sample_rate} hz` : ""}
+                {deviceState.buffer_size ? ` · ${deviceState.buffer_size} samples` : ""}
+                {running
+                  ? ` · ${(deviceState.input_latency ?? 0) + (deviceState.output_latency ?? 0)} samples hardware latency`
+                  : ""}
+              </p>
+              {interrupted && deviceState.error_message &&
+                <p role="alert" data-device-error-code={deviceState.error_code} className="text-[10px] text-[#ff9f43]">
+                  {deviceState.error_message.toLowerCase()}
+                </p>}
+              {deviceState.retry_delay_ms != null && <p className="text-[10px] text-[#ff9f43]">reconnecting in {deviceState.retry_delay_ms} ms</p>}
+              {voiceMeeterObservation && <p data-vm-status={voiceMeeterObservation.status} className="font-mono text-[10px] text-[#a0a0a5]">
+                VoiceMeeter: {voiceMeeterObservation.status}
+                {voiceMeeterObservation.a1_device_name ? ` · A1 ${voiceMeeterObservation.a1_device_name}` : ""}
+                {voiceMeeterObservation.option_sample_rate_hz ? ` · ${voiceMeeterObservation.option_sample_rate_hz} hz` : " · engine stopped"}
+              </p>}
+              {vmWarnings.map((warning) => <p key={warning} role="alert" className="text-[10px] text-[#ff9f43]">{warning}</p>)}
+              {!voiceMeeterObservation && deviceState.driver_name.toLowerCase().includes("voicemeeter") &&
+                <p role="alert" className="text-[10px] text-[#ff9f43]">PatchTray cannot read VoiceMeeter PATCH INSERT switches. Any enabled strip without a returned output pair will be silent.</p>}
+              <button type="button" className="self-start font-mono text-[9px] text-[#ff6600]" onClick={() => void navigator.clipboard.writeText(diagnostics)}>
+                [ copy diagnostics ]
+              </button>
+            </PanelSection>
+          )
+        }
+      />
     </div>
   );
 }
@@ -652,7 +734,7 @@ function PreferencesSettings({
       />
 
       <SectionCard>
-        <ToggleField
+        <SwitchField
           id="pref-start-with-windows"
           title="start with windows"
           description="launch patchtray minimized in the system tray when logging in."
@@ -660,7 +742,7 @@ function PreferencesSettings({
           onChange={onStartWithWindowsChange}
         />
         <Hairline />
-        <ToggleField
+        <SwitchField
           id="pref-minimize-to-tray"
           title="minimize to system tray"
           description="closing the app window hides it to the system tray, keeping processing alive."
@@ -668,7 +750,7 @@ function PreferencesSettings({
           onChange={onMinimizeToTrayChange}
         />
         <Hairline />
-        <ToggleField
+        <SwitchField
           id="pref-hardware-acceleration"
           title="hardware acceleration"
           description="use gpu rendering for the node graph and live cable animations."
@@ -822,7 +904,7 @@ function LicenseSettings({
       <div className="flex items-start justify-between gap-4">
         <SectionHeader
           title="license management"
-          description={`activate a license key to unlock the pro edition. the free tier is limited to ${FREE_TIER_VST3_NODE_LIMIT} vst3 nodes.`}
+          description={`activate a license key to unlock the pro edition. the free tier is limited to ${FREE_TIER_VST3_NODE_LIMIT} vst3 nodes and ${FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION} device input/output node per direction.`}
         />
         <span
           aria-label={isProActive ? "pro edition active" : "free edition"}
@@ -1059,48 +1141,6 @@ function LicenseSettings({
           </form>
         )}
       </div>
-    </div>
-  );
-}
-
-type ToggleFieldProps = {
-  id: string;
-  title: string;
-  description: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-};
-
-function ToggleField({ id, title, description, checked, onChange }: ToggleFieldProps) {
-  return (
-    <div className="flex items-center justify-between gap-4">
-      <div className="flex flex-col gap-0.5 text-left min-w-0">
-        <label
-          htmlFor={id}
-          className="text-xs font-semibold text-[#f5f5f5] lowercase tracking-tight cursor-pointer"
-        >
-          {title}
-        </label>
-        <p className="text-[10px] text-[#b2b2b2] lowercase leading-snug">{description}</p>
-      </div>
-      <button
-        type="button"
-        id={id}
-        role="switch"
-        aria-checked={checked}
-        aria-label={title}
-        onClick={() => { onChange(!checked); }}
-        className={`shrink-0 w-9 h-4 border flex items-center px-0.5 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 bg-[#0a090d] ${
-          checked ? "border-[#ff6600] justify-end" : "border-[#e5e5e5]/30 justify-start"
-        }`}
-      >
-        <span
-          aria-hidden="true"
-          className={`block w-2.5 h-2.5 transition-transform duration-150 ${
-            checked ? "bg-[#ff6600]" : "bg-[#b2b2b2]/40"
-          }`}
-        />
-      </button>
     </div>
   );
 }

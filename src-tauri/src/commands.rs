@@ -1,12 +1,18 @@
-use std::fs;
-use std::path::Path;
+use crate::audio_config::{
+    self, AudioDeviceConfig, DeviceBackend, DeviceCapabilities, DeviceDescriptor,
+    VoiceMeeterObservation,
+};
 use crate::bridge::ffi;
-use crate::state::{self, EngineState, AppLicenseState, AppSettingsState, PendingSave, cmd_kind};
+use crate::graph_policy;
+use crate::license_manager;
 use crate::preset_policy;
 use crate::presets;
 use crate::settings::{self, AppSettings};
+use crate::state::{self, cmd_kind, AppLicenseState, AppSettingsState, EngineState, PendingSave};
+use crate::state::{ApplyAudioSessionRequest, DeviceCatalogCache};
 use crate::utils;
-use crate::license_manager;
+use std::fs;
+use std::path::Path;
 use tauri_plugin_autostart::ManagerExt;
 
 /// The launch argument the autostart plugin appends to the HKCU Run entry.
@@ -27,21 +33,86 @@ pub const AUTOSTART_ARG: &str = "--autostart";
 /// RM-initiated `ENDSESSION_CLOSEAPP`.
 pub const QUIT_ARG: &str = "--quit";
 
+/// Native per-direction device channel ceiling (spec §6 V5; mirrors the C++
+/// `SafetyLimits.h` ceiling Lane C3 owns).
+const MAX_DEVICE_CHANNELS_PER_DIRECTION: usize = 64;
+
+/// Exact §6 UI copy for the validation rules this module can raise. These
+/// strings are part of the IPC contract — the frontend shows them verbatim.
+/// Rules with runtime placeholders (V20, V28) are formatted at the raise
+/// site instead of appearing here.
+mod messages {
+    pub const V2: &str =
+        "This audio device type is not supported. Choose ASIO, Windows Audio, or DirectSound.";
+    pub const V3: &str =
+        "PatchTray requires both input and output. This endpoint is capture-only or render-only.";
+    pub const V4: &str =
+        "Input and output must use endpoints from the same physical device; cross-device routing is not supported.";
+    pub const V5: &str =
+        "The selected device does not expose a supported 1–64 channel full-duplex layout.";
+    pub const V27: &str =
+        "The device layout changed while configuring it. Review the refreshed channel list and try again.";
+}
+
+fn voicemeeter_rate_mismatch_message(vm_rate_hz: u32, device_rate_hz: u32) -> String {
+    format!(
+        "VoiceMeeter A1 is running at {vm_rate_hz} Hz, but PatchTray Insert is at {device_rate_hz} Hz. Match the rates before opening Insert."
+    )
+}
+
+/// A stable structured IPC failure (spec §4.2 item 8): the command's `Err`
+/// string is JSON `{ "code": <Vxx>, "message": <exact §6 copy> }` so the
+/// frontend maps codes to UI and never parses engine prose.
+fn structured_error(code: &str, message: impl Into<String>) -> String {
+    serde_json::json!({ "code": code, "message": message.into() }).to_string()
+}
+
+/// Prepare a preset graph for restoration. Startup deliberately has no open
+/// audio session, so restoring the canvas must not require a session request.
+/// In that case the graph still crosses the complete entitlement/shape gate;
+/// device-range checks are deferred until a concrete device is probed/applied.
+fn prepare_loaded_preset(
+    graph: serde_json::Value,
+    current_request: Option<ApplyAudioSessionRequest>,
+    is_pro: bool,
+) -> Result<Option<ApplyAudioSessionRequest>, String> {
+    if let Some(mut request) = current_request {
+        request.graph = graph;
+        return Ok(Some(request));
+    }
+
+    graph_policy::authorize_session_graph(&graph, is_pro, None)?;
+    Ok(None)
+}
+
+/// Map an `audio_config` validator failure onto the exact §6 copy for codes
+/// this module raises; codes without pinned copy here keep the validator's
+/// own message under their stable code.
+fn ipc_validation_error(error: audio_config::ValidationError) -> String {
+    let message = match error.code {
+        audio_config::codes::V2 => messages::V2,
+        audio_config::codes::V3 => messages::V3,
+        audio_config::codes::V4 => messages::V4,
+        _ => return structured_error(error.code, error.message),
+    };
+    structured_error(error.code, message)
+}
+
 /// Reconcile the autostart manager with the persisted preference. Returns an
 /// error string on failure so callers can surface it without aborting startup.
 pub fn apply_autostart(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     let autolaunch = app.autolaunch();
     if enabled {
-        autolaunch.enable().map_err(|e| {
-            format!("failed to enable start-with-windows: {e}")
-        })?;
+        autolaunch
+            .enable()
+            .map_err(|e| format!("failed to enable start-with-windows: {e}"))?;
     } else {
         // Only disable if currently enabled; avoid a spurious error if the
         // registry entry is already absent.
         if let Ok(true) = autolaunch.is_enabled() {
-            autolaunch.disable().map_err(|e| {
-                format!("failed to disable start-with-windows: {e}")
-            })?;
+            autolaunch
+                .disable()
+                .map_err(|e| format!("failed to disable start-with-windows: {e}"))?;
         }
     }
     Ok(())
@@ -110,15 +181,23 @@ pub fn set_gain(
 }
 
 #[tauri::command]
-pub fn get_license_info(license: tauri::State<'_, AppLicenseState>) -> license_manager::LicenseInfo {
+pub fn get_license_info(
+    license: tauri::State<'_, AppLicenseState>,
+) -> license_manager::LicenseInfo {
     match license.state.read() {
-        Ok(guard) => guard.as_ref().map(license_manager::LicenseInfo::from_state).unwrap_or_else(license_manager::LicenseInfo::free),
+        Ok(guard) => guard
+            .as_ref()
+            .map(license_manager::LicenseInfo::from_state)
+            .unwrap_or_else(license_manager::LicenseInfo::free),
         Err(_) => license_manager::LicenseInfo::free(),
     }
 }
 
 #[tauri::command]
-pub fn activate_license(license_key: String, license: tauri::State<'_, AppLicenseState>) -> Result<license_manager::LicenseInfo, String> {
+pub fn activate_license(
+    license_key: String,
+    license: tauri::State<'_, AppLicenseState>,
+) -> Result<license_manager::LicenseInfo, String> {
     let state = license_manager::activate_license(&license_key).map_err(|e| e.to_string())?;
     license_manager::save_local_license(&license.license_path, &state)?;
     *license.state.write().map_err(|e| e.to_string())? = Some(state.clone());
@@ -185,7 +264,10 @@ pub fn get_settings(settings: tauri::State<'_, AppSettingsState>) -> Result<AppS
 ///
 /// `next` is a [`settings::SettingsUpdate`], not a full `AppSettings`:
 /// `active_preset` is entitlement state and is carried over from the currently
-/// held document rather than accepted from the caller.
+/// held document rather than accepted from the caller. `audio_device` follows
+/// patch semantics: a submitted config replaces the selection (validated at
+/// save time against the V2 structural rules), while `None` carries the
+/// currently held selection over unchanged.
 #[tauri::command]
 pub fn update_settings(
     next: settings::SettingsUpdate,
@@ -196,17 +278,23 @@ pub fn update_settings(
     // Capture the prior persisted settings under a short-lived read lock.
     // This is the authoritative rollback target for both the OS manager and
     // (implicitly) the persisted file. The lock is released before any OS call.
-    let prior_settings = settings
-        .settings
-        .read()
-        .map_err(|e| e.to_string())?
-        .clone();
+    let prior_settings = settings.settings.read().map_err(|e| e.to_string())?.clone();
+
+    // Save-time V2 structural gate for a submitted device selection (spec
+    // §5.2/§6 V2), surfaced as a structured IPC error before any OS mutation
+    // or persistence can happen for an otherwise-invalid payload.
+    if let Some(device) = &next.audio_device {
+        audio_config::validate_config_structure(device).map_err(ipc_validation_error)?;
+    }
 
     // Determine the requested autostart state up front (before normalization
     // could clamp it — start_with_windows is a bool, so no clamping applies,
     // but we validate the full document first to avoid an OS change for an
     // otherwise-invalid settings payload).
-    let mut normalized = next.into_settings(prior_settings.active_preset.clone());
+    let mut normalized = next.into_settings(
+        prior_settings.active_preset.clone(),
+        prior_settings.audio_device.clone(),
+    );
     settings::normalize_settings(&mut normalized);
     settings::validate_settings(&normalized)?;
 
@@ -237,10 +325,8 @@ pub fn update_settings(
             }
             // Update tray state. Same reasoning: persisted value is
             // authoritative; a lock failure here is surfaced, not rolled back.
-            *tray
-                .enabled
-                .write()
-                .map_err(|e| e.to_string())? = saved.preferences.minimize_to_system_tray;
+            *tray.enabled.write().map_err(|e| e.to_string())? =
+                saved.preferences.minimize_to_system_tray;
             Ok(saved)
         }
         Err(save_err) => {
@@ -264,21 +350,266 @@ pub fn update_settings(
     }
 }
 
-/// Requests an ASIO device scan on the C++ control thread. The result is
-/// emitted asynchronously as EVENT_DEVICES_LIST (kind 6).
+/// Requests a device scan on the C++ control thread across all supported
+/// backends (spec §3.1). The result is emitted asynchronously as
+/// EVENT_DEVICE_CATALOG (kind 16), cached in `state.device_catalog`, and
+/// re-emitted as `audio-device-catalog`.
 #[tauri::command]
 pub fn enumerate_devices(state: tauri::State<'_, EngineState>) -> Result<(), String> {
     state::enqueue_engine_command(&state, cmd_kind::ENUMERATE_DEVICES, String::new())
 }
 
-/// Opens an ASIO device by name and starts the pass-through callback. Device
-/// state is emitted asynchronously as EVENT_DEVICE_STATE (kind 7).
+/// Lazily probes one catalog descriptor for its full capabilities (spec
+/// §3.2). The result arrives asynchronously as EVENT_DEVICE_CAPABILITIES
+/// (kind 17) → `audio-device-capabilities`.
+///
+/// The descriptor must be an exact row of the cached catalog: directional
+/// rows (capture-only/render-only) are rejected (V3), malformed identities
+/// are rejected (V2/V4), and rows from before a rescan are rejected (V27) so
+/// the frontend re-reads the refreshed `audio-device-catalog` and retries.
 #[tauri::command]
-pub fn open_device(device_name: String, state: tauri::State<'_, EngineState>) -> Result<(), String> {
-    state::enqueue_engine_command(&state, cmd_kind::OPEN_DEVICE, device_name)
+pub fn probe_device(
+    descriptor: DeviceDescriptor,
+    state: tauri::State<'_, EngineState>,
+) -> Result<(), String> {
+    {
+        let catalog = state.device_catalog.read().map_err(|e| e.to_string())?;
+        validate_probe_request(&catalog, &descriptor)?;
+    }
+    let payload = serde_json::to_string(&descriptor).map_err(|e| e.to_string())?;
+    state::enqueue_engine_command(&state, cmd_kind::PROBE_DEVICE, payload)
 }
 
-/// Stops and closes the active ASIO device.
+/// Validates one complete audio session against the cached catalog,
+/// capabilities, graph rules, and license, then runs the native
+/// CMD_APPLY_AUDIO_SESSION transaction to completion.
+///
+/// WIN-11: the command is result-bearing. `Ok` means the correlated native
+/// ApplyResult confirmed the complete device+graph transaction committed
+/// (device open, graph published, session ready); `Err` means a complete
+/// failure/supersession result arrived after failure handling and rollback
+/// finished. Enqueue acceptance is no longer the caller-visible completion
+/// contract, so a failed candidate can never be persisted on this Ok.
+///
+/// Gate order: V2/V4 structure → V27 preflight revision → V28 identity
+/// resolution (endpoint IDs / ASIO driver name, never display names) → V3
+/// direction → V5/V20 capability bounds. Graph validation and entitlement are
+/// applied by `apply_authorized_session` before the native transaction starts.
+#[tauri::command]
+pub async fn apply_audio_session(
+    request: ApplyAudioSessionRequest,
+    state: tauri::State<'_, EngineState>,
+    license: tauri::State<'_, AppLicenseState>,
+) -> Result<(), String> {
+    let (normalized, matching_capabilities) = {
+        let catalog = state.device_catalog.read().map_err(|e| e.to_string())?;
+        let capabilities = state
+            .device_capabilities
+            .read()
+            .map_err(|e| e.to_string())?;
+        let normalized = validate_session_request(&catalog, capabilities.as_ref(), &request)?;
+        let catalog_id = session_catalog_id(&normalized);
+        let matching = capabilities
+            .as_ref()
+            .filter(|caps| caps.catalog_id == catalog_id)
+            .cloned();
+        (normalized, matching)
+    };
+    let accepted = ApplyAudioSessionRequest {
+        device: normalized,
+        capability_revision: request.capability_revision,
+        graph: request.graph,
+    };
+    // V19 uses the freshest changed-only Remote snapshot immediately before
+    // the session reaches the authorization/native queue chokepoint. The UI
+    // performs the same check for instant copy, but this gate is authoritative.
+    let voicemeeter_observation = state
+        .voicemeeter_observation
+        .read()
+        .map_err(|e| e.to_string())?
+        .clone();
+    validate_voicemeeter_rate_preflight(
+        &accepted.device,
+        matching_capabilities.as_ref(),
+        voicemeeter_observation.as_ref(),
+    )?;
+    state::apply_authorized_session(
+        &state,
+        &license,
+        accepted,
+        matching_capabilities.as_ref(),
+        true,
+    )
+    .await
+}
+
+/// V19: a recognized Insert session may only request the live VoiceMeeter A1
+/// rate. Missing/unavailable Remote data retains the documented native-open
+/// fallback; it must never create a hard VoiceMeeter dependency.
+pub(crate) fn validate_voicemeeter_rate_preflight(
+    device: &AudioDeviceConfig,
+    capabilities: Option<&DeviceCapabilities>,
+    observation: Option<&VoiceMeeterObservation>,
+) -> Result<(), String> {
+    let Some(capabilities) = capabilities.filter(|caps| caps.vm_profile.is_some()) else {
+        return Ok(());
+    };
+    let Some(observation) = observation.filter(|observation| {
+        observation.status == audio_config::VmObservability::Connected
+            && observation.option_sample_rate_hz > 0
+    }) else {
+        return Ok(());
+    };
+    let Some(device_rate_hz) = device
+        .sample_rate_hz
+        .or(capabilities.default_sample_rate_hz)
+    else {
+        return Ok(());
+    };
+    let Some(vm_rate_hz) = observation.a1_sample_rate_hz else {
+        return Ok(());
+    };
+    if vm_rate_hz != device_rate_hz {
+        return Err(structured_error(
+            audio_config::codes::V19,
+            voicemeeter_rate_mismatch_message(vm_rate_hz, device_rate_hz),
+        ));
+    }
+    Ok(())
+}
+
+/// Shared probe gate: descriptor structure (V2/V3/V4 via
+/// `validate_descriptor_for_apply`) plus catalog freshness — the descriptor
+/// must be an exact row of the cached catalog, else it predates a rescan and
+/// the caller must retry against the refreshed catalog (V27).
+pub(crate) fn validate_probe_request(
+    catalog: &DeviceCatalogCache,
+    descriptor: &DeviceDescriptor,
+) -> Result<(), String> {
+    audio_config::validate_descriptor_for_apply(descriptor).map_err(ipc_validation_error)?;
+    if !catalog.descriptors.iter().any(|d| d == descriptor) {
+        return Err(structured_error(audio_config::codes::V27, messages::V27));
+    }
+    Ok(())
+}
+
+/// The catalog id a config would resolve to, recomputed from its identity
+/// fields (spec §5.1): split backends hash endpoint/container IDs, ASIO
+/// hashes the exact driver name carried in `display_name`.
+fn session_catalog_id(device: &AudioDeviceConfig) -> String {
+    match device.backend {
+        DeviceBackend::Asio => audio_config::asio_catalog_id(&device.display_name),
+        backend => audio_config::split_catalog_id(
+            backend,
+            &device.juce_type_name,
+            device.input_endpoint_id.as_deref().unwrap_or(""),
+            device.output_endpoint_id.as_deref().unwrap_or(""),
+            device.container_id.as_deref().unwrap_or(""),
+        ),
+    }
+}
+
+/// V28 identity match: endpoint/container IDs for split backends, the exact
+/// driver name for ASIO. Display names never establish split-backend
+/// identity (spec §3.1).
+fn descriptor_matches_config(descriptor: &DeviceDescriptor, device: &AudioDeviceConfig) -> bool {
+    if descriptor.backend != device.backend || descriptor.juce_type_name != device.juce_type_name {
+        return false;
+    }
+    match device.backend {
+        DeviceBackend::Asio => descriptor.display_name == device.display_name,
+        _ => {
+            descriptor.input_endpoint_id == device.input_endpoint_id
+                && descriptor.output_endpoint_id == device.output_endpoint_id
+                && descriptor.container_id == device.container_id
+        }
+    }
+}
+
+/// The Phase 1 apply gate behind [`apply_audio_session`], factored out of the
+/// Tauri command so the validation matrix is testable without an app handle.
+/// Returns the normalized config ready to enqueue.
+pub(crate) fn validate_session_request(
+    catalog: &DeviceCatalogCache,
+    capabilities: Option<&DeviceCapabilities>,
+    request: &ApplyAudioSessionRequest,
+) -> Result<AudioDeviceConfig, String> {
+    let mut device = request.device.clone();
+    audio_config::normalize_audio_device_config(&mut device);
+
+    // V2 (structure) + V4 (split container identity).
+    audio_config::validate_config_for_apply(&device).map_err(ipc_validation_error)?;
+
+    let catalog_id = session_catalog_id(&device);
+    // Capabilities only gate the device they were probed for.
+    let caps = capabilities.filter(|c| c.catalog_id == catalog_id);
+
+    // V27: the preflight revision must still match the cached capabilities.
+    if let (Some(revision), Some(caps)) = (request.capability_revision, caps) {
+        if revision != caps.capability_revision {
+            return Err(structured_error(audio_config::codes::V27, messages::V27));
+        }
+    }
+
+    // V28: the identity must still resolve in the cached catalog.
+    let resolved = catalog
+        .descriptors
+        .iter()
+        .find(|d| descriptor_matches_config(d, &device))
+        .ok_or_else(|| {
+            structured_error(
+                audio_config::codes::V28,
+                format!(
+                    "Saved device \"{}\" is not available. Reconnect it or choose a replacement; bindings were not changed.",
+                    device.display_name
+                ),
+            )
+        })?;
+
+    // V3: a resolved row that has degraded to directional cannot be applied.
+    if !resolved.duplex {
+        return Err(structured_error(audio_config::codes::V3, messages::V3));
+    }
+
+    // V5 (channel bounds) + V20 (rate/buffer acceptance), from the cached
+    // capabilities when a probe has run. The probe is advisory (spec §3.2);
+    // without capabilities these checks defer to native open revalidation.
+    if let Some(caps) = caps {
+        let inputs = caps.input_channel_names.len();
+        let outputs = caps.output_channel_names.len();
+        if inputs == 0
+            || outputs == 0
+            || inputs > MAX_DEVICE_CHANNELS_PER_DIRECTION
+            || outputs > MAX_DEVICE_CHANNELS_PER_DIRECTION
+        {
+            return Err(structured_error(audio_config::codes::V5, messages::V5));
+        }
+        let rate_ok = device
+            .sample_rate_hz
+            .map_or(true, |rate| caps.sample_rates_hz.contains(&rate));
+        let buffer_ok = device
+            .buffer_size_samples
+            .map_or(true, |buffer| caps.buffer_sizes_samples.contains(&buffer));
+        if !rate_ok || !buffer_ok {
+            return Err(structured_error(
+                audio_config::codes::V20,
+                format!(
+                    "The device did not accept {} Hz / {} samples. Choose an advertised format or use Device Default.",
+                    device
+                        .sample_rate_hz
+                        .map_or_else(|| "Device Default".to_string(), |rate| rate.to_string()),
+                    device
+                        .buffer_size_samples
+                        .map_or_else(|| "Device Default".to_string(), |buffer| buffer.to_string()),
+                ),
+            ));
+        }
+    }
+
+    Ok(device)
+}
+
+/// Stops and closes the active audio device.
 #[tauri::command]
 pub fn close_device(state: tauri::State<'_, EngineState>) -> Result<(), String> {
     state::enqueue_engine_command(&state, cmd_kind::CLOSE_DEVICE, String::new())
@@ -300,14 +631,20 @@ pub fn get_plugin_state(state: tauri::State<'_, EngineState>) -> Result<(), Stri
 
 /// Restores the active plugin state from a base64 string.
 #[tauri::command]
-pub fn set_plugin_state(state_blob: String, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+pub fn set_plugin_state(
+    state_blob: String,
+    state: tauri::State<'_, EngineState>,
+) -> Result<(), String> {
     state::enqueue_engine_command(&state, cmd_kind::SET_PLUGIN_STATE, state_blob)
 }
 
 /// Requests the parameters for a specific plugin node. The payload is emitted
 /// asynchronously as EVENT_PLUGIN_PARAMS (kind 13).
 #[tauri::command]
-pub fn get_plugin_params(node_id: String, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+pub fn get_plugin_params(
+    node_id: String,
+    state: tauri::State<'_, EngineState>,
+) -> Result<(), String> {
     let payload = serde_json::json!({
         "node_id": node_id
     })
@@ -317,7 +654,12 @@ pub fn get_plugin_params(node_id: String, state: tauri::State<'_, EngineState>) 
 
 /// Changes the normalized value of a specific parameter on a plugin node.
 #[tauri::command]
-pub fn set_param(node_id: String, param_id: u32, value_norm: f64, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+pub fn set_param(
+    node_id: String,
+    param_id: u32,
+    value_norm: f64,
+    state: tauri::State<'_, EngineState>,
+) -> Result<(), String> {
     let payload = serde_json::json!({
         "node_id": node_id,
         "param_id": param_id,
@@ -361,8 +703,8 @@ pub async fn open_plugin_editor(
     let mut pos_y = 0.0_f64;
     #[cfg(windows)]
     {
-        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
         use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
         let mut point = POINT { x: 0, y: 0 };
         if unsafe { GetCursorPos(&mut point) }.is_ok() {
             let cursor_x = point.x as f64 / scale;
@@ -447,17 +789,15 @@ pub fn close_plugin_editor(
     state::enqueue_engine_command(&state, cmd_kind::CLOSE_PLUGIN_EDITOR, node_id)
 }
 
-/// Applies a routing graph snapshot. The graph is JSON so the UI can evolve
-/// independently while the C++ control thread owns validation and plugin reuse.
-/// Authorization (and the effective plug-in node limit handed to the engine) is
-/// owned by `state::apply_authorized_graph`.
+/// Explicit same-format per-slot recovery. This is the only path allowed to
+/// capture state, close an editor, and replace a hosted graph instance.
 #[tauri::command]
-pub fn set_graph(
-    graph_json: String,
-    state: tauri::State<'_, EngineState>,
-    license: tauri::State<'_, AppLicenseState>,
-) -> Result<(), String> {
-    state::apply_authorized_graph(&state, &license, graph_json)
+pub fn reload_plugin(node_id: String, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+    let node_id = node_id.trim();
+    if node_id.is_empty() || node_id.len() > 128 || node_id.chars().any(char::is_control) {
+        return Err("invalid plugin node id".to_string());
+    }
+    state::enqueue_engine_command(&state, cmd_kind::RELOAD_PLUGIN, node_id.to_string())
 }
 
 /// Scan the presets directory and return all decoded display names (sorted).
@@ -490,10 +830,7 @@ fn read_active_preset(settings: &AppSettingsState) -> String {
 /// The only writer of `active_preset`, and only ever called after an authorized
 /// save, load, rename, or delete. The field is absent from the settings document
 /// the frontend may submit, so this is the sole path by which it changes.
-fn write_active_preset(
-    settings_state: &AppSettingsState,
-    new_active: &str,
-) -> Result<(), String> {
+fn write_active_preset(settings_state: &AppSettingsState, new_active: &str) -> Result<(), String> {
     let mut current = settings_state
         .settings
         .read()
@@ -505,10 +842,7 @@ fn write_active_preset(
     }
     current.active_preset = trimmed;
     let saved = settings::save_settings(&settings_state.path, &current)?;
-    *settings_state
-        .settings
-        .write()
-        .map_err(|e| e.to_string())? = saved;
+    *settings_state.settings.write().map_err(|e| e.to_string())? = saved;
     Ok(())
 }
 
@@ -561,9 +895,7 @@ pub fn save_preset(
         name: trimmed_name.clone(),
         ui_graph: current_ui_graph,
     });
-    if let Err(error) =
-        state::enqueue_engine_command(&state, cmd_kind::GET_GRAPH, String::new())
-    {
+    if let Err(error) = state::enqueue_engine_command(&state, cmd_kind::GET_GRAPH, String::new()) {
         *pending = previous_pending;
         return Err(error);
     }
@@ -575,7 +907,7 @@ pub fn save_preset(
 }
 
 #[tauri::command]
-pub fn load_preset(
+pub async fn load_preset(
     name: String,
     state: tauri::State<'_, EngineState>,
     license: tauri::State<'_, AppLicenseState>,
@@ -583,8 +915,9 @@ pub fn load_preset(
 ) -> Result<String, String> {
     presets::validate_preset_name(&name)?;
     let trimmed_name = name.trim().to_string();
+    let is_pro = state::has_pro_license(&license);
 
-    if !state::has_pro_license(&license) {
+    if !is_pro {
         // Free tier: only the single authorized slot may be loaded.
         let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
         let active = read_active_preset(&settings);
@@ -592,11 +925,10 @@ pub fn load_preset(
             None => {
                 return Err("No active free-tier preset. Save one first or upgrade to Pro.".into())
             }
-            Some(slot) if slot != trimmed_name => {
-                return Err(
-                    "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets.".into(),
-                )
-            }
+            Some(slot) if slot != trimmed_name => return Err(
+                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets."
+                    .into(),
+            ),
             Some(_) => {}
         }
     }
@@ -606,8 +938,26 @@ pub fn load_preset(
     // A preset file is untrusted input: it may have been written while the
     // installation was Pro, or edited by hand. It gets the same authorization
     // as a live canvas update.
-    state::apply_authorized_graph(&state, &license, content.clone())?;
-    // Keep active_preset in sync on load for consistency.
+    let graph: serde_json::Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+    let current_request = state
+        .session_request
+        .read()
+        .map_err(|e| e.to_string())?
+        .clone();
+    if let Some(request) = prepare_loaded_preset(graph, current_request, is_pro)? {
+        let capabilities = state
+            .device_capabilities
+            .read()
+            .map_err(|e| e.to_string())?
+            .clone();
+        // WIN-11: await the complete native transaction. A failed apply must
+        // not mark the preset active — recording happens only after the
+        // correlated ApplyResult confirms the commit.
+        state::apply_authorized_session(&state, &license, request, capabilities.as_ref(), false)
+            .await?;
+    }
+    // Reached only after native commit (or when no session apply was needed):
+    // keep active_preset in sync on load for consistency.
     record_active_preset(&settings, &trimmed_name);
     Ok(content)
 }
@@ -642,7 +992,8 @@ pub fn delete_preset(
         let active = read_active_preset(&settings);
         if !preset_policy::can_access(&existing, &active, &trimmed_name, false) {
             return Err(
-                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets.".into(),
+                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets."
+                    .into(),
             );
         }
     }
@@ -683,7 +1034,8 @@ pub fn rename_preset(
         let active = read_active_preset(&settings);
         if !preset_policy::can_access(&existing, &active, &old_trimmed, false) {
             return Err(
-                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets.".into(),
+                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets."
+                    .into(),
             );
         }
     }
@@ -724,49 +1076,57 @@ pub struct PluginLibraryItem {
     pub path: String,
 }
 
-fn scan_vst3_dir(path: &std::path::Path, depth: usize, max_depth: usize, results: &mut Vec<PluginLibraryItem>) {
+fn scan_vst3_dir(
+    path: &std::path::Path,
+    depth: usize,
+    max_depth: usize,
+    results: &mut Vec<PluginLibraryItem>,
+) {
     if depth > max_depth {
         return;
     }
     if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries {
-            if let Ok(entry) = entry {
-                let entry_path = entry.path();
-                let has_vst3_ext = entry_path.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("vst3"))
-                    .unwrap_or(false);
-                
-                if has_vst3_ext {
-                    let name = entry_path.file_stem()
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let has_vst3_ext = entry_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("vst3"))
+                .unwrap_or(false);
+
+            if has_vst3_ext {
+                let name = entry_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                let parent = entry_path.parent();
+                let developer = if let Some(parent_path) = parent {
+                    let parent_name = parent_path
+                        .file_name()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    
-                    let parent = entry_path.parent();
-                    let developer = if let Some(parent_path) = parent {
-                        let parent_name = parent_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                        if parent_name.eq_ignore_ascii_case("vst3") {
-                            "Unknown".to_string()
-                        } else {
-                            parent_name.to_string()
-                        }
-                    } else {
+                        .unwrap_or("");
+                    if parent_name.eq_ignore_ascii_case("vst3") {
                         "Unknown".to_string()
-                    };
-                    
-                    let category = "Effect".to_string();
-                    let path_str = entry_path.to_string_lossy().to_string();
-                    
-                    results.push(PluginLibraryItem {
-                        name,
-                        developer,
-                        category,
-                        path: path_str,
-                    });
-                } else if entry_path.is_dir() {
-                    scan_vst3_dir(&entry_path, depth + 1, max_depth, results);
-                }
+                    } else {
+                        parent_name.to_string()
+                    }
+                } else {
+                    "Unknown".to_string()
+                };
+
+                let category = "Effect".to_string();
+                let path_str = entry_path.to_string_lossy().to_string();
+
+                results.push(PluginLibraryItem {
+                    name,
+                    developer,
+                    category,
+                    path: path_str,
+                });
+            } else if entry_path.is_dir() {
+                scan_vst3_dir(&entry_path, depth + 1, max_depth, results);
             }
         }
     }
@@ -784,7 +1144,7 @@ pub fn scan_vst3_plugins(directories: Vec<String>) -> Vec<PluginLibraryItem> {
     let mut seen = std::collections::HashSet::new();
     results.retain(|item| seen.insert(item.path.clone()));
 
-    results.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    results.sort_by_key(|item| item.name.to_lowercase());
     results
 }
 
@@ -799,6 +1159,45 @@ pub fn pick_folder() -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn two_chain_preset_graph() -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 2,
+            "nodes": [
+                {
+                    "id": "in-a", "type": "input", "num_inputs": 0, "num_outputs": 2,
+                    "device_binding": { "mode": "stereo", "channels": [0, 1] }
+                },
+                {
+                    "id": "in-b", "type": "input", "num_inputs": 0, "num_outputs": 2,
+                    "device_binding": { "mode": "stereo", "channels": [2, 3] }
+                },
+                {
+                    "id": "out-a", "type": "output", "num_inputs": 2, "num_outputs": 0,
+                    "device_binding": { "mode": "stereo", "channels": [0, 1] }
+                },
+                {
+                    "id": "out-b", "type": "output", "num_inputs": 2, "num_outputs": 0,
+                    "device_binding": { "mode": "stereo", "channels": [2, 3] }
+                }
+            ],
+            "connections": []
+        })
+    }
+
+    #[test]
+    fn startup_can_restore_an_authorized_preset_without_an_open_device() {
+        let restored = prepare_loaded_preset(two_chain_preset_graph(), None, true)
+            .expect("a Pro preset can restore before device selection");
+        assert!(restored.is_none(), "startup restore must not open a device");
+    }
+
+    #[test]
+    fn startup_preset_restore_still_enforces_entitlement() {
+        let error = prepare_loaded_preset(two_chain_preset_graph(), None, false)
+            .expect_err("free tier cannot restore multiple I/O nodes");
+        assert_eq!(error, graph_policy::FREE_TIER_IO_UPSELL_MESSAGE);
+    }
 
     /// The generic `send_command(cmd_type, payload)` bridge accepted the string
     /// `"set_graph"` and forwarded an arbitrary payload to the engine without
@@ -830,7 +1229,7 @@ mod tests {
         .to_string();
 
         let update: settings::SettingsUpdate = serde_json::from_str(&submitted).unwrap();
-        let merged = update.into_settings("mine".to_string());
+        let merged = update.into_settings("mine".to_string(), None);
 
         assert_eq!(merged.active_preset, "mine");
         assert_eq!(merged.selected_device, "Some Driver");
@@ -844,10 +1243,10 @@ mod tests {
         // This test guards the constant value and the predicate shape.
         assert_eq!(AUTOSTART_ARG, "--autostart");
         // The detection predicate must match the flag when present.
-        let args = vec!["patchtray.exe".to_string(), "--autostart".to_string()];
+        let args = ["patchtray.exe".to_string(), "--autostart".to_string()];
         assert!(args.iter().any(|arg| arg == AUTOSTART_ARG));
         // And must not match when absent.
-        let args = vec!["patchtray.exe".to_string()];
+        let args = ["patchtray.exe".to_string()];
         assert!(!args.iter().any(|arg| arg == AUTOSTART_ARG));
     }
 
@@ -877,8 +1276,8 @@ mod tests {
     fn invalid_settings_rejected_before_autostart() {
         let mut bad = AppSettings::default();
         bad.preferences.ui_scale = 999; // out of range; normalize clamps, but
-        // validate on un-normalized rejects. `update_settings` normalizes
-        // first, so simulate that path: normalize then validate.
+                                        // validate on un-normalized rejects. `update_settings` normalizes
+                                        // first, so simulate that path: normalize then validate.
         let mut normalized = bad.clone();
         settings::normalize_settings(&mut normalized);
         // After normalize, ui_scale is clamped to 150, so validate passes.
@@ -897,7 +1296,7 @@ mod tests {
     fn rollback_decision_uses_prior_autostart() {
         // Simulate prior settings (what's currently persisted/managed).
         let prior = AppSettings::default(); // start_with_windows = false
-                                              // Simulate a request to enable autostart.
+                                            // Simulate a request to enable autostart.
         let mut requested = prior.clone();
         requested.preferences.start_with_windows = true;
         let mut normalized = requested.clone();
@@ -909,8 +1308,8 @@ mod tests {
         // The branch condition for applying the OS change.
         assert!(requested_autostart != prior_autostart);
         // On rollback, we restore to `prior_autostart`, not to the requested.
-        assert_eq!(prior_autostart, false);
-        assert_eq!(requested_autostart, true);
+        assert!(!prior_autostart);
+        assert!(requested_autostart);
 
         // No-op case: request matches prior → no OS call, no rollback needed.
         let same = prior.clone();
@@ -936,5 +1335,680 @@ mod tests {
         assert!(composed.contains(&save_err));
         assert!(composed.contains(&rollback_err));
         assert!(composed.contains("diverged"));
+    }
+
+    // ---- General Device I/O (Phase 1) ----
+
+    const TEST_DRIVER: &str = "Voicemeeter Potato Insert Virtual ASIO";
+
+    fn asio_descriptor(name: &str) -> DeviceDescriptor {
+        DeviceDescriptor {
+            catalog_id: audio_config::asio_catalog_id(name),
+            backend: DeviceBackend::Asio,
+            juce_type_name: "ASIO".to_string(),
+            display_name: name.to_string(),
+            input_endpoint_id: None,
+            output_endpoint_id: None,
+            container_id: None,
+            input_endpoint_name: Some(name.to_string()),
+            output_endpoint_name: Some(name.to_string()),
+            input_direct_sound_guid: None,
+            output_direct_sound_guid: None,
+            duplex: true,
+            unavailable_reason: None,
+        }
+    }
+
+    fn split_descriptor(backend: DeviceBackend) -> DeviceDescriptor {
+        let input_id = "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}";
+        let output_id = "{0.0.1.00000000}.{22222222-2222-2222-2222-222222222222}";
+        let container = "{33333333-3333-3333-3333-333333333333}";
+        DeviceDescriptor {
+            catalog_id: audio_config::split_catalog_id(
+                backend,
+                backend.juce_type_name(),
+                input_id,
+                output_id,
+                container,
+            ),
+            backend,
+            juce_type_name: backend.juce_type_name().to_string(),
+            display_name: "Speakers (USB Audio Device)".to_string(),
+            input_endpoint_id: Some(input_id.to_string()),
+            output_endpoint_id: Some(output_id.to_string()),
+            container_id: Some(container.to_string()),
+            input_endpoint_name: Some("Microphone (USB Audio Device)".to_string()),
+            output_endpoint_name: Some("Speakers (USB Audio Device)".to_string()),
+            input_direct_sound_guid: None,
+            output_direct_sound_guid: None,
+            duplex: true,
+            unavailable_reason: None,
+        }
+    }
+
+    fn config_from(descriptor: &DeviceDescriptor) -> AudioDeviceConfig {
+        AudioDeviceConfig {
+            backend: descriptor.backend,
+            juce_type_name: descriptor.juce_type_name.clone(),
+            display_name: descriptor.display_name.clone(),
+            input_endpoint_id: descriptor.input_endpoint_id.clone(),
+            output_endpoint_id: descriptor.output_endpoint_id.clone(),
+            container_id: descriptor.container_id.clone(),
+            input_endpoint_name: descriptor.input_endpoint_name.clone(),
+            output_endpoint_name: descriptor.output_endpoint_name.clone(),
+            sample_rate_hz: Some(48_000),
+            buffer_size_samples: Some(256),
+            auto_reconnect: true,
+            last_layout_fingerprint: None,
+        }
+    }
+
+    fn catalog_with(descriptors: Vec<DeviceDescriptor>) -> DeviceCatalogCache {
+        DeviceCatalogCache {
+            revision: 1,
+            descriptors,
+        }
+    }
+
+    fn capabilities_for(descriptor: &DeviceDescriptor, revision: u64) -> DeviceCapabilities {
+        DeviceCapabilities {
+            catalog_id: descriptor.catalog_id.clone(),
+            capability_revision: revision,
+            input_channel_names: vec!["In 1".to_string(), "In 2".to_string()],
+            output_channel_names: vec!["Out 1".to_string(), "Out 2".to_string()],
+            sample_rates_hz: vec![44_100, 48_000],
+            buffer_sizes_samples: vec![128, 256],
+            default_sample_rate_hz: Some(48_000),
+            default_buffer_size_samples: Some(256),
+            has_control_panel: true,
+            vm_profile: None,
+            vm_observability: audio_config::VmObservability::Unavailable,
+            layout_fingerprint: "sha256:fp".to_string(),
+        }
+    }
+
+    /// Parse a structured IPC error back into its pinned `{code, message}`
+    /// shape (spec §4.2 item 8).
+    fn error_parts(error: &str) -> (String, String) {
+        let value: serde_json::Value =
+            serde_json::from_str(error).expect("structured errors are JSON");
+        (
+            value["code"].as_str().expect("code").to_string(),
+            value["message"].as_str().expect("message").to_string(),
+        )
+    }
+
+    #[test]
+    fn structured_errors_carry_stable_codes_and_exact_section6_copy() {
+        let error = structured_error(audio_config::codes::V27, messages::V27);
+        let (code, message) = error_parts(&error);
+        assert_eq!(code, "V27");
+        assert_eq!(
+            message,
+            "The device layout changed while configuring it. Review the refreshed channel list and try again."
+        );
+        // Validator detail maps onto the exact §6 copy for pinned codes.
+        let v2 = ipc_validation_error(audio_config::ValidationError::new(
+            audio_config::codes::V2,
+            "internal detail",
+        ));
+        let (code, message) = error_parts(&v2);
+        assert_eq!(code, "V2");
+        assert_eq!(
+            message,
+            "This audio device type is not supported. Choose ASIO, Windows Audio, or DirectSound."
+        );
+    }
+
+    #[test]
+    fn apply_rejects_an_unknown_backend_type_name_v2() {
+        let descriptor = asio_descriptor(TEST_DRIVER);
+        let catalog = catalog_with(vec![descriptor.clone()]);
+        let mut device = config_from(&descriptor);
+        device.juce_type_name = "Kernel Streaming".to_string();
+        let request = ApplyAudioSessionRequest {
+            device,
+            capability_revision: None,
+            graph: serde_json::json!({}),
+        };
+        let error = validate_session_request(&catalog, None, &request).unwrap_err();
+        let (code, _) = error_parts(&error);
+        assert_eq!(code, "V2");
+    }
+
+    #[test]
+    fn apply_rejects_a_split_container_mismatch_v4() {
+        let descriptor = split_descriptor(DeviceBackend::WasapiShared);
+        let catalog = catalog_with(vec![descriptor.clone()]);
+        let mut device = config_from(&descriptor);
+        device.container_id = Some("{different-container}".to_string());
+        let request = ApplyAudioSessionRequest {
+            device,
+            capability_revision: None,
+            graph: serde_json::json!({}),
+        };
+        // The config itself carries endpoint/container IDs, so a mismatched
+        // pair fails the V4 structural gate before catalog resolution.
+        let mut bad = request.clone();
+        bad.device.container_id = None;
+        let error = validate_session_request(&catalog, None, &bad).unwrap_err();
+        let (code, _) = error_parts(&error);
+        assert_eq!(code, "V4");
+
+        // A non-matching container resolves to nothing in the catalog → V28.
+        let error = validate_session_request(&catalog, None, &request).unwrap_err();
+        let (code, _) = error_parts(&error);
+        assert_eq!(code, "V28");
+    }
+
+    #[test]
+    fn apply_rejects_a_stale_capability_revision_v27() {
+        let descriptor = asio_descriptor(TEST_DRIVER);
+        let catalog = catalog_with(vec![descriptor.clone()]);
+        let capabilities = capabilities_for(&descriptor, 2);
+        let request = ApplyAudioSessionRequest {
+            device: config_from(&descriptor),
+            capability_revision: Some(1),
+            graph: serde_json::json!({}),
+        };
+        let error = validate_session_request(&catalog, Some(&capabilities), &request).unwrap_err();
+        let (code, message) = error_parts(&error);
+        assert_eq!(code, "V27");
+        assert_eq!(message, messages::V27);
+
+        // The matching revision passes the V27 gate.
+        let request = ApplyAudioSessionRequest {
+            capability_revision: Some(2),
+            ..request
+        };
+        validate_session_request(&catalog, Some(&capabilities), &request)
+            .expect("matching revision applies");
+    }
+
+    #[test]
+    fn apply_rejects_an_unresolved_identity_v28() {
+        let catalog = catalog_with(vec![asio_descriptor(TEST_DRIVER)]);
+        // A driver that is not in the catalog at all.
+        let request = ApplyAudioSessionRequest {
+            device: config_from(&asio_descriptor("Some Other Driver")),
+            capability_revision: None,
+            graph: serde_json::json!({}),
+        };
+        let error = validate_session_request(&catalog, None, &request).unwrap_err();
+        let (code, message) = error_parts(&error);
+        assert_eq!(code, "V28");
+        assert_eq!(
+            message,
+            "Saved device \"Some Other Driver\" is not available. Reconnect it or choose a replacement; bindings were not changed."
+        );
+    }
+
+    #[test]
+    fn apply_never_uses_display_names_for_split_identity_v28() {
+        let descriptor = split_descriptor(DeviceBackend::WasapiShared);
+        let catalog = catalog_with(vec![descriptor.clone()]);
+        // Same display name, different endpoint IDs: identity does not resolve.
+        let mut device = config_from(&descriptor);
+        device.input_endpoint_id =
+            Some("{0.0.0.00000000}.{99999999-9999-9999-9999-999999999999}".to_string());
+        let request = ApplyAudioSessionRequest {
+            device,
+            capability_revision: None,
+            graph: serde_json::json!({}),
+        };
+        let error = validate_session_request(&catalog, None, &request).unwrap_err();
+        let (code, _) = error_parts(&error);
+        assert_eq!(code, "V28");
+
+        // Same endpoint identity under a renamed display name DOES resolve
+        // (a friendly-name change is not identity loss, spec §6 V28).
+        let mut device = config_from(&descriptor);
+        device.display_name = "Renamed By Windows".to_string();
+        let request = ApplyAudioSessionRequest {
+            device,
+            capability_revision: None,
+            graph: serde_json::json!({}),
+        };
+        validate_session_request(&catalog, None, &request).expect("endpoint identity resolves");
+    }
+
+    #[test]
+    fn apply_rejects_a_directional_catalog_row_v3() {
+        let mut descriptor = asio_descriptor(TEST_DRIVER);
+        descriptor.duplex = false;
+        descriptor.unavailable_reason = Some(audio_config::UnavailableReason::CaptureOnly);
+        let catalog = catalog_with(vec![descriptor.clone()]);
+        let request = ApplyAudioSessionRequest {
+            device: config_from(&descriptor),
+            capability_revision: None,
+            graph: serde_json::json!({}),
+        };
+        let error = validate_session_request(&catalog, None, &request).unwrap_err();
+        let (code, message) = error_parts(&error);
+        assert_eq!(code, "V3");
+        assert_eq!(message, messages::V3);
+    }
+
+    #[test]
+    fn apply_rejects_unsupported_channel_layouts_v5() {
+        let descriptor = asio_descriptor(TEST_DRIVER);
+        let catalog = catalog_with(vec![descriptor.clone()]);
+        let request = ApplyAudioSessionRequest {
+            device: config_from(&descriptor),
+            capability_revision: None,
+            graph: serde_json::json!({}),
+        };
+
+        // Zero channels in a direction.
+        let mut caps = capabilities_for(&descriptor, 1);
+        caps.output_channel_names.clear();
+        let error = validate_session_request(&catalog, Some(&caps), &request).unwrap_err();
+        let (code, _) = error_parts(&error);
+        assert_eq!(code, "V5");
+
+        // Beyond the 64-channel ceiling.
+        let mut caps = capabilities_for(&descriptor, 1);
+        caps.input_channel_names = (0..65).map(|i| format!("In {i}")).collect();
+        let error = validate_session_request(&catalog, Some(&caps), &request).unwrap_err();
+        let (code, message) = error_parts(&error);
+        assert_eq!(code, "V5");
+        assert_eq!(
+            message,
+            "The selected device does not expose a supported 1–64 channel full-duplex layout."
+        );
+    }
+
+    #[test]
+    fn apply_rejects_unadvertised_rate_or_buffer_v20() {
+        let descriptor = asio_descriptor(TEST_DRIVER);
+        let catalog = catalog_with(vec![descriptor.clone()]);
+        let caps = capabilities_for(&descriptor, 1); // rates 44100/48000, buffers 128/256
+
+        let mut request = ApplyAudioSessionRequest {
+            device: config_from(&descriptor),
+            capability_revision: Some(1),
+            graph: serde_json::json!({}),
+        };
+        request.device.sample_rate_hz = Some(96_000);
+        let error = validate_session_request(&catalog, Some(&caps), &request).unwrap_err();
+        let (code, message) = error_parts(&error);
+        assert_eq!(code, "V20");
+        assert_eq!(
+            message,
+            "The device did not accept 96000 Hz / 256 samples. Choose an advertised format or use Device Default."
+        );
+
+        request.device.sample_rate_hz = Some(48_000);
+        request.device.buffer_size_samples = Some(1024);
+        let error = validate_session_request(&catalog, Some(&caps), &request).unwrap_err();
+        let (code, _) = error_parts(&error);
+        assert_eq!(code, "V20");
+    }
+
+    #[test]
+    fn insert_apply_rejects_a_live_a1_rate_mismatch_v19() {
+        let descriptor = asio_descriptor(TEST_DRIVER);
+        let mut caps = capabilities_for(&descriptor, 1);
+        caps.vm_profile = Some(audio_config::VmProfile::PotatoInsert);
+        caps.vm_observability = audio_config::VmObservability::Connected;
+
+        let mut device = config_from(&descriptor);
+        device.sample_rate_hz = Some(44_100);
+        let observation = VoiceMeeterObservation {
+            status: audio_config::VmObservability::Connected,
+            voicemeeter_type: Some(3),
+            option_sample_rate_hz: 48_000,
+            a1_device_name: Some("Focusrite USB ASIO".to_string()),
+            a1_sample_rate_hz: Some(48_000),
+            patch_insert: vec![false; 34],
+            observation_generation: 7,
+        };
+
+        let error = validate_voicemeeter_rate_preflight(&device, Some(&caps), Some(&observation))
+            .unwrap_err();
+        let (code, message) = error_parts(&error);
+        assert_eq!(code, "V19");
+        assert_eq!(
+            message,
+            "VoiceMeeter A1 is running at 48000 Hz, but PatchTray Insert is at 44100 Hz. Match the rates before opening Insert."
+        );
+
+        device.sample_rate_hz = Some(48_000);
+        validate_voicemeeter_rate_preflight(&device, Some(&caps), Some(&observation))
+            .expect("matching explicit rate passes");
+
+        device.sample_rate_hz = None;
+        validate_voicemeeter_rate_preflight(&device, Some(&caps), Some(&observation))
+            .expect("matching device-default rate passes");
+    }
+
+    #[test]
+    fn v19_retains_fallback_without_connected_remote_or_insert_profile() {
+        let descriptor = asio_descriptor(TEST_DRIVER);
+        let mut caps = capabilities_for(&descriptor, 1);
+        let mut device = config_from(&descriptor);
+        device.sample_rate_hz = Some(44_100);
+        let observation = VoiceMeeterObservation {
+            status: audio_config::VmObservability::Connected,
+            voicemeeter_type: Some(3),
+            option_sample_rate_hz: 48_000,
+            a1_device_name: Some("Focusrite USB ASIO".to_string()),
+            a1_sample_rate_hz: Some(48_000),
+            patch_insert: vec![false; 34],
+            observation_generation: 8,
+        };
+
+        validate_voicemeeter_rate_preflight(&device, Some(&caps), Some(&observation))
+            .expect("generic ASIO is not gated by VoiceMeeter");
+
+        caps.vm_profile = Some(audio_config::VmProfile::PotatoInsert);
+        let mut disconnected = observation.clone();
+        disconnected.status = audio_config::VmObservability::Disconnected;
+        disconnected.option_sample_rate_hz = 0;
+        validate_voicemeeter_rate_preflight(&device, Some(&caps), Some(&disconnected))
+            .expect("unavailable Remote retains native-open fallback");
+        validate_voicemeeter_rate_preflight(&device, Some(&caps), None)
+            .expect("missing Remote retains native-open fallback");
+    }
+
+    #[test]
+    fn apply_accepts_a_valid_request_and_normalizes_it() {
+        let descriptor = split_descriptor(DeviceBackend::WasapiLowLatency);
+        let catalog = catalog_with(vec![descriptor.clone()]);
+        let caps = capabilities_for(&descriptor, 3);
+        let mut device = config_from(&descriptor);
+        device.display_name = format!("  {}  ", descriptor.display_name);
+        let request = ApplyAudioSessionRequest {
+            device,
+            capability_revision: Some(3),
+            graph: serde_json::json!({}),
+        };
+        let normalized =
+            validate_session_request(&catalog, Some(&caps), &request).expect("valid request");
+        assert_eq!(normalized.display_name, descriptor.display_name);
+        assert_eq!(normalized.sample_rate_hz, Some(48_000));
+    }
+
+    #[test]
+    fn apply_defers_capability_checks_when_nothing_was_probed() {
+        // The probe is advisory (spec §3.2): without cached capabilities the
+        // V5/V20 checks defer to native open revalidation.
+        let descriptor = asio_descriptor(TEST_DRIVER);
+        let catalog = catalog_with(vec![descriptor.clone()]);
+        let mut request = ApplyAudioSessionRequest {
+            device: config_from(&descriptor),
+            capability_revision: None,
+            graph: serde_json::json!({}),
+        };
+        request.device.sample_rate_hz = Some(192_000);
+        validate_session_request(&catalog, None, &request).expect("no probe → defer to open");
+
+        // Capabilities for ANOTHER device must not gate this one either.
+        let other = split_descriptor(DeviceBackend::DirectSound);
+        let caps = capabilities_for(&other, 9);
+        validate_session_request(&catalog, Some(&caps), &request)
+            .expect("foreign capabilities are ignored");
+    }
+
+    #[test]
+    fn probe_accepts_an_exact_catalog_row() {
+        for descriptor in [
+            asio_descriptor(TEST_DRIVER),
+            split_descriptor(DeviceBackend::WasapiShared),
+            split_descriptor(DeviceBackend::DirectSound),
+        ] {
+            let catalog = catalog_with(vec![descriptor.clone()]);
+            validate_probe_request(&catalog, &descriptor).expect("exact row probes");
+        }
+    }
+
+    #[test]
+    fn probe_rejects_a_directional_row_v3() {
+        let mut descriptor = split_descriptor(DeviceBackend::WasapiShared);
+        descriptor.duplex = false;
+        descriptor.unavailable_reason = Some(audio_config::UnavailableReason::RenderOnly);
+        descriptor.output_endpoint_id = None;
+        let catalog = catalog_with(vec![descriptor.clone()]);
+        let error = validate_probe_request(&catalog, &descriptor).unwrap_err();
+        let (code, message) = error_parts(&error);
+        assert_eq!(code, "V3");
+        assert_eq!(message, messages::V3);
+    }
+
+    #[test]
+    fn probe_rejects_a_row_absent_from_the_catalog_v27() {
+        let catalog = catalog_with(vec![asio_descriptor(TEST_DRIVER)]);
+        // Well-formed but from before a rescan (or hand-constructed).
+        let stale = asio_descriptor("Driver From An Older Catalog");
+        let error = validate_probe_request(&catalog, &stale).unwrap_err();
+        let (code, _) = error_parts(&error);
+        assert_eq!(code, "V27");
+
+        // Same identity, tampered presentation: not an exact row either.
+        let mut tampered = asio_descriptor(TEST_DRIVER);
+        tampered.input_endpoint_name = Some("Forged".to_string());
+        let error = validate_probe_request(&catalog, &tampered).unwrap_err();
+        let (code, _) = error_parts(&error);
+        assert_eq!(code, "V27");
+    }
+
+    #[test]
+    fn probe_rejects_a_backend_type_name_mismatch_v2() {
+        let mut descriptor = asio_descriptor(TEST_DRIVER);
+        descriptor.juce_type_name = "Kernel Streaming".to_string();
+        let catalog = catalog_with(vec![descriptor.clone()]);
+        let error = validate_probe_request(&catalog, &descriptor).unwrap_err();
+        let (code, _) = error_parts(&error);
+        assert_eq!(code, "V2");
+    }
+
+    #[test]
+    fn settings_update_persists_a_valid_audio_device() {
+        let device = config_from(&split_descriptor(DeviceBackend::WasapiShared));
+        let update = settings::SettingsUpdate {
+            audio_device: Some(device.clone()),
+            ..Default::default()
+        };
+        let merged = update.into_settings(String::new(), None);
+        assert_eq!(merged.audio_device, Some(device));
+    }
+
+    #[test]
+    fn settings_update_without_audio_device_keeps_the_prior_selection() {
+        let prior = config_from(&asio_descriptor(TEST_DRIVER));
+        let update = settings::SettingsUpdate::default();
+        assert_eq!(update.audio_device, None);
+        let merged = update.into_settings(String::new(), Some(prior.clone()));
+        assert_eq!(
+            merged.audio_device,
+            Some(prior.clone()),
+            "None = leave unchanged"
+        );
+
+        // A submitted config replaces the prior selection.
+        let replacement = config_from(&split_descriptor(DeviceBackend::DirectSound));
+        let update = settings::SettingsUpdate {
+            audio_device: Some(replacement.clone()),
+            ..Default::default()
+        };
+        let merged = update.into_settings(String::new(), Some(prior));
+        assert_eq!(merged.audio_device, Some(replacement));
+    }
+
+    #[test]
+    fn settings_update_rejects_an_invalid_audio_device_with_v2() {
+        let mut device = config_from(&asio_descriptor(TEST_DRIVER));
+        device.juce_type_name = "Kernel Streaming".to_string();
+        // The same save-time V2 gate `update_settings` runs before persisting.
+        let error = audio_config::validate_config_structure(&device)
+            .map_err(ipc_validation_error)
+            .expect_err("invalid structure rejected");
+        let (code, message) = error_parts(&error);
+        assert_eq!(code, "V2");
+        assert_eq!(message, messages::V2);
+
+        // A valid config passes the save-time gate.
+        let valid = config_from(&asio_descriptor(TEST_DRIVER));
+        audio_config::validate_config_structure(&valid).expect("valid structure");
+    }
+
+    /// §9 Phase 1 row 10 acceptance: enumerate and open one device from each
+    /// available backend, then close it. Exercises the pinned wire contract
+    /// end-to-end: CMD_ENUMERATE_DEVICES → EVENT_DEVICE_CATALOG (kind 16) →
+    /// CMD_PROBE_DEVICE → EVENT_DEVICE_CAPABILITIES (kind 17) →
+    /// CMD_APPLY_AUDIO_SESSION → EVENT_DEVICE_STATE (kind 7) → CMD_CLOSE_DEVICE.
+    /// Requires real drivers and the Phase 1 native catalog (Lane C3); run on
+    /// demand with `cargo test --manifest-path src-tauri/Cargo.toml -- --ignored`.
+    #[test]
+    #[ignore = "requires real audio devices and the Phase 1 native catalog (Lane C3)"]
+    fn enumerate_and_open_one_device_per_backend() {
+        use std::time::{Duration, Instant};
+
+        fn next_event(
+            mut engine: std::pin::Pin<&mut ffi::AudioEngine>,
+            kinds: &[u32],
+            timeout: Duration,
+        ) -> Option<(u32, String)> {
+            let start = Instant::now();
+            while start.elapsed() < timeout {
+                let mut ev = ffi::EngineEvent {
+                    kind: 0,
+                    code: 0,
+                    message: String::new(),
+                };
+                if ffi::engine_poll_event(engine.as_mut(), &mut ev) {
+                    println!(
+                        "event: kind={}, code={}, message={}",
+                        ev.kind, ev.code, ev.message
+                    );
+                    if kinds.contains(&ev.kind) {
+                        return Some((ev.kind, ev.message));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            None
+        }
+
+        fn send(mut engine: std::pin::Pin<&mut ffi::AudioEngine>, kind: u32, payload: String) {
+            let cmd = ffi::EngineCommand {
+                kind,
+                id: 0,
+                payload,
+                max_plugin_nodes: 0,
+            };
+            assert!(
+                ffi::engine_send_command(engine.as_mut(), cmd),
+                "kind {kind} accepted"
+            );
+        }
+
+        let mut engine = ffi::new_audio_engine();
+        assert!(ffi::engine_start(engine.as_mut().expect("engine created")));
+
+        // 1. Enumerate → EVENT_DEVICE_CATALOG (kind 16).
+        send(
+            engine.as_mut().expect("engine"),
+            cmd_kind::ENUMERATE_DEVICES,
+            String::new(),
+        );
+        let catalog: DeviceCatalogCache = match next_event(
+            engine.as_mut().expect("engine"),
+            &[16],
+            Duration::from_secs(10),
+        ) {
+            Some((_, message)) => serde_json::from_str(&message).expect("catalog parses"),
+            None => panic!("no EVENT_DEVICE_CATALOG within 10s"),
+        };
+        assert!(
+            !catalog.descriptors.is_empty(),
+            "no audio devices found on this machine"
+        );
+
+        // 2. One duplex descriptor per available backend.
+        let mut seen = std::collections::HashSet::new();
+        let per_backend: Vec<DeviceDescriptor> = catalog
+            .descriptors
+            .iter()
+            .filter(|d| d.duplex && seen.insert(d.backend))
+            .cloned()
+            .collect();
+        println!("testing {} backend(s): {seen:?}", per_backend.len());
+
+        let mut opened = Vec::new();
+        let mut failed = Vec::new();
+        for descriptor in per_backend {
+            println!(
+                "--- {:?}: {} ---",
+                descriptor.backend, descriptor.display_name
+            );
+
+            // 3. Probe → EVENT_DEVICE_CAPABILITIES (kind 17); the revision is
+            // advisory, apply tolerates its absence.
+            send(
+                engine.as_mut().expect("engine"),
+                cmd_kind::PROBE_DEVICE,
+                serde_json::to_string(&descriptor).expect("descriptor json"),
+            );
+            let mut revision = None;
+            if let Some((_, message)) = next_event(
+                engine.as_mut().expect("engine"),
+                &[17],
+                Duration::from_secs(5),
+            ) {
+                if let Ok(caps) = serde_json::from_str::<DeviceCapabilities>(&message) {
+                    if caps.catalog_id == descriptor.catalog_id {
+                        revision = Some(caps.capability_revision);
+                    }
+                }
+            }
+
+            // 4. Apply (= open) → EVENT_DEVICE_STATE (kind 7).
+            let request = ApplyAudioSessionRequest {
+                device: config_from(&descriptor),
+                capability_revision: revision,
+                graph: serde_json::json!({
+                    "nodes": [
+                        {"id":"in","type":"input","num_inputs":0,"num_outputs":2,"device_binding":{"mode":"stereo","channels":[0,1]}},
+                        {"id":"out","type":"output","num_inputs":2,"num_outputs":0,"device_binding":{"mode":"stereo","channels":[0,1]}}
+                    ],
+                    "connections": []
+                }),
+            };
+            send(
+                engine.as_mut().expect("engine"),
+                cmd_kind::APPLY_AUDIO_SESSION,
+                serde_json::to_string(&request).expect("request json"),
+            );
+            match next_event(
+                engine.as_mut().expect("engine"),
+                &[7],
+                Duration::from_secs(8),
+            ) {
+                Some((_, message))
+                    if message.contains("\"Running\"")
+                        || message.contains("\"status\":\"Running\"") =>
+                {
+                    opened.push(descriptor.display_name.clone());
+                }
+                _ => failed.push(descriptor.display_name.clone()),
+            }
+
+            // 5. Close before the next backend.
+            send(
+                engine.as_mut().expect("engine"),
+                cmd_kind::CLOSE_DEVICE,
+                String::new(),
+            );
+            std::thread::sleep(Duration::from_millis(300));
+        }
+
+        ffi::engine_stop(engine.as_mut().expect("engine"));
+        println!("opened: {opened:?}");
+        println!("failed: {failed:?}");
+        assert!(
+            !opened.is_empty(),
+            "no device from any available backend could be opened"
+        );
     }
 }

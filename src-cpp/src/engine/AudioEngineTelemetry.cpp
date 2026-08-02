@@ -24,7 +24,378 @@ namespace patchtray {
 
 using engine_detail::dbg_logf;
 
+bool AudioEngine::Impl::update_reconnect_schedule(
+    bool session_healthy,
+    std::chrono::steady_clock::time_point now,
+    bool retry_now) {
+    if (!reconnect_armed) return false;
+
+    if (session_healthy) {
+        if (reconnect_stable_since == std::chrono::steady_clock::time_point{}) {
+            reconnect_stable_since = now;
+            // A callback has resumed. If it drops again during stabilization,
+            // that is a fresh interruption and must restart at the 1 s delay.
+            reconnect_backoff_index = 0;
+        } else if (now - reconnect_stable_since >= std::chrono::seconds(10)) {
+            reconnect_armed = false;
+            reconnect_backoff_index = 0;
+            reconnect_at = {};
+            reconnect_stable_since = {};
+            reconnect_cause_voicemeeter = false;
+        }
+        return false;
+    }
+
+    if (retry_now) {
+        // Endpoint arrival is a useful wake-up hint once the old session has
+        // already been torn down. It is not proof that the exact pair is ready:
+        // make one attempt now, then retain the ordinary 2/5/10/30 s backoff if
+        // Windows announced the device before its driver finished settling.
+        reconnect_stable_since = {};
+        reconnect_backoff_index = 0;
+        reconnect_at = now;
+        dbg_logf("update_reconnect_schedule: device-list change woke exact-identity retry");
+    }
+
+    if (reconnect_stable_since != std::chrono::steady_clock::time_point{}) {
+        // The session relapsed before it was continuously healthy for ten
+        // seconds. Do not retain the old (possibly 30 s) backoff.
+        reconnect_stable_since = {};
+        reconnect_backoff_index = 0;
+        reconnect_at = now + std::chrono::milliseconds(kReconnectBackoffMs[0]);
+    }
+
+    if (now < reconnect_at) return false;
+    reconnect_backoff_index = std::min(reconnect_backoff_index + 1,
+                                       kReconnectBackoffMs.size() - 1);
+    reconnect_at = now +
+        std::chrono::milliseconds(kReconnectBackoffMs[reconnect_backoff_index]);
+    return true;
+}
+
+void AudioEngine::Impl::set_voicemeeter_engine_state(const std::string& payload) {
+    const auto parsed = juce::JSON::parse(juce::String(payload));
+    auto* object = parsed.getDynamicObject();
+    if (object == nullptr) return;
+    // "unavailable" means the Remote module could not be discovered or loaded at
+    // all. That is not evidence of a stopped engine, so it must never gate the
+    // session: the generic callback watchdog stays the only authority (V17
+    // fallback clause). Only an explicit "disconnected" observation blocks.
+    const auto observability = object->getProperty("observability").toString();
+    const bool blocked = observability == "disconnected";
+    if (voicemeeter_engine_blocked.exchange(blocked, std::memory_order_acq_rel) !=
+        blocked) {
+        dbg_logf("set_voicemeeter_engine_state: observability=%s engine_sr=%d "
+                 "blocked=%d",
+                 observability.toRawUTF8(),
+                 static_cast<int>(object->getProperty("option_sample_rate_hz")),
+                 blocked ? 1 : 0);
+    }
+}
+
 void AudioEngine::Impl::publish_telemetry() {
+    const auto steady_now = std::chrono::steady_clock::now();
+    const auto wall_now_ms = static_cast<std::uint64_t>(juce::Time::currentTimeMillis());
+    const bool callback_error = audio_callback.consume_device_error();
+    const bool device_list_change_observed =
+        device_list_changed.exchange(false, std::memory_order_acq_rel);
+    const bool asio_registered = audio_callback_registered.load(std::memory_order_acquire);
+    const bool split_open = split_session != nullptr && split_session->is_open();
+    const bool logical_open = asio_registered || split_open;
+    auto* current_device = device_manager.getCurrentAudioDevice();
+    // Keep native device discontinuities separate from PatchTray's callback
+    // deadline counter. Split endpoint sessions bypass AudioDeviceManager, so
+    // their JUCE AudioIODevice must be queried through SplitDuplexSession.
+    const int device_xruns = split_session != nullptr
+        ? split_session->device_xrun_count()
+        : (current_device != nullptr ? current_device->getXRunCount() : -1);
+    // Split transport health comes from the session's full-duplex device
+    // (is_playing), not merely "open"; the split session is never registered with
+    // device_manager, so a null device there must not be treated as playing.
+    const bool transport_playing = split_session != nullptr
+        ? split_session->is_playing()
+        : (current_device != nullptr && current_device->isPlaying());
+    const auto last_callback_ms = audio_callback.last_callback_time_ms();
+    // Two deliberately distinct authorities (WIN-12 hardware-regression fix).
+    // callback_live (kCallbackHealthTimeoutMs, short) is the HEALTH authority:
+    // it gates session_healthy / recoverable_interruption so a frozen callback
+    // is classified unhealthy within ~250 ms. callback_recent
+    // (kCallbackRecentWindowMs, long) is ONLY the diagnostic grace that
+    // suppresses the empty-FIFO EVENT_STATUS further down; it never gates health.
+    const auto callback_liveness =
+        classify_callback_liveness(last_callback_ms, wall_now_ms);
+    const bool callback_live = callback_liveness.healthy;
+    const bool callback_recent = callback_liveness.recent;
+    // audioDeviceStopped() is an authoritative lifecycle signal. Its last
+    // callback timestamp can still be within the health timeout, but treating
+    // that stale timestamp as recovery postpones the first reopen attempt and
+    // can repeatedly restart the short backoff during a sample-rate change.
+    const bool callback_stopped = audio_callback.stopped_called();
+    // A catalog/list notification is not an audio interruption. VoiceMeeter
+    // emits it roughly one second before its ASIO callback actually restarts;
+    // treating it as unhealthy races the driver's restart with PatchTray's
+    // one-second full-reopen fallback and produces a second stop/start (and an
+    // audible crackle). The subsequent stopped/error/watchdog signal remains
+    // authoritative for recovery. `list_changed` is still consumed above so
+    // catalog observation remains edge-triggered.
+    // V17: a VoiceMeeter engine stop is invisible to every native signal above.
+    // The Insert driver keeps calling back and keeps reporting isPlaying, so
+    // only the Remote observation can classify this as an interruption.
+    const bool voicemeeter_blocked =
+        voicemeeter_engine_blocked.load(std::memory_order_acquire);
+    // Runtime observation for WASAPI-exclusive production sessions. Some
+    // drivers accept a small advertised period but later deliver callbacks
+    // slower than sample_rate / buffer_size. Measure that condition for
+    // diagnostics, but keep policy user-owned: never mute, reconnect, cache an
+    // unsafe verdict, substitute a buffer, or rewrite settings. Native device
+    // discontinuity counts remain advisory because this Focusrite driver also
+    // reports bursts at audibly clean formats. A sustained cadence edge may
+    // emit one warning for the current actual rate/buffer; a real format change
+    // re-arms one warning, while a same-format reconnect does not.
+    const bool exclusive_session =
+        logical_open && reconnect_device_identity.backend ==
+                            DeviceBackend::wasapi_exclusive;
+    const std::uint64_t telemetry_generation =
+        session_generation.load(std::memory_order_acquire);
+    ExclusiveCadenceObservation cadence;
+    if (exclusive_session) {
+        cadence = observe_exclusive_cadence(
+            exclusive_cadence_health, kExclusiveCadenceHealthConfig,
+            telemetry_generation, audio_callback.callback_count(), wall_now_ms,
+            audio_callback.sample_rate(), audio_callback.buffer_size(),
+            device_xruns, -1.0);
+    } else {
+        reset_exclusive_cadence(exclusive_cadence_health,
+                                telemetry_generation);
+    }
+    if (!cadence.fault_edge && cadence.device_xrun_delta > 0) {
+        dbg_logf("exclusive device xrun tolerated: device_xruns=%d delta=%d "
+                 "window_ms=%llu rate=%.1f limit=%.1f authority=%s "
+                 "sr=%.0f bs=%d",
+                 cadence.device_xrun_count, cadence.device_xrun_delta,
+                 static_cast<unsigned long long>(cadence.window_ms),
+                 cadence.device_xrun_rate_per_second,
+                 cadence.device_xrun_rate_limit_per_second,
+                 cadence.device_xrun_rate_limit_per_second >= 0.0
+                     ? "baseline_relative"
+                     : "advisory",
+                 audio_callback.sample_rate(), audio_callback.buffer_size());
+    }
+    const bool emit_instability_warning = exclusive_session &&
+        should_emit_exclusive_instability_warning(
+            exclusive_instability_warning, audio_callback.sample_rate(),
+            audio_callback.buffer_size(), cadence.fault_edge);
+    if (cadence.fault_edge) {
+        const auto sr = audio_callback.sample_rate();
+        const auto bs = audio_callback.buffer_size();
+        dbg_logf("exclusive cadence instability observed: ratio=%.3f "
+                 "callbacks_delta=%llu window_ms=%llu accumulated_ms=%llu "
+                 "sr=%.0f bs=%d policy=advisory",
+                 cadence.measured_ratio,
+                 static_cast<unsigned long long>(cadence.window_callback_delta),
+                 static_cast<unsigned long long>(cadence.window_ms),
+                 static_cast<unsigned long long>(cadence.accumulated_ms), sr, bs);
+
+        if (emit_instability_warning) {
+            DeviceSessionState state;
+            state.status = "Running";
+            state.driver_name = reconnect_device_identity.display_name;
+            state.sample_rate = sr;
+            state.buffer_size = bs;
+            if (split_session) {
+                state.input_latency = split_session->input_latency_samples();
+                state.output_latency = split_session->output_latency_samples();
+            }
+            state.backend = reconnect_device_identity.backend;
+            state.juce_type_name = reconnect_device_identity.juce_type_name;
+            state.display_name = reconnect_device_identity.display_name;
+            state.input_endpoint_id =
+                reconnect_device_identity.input_endpoint_id;
+            state.output_endpoint_id =
+                reconnect_device_identity.output_endpoint_id;
+            state.container_id = reconnect_device_identity.container_id;
+            state.active_input_channels =
+                current_device_layout.active_input_channels;
+            state.active_output_channels =
+                current_device_layout.active_output_channels;
+            state.error_code = device_error_code::kRuntimeCadenceFault;
+            state.error_message =
+                "Audio instability detected at " +
+                std::to_string(static_cast<long long>(std::llround(sr))) +
+                " Hz / " + std::to_string(bs) +
+                " samples. Increase the buffer size if you hear crackling or "
+                "dropouts.";
+            state.session_generation = telemetry_generation;
+            push_event(Event{EVENT_DEVICE_STATE, 0,
+                             device_state_json_ex(state)});
+        }
+    }
+    const bool session_healthy = logical_open && transport_playing && callback_live &&
+        !callback_stopped && !callback_error && !voicemeeter_blocked;
+    const bool switch_in_progress =
+        device_switch_in_progress.load(std::memory_order_acquire);
+    const bool recoverable_interruption =
+        !switch_in_progress && reconnect_device_identity.auto_reconnect &&
+        logical_open && !session_healthy;
+
+    // A new interruption is either a ready session becoming unhealthy or an
+    // unhealthy session that has not armed recovery yet. The first condition is
+    // essential for a second unplug during the prior reconnect's ten-second
+    // stabilization window: reconnect_armed is still true there, but this is a
+    // distinct outage and the UI still needs a fresh Disconnected state.
+    const bool interruption_started =
+        recoverable_interruption &&
+        (audio_callback.session_ready() || !reconnect_armed);
+    if (interruption_started) {
+        audio_callback.set_session_ready(false);
+        reconnect_callback_start_generation =
+            audio_callback.start_generation();
+        reconnect_cause_voicemeeter = voicemeeter_blocked;
+        reconnect_armed = true;
+        reconnect_stable_since = {};
+        reconnect_backoff_index = 0;
+        reconnect_at =
+            steady_now + std::chrono::milliseconds(kReconnectBackoffMs[0]);
+        reconnect_resume_finalize_at = steady_now;
+        DeviceSessionState state;
+        state.status = "Disconnected";
+        state.driver_name = reconnect_device_identity.display_name;
+        state.backend = reconnect_device_identity.backend;
+        state.juce_type_name = reconnect_device_identity.juce_type_name;
+        state.display_name = reconnect_device_identity.display_name;
+        state.input_endpoint_id = reconnect_device_identity.input_endpoint_id;
+        state.output_endpoint_id = reconnect_device_identity.output_endpoint_id;
+        state.container_id = reconnect_device_identity.container_id;
+        if (voicemeeter_blocked) {
+            // No retry delay: this recovery waits for the engine to report a
+            // live rate again rather than reopening the Insert driver on a
+            // clock. Promising a countdown here would be a false statement.
+            state.error_code = device_error_code::kVoiceMeeterEngineStopped;
+            state.error_message =
+                "VoiceMeeter engine stopped. PatchTray muted output and kept "
+                "\"" + reconnect_device_identity.display_name +
+                "\". Start VoiceMeeter and confirm A1 is running.";
+        } else {
+            state.error_code = device_error_code::kDriverFault;
+            state.error_message = "audio callback stopped; reconnecting exact device identity";
+            state.retry_delay_ms = kReconnectBackoffMs[0];
+        }
+        state.session_generation = session_generation.load(std::memory_order_acquire);
+        push_event(Event{EVENT_DEVICE_STATE, 1, device_state_json_ex(state)});
+    }
+
+    // A list notification alone is never evidence of an interruption (notably,
+    // VoiceMeeter emits one around benign engine changes). Once recovery is
+    // already armed and the failed retry has left no session open, however, an
+    // arrival notification is the best signal that the exact endpoint pair may
+    // be available again. If an open is currently in flight, retain the edge for
+    // the next control tick instead of losing it behind switch_in_progress.
+    const bool device_arrival_retry =
+        device_list_change_observed && reconnect_armed && !logical_open;
+    if (device_arrival_retry && switch_in_progress) {
+        device_list_changed.store(true, std::memory_order_release);
+    }
+
+    // The VoiceMeeter engine just came back. `reconnect_at` was frozen when the
+    // block began — deliberately, so waiting for the engine costs no backoff
+    // steps — which leaves it arbitrarily far in the past by now. Left alone it
+    // would authorize a reopen on this very tick, racing VoiceMeeter's own
+    // startup and failing with the driver's "did not start" error. Restart the
+    // shortest delay from now: by then either the callback has resumed by itself
+    // (no reopen needed) or a genuine reopen has a settled engine to open.
+    if (voicemeeter_block_active && !voicemeeter_blocked) {
+        reconnect_backoff_index = 0;
+        reconnect_at =
+            steady_now + std::chrono::milliseconds(kVoiceMeeterEngineSettleMs);
+        voicemeeter_resume_callback_baseline = audio_callback.callback_count();
+        dbg_logf("publish_telemetry: VoiceMeeter engine returned; reopen deferred "
+                 "%d ms (callback baseline %llu)",
+                 kVoiceMeeterEngineSettleMs,
+                 static_cast<unsigned long long>(
+                     voicemeeter_resume_callback_baseline));
+    }
+    voicemeeter_block_active = voicemeeter_blocked;
+
+    if (reconnect_armed) {
+        const bool session_operational =
+            session_healthy && audio_callback.session_ready();
+        // A VoiceMeeter engine stop/start commonly leaves the Insert callback
+        // object running throughout, so its start generation never advances.
+        // Requiring a new generation there would hold the session muted forever
+        // after the engine returns; the finalizer's own guards (generation,
+        // session_ready, stopped_called, isPlaying) still gate the unmute.
+        //
+        // Liveness must be proven rather than assumed, though: the timestamp of
+        // the last callback before the stream died can still be inside the
+        // short health window, and the device keeps answering isPlaying()
+        // without ever calling audioDeviceStopped(). Resuming on that evidence
+        // publishes a Running session that passes no audio. Require the callback
+        // count to have advanced since the engine returned; if it has not, the
+        // stream really is dead and the reconnect path below owns recovery.
+        const bool voicemeeter_callback_proven =
+            reconnect_cause_voicemeeter &&
+            audio_callback.callback_count() >
+                voicemeeter_resume_callback_baseline;
+        if (session_healthy && !session_operational && !switch_in_progress &&
+            (voicemeeter_callback_proven ||
+             audio_callback.start_generation() !=
+                 reconnect_callback_start_generation) &&
+            steady_now >= reconnect_resume_finalize_at) {
+            // Some ASIO drivers restart the same callback object themselves
+            // after a rate change. No device reopen is necessary, but the
+            // transition mute must stay engaged until hosted plugins are
+            // prepared for the callback's new rate/block size. Retry this
+            // fire-and-forget post periodically; unlike an indefinite
+            // in-flight flag, a dropped message cannot lock recovery out.
+            post_callback_resume_finalize();
+            reconnect_resume_finalize_at =
+                steady_now + std::chrono::milliseconds(250);
+        }
+        if (session_operational) {
+            update_reconnect_schedule(true, steady_now);
+        } else if (!switch_in_progress && !voicemeeter_blocked &&
+                   // Reopening the Insert driver while the VoiceMeeter engine is
+                   // down cannot succeed and needlessly re-enters a third-party
+                   // driver. Short-circuit before the scheduler so the backoff
+                   // clock is not advanced while waiting for the engine.
+                   update_reconnect_schedule(false, steady_now,
+                                             device_arrival_retry)) {
+            const auto retry_identity = reconnect_device_identity;
+            post_device_open(retry_identity);
+            const int next_delay = kReconnectBackoffMs[reconnect_backoff_index];
+            // This is an attempt starting, not a failed attempt. Keep it in
+            // diagnostics without presenting a second false error toast.
+            push_event(Event{EVENT_STATUS, 0,
+                "reconnect attempt started for exact device identity; next retry in " +
+                    std::to_string(next_delay) + " ms if needed"});
+        }
+    }
+
+    IOMeterRecord io_record{};
+    bool have_io_record = false;
+    while (io_meter_fifo.pop(io_record)) have_io_record = true;
+    if (have_io_record) {
+        juce::var root(new juce::DynamicObject());
+        auto* root_object = root.getDynamicObject();
+        root_object->setProperty("generation", static_cast<juce::int64>(io_record.layout_generation));
+        auto encode = [](const auto& values, std::uint32_t count) {
+            juce::Array<juce::var> result;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                juce::var item(new juce::DynamicObject());
+                auto* object = item.getDynamicObject();
+                object->setProperty("channel", values[i].channel);
+                object->setProperty("peak", values[i].peak);
+                object->setProperty("rms", values[i].rms);
+                object->setProperty("clipped", values[i].clipped);
+                result.add(std::move(item));
+            }
+            return juce::var(std::move(result));
+        };
+        root_object->setProperty("inputs", encode(io_record.inputs, io_record.input_count));
+        root_object->setProperty("outputs", encode(io_record.outputs, io_record.output_count));
+        push_event(Event{EVENT_IO_METERS, 0, json_to_string(root)});
+    }
+
     TelemetryRecord r;
     int count = 0;
     double cpu_sum = 0.0;
@@ -48,6 +419,9 @@ void AudioEngine::Impl::publish_telemetry() {
     // callback_count stops advancing, the callback stopped firing.
     static std::atomic<bool> last_is_playing{false};
     static std::atomic<std::uint64_t> last_cb_count{0};
+    // Throttle for the "no activity" diagnostic below: without it the line
+    // repeats every telemetry tick (~33 ms) for the whole outage.
+    static std::atomic<double> last_no_activity_log_ms{0.0};
     // Avoid flooding the authoritative event path if a bad driver/plugin keeps
     // producing NaN/Inf telemetry. A later valid record re-arms the report.
     static bool reported_non_finite = false;
@@ -61,8 +435,10 @@ void AudioEngine::Impl::publish_telemetry() {
         }
         if (audio_callback_registered.load(std::memory_order_acquire)) {
             // --- Diagnostic: dump full callback lifecycle state (H1/H4/H5) ---
-            auto* dev = device_manager.getCurrentAudioDevice();
-            const bool is_playing = dev != nullptr && dev->isPlaying();
+            // Split sessions are owned by SplitDuplexSession, not the device
+            // manager. Use the same transport health source as the watchdog;
+            // querying the manager makes a healthy split stream look stopped.
+            const bool is_playing = transport_playing;
             const bool about_start = audio_callback.about_to_start_called();
             const bool stopped = audio_callback.stopped_called();
             const auto cb_count = audio_callback.callback_count();
@@ -84,25 +460,44 @@ void AudioEngine::Impl::publish_telemetry() {
                 last_cb_count.store(cb_count, std::memory_order_relaxed);
             }
 
-            dbg_logf("telemetry: no activity | cb=%llu about_start=%d stopped=%d isPlaying=%d",
-                     static_cast<unsigned long long>(cb_count),
-                     about_start ? 1 : 0, stopped ? 1 : 0, is_playing ? 1 : 0);
+            const double now_ms = juce::Time::getMillisecondCounterHiRes();
+            if (now_ms - last_no_activity_log_ms.load(std::memory_order_relaxed) >= 1000.0) {
+                dbg_logf("telemetry: no activity | cb=%llu about_start=%d stopped=%d isPlaying=%d",
+                         static_cast<unsigned long long>(cb_count),
+                         about_start ? 1 : 0, stopped ? 1 : 0, is_playing ? 1 : 0);
+                last_no_activity_log_ms.store(now_ms, std::memory_order_relaxed);
+            }
 
-            push_event(Event{EVENT_STATUS, 0,
-                "telemetry: no callback activity (callback_count="
-                + juce::String(static_cast<juce::int64>(cb_count)).toStdString()
-                + ")"});
+            // A single empty FIFO drain is not an interruption while the
+            // callback is still recent. This uses the LONG diagnostic grace
+            // window (callback_recent), NOT the short health authority: the
+            // session may already be classified unhealthy and recovery armed via
+            // callback_live, but the "no callback activity" status is only
+            // meaningful once the callback has been silent past the diagnostic
+            // window (WIN-12 empty-FIFO suppression).
+            if (!callback_recent) {
+                push_event(Event{EVENT_STATUS, 0,
+                    "telemetry: no callback activity (callback_count="
+                    + juce::String(static_cast<juce::int64>(cb_count)).toStdString()
+                    + ")"});
+            }
         }
         return;
     }
 
     // Update transition trackers when we DO have telemetry
-    last_is_playing.store(true, std::memory_order_relaxed);
+    last_is_playing.store(transport_playing, std::memory_order_relaxed);
     last_cb_count.store(audio_callback.callback_count(), std::memory_order_relaxed);
+    // Re-arm the throttled "no activity" diagnostic for the next outage.
+    last_no_activity_log_ms.store(0.0, std::memory_order_relaxed);
 
     const double cpu_avg = cpu_sum / static_cast<double>(count);
     const double headroom_avg = headroom_sum / static_cast<double>(count);
-    const auto xruns = audio_callback.xrun_count();
+    const auto dsp_xruns = audio_callback.xrun_count();
+    const auto supported_device_xruns = static_cast<std::uint64_t>(
+        std::max(0, device_xruns));
+    const auto aggregate_xruns = dsp_xruns + supported_device_xruns;
+    const bool device_xrun_edge = cadence.device_xrun_delta > 0;
     const auto cb_count = audio_callback.callback_count();
     juce::var telemetry(new juce::DynamicObject());
     auto* object = telemetry.getDynamicObject();
@@ -117,12 +512,22 @@ void AudioEngine::Impl::publish_telemetry() {
     object->setProperty("out_peak_r", last_record.out_peak_r);
     object->setProperty("out_rms_l", last_record.out_rms_l);
     object->setProperty("out_rms_r", last_record.out_rms_r);
-    object->setProperty("xrun_count", static_cast<juce::int64>(xruns));
+    // xrun_count stays as the backwards-compatible aggregate. New consumers
+    // can distinguish PatchTray callback deadline misses from native device
+    // discontinuities with the explicit fields below (-1 = unsupported).
+    object->setProperty("xrun_count",
+                        static_cast<juce::int64>(aggregate_xruns));
+    object->setProperty("dsp_xrun_count",
+                        static_cast<juce::int64>(dsp_xruns));
+    object->setProperty("device_xrun_count", device_xruns);
     object->setProperty("callback_count", static_cast<juce::int64>(cb_count));
-    object->setProperty("xrun", saw_xrun);
+    object->setProperty("xrun", saw_xrun || device_xrun_edge);
+    object->setProperty("dsp_xrun", saw_xrun);
+    object->setProperty("device_xrun", device_xrun_edge);
 
     try {
-        push_event(Event{EVENT_TELEMETRY, static_cast<std::int32_t>(xruns),
+        push_event(Event{EVENT_TELEMETRY,
+                         static_cast<std::int32_t>(aggregate_xruns),
                          json_to_string(telemetry)});
         reported_non_finite = false;
     } catch (const std::invalid_argument& error) {
@@ -144,8 +549,11 @@ void AudioEngine::Impl::publish_telemetry() {
         static std::atomic<std::uint64_t> telemetry_log_counter{0};
         const auto log_n = telemetry_log_counter.fetch_add(1, std::memory_order_relaxed) + 1;
         if (log_n % 30 == 0) {  // ~1s at 30Hz
-            dbg_logf("telemetry OK: count=%d cb=%llu in_peak[L=%.6f R=%.6f] out_peak[L=%.6f R=%.6f]",
+            dbg_logf("telemetry OK: count=%d cb=%llu cpu_avg=%.3f peak=%.3f headroom_us=%.1f dsp_xruns=%llu device_xruns=%d batch_dsp_xrun=%d device_xrun_edge=%d in_peak[L=%.6f R=%.6f] out_peak[L=%.6f R=%.6f]",
                      count, static_cast<unsigned long long>(cb_count),
+                     cpu_avg, peak_load, headroom_avg,
+                     static_cast<unsigned long long>(dsp_xruns), device_xruns,
+                     saw_xrun ? 1 : 0, device_xrun_edge ? 1 : 0,
                      last_record.in_peak_l, last_record.in_peak_r,
                      last_record.out_peak_l, last_record.out_peak_r);
         }

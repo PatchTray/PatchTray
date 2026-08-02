@@ -1,10 +1,10 @@
 import type { Edge, Node } from "@xyflow/react";
 
-import { inputChannels, outputChannels } from "../constants";
-import type { ParamDescriptor, ParamPageGrid, ParamPages, PatchNodeData } from "../types";
+import type { DeviceAffinity, ParamDescriptor, ParamPageGrid, ParamPages, PatchNodeData } from "../types";
 import { PARAM_GRID_SLOTS } from "../types";
 
 type SerializedGraph = {
+  device_affinity?: DeviceAffinity;
   nodes: Array<{
     id: string;
     type: "input" | "output" | "plugin";
@@ -17,6 +17,7 @@ type SerializedGraph = {
     state?: string;
     portType?: "mono" | "stereo";
     selectedChannels?: number[];
+    device_binding?: { mode: "mono" | "stereo"; channels: number[] };
     /**
      * Plugin display name (UI-only). Set from the plugin library name on create.
      * Absent on older presets → fall back to path stem or "VST3 Plugin".
@@ -56,12 +57,21 @@ type SerializedGraph = {
 
 function channelCount(node: Node<PatchNodeData>): number {
   if (node.data.type === "input") {
-    return node.data.selectedChannels?.length ?? 2;
+    return canonicalBinding(node)?.channels.length ?? 2;
   }
   if (node.data.type === "output") {
-    return node.data.selectedChannels?.length ?? 2;
+    return canonicalBinding(node)?.channels.length ?? 2;
   }
   return node.data.channels ?? 2;
+}
+
+function canonicalBinding(node: Node<PatchNodeData>) {
+  if (node.data.type !== "input" && node.data.type !== "output") return undefined;
+  const channels = node.data.device_binding?.channels ?? node.data.selectedChannels ?? [0, 1];
+  return {
+    mode: (node.data.device_binding?.mode ?? node.data.portType ?? (channels.length === 1 ? "mono" : "stereo")) as "mono" | "stereo",
+    channels: [...channels],
+  };
 }
 
 /**
@@ -285,21 +295,11 @@ export function resolvePluginLabel(
   );
 }
 
-export function serializeGraph(nodes: Node<PatchNodeData>[], edges: Edge[]): string {
-  const inputNode = nodes.find((n) => n.data.type === "input");
-  const outputNode = nodes.find((n) => n.data.type === "output");
-  const inputSelected = inputNode?.data.selectedChannels ?? [0, 1];
-  const outputSelected = outputNode?.data.selectedChannels ?? [0, 1];
-
-  const toRelativeInput = (absCh: number) => {
-    const idx = inputSelected.indexOf(absCh);
-    return idx >= 0 ? idx : absCh;
-  };
-  const toRelativeOutput = (absCh: number) => {
-    const idx = outputSelected.indexOf(absCh);
-    return idx >= 0 ? idx : absCh;
-  };
-
+export function serializeGraph(
+  nodes: Node<PatchNodeData>[],
+  edges: Edge[],
+  deviceAffinity?: DeviceAffinity,
+): string {
   // Expand each UI edge into per-channel backend connections.
   const connections: Array<{ source: string; source_channel: number; target: string; target_channel: number }> = [];
   for (const edge of edges) {
@@ -312,28 +312,17 @@ export function serializeGraph(nodes: Node<PatchNodeData>[], edges: Edge[]): str
     const linkChCount = Math.min(sourceChCount, targetChCount);
 
     for (let ch = 0; ch < linkChCount; ch++) {
-      let sourceChannel = ch;
-      if (sourceNode.data.type === "input" && sourceNode.data.selectedChannels) {
-        const absCh = sourceNode.data.selectedChannels[ch] ?? ch;
-        sourceChannel = toRelativeInput(absCh);
-      }
-
-      let targetChannel = ch;
-      if (targetNode.data.type === "output" && targetNode.data.selectedChannels) {
-        const absCh = targetNode.data.selectedChannels[ch] ?? ch;
-        targetChannel = toRelativeOutput(absCh);
-      }
-
       connections.push({
         source: edge.source,
-        source_channel: sourceChannel,
+        source_channel: ch,
         target: edge.target,
-        target_channel: targetChannel,
+        target_channel: ch,
       });
     }
   }
 
   return JSON.stringify({
+    ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
     nodes: nodes.map((node) => {
       const paramPages = normalizeParamPages(node.data.paramPages, node.data.paramGrid);
       const pageCount = normalizePageCount(node.data.pageCount);
@@ -350,10 +339,9 @@ export function serializeGraph(nodes: Node<PatchNodeData>[], edges: Edge[]): str
         x: node.position.x,
         y: node.position.y,
         bypassed: !!node.data.bypassed,
-        num_inputs: node.data.type === "input" ? 0 : (node.data.type === "output" ? outputSelected.length : node.data.channels ?? 2),
-        num_outputs: node.data.type === "output" ? 0 : (node.data.type === "input" ? inputSelected.length : node.data.channels ?? 2),
-        portType: node.data.portType,
-        selectedChannels: node.data.selectedChannels,
+        num_inputs: node.data.type === "input" ? 0 : channelCount(node),
+        num_outputs: node.data.type === "output" ? 0 : channelCount(node),
+        device_binding: canonicalBinding(node),
         ...(pluginLabel ? { pluginLabel } : {}),
         // Write page-aware form only; omit legacy flat paramGrid on new saves.
         ...(paramPages ? { paramPages } : {}),
@@ -367,31 +355,20 @@ export function serializeGraph(nodes: Node<PatchNodeData>[], edges: Edge[]): str
   });
 }
 
-export function graphSignature(nodes: Node<PatchNodeData>[], edges: Edge[]): string {
-  const inputNode = nodes.find((n) => n.data.type === "input");
-  const outputNode = nodes.find((n) => n.data.type === "output");
-  const inputSelected = inputNode?.data.selectedChannels ?? [0, 1];
-  const outputSelected = outputNode?.data.selectedChannels ?? [0, 1];
-
-  const toRelativeInput = (absCh: number) => {
-    const idx = inputSelected.indexOf(absCh);
-    return idx >= 0 ? idx : absCh;
-  };
-  const toRelativeOutput = (absCh: number) => {
-    const idx = outputSelected.indexOf(absCh);
-    return idx >= 0 ? idx : absCh;
-  };
-
+export function graphSignature(
+  nodes: Node<PatchNodeData>[],
+  edges: Edge[],
+  deviceAffinity?: DeviceAffinity,
+): string {
   const serializedNodes = nodes.map((node) => ({
     id: node.id,
     type: node.data.type,
     path: node.data.path ?? "",
     state: node.data.state ?? "",
     bypassed: !!node.data.bypassed,
-    num_inputs: node.data.type === "input" ? 0 : (node.data.type === "output" ? outputSelected.length : node.data.channels ?? 2),
-    num_outputs: node.data.type === "output" ? 0 : (node.data.type === "input" ? inputSelected.length : node.data.channels ?? 2),
-    portType: node.data.portType,
-    selectedChannels: node.data.selectedChannels,
+    num_inputs: node.data.type === "input" ? 0 : channelCount(node),
+    num_outputs: node.data.type === "output" ? 0 : channelCount(node),
+    device_binding: canonicalBinding(node),
   }));
   serializedNodes.sort((a, b) => a.id.localeCompare(b.id));
 
@@ -407,23 +384,11 @@ export function graphSignature(nodes: Node<PatchNodeData>[], edges: Edge[]): str
     const linkChCount = Math.min(sourceChCount, targetChCount);
 
     for (let ch = 0; ch < linkChCount; ch++) {
-      let sourceChannel = ch;
-      if (sourceNode.data.type === "input" && sourceNode.data.selectedChannels) {
-        const absCh = sourceNode.data.selectedChannels[ch] ?? ch;
-        sourceChannel = toRelativeInput(absCh);
-      }
-
-      let targetChannel = ch;
-      if (targetNode.data.type === "output" && targetNode.data.selectedChannels) {
-        const absCh = targetNode.data.selectedChannels[ch] ?? ch;
-        targetChannel = toRelativeOutput(absCh);
-      }
-
       serializedConnections.push({
         source: edge.source,
-        source_channel: sourceChannel,
+        source_channel: ch,
         target: edge.target,
-        target_channel: targetChannel,
+        target_channel: ch,
       });
     }
   }
@@ -437,6 +402,7 @@ export function graphSignature(nodes: Node<PatchNodeData>[], edges: Edge[]): str
   });
 
   return JSON.stringify({
+    ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
     nodes: serializedNodes,
     connections: serializedConnections,
   });
@@ -451,31 +417,20 @@ export function graphSignature(nodes: Node<PatchNodeData>[], edges: Edge[]): str
  * Volatile/non-persisted fields (params, latency, driverName, label, editorOpen,
  * callbacks) are excluded.
  */
-export function presetFingerprint(nodes: Node<PatchNodeData>[], edges: Edge[]): string {
-  const inputNode = nodes.find((n) => n.data.type === "input");
-  const outputNode = nodes.find((n) => n.data.type === "output");
-  const inputSelected = inputNode?.data.selectedChannels ?? [0, 1];
-  const outputSelected = outputNode?.data.selectedChannels ?? [0, 1];
-
-  const toRelativeInput = (absCh: number) => {
-    const idx = inputSelected.indexOf(absCh);
-    return idx >= 0 ? idx : absCh;
-  };
-  const toRelativeOutput = (absCh: number) => {
-    const idx = outputSelected.indexOf(absCh);
-    return idx >= 0 ? idx : absCh;
-  };
-
+export function presetFingerprint(
+  nodes: Node<PatchNodeData>[],
+  edges: Edge[],
+  deviceAffinity?: DeviceAffinity,
+): string {
   const serializedNodes = nodes.map((node) => ({
     id: node.id,
     type: node.data.type,
     path: node.data.path ?? "",
     state: node.data.state ?? "",
     bypassed: !!node.data.bypassed,
-    num_inputs: node.data.type === "input" ? 0 : (node.data.type === "output" ? outputSelected.length : node.data.channels ?? 2),
-    num_outputs: node.data.type === "output" ? 0 : (node.data.type === "input" ? inputSelected.length : node.data.channels ?? 2),
-    portType: node.data.portType,
-    selectedChannels: node.data.selectedChannels,
+    num_inputs: node.data.type === "input" ? 0 : channelCount(node),
+    num_outputs: node.data.type === "output" ? 0 : channelCount(node),
+    device_binding: canonicalBinding(node),
     x: node.position.x,
     y: node.position.y,
     // Persist display name for plugins only (same rule as serializeGraph).
@@ -503,23 +458,11 @@ export function presetFingerprint(nodes: Node<PatchNodeData>[], edges: Edge[]): 
     const linkChCount = Math.min(sourceChCount, targetChCount);
 
     for (let ch = 0; ch < linkChCount; ch++) {
-      let sourceChannel = ch;
-      if (sourceNode.data.type === "input" && sourceNode.data.selectedChannels) {
-        const absCh = sourceNode.data.selectedChannels[ch] ?? ch;
-        sourceChannel = toRelativeInput(absCh);
-      }
-
-      let targetChannel = ch;
-      if (targetNode.data.type === "output" && targetNode.data.selectedChannels) {
-        const absCh = targetNode.data.selectedChannels[ch] ?? ch;
-        targetChannel = toRelativeOutput(absCh);
-      }
-
       serializedConnections.push({
         source: edge.source,
-        source_channel: sourceChannel,
+        source_channel: ch,
         target: edge.target,
-        target_channel: targetChannel,
+        target_channel: ch,
       });
     }
   }
@@ -533,6 +476,7 @@ export function presetFingerprint(nodes: Node<PatchNodeData>[], edges: Edge[]): 
   });
 
   return JSON.stringify({
+    ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
     nodes: serializedNodes,
     connections: serializedConnections,
   });
@@ -540,18 +484,25 @@ export function presetFingerprint(nodes: Node<PatchNodeData>[], edges: Edge[]): 
 
 export function graphToFlow(
   graphJson: string,
-): { nodes: Node<PatchNodeData>[]; edges: Edge[] } {
+): { nodes: Node<PatchNodeData>[]; edges: Edge[]; deviceAffinity?: DeviceAffinity } {
   const graph = parseJson<SerializedGraph>(graphJson);
 
   if (!graph) return { nodes: [], edges: [] };
 
+  // `authorize_session_graph` rejects a preset whose `nodes`/`connections` are not
+  // arrays before load_preset can return, so these guards are defensive only. They
+  // keep the parse total for hand-edited files and for callers that bypass the
+  // backend, degrading to an empty graph rather than throwing a raw TypeError.
+  const graphNodes = Array.isArray(graph.nodes) ? graph.nodes : [];
+  const graphConnections = Array.isArray(graph.connections) ? graph.connections : [];
+
   // Collapse per-channel backend connections into single UI edges keyed by (source, target).
   // All channels between the same pair collapse to one stereo edge.
   const edgeMap = new Map<string, Edge>();
-  graph.connections.forEach((conn, i) => {
+  graphConnections.forEach((conn, i) => {
     const key = `${conn.source}->${conn.target}`;
     if (!edgeMap.has(key)) {
-      const sourceNode = graph.nodes.find((n) => n.id === conn.source);
+      const sourceNode = graphNodes.find((n) => n.id === conn.source);
       const isSourceInput = sourceNode?.type === "input";
       const stroke = isSourceInput ? "#ff6600" : "#00ff66";
       edgeMap.set(key, {
@@ -567,7 +518,8 @@ export function graphToFlow(
   });
 
   return {
-    nodes: graph.nodes.map((node) => {
+    ...(graph.device_affinity ? { deviceAffinity: graph.device_affinity } : {}),
+    nodes: graphNodes.map((node) => {
       // Prefer paramPages; fall back to legacy flat paramGrid → page 0.
       const paramPages = normalizeParamPages(node.paramPages, node.paramGrid);
       const pageCount = normalizePageCount(node.pageCount);
@@ -578,8 +530,8 @@ export function graphToFlow(
       const label = isPlugin
         ? resolvePluginLabel(node.pluginLabel, node.path)
         : node.type === "input"
-          ? "ASIO Input"
-          : "ASIO Output";
+          ? "Device Input"
+          : "Device Output";
       return {
         id: node.id,
         type: "patch",
@@ -594,9 +546,13 @@ export function graphToFlow(
           ...(pluginLabel ? { pluginLabel } : {}),
           bypassed: node.bypassed,
           state: node.state,
-          channels: Math.max(1, node.type === "output" ? node.num_inputs ?? outputChannels : node.num_outputs ?? inputChannels),
-          portType: node.portType ?? "stereo",
-          selectedChannels: node.selectedChannels ?? [0, 1],
+          channels: Math.max(1, node.device_binding?.channels.length ?? node.selectedChannels?.length ?? (node.type === "output" ? node.num_inputs : node.num_outputs) ?? 2),
+          portType: node.device_binding?.mode ?? node.portType ?? "stereo",
+          selectedChannels: node.device_binding?.channels ?? node.selectedChannels ?? [0, 1],
+          device_binding: node.device_binding ?? {
+            mode: node.portType ?? ((node.selectedChannels?.length ?? 2) === 1 ? "mono" : "stereo"),
+            channels: node.selectedChannels ?? [0, 1],
+          },
           ...(paramPages ? { paramPages } : {}),
           ...(pageCount != null ? { pageCount } : {}),
           currentPage: node.currentPage,

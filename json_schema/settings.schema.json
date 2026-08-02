@@ -2,21 +2,31 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
   "title": "PatchTray App Settings",
-  "description": "User settings document stored at %APPDATA%/io.patchtray.desktop/settings.json. Validated by the Rust backend before save; this schema is for editor tooling and documentation.",
+  "description": "User settings document stored at %APPDATA%/io.patchtray.desktop/settings.json. Validated by the Rust backend before save; this schema is for editor tooling and documentation.\n\nVersion 2 (General Device I/O — docs/general-device-io-plan.md §5.2): documents with schema_version=2 persist a nullable structured audio_device object in place of the legacy flat selected_device string. Migration (implemented in src-tauri/src/settings.rs): a missing schema_version means v1; a non-empty v1 selected_device becomes an audio_device with backend \"asio\", juce_type_name \"ASIO\", identical input/output endpoint names, null sample_rate_hz/buffer_size_samples, and auto_reconnect=true; an empty selected_device becomes audio_device=null. Migration does not assert the driver still exists. Before the first successful v2 write the original file is copied to settings.v1.backup.json; invalid JSON is preserved as settings.corrupt-<UTC timestamp>.json; unknown future versions are not rewritten (fail-closed).",
   "type": "object",
   "additionalProperties": false,
-  "required": ["selected_device", "preferences", "plugin_directories"],
+  "required": ["preferences", "plugin_directories"],
   "properties": {
     "$schema": {
       "type": "string",
       "format": "uri",
       "description": "JSON Schema URL for editor validation (optional at runtime; written by the app on save)."
     },
+    "schema_version": {
+      "type": "integer",
+      "enum": [1, 2],
+      "description": "Persistence format version. Absent = v1 (legacy flat selected_device). 2 = structured audio_device (General Device I/O §5.2). Unknown future versions intentionally fail this schema and are handled fail-closed by the backend (never rewritten)."
+    },
     "selected_device": {
       "type": "string",
       "maxLength": 256,
-      "description": "Last selected ASIO driver name. Empty string means none selected.",
+      "deprecated": true,
+      "description": "DEPRECATED (v1): last selected ASIO driver name; empty string means none selected. Required for v1 documents (missing schema_version or schema_version=1). v2 saves do not write it; on v1→v2 migration a non-empty value becomes an asio audio_device config (see top-level description).",
       "examples": ["ASIO4ALL v2", "Voicemeeter Virtual ASIO"]
+    },
+    "audio_device": {
+      "$ref": "#/$defs/audioDevice",
+      "description": "v2 structured audio device configuration; null = no device selected. Required (possibly null) when schema_version=2; absent on v1 documents."
     },
     "preferences": {
       "$ref": "#/$defs/preferences"
@@ -55,7 +65,152 @@
       "description": "Last selected/saved preset name. Free tier may only use this single preset when multiple files exist."
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema_version": { "const": 2 }
+        },
+        "required": ["schema_version"]
+      },
+      "then": {
+        "required": ["audio_device"],
+        "description": "v2 documents always carry audio_device (possibly null); the deprecated selected_device key is optional transitional read data."
+      },
+      "else": {
+        "required": ["selected_device"],
+        "description": "v1 documents (missing schema_version or schema_version=1) must carry the legacy flat selected_device string."
+      }
+    }
+  ],
   "$defs": {
+    "audioDevice": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "juce_type_name",
+        "display_name",
+        "input_endpoint_id",
+        "output_endpoint_id",
+        "container_id",
+        "input_endpoint_name",
+        "output_endpoint_name",
+        "sample_rate_hz",
+        "buffer_size_samples",
+        "auto_reconnect",
+        "last_layout_fingerprint"
+      ],
+      "description": "General Device I/O §5.2 persisted audio device config. Endpoint IDs plus container ID select WASAPI/DirectSound devices; ASIO uses its exact driver name (endpoint names). display_name and endpoint names are convenience copies only and never participate in identity or selection.",
+      "properties": {
+        "backend": {
+          "type": "string",
+          "enum": ["asio", "wasapi_shared", "wasapi_exclusive", "wasapi_low_latency", "direct_sound"],
+          "description": "Stable PatchTray backend enum (§3.1). Kernel Streaming and any other value is unsupported (validation V2)."
+        },
+        "juce_type_name": {
+          "type": "string",
+          "enum": ["ASIO", "Windows Audio", "Windows Audio (Exclusive Mode)", "Windows Audio (Low Latency Mode)", "DirectSound"],
+          "description": "Exact JUCE 8.0.14 AudioIODeviceType name. Must match the backend per the §3.1 mapping; cross-type combinations (e.g. backend \"asio\" with juce_type_name \"Windows Audio\") are rejected by the if/then rules below."
+        },
+        "display_name": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Convenience copy of the device display name; never used for identity or selection."
+        },
+        "input_endpoint_id": {
+          "type": ["string", "null"],
+          "maxLength": 512,
+          "description": "IMMDevice ID for the capture endpoint (identity, not display). Null for ASIO."
+        },
+        "output_endpoint_id": {
+          "type": ["string", "null"],
+          "maxLength": 512,
+          "description": "IMMDevice ID for the render endpoint (identity, not display). Null for ASIO."
+        },
+        "container_id": {
+          "type": ["string", "null"],
+          "maxLength": 128,
+          "description": "PKEY_Device_ContainerId GUID pairing the split-backend endpoint pair. Null for ASIO."
+        },
+        "input_endpoint_name": {
+          "type": ["string", "null"],
+          "maxLength": 256,
+          "description": "Presentation name / current JUCE create token for the input side. For ASIO this is the exact driver name."
+        },
+        "output_endpoint_name": {
+          "type": ["string", "null"],
+          "maxLength": 256,
+          "description": "Presentation name / current JUCE create token for the output side. For ASIO this is the exact driver name (must match input_endpoint_name)."
+        },
+        "sample_rate_hz": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Explicit sample rate, or null to apply the §3.5 rate policy."
+        },
+        "buffer_size_samples": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Explicit buffer size, or null to apply the §3.5 buffer policy."
+        },
+        "auto_reconnect": {
+          "type": "boolean",
+          "description": "Reconnect automatically when the device reappears (v1 migration sets this true)."
+        },
+        "last_layout_fingerprint": {
+          "type": ["string", "null"],
+          "maxLength": 128,
+          "description": "Fingerprint of the last successfully opened channel layout (e.g. \"sha256:...\"); null until the first successful open."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "backend": { "const": "asio" } },
+            "required": ["backend"]
+          },
+          "then": {
+            "properties": { "juce_type_name": { "const": "ASIO" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "backend": { "const": "wasapi_shared" } },
+            "required": ["backend"]
+          },
+          "then": {
+            "properties": { "juce_type_name": { "const": "Windows Audio" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "backend": { "const": "wasapi_exclusive" } },
+            "required": ["backend"]
+          },
+          "then": {
+            "properties": { "juce_type_name": { "const": "Windows Audio (Exclusive Mode)" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "backend": { "const": "wasapi_low_latency" } },
+            "required": ["backend"]
+          },
+          "then": {
+            "properties": { "juce_type_name": { "const": "Windows Audio (Low Latency Mode)" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "backend": { "const": "direct_sound" } },
+            "required": ["backend"]
+          },
+          "then": {
+            "properties": { "juce_type_name": { "const": "DirectSound" } }
+          }
+        }
+      ]
+    },
     "preferences": {
       "type": "object",
       "additionalProperties": false,
@@ -88,6 +243,11 @@
           "type": "boolean",
           "default": true,
           "description": "Use GPU rendering for the node graph and cable animations."
+        },
+        "match_device_sample_rate_on_startup": {
+          "type": "boolean",
+          "default": true,
+          "description": "On app startup, use the audio device's currently observed sample rate instead of enforcing a stale saved rate. Missing on older files means true."
         }
       }
     },
@@ -151,7 +311,8 @@
         "ui_scale": 110,
         "start_with_windows": false,
         "minimize_to_system_tray": true,
-        "hardware_acceleration": true
+        "hardware_acceleration": true,
+        "match_device_sample_rate_on_startup": true
       },
       "plugin_directories": [
         "C:\\Program Files\\Common Files\\VST3"
@@ -164,6 +325,39 @@
       "tutorial": {
         "completed": false,
         "completed_at": null,
+        "skipped": false,
+        "current_step": 0
+      },
+      "active_preset": "Default"
+    },
+    {
+      "$schema": "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
+      "schema_version": 2,
+      "audio_device": {
+        "backend": "asio",
+        "juce_type_name": "ASIO",
+        "display_name": "Voicemeeter Potato Insert Virtual ASIO",
+        "input_endpoint_id": null,
+        "output_endpoint_id": null,
+        "container_id": null,
+        "input_endpoint_name": "Voicemeeter Potato Insert Virtual ASIO",
+        "output_endpoint_name": "Voicemeeter Potato Insert Virtual ASIO",
+        "sample_rate_hz": null,
+        "buffer_size_samples": null,
+        "auto_reconnect": true,
+        "last_layout_fingerprint": "sha256:..."
+      },
+      "preferences": {
+        "ui_scale": 100,
+        "start_with_windows": false,
+        "minimize_to_system_tray": true,
+        "hardware_acceleration": true,
+        "match_device_sample_rate_on_startup": true
+      },
+      "plugin_directories": [],
+      "setup": { "completed": true, "skipped": false },
+      "tutorial": {
+        "completed": false,
         "skipped": false,
         "current_step": 0
       },

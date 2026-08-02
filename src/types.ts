@@ -8,7 +8,12 @@ export interface Telemetry {
   cpu_load: number;
   headroom_us: number;
   peak_load: number;
+  /** Aggregate retained for compatibility (DSP + supported device xruns). */
   xrun_count: number;
+  /** PatchTray callback processing exceeded its block deadline. */
+  dsp_xrun_count?: number;
+  /** Native driver discontinuities; -1 when the backend cannot report them. */
+  device_xrun_count?: number;
   in_peak_l?: number;
   in_peak_r?: number;
   in_rms_l?: number;
@@ -27,6 +32,17 @@ export interface DeviceState {
   error_message?: string;
   input_latency?: number;
   output_latency?: number;
+  backend?: DeviceBackend;
+  juce_type_name?: string;
+  display_name?: string;
+  input_endpoint_id?: string | null;
+  output_endpoint_id?: string | null;
+  container_id?: string | null;
+  session_generation?: number;
+  active_input_channels?: number[];
+  active_output_channels?: number[];
+  error_code?: string | null;
+  retry_delay_ms?: number | null;
 }
 
 export interface LicenseInfo {
@@ -54,6 +70,8 @@ export interface AppPreferences {
   start_with_windows: boolean;
   minimize_to_system_tray: boolean;
   hardware_acceleration: boolean;
+  /** Missing on older files; anything except explicit false uses the default-on policy. */
+  match_device_sample_rate_on_startup?: boolean;
 }
 
 /**
@@ -84,7 +102,22 @@ export interface TutorialState {
 export interface AppSettings {
   /** Optional; backend always rewrites this on save. */
   $schema?: string;
+  /**
+   * Persistence format version. Absent = v1 (legacy flat `selected_device`);
+   * 2 = structured `audio_device` (see {@link AppSettingsV2}).
+   */
+  schema_version?: 1 | 2;
+  /**
+   * @deprecated v1 legacy flat ASIO driver name. Retained for read
+   * compatibility; v2 persists {@link AppSettings.audio_device} instead.
+   * Migration rules: docs/general-device-io-plan.md §5.2.
+   */
   selected_device: string;
+  /**
+   * v2 structured audio device config (`null` = no device selected). Always
+   * written on v2 saves; absent on v1 files.
+   */
+  audio_device?: AudioDeviceConfig | null;
   preferences: AppPreferences;
   plugin_directories: string[];
   setup: SetupState;
@@ -100,10 +133,10 @@ export interface AppSettings {
 }
 
 /**
- * The settings document `update_settings` accepts — {@link AppSettings} without
- * `active_preset`, which is entitlement state owned by the backend.
+ * The v2 settings document `update_settings` accepts, without `active_preset`,
+ * which is entitlement state owned by the backend.
  */
-export type SettingsUpdate = Omit<AppSettings, "active_preset">;
+export type SettingsUpdate = Omit<AppSettingsV2, "active_preset">;
 
 export const SETTINGS_SCHEMA_URL =
   "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json";
@@ -129,6 +162,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     start_with_windows: false,
     minimize_to_system_tray: true,
     hardware_acceleration: true,
+    match_device_sample_rate_on_startup: true,
   },
   plugin_directories: ["C:\\Program Files\\Common Files\\VST3"],
   // Cold-install default; backend migrates existing files without setup → completed.
@@ -136,6 +170,220 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   tutorial: { ...DEFAULT_TUTORIAL_STATE },
   active_preset: "",
 };
+
+/* -------------------------------------------------------------------------- */
+/* General Device I/O — Phase 0 contracts (docs/general-device-io-plan.md §5) */
+/*                                                                            */
+/* These are wire/persistence formats shared with the Rust backend (serde)    */
+/* and the C++ engine, so keys are snake_case by design.                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Stable PatchTray backend enum (§3.1). Persisted; mirrors the Rust serde
+ * DTOs. Kernel Streaming and any other type is unsupported (validation V2).
+ */
+export type DeviceBackend =
+  | "asio"
+  | "wasapi_shared"
+  | "wasapi_exclusive"
+  | "wasapi_low_latency"
+  | "direct_sound";
+
+/**
+ * §3.1 backend → exact JUCE 8.0.14 AudioIODeviceType name.
+ * Cross-type combinations (e.g. backend "asio" with "Windows Audio") are
+ * invalid; enforced by the JSON schemas (if/then per backend) and by Rust.
+ */
+export const JUCE_TYPE_NAME = {
+  asio: "ASIO",
+  wasapi_shared: "Windows Audio",
+  wasapi_exclusive: "Windows Audio (Exclusive Mode)",
+  wasapi_low_latency: "Windows Audio (Low Latency Mode)",
+  direct_sound: "DirectSound",
+} as const satisfies Record<DeviceBackend, string>;
+
+/** Exact JUCE type-name strings (values of {@link JUCE_TYPE_NAME}). */
+export type JuceTypeName = (typeof JUCE_TYPE_NAME)[DeviceBackend];
+
+/**
+ * §5.1 runtime device catalog row. Runtime only — catalog IDs are hashes for
+ * comparison, not durable hardware identifiers, and names never participate
+ * in pairing or identity.
+ */
+export interface DeviceDescriptor {
+  /** Hash of backend-native identity. */
+  catalog_id: string;
+  backend: DeviceBackend;
+  /** Exact JUCE type name; must equal `JUCE_TYPE_NAME[backend]`. */
+  juce_type_name: JuceTypeName;
+  display_name: string;
+  /** IMMDevice ID; identity, not display. */
+  input_endpoint_id: string | null;
+  output_endpoint_id: string | null;
+  /** PKEY_Device_ContainerId GUID. */
+  container_id: string | null;
+  /** Presentation / current JUCE create token. */
+  input_endpoint_name: string | null;
+  output_endpoint_name: string | null;
+  input_direct_sound_guid: string | null;
+  output_direct_sound_guid: string | null;
+  duplex: boolean;
+  unavailable_reason: "capture_only" | "render_only" | null;
+}
+
+/** Last native catalog event retained by the app for picker remounts. */
+export interface DeviceCatalogSnapshot {
+  revision: number;
+  descriptors: DeviceDescriptor[];
+}
+
+/** §5.1 runtime capabilities snapshot for one catalog row. */
+export interface DeviceCapabilities {
+  catalog_id: string;
+  capability_revision: number;
+  input_channel_names: string[];
+  output_channel_names: string[];
+  sample_rates_hz: number[];
+  buffer_sizes_samples: number[];
+  default_sample_rate_hz: number | null;
+  default_buffer_size_samples: number | null;
+  has_control_panel: boolean;
+  vm_profile: "banana_insert" | "potato_insert" | null;
+  vm_observability: "unavailable" | "disconnected" | "connected";
+  /** Runtime presentation warning; never persisted or sent to native. */
+  vm_layout_warning?: string | null;
+  /**
+   * Covers directional counts and normalized channel names. Affinity
+   * metadata, not a replacement for endpoint/container IDs.
+   */
+  layout_fingerprint: string;
+}
+
+/**
+ * §5.1 VoiceMeeter observation snapshot. Runtime only — never written to
+ * settings or presets; consumers discard stale `observation_generation`s.
+ */
+export interface VoiceMeeterObservation {
+  status: "unavailable" | "disconnected" | "connected";
+  voicemeeter_type: 1 | 2 | 3 | null;
+  /** Option.sr; 0 = stopped/restarting. */
+  option_sample_rate_hz: number;
+  /** Bus[0].device.name */
+  a1_device_name: string | null;
+  /** Bus[0].device.sr */
+  a1_sample_rate_hz: number | null;
+  /** Patch.Insert[k], exact VM map width. */
+  patch_insert: boolean[];
+  observation_generation: number;
+}
+
+/**
+ * §5.2 persisted settings `audio_device` object (schema_version 2).
+ * Endpoint IDs plus container ID select WASAPI/DirectSound; ASIO uses its
+ * exact driver name. `display_name` and endpoint names are convenience
+ * copies only. Null rate/buffer means the §3.5 policy.
+ */
+export interface AudioDeviceConfig {
+  backend: DeviceBackend;
+  /** Must equal `JUCE_TYPE_NAME[backend]` (cross-type configs are invalid). */
+  juce_type_name: JuceTypeName;
+  display_name: string;
+  input_endpoint_id: string | null;
+  output_endpoint_id: string | null;
+  container_id: string | null;
+  input_endpoint_name: string | null;
+  output_endpoint_name: string | null;
+  sample_rate_hz: number | null;
+  buffer_size_samples: number | null;
+  auto_reconnect: boolean;
+  last_layout_fingerprint: string | null;
+}
+
+/**
+ * §5.3 per-preset device affinity. Warns about semantic reuse; it does NOT
+ * override the global selected device.
+ */
+export interface DeviceAffinity {
+  backend: DeviceBackend;
+  /** Must equal `JUCE_TYPE_NAME[backend]`. */
+  juce_type_name: JuceTypeName;
+  input_endpoint_id: string | null;
+  output_endpoint_id: string | null;
+  container_id: string | null;
+  input_endpoint_name: string | null;
+  output_endpoint_name: string | null;
+  layout_fingerprint: string;
+}
+
+export type DeviceBindingMode = "mono" | "stereo";
+
+/**
+ * §5.3 per-I/O-node device channel binding.
+ * `channels` are unique, ascending, absolute, zero-based device indices.
+ * `mono` = exactly one channel; `stereo` = exactly two adjacent channels
+ * `[2n, 2n+1]` (reversed or cross-pair bindings are invalid). Adjacency and
+ * ascending order are enforced in Rust/preflight, not expressible in the
+ * JSON Schema.
+ */
+export interface DeviceBinding {
+  mode: DeviceBindingMode;
+  channels: number[];
+}
+
+/** §5.3 persisted graph connection (one per-channel audio route). */
+export interface PresetGraphConnection {
+  source: string;
+  source_channel: number;
+  target: string;
+  target_channel: number;
+}
+
+/** §5.3 persisted graph node (schema_version 2). */
+export interface PresetGraphNodeV2 {
+  id: string;
+  type: "input" | "output" | "plugin";
+  num_inputs: number;
+  num_outputs: number;
+  /**
+   * Required on input/output nodes and forbidden on plugin nodes (§5.3
+   * rule 1). Optional here only because TS cannot express the per-type
+   * requirement structurally; enforced by the preset schema (v2 branch) and
+   * by Rust. For input nodes `num_outputs`, for output nodes `num_inputs`,
+   * equals `device_binding.channels.length` (§5.3 rule 4).
+   */
+  device_binding?: DeviceBinding;
+  path?: string;
+  state?: string;
+  bypassed?: boolean;
+  /** @deprecated v1 read compatibility; mapped to `device_binding` on load. */
+  portType?: "mono" | "stereo";
+  /** @deprecated v1 read compatibility; mapped to `device_binding` on load. */
+  selectedChannels?: number[];
+}
+
+/** §5.3 persisted preset graph document (schema_version 2). */
+export interface PresetGraphV2 {
+  $schema?: string;
+  schema_version: 2;
+  device_affinity: DeviceAffinity;
+  nodes: PresetGraphNodeV2[];
+  connections: PresetGraphConnection[];
+  latency_samples?: number;
+}
+
+/**
+ * §5.2 persisted settings document (schema_version 2). `audio_device` may be
+ * `null` (no device selected). v1 `selected_device` migrates to an `asio`
+ * config per the §5.2 rules; v2 saves serialize v2 only and do not continue
+ * writing the deprecated `selected_device`.
+ */
+export interface AppSettingsV2
+  extends Omit<AppSettings, "schema_version" | "audio_device" | "selected_device"> {
+  schema_version: 2;
+  audio_device: AudioDeviceConfig | null;
+  /** @deprecated v2 saves do not write this; accepted on transitional reads. */
+  selected_device?: string;
+}
 
 /** Widget kind chosen by the descriptor classifier (mirrors C++ `WidgetType`). */
 export type WidgetType =
@@ -221,7 +469,22 @@ export type PatchNodeData = {
   activeChannels?: number[];
   portType?: "mono" | "stereo";
   selectedChannels?: number[];
+  /**
+   * General Device I/O (§5.3): per-I/O-node device channel binding.
+   * Supersedes legacy `portType`/`selectedChannels` on v2 graphs; only
+   * meaningful on input/output nodes.
+   */
+  device_binding?: DeviceBinding;
+  /** Runtime-only validation message for a binding that cannot be applied. */
+  bindingError?: string;
   driverName?: string;
+  /**
+   * Runtime-only: the session owns this exact device but is muted and holding it
+   * (a V17 VoiceMeeter engine stop, or a disconnect awaiting reconnect). The
+   * device is still selected, so `driverName` alone cannot distinguish this from
+   * a healthy session.
+   */
+  sessionMuted?: boolean;
   onToggleBypass?: (id: string) => void;
   onDelete?: (id: string) => void;
   onOpenEditor?: (id: string, name?: string) => void;

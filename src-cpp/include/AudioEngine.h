@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace patchtray {
 
@@ -21,10 +22,11 @@ struct Command {
     std::uint32_t kind{};
     std::uint64_t id{};
     std::string payload;
-    // For kSetGraph: the maximum number of plug-in nodes the authorized graph
-    // may contain, decided by the licensing layer and re-validated here. Zero
-    // for every other kind, and fail-closed for kSetGraph — zero permits no
-    // plug-in nodes, so an unauthorized graph cannot host anything.
+    // For kApplyAudioSession: the maximum number of plug-in nodes
+    // the authorized graph may contain, decided by the licensing layer and
+    // re-validated here. Zero for every other kind, and fail-closed for graph
+    // commands — zero permits no plug-in nodes, so an unauthorized graph cannot
+    // host anything.
     std::uint32_t max_plugin_nodes{};
 };
 
@@ -34,23 +36,251 @@ struct Event {
     std::string message;
 };
 
+// ---------------------------------------------------------------------------
+// Terminal result of one accepted APPLY_AUDIO_SESSION transaction (WIN-11).
+//
+// The apply command is result-bearing: exactly one ApplyResult is queued for
+// every accepted request, correlated by the exact Command::id supplied by
+// Rust, and only after the complete native transaction has reached its final
+// state — candidate device open + graph published + session unmuted for
+// `applied`, or failure handling AND rollback fully finished for `failed`.
+// Results travel through a dedicated non-droppable queue (never the general
+// event queue, which can reject even authoritative events under saturation),
+// polled from Rust's event-pump thread via engine_poll_apply_result.
+// ---------------------------------------------------------------------------
+enum class ApplyResultStatus : std::uint8_t {
+    applied = 0,
+    failed = 1,
+    superseded = 2,
+};
+
+struct ApplyResult {
+    std::uint64_t request_id{};
+    std::uint64_t session_generation{};
+    ApplyResultStatus status{ApplyResultStatus::failed};
+    bool active_session_available{};
+    bool rollback_attempted{};
+    bool rollback_succeeded{};
+    std::string error_code;
+    std::string error_message;
+};
+
+// Native-only apply result codes used when no existing device error code is
+// more specific. Precise production device codes (device_open_failed,
+// format_not_accepted, stale_capability_revision, ...) are preserved verbatim
+// in ApplyResult::error_code. Legacy cadence-gate codes remain decodable but
+// are no longer emitted by a production apply.
+namespace apply_result_code {
+// A newer apply generation owns the final session state; this request did not
+// commit and must not mutate committed Rust session state.
+inline constexpr const char* kApplySuperseded = "apply_superseded";
+// Graph construction/publication failed and the transaction rolled back.
+inline constexpr const char* kGraphApplyFailed = "graph_apply_failed";
+// The native control loop caught an exception out of the apply handler.
+inline constexpr const char* kNativeApplyException = "native_apply_exception";
+// Engine shutdown cancelled the transaction before it completed.
+inline constexpr const char* kApplyCancelled = "apply_cancelled";
+}  // namespace apply_result_code
+
 // Event kind discriminants surfaced to the frontend event log.
+// PINNED WIRE CONTRACT: existing values must never move. Kind 10 remains
+// deliberately skipped/unused; new kinds append at the end.
 enum EventKind : std::uint32_t {
     EVENT_STATUS = 1,     // engine lifecycle (started / stopped)
     EVENT_ACK = 2,        // acknowledgement of a drained command
     EVENT_TELEMETRY = 3,  // throttled ASIO callback telemetry (JSON)
     EVENT_WINDOW = 4,     // native owned-window lifecycle
     EVENT_ERROR = 5,      // error report
-    EVENT_DEVICES_LIST = 6,   // ASIO device names as a JSON array
-    EVENT_DEVICE_STATE = 7,   // current ASIO device state as JSON
+    EVENT_DEVICES_LIST = 6,   // ASIO device names as a JSON array (legacy; superseded by EVENT_DEVICE_CATALOG)
+    EVENT_DEVICE_STATE = 7,   // current device session state as JSON
     EVENT_PLUGIN_STATE = 8,   // plugin state / status payloads
     EVENT_LATENCY_CHANGED = 9, // graph total latency changed (JSON)
+    // 10 is intentionally unused.
     EVENT_GRAPH_STATE = 11,   // complete preset graph with plugin states (JSON)
     EVENT_EDITOR_RESIZE = 12, // plugin editor measured size -> resize Tauri window (JSON)
     EVENT_PLUGIN_PARAMS = 13,      // parameter descriptors for a node (JSON)
     EVENT_PARAMETER_CHANGED = 14,  // a parameter value changed (JSON, polling fallback)
     EVENT_METER_UPDATE = 15,       // read-only meter values for a node (JSON)
+    EVENT_DEVICE_CATALOG = 16,     // structured device catalog { revision, descriptors } (JSON, spec section 5.1)
+    EVENT_DEVICE_CAPABILITIES = 17, // lazily probed capabilities for one descriptor (JSON, spec section 5.1)
+    EVENT_IO_METERS = 18,           // per-absolute-channel input/output meters (JSON, spec section 3.7)
 };
+
+// ---------------------------------------------------------------------------
+// General Device I/O runtime value types (docs/general-device-io-plan.md
+// sections 3.1 and 5.1). These mirror the Rust DTOs in
+// src-tauri/src/audio_config.rs; serializers live in JsonUtils.cpp.
+// ---------------------------------------------------------------------------
+
+// The five supported backends (spec section 3.1). Wire form is snake_case.
+enum class DeviceBackend : std::uint8_t {
+    unknown = 0,
+    asio,
+    wasapi_shared,
+    wasapi_exclusive,
+    wasapi_low_latency,
+    direct_sound,
+};
+
+// "asio" / "wasapi_shared" / ... ; "" for unknown.
+const char* device_backend_wire_name(DeviceBackend backend) noexcept;
+
+// Exact JUCE 8.0.14 AudioIODeviceType name for a backend
+// ("ASIO", "Windows Audio", ...); "" for unknown.
+const char* device_backend_juce_type_name(DeviceBackend backend) noexcept;
+
+// Maps an exact JUCE type name back to a backend. Unknown names — including
+// Kernel Streaming — yield DeviceBackend::unknown (never exposed, V2).
+DeviceBackend device_backend_from_juce_type_name(const std::string& type_name) noexcept;
+
+// Split backends (every WASAPI flavor + DirectSound) identify two endpoints
+// (capture + render) but own ONE full-duplex JUCE device and ONE engine
+// callback; ASIO is a single driver with a single callback.
+bool device_backend_is_split(DeviceBackend backend) noexcept;
+
+// One selectable logical device (spec section 5.1). Empty strings serialize
+// as JSON null for the nullable fields.
+struct DeviceDescriptor {
+    std::string catalog_id;          // hash of the backend-native identity
+    DeviceBackend backend = DeviceBackend::unknown;
+    std::string juce_type_name;      // exact JUCE type name
+    std::string display_name;        // ASIO: exact driver name (identity)
+    std::string input_endpoint_id;   // IMMDevice ID; split backends only
+    std::string output_endpoint_id;
+    std::string container_id;        // PKEY_Device_ContainerId GUID
+    std::string input_endpoint_name;  // presentation/current JUCE create token
+    std::string output_endpoint_name;
+    std::string input_direct_sound_guid;   // PKEY_AudioEndpoint_GUID correlation
+    std::string output_direct_sound_guid;
+    bool duplex = false;
+    std::string unavailable_reason;  // "" | "capture_only" | "render_only"
+};
+
+// Lazily probed capabilities for one catalog entry (spec section 5.1).
+// Named AudioDeviceCapabilities (not DeviceCapabilities): the bare name
+// collides with the Win32 DeviceCapabilitiesA/W macro from <wingdi.h>,
+// which windows.h pulls into every JUCE translation unit.
+struct AudioDeviceCapabilities {
+    std::string catalog_id;
+    std::uint64_t capability_revision = 0;  // invalidated by rescan (V27)
+    std::vector<std::string> input_channel_names;
+    std::vector<std::string> output_channel_names;
+    std::vector<std::uint32_t> sample_rates_hz;
+    std::vector<std::uint32_t> buffer_sizes_samples;
+    std::uint32_t default_sample_rate_hz = 0;    // 0 serializes as null
+    std::uint32_t default_buffer_size_samples = 0;  // 0 serializes as null
+    bool has_control_panel = false;
+    std::string vm_profile;         // "" | "banana_insert" | "potato_insert"
+    std::string vm_observability = "unavailable";
+    std::string layout_fingerprint;
+};
+
+// Structured session state for EVENT_DEVICE_STATE (spec section 4.1 item 13).
+// Additive over the legacy shape: status/driver_name/sample_rate/buffer_size/
+// input_latency/output_latency/error_message are unchanged for the frontend.
+struct DeviceSessionState {
+    std::string status;           // "Running" | "Disconnected" | "Stopped" | "Error"
+    std::string driver_name;      // legacy field: ASIO driver name / pair display name
+    double sample_rate = 0.0;
+    int buffer_size = 0;
+    int input_latency = 0;
+    int output_latency = 0;
+    std::string error_message;    // diagnostics only; copy comes from error_code
+    // --- additive structured identity/state (spec section 4.1 item 13) ---
+    DeviceBackend backend = DeviceBackend::unknown;
+    std::string juce_type_name;
+    std::string display_name;
+    std::string input_endpoint_id;
+    std::string output_endpoint_id;
+    std::string container_id;
+    std::string input_endpoint_name;
+    std::string output_endpoint_name;
+    std::uint64_t session_generation = 0;
+    std::vector<int> active_input_channels;   // actual absolute masks
+    std::vector<int> active_output_channels;
+    std::string error_code;       // stable machine code, e.g. "device_in_use"
+    int retry_delay_ms = -1;      // < 0 serializes as null
+    // --- legacy split-session bridge telemetry (V33 observability) ---
+    // Retained for JSON wire compatibility only. The old two-device + FIFO split
+    // design (and its V33 drift signal) is gone — endpoint-pair sessions now open
+    // one full-duplex device and never set these; `split` stays false so the
+    // serializer emits none of them.
+    bool split = false;
+    std::uint64_t split_fifo_fill_frames = 0;
+    std::uint64_t split_fifo_capacity_frames = 0;
+    std::uint64_t split_bridge_xrun_count = 0;
+    std::uint64_t split_bridge_underflow_count = 0;
+    std::uint64_t split_bridge_overflow_count = 0;
+};
+
+// Stable error codes emitted in DeviceSessionState::error_code (spec section
+// 4.2 item 8). Rust/frontend map these to human copy; never parse prose.
+namespace device_error_code {
+inline constexpr const char* kInvalidRequest = "invalid_request";
+inline constexpr const char* kUnsupportedBackend = "unsupported_backend";
+inline constexpr const char* kNotDuplex = "not_duplex";
+inline constexpr const char* kDeviceNotFound = "device_not_found";
+inline constexpr const char* kEndpointMappingChanged = "endpoint_mapping_changed";
+inline constexpr const char* kDeviceInUse = "device_in_use";
+inline constexpr const char* kDriverFault = "driver_fault";
+inline constexpr const char* kDeviceOpenFailed = "device_open_failed";
+inline constexpr const char* kFormatNotAccepted = "format_not_accepted";
+// V26 is a non-terminal running-format transition notice, not an error.
+inline constexpr const char* kRuntimeFormatChanged = "V26";
+// V17: the VoiceMeeter Remote observation reports a stopped/restarting engine.
+// Recovery waits for the engine rather than retrying on the backoff clock, so
+// this state carries no retry delay.
+inline constexpr const char* kVoiceMeeterEngineStopped = "V17";
+// V33: legacy, no longer emitted. It was the non-terminal split-bridge
+// clock-drift notice from the old two-device + FIFO design; the one-full-duplex-
+// device refactor removed the bridge counters that produced it. Kept so older
+// frontend/Rust mappings of the code stay defined.
+inline constexpr const char* kSplitBridgeDrift = "V33";
+// V34: advisory WASAPI-exclusive audio-instability warning. The production
+// monitor observed sustained callback under-delivery, but the user-selected
+// session keeps running and its format is never rewritten automatically.
+// Native rate-limits this to one warning per actual sample-rate/buffer change.
+inline constexpr const char* kRuntimeCadenceFault = "V34";
+inline constexpr const char* kSampleRateMismatch = "sample_rate_mismatch";
+inline constexpr const char* kStaleCapabilityRevision = "stale_capability_revision";
+inline constexpr const char* kProbeFailed = "probe_failed";
+// Legacy cadence-qualification results. Production no longer uses empirical
+// cadence as an apply gate; these codes remain defined so older serialized
+// diagnostics and compatibility tests can still be decoded.
+inline constexpr const char* kExclusiveCadenceUnsafe =
+    "exclusive_cadence_unsafe";
+inline constexpr const char* kExclusiveCadenceUnstable =
+    "exclusive_cadence_unstable";
+}  // namespace device_error_code
+
+// Catalog identity hashing (spec section 5.1, lines 569-575). Mirrors the
+// Rust scheme in src-tauri/src/audio_config.rs exactly: each field is
+// appended to a canonical preimage as "<utf8-byte-len>:<field>\n", the
+// preimage is SHA-256 hashed, and the ID is "sha256:" + lowercase hex.
+std::string asio_catalog_id(const std::string& driver_name_utf8);
+std::string split_catalog_id(const std::string& backend_wire_name,
+                             const std::string& juce_type_name,
+                             const std::string& input_endpoint_id,
+                             const std::string& output_endpoint_id,
+                             const std::string& container_id);
+
+// Affinity metadata covering directional counts and normalized (trimmed)
+// channel names; never a replacement for endpoint/container identity.
+std::string device_layout_fingerprint(
+    const std::vector<std::string>& input_channel_names,
+    const std::vector<std::string>& output_channel_names);
+
+// VoiceMeeter Insert profile detection (spec section 3.6): exact
+// case-insensitive ASIO driver-name match. Returns "banana_insert",
+// "potato_insert", or "".
+const char* vm_profile_for_asio_driver(const std::string& driver_name) noexcept;
+
+// JSON serializers (defined in JsonUtils.cpp). All strings are UTF-8; nullable
+// fields serialize as JSON null; non-finite numbers are rejected.
+std::string device_catalog_json(std::uint64_t revision,
+                                const std::vector<DeviceDescriptor>& descriptors);
+std::string device_capabilities_json(const AudioDeviceCapabilities& capabilities);
+std::string device_state_json_ex(const DeviceSessionState& state);
 
 // ---------------------------------------------------------------------------
 // The audio engine.
@@ -84,6 +314,13 @@ public:
     // empty (non-blocking).
     bool poll_event(Event& out);
 
+    // Pops the next terminal apply-transaction result into `out` (WIN-11).
+    // Returns false if none is pending (non-blocking). Backed by a dedicated
+    // queue that is independent of the drop-capable general event queue: an
+    // accepted apply's completion is never discarded, so Rust can always
+    // decide whether persistence is authorized.
+    bool poll_apply_result(ApplyResult& out) noexcept;
+
     // Whether the engine threads are currently running.
     bool is_running() const;
 
@@ -113,12 +350,16 @@ private:
 // cxx header. We use std::string for the engine method and convert in bridge.cpp.
 struct EngineCommand;
 struct EngineEvent;
+struct EngineApplyResult;
 
 std::unique_ptr<AudioEngine> new_audio_engine();
 bool engine_start(AudioEngine& engine);
 void engine_stop(AudioEngine& engine);
 bool engine_send_command(AudioEngine& engine, EngineCommand cmd);
 bool engine_poll_event(AudioEngine& engine, EngineEvent& out);
+// WIN-11: drains one terminal apply-transaction result (dedicated
+// non-droppable queue). Returns false when none is pending.
+bool engine_poll_apply_result(AudioEngine& engine, EngineApplyResult& out);
 bool engine_is_running(const AudioEngine& engine);
 
 }  // namespace patchtray

@@ -31,6 +31,32 @@ struct CompiledRoute {
     int target_channel{};
 };
 
+enum class DeviceBindingMode {
+    Mono,
+    Stereo,
+};
+
+struct DeviceBinding {
+    DeviceBindingMode mode{DeviceBindingMode::Stereo};
+    // Absolute, zero-based hardware channel indices. These are never rebased
+    // during persistence or migration.
+    std::vector<int> channels;
+};
+
+struct DeviceIoLayout {
+    std::uint64_t generation{};
+    std::vector<int> active_input_channels;
+    std::vector<int> active_output_channels;
+    std::vector<int> input_absolute_to_callback_slot;
+    std::vector<int> output_absolute_to_callback_slot;
+};
+
+struct CompiledDeviceOutput {
+    std::size_t node{};
+    int local_channel{};
+    int callback_slot{};
+};
+
 struct Connection {
     juce::String source_node_id;
     std::string source_node_id_str;
@@ -49,6 +75,7 @@ struct NodeState {
     double x{};
     double y{};
     bool bypassed{};
+    DeviceBinding device_binding;
     int num_inputs{};
     int num_outputs{};
     std::atomic<bool> failed{false};
@@ -64,6 +91,7 @@ struct NodeState {
         x = other.x;
         y = other.y;
         bypassed = other.bypassed;
+        device_binding = other.device_binding;
         num_inputs = other.num_inputs;
         num_outputs = other.num_outputs;
         failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
@@ -79,6 +107,7 @@ struct NodeState {
             x = other.x;
             y = other.y;
             bypassed = other.bypassed;
+            device_binding = other.device_binding;
             num_inputs = other.num_inputs;
             num_outputs = other.num_outputs;
             failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
@@ -95,6 +124,7 @@ struct NodeState {
         x = other.x;
         y = other.y;
         bypassed = other.bypassed;
+        device_binding = std::move(other.device_binding);
         num_inputs = other.num_inputs;
         num_outputs = other.num_outputs;
         failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
@@ -110,6 +140,7 @@ struct NodeState {
             x = other.x;
             y = other.y;
             bypassed = other.bypassed;
+            device_binding = std::move(other.device_binding);
             num_inputs = other.num_inputs;
             num_outputs = other.num_outputs;
             failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
@@ -126,11 +157,16 @@ struct GraphSnapshot {
     std::vector<Connection> connections;
     std::unordered_map<std::string, std::size_t> node_index;
     std::vector<std::vector<CompiledRoute>> incoming_routes;
-    std::vector<CompiledRoute> device_output_routes;
+    // Per-node input local-channel -> dense callback slot. Empty for all
+    // non-input nodes.
+    std::vector<std::vector<int>> compiled_input_slots;
+    // Output-node local channels compiled directly to dense callback slots.
+    std::vector<CompiledDeviceOutput> compiled_device_outputs;
     std::vector<std::unique_ptr<juce::AudioBuffer<float>>> output_buffers;
     std::vector<std::unique_ptr<juce::AudioBuffer<float>>> input_buffers;
     int total_latency_samples{};
     int max_block_size{};
+    std::uint64_t device_layout_generation{};
 
     GraphSnapshot() = default;
     GraphSnapshot(const GraphSnapshot&) = delete;
@@ -142,11 +178,13 @@ struct GraphSnapshot {
         connections = std::move(other.connections);
         node_index = std::move(other.node_index);
         incoming_routes = std::move(other.incoming_routes);
-        device_output_routes = std::move(other.device_output_routes);
+        compiled_input_slots = std::move(other.compiled_input_slots);
+        compiled_device_outputs = std::move(other.compiled_device_outputs);
         output_buffers = std::move(other.output_buffers);
         input_buffers = std::move(other.input_buffers);
         total_latency_samples = other.total_latency_samples;
         max_block_size = other.max_block_size;
+        device_layout_generation = other.device_layout_generation;
     }
     GraphSnapshot& operator=(GraphSnapshot&& other) noexcept {
         if (this != &other) {
@@ -156,11 +194,13 @@ struct GraphSnapshot {
             connections = std::move(other.connections);
             node_index = std::move(other.node_index);
             incoming_routes = std::move(other.incoming_routes);
-            device_output_routes = std::move(other.device_output_routes);
+            compiled_input_slots = std::move(other.compiled_input_slots);
+            compiled_device_outputs = std::move(other.compiled_device_outputs);
             output_buffers = std::move(other.output_buffers);
             input_buffers = std::move(other.input_buffers);
             total_latency_samples = other.total_latency_samples;
             max_block_size = other.max_block_size;
+            device_layout_generation = other.device_layout_generation;
         }
         return *this;
     }

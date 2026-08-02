@@ -13,6 +13,24 @@ inline constexpr std::size_t kGraphConnections = 512;
 inline constexpr std::size_t kNodeIdBytes = 128;
 inline constexpr std::size_t kPluginPathBytes = 4096;
 inline constexpr int kChannelsPerNode = 64;
+// Separate DEVICE ceiling (general-device-io plan section 4.1 item 6): the
+// maximum channels a device may report or activate per direction. Deliberately
+// NOT kChannelsPerNode — that is a per-graph-node limit; capabilities, slot
+// maps, and device meters use this one.
+inline constexpr int kDeviceChannelsPerDirection = 64;
+
+// V5: a directional device layout must hold 1..kDeviceChannelsPerDirection
+// channels; zero or beyond-ceiling layouts are rejected.
+inline bool device_direction_layout_valid(std::size_t channels) noexcept {
+    return channels >= 1 &&
+           channels <= static_cast<std::size_t>(kDeviceChannelsPerDirection);
+}
+
+// V5/V7: an absolute zero-based device channel index is addressable only
+// below the device ceiling.
+inline bool device_channel_index_valid(int index) noexcept {
+    return index >= 0 && index < kDeviceChannelsPerDirection;
+}
 inline constexpr std::size_t kPluginStateBytes = 8u * kMiB;
 inline constexpr std::size_t kGraphStateBytes = 32u * kMiB;
 inline constexpr std::size_t kRetiredGraphs = 8;

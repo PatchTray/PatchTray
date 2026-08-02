@@ -7,16 +7,16 @@ const __dirname = path.dirname(__filename);
 const SCREENSHOT_DIR = path.join(__dirname, '..', 'screenshots');
 
 test.describe('Port Config Dialog Capture', () => {
-  test('should open port config dialog on right-clicking ASIO Input node and capture screenshot', async ({ page }) => {
+  test('should open port config dialog on right-clicking Device Input node and capture screenshot', async ({ page }) => {
     // Wait for the app to be fully rendered
     await page.waitForTimeout(1000);
 
-    // Locate the ASIO Input node
-    const asioInputNode = page.locator('.react-flow__node', { hasText: 'ASIO Input' }).first();
-    await expect(asioInputNode).toBeVisible();
+    // Locate the backend-neutral Device Input node.
+    const deviceInputNode = page.locator('.react-flow__node', { hasText: 'Device Input' }).first();
+    await expect(deviceInputNode).toBeVisible();
 
     // Right-click to trigger the context menu
-    await asioInputNode.click({ button: 'right' });
+    await deviceInputNode.click({ button: 'right' });
 
     // Click "configure channels" in the context menu
     const configureButton = page.locator('button', { hasText: 'configure channels' });

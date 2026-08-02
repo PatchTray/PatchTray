@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { Handle, Position, useUpdateNodeInternals, type Node, type NodeProps } from "@xyflow/react";
 
 import type { PatchNodeData, ParamDescriptor } from "../types";
@@ -13,12 +13,43 @@ import {
 
 import { ParamWidget } from "./controls/ParamWidget";
 import { parameterStore } from "../stores/parameterStore";
+import { ioMeterStore, type IoMeterDirection, type IoMeterValue } from "../stores/ioMeterStore";
 
 const PORT_BASE_CLASS =
   "!w-3 !h-3 !rounded-none !bg-[#f5f5f5] !border !border-[#e5e5e5]/30 !shadow-none !flex !items-center !justify-center !cursor-pointer hover:!bg-[#ff6600] !transition-colors !border-solid !opacity-100";
 
 function JackInner() {
   return <span className="w-1 h-1 rounded-none bg-[#0f0e12] block pointer-events-none" />;
+}
+
+function DeviceChannelMeters({ direction, channels }: { direction: IoMeterDirection; channels: number[] }) {
+  const bars = useRef(new Map<number, HTMLDivElement>());
+  const clips = useRef(new Map<number, HTMLSpanElement>());
+  useEffect(() => {
+    const unsubscribers = channels.map((channel) => ioMeterStore.subscribe(direction, channel, (value: IoMeterValue) => {
+      const bar = bars.current.get(channel);
+      if (bar) {
+        bar.style.width = `${Math.min(100, Math.sqrt(value.peak) * 100)}%`;
+        bar.dataset.peak = value.peak.toFixed(4);
+      }
+      const clip = clips.current.get(channel);
+      if (clip) clip.dataset.clipped = value.clipped ? "true" : "false";
+    }));
+    return () => unsubscribers.forEach((unsubscribe) => unsubscribe());
+  }, [direction, channels.join(",")]);
+
+  return <div className="flex flex-col gap-1" data-io-meters={direction}>
+    {channels.map((channel) => <div key={channel} className="flex items-center gap-1">
+      <span className="w-5 font-mono text-[7px] text-[#777]">{channel + 1}</span>
+      <div className="h-1 flex-1 bg-[#1a1a1a] overflow-hidden">
+        <div ref={(node) => { if (node) bars.current.set(channel, node); else bars.current.delete(channel); }}
+          className="h-full bg-[#00ff66]" style={{ width: 0 }} data-io-meter-channel={channel} />
+      </div>
+      <span ref={(node) => { if (node) clips.current.set(channel, node); else clips.current.delete(channel); }}
+        className="h-1 w-1 bg-[#ef4444] opacity-[var(--clip-opacity,0)] data-[clipped=true]:opacity-100"
+        data-clipped="false" />
+    </div>)}
+  </div>;
 }
 
 /** Plays the node entrance animation once on mount, then removes the class. */
@@ -34,7 +65,12 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
   const updateNodeInternals = useUpdateNodeInternals();
 
   const driverName = data.driverName || (data.driverName === "" ? "" : "No device open");
-  const statusRunning = data.driverName && data.driverName !== "No ASIO device open" && data.driverName !== "";
+  const hasDevice = data.driverName && data.driverName !== "No ASIO device open" && data.driverName !== "No audio device open" && data.driverName !== "";
+  // A muted-but-held session still names its device. Reporting [ active ] there
+  // claims audio is flowing when it is not.
+  const sessionMuted = !!data.sessionMuted;
+  const statusRunning = hasDevice && !sessionMuted;
+  const statusLabel = statusRunning ? "[ active ]" : sessionMuted ? "[ muted ]" : "[ idle ]";
 
   // Keep all hooks unconditional: input/output nodes use the same component.
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
@@ -77,11 +113,11 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
 
   if (isInput) {
     return (
-      <div className="node-card w-48 flex flex-col select-none relative">
+      <div className={`node-card w-48 flex flex-col select-none relative ${data.bindingError ? "!border-[#ef4444]" : ""}`} data-node-kind="input" data-binding-invalid={data.bindingError ? "true" : undefined}>
         {/* Header */}
         <div className="node-header flex items-center justify-between px-3 py-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing">
           <div className="flex items-center gap-1.5">
-            <div className={`te-led w-1.5 h-1.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : "bg-[#1a1a1a]"}`}></div>
+            <div className={`te-led w-1.5 h-1.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : sessionMuted ? "bg-[#ff9f43]" : "bg-[#1a1a1a]"}`}></div>
             <span className="font-mono text-[10px] tracking-[0.08em] lowercase text-[#f5f5f5]">
               {data.label.toLowerCase()}
             </span>
@@ -97,8 +133,8 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
           </div>
           <div>
             <div className="font-mono text-[7px] text-[#b2b2b2] lowercase tracking-[0.1em]">status</div>
-            <div className={`text-xs font-medium flex items-center gap-1 ${statusRunning ? "text-[#00ff66]" : "text-[#b2b2b2]"}`}>
-              {statusRunning ? "[ active ]" : "[ idle ]"}
+            <div className={`text-xs font-medium flex items-center gap-1 ${statusRunning ? "text-[#00ff66]" : sessionMuted ? "text-[#ff9f43]" : "text-[#b2b2b2]"}`}>
+              {statusLabel}
             </div>
           </div>
 
@@ -120,6 +156,12 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
               </Handle>
             </div>
           </div>
+          <DeviceChannelMeters direction="input" channels={data.selectedChannels ?? []} />
+          {data.bindingError && (
+            <div role="alert" className="border-t border-[#ef4444]/30 pt-2 text-[9px] leading-4 text-[#ef4444]">
+              {data.bindingError.toLowerCase()}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -127,11 +169,11 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
 
   if (isOutput) {
     return (
-      <div className="node-card w-48 flex flex-col select-none relative">
+      <div className={`node-card w-48 flex flex-col select-none relative ${data.bindingError ? "!border-[#ef4444]" : ""}`} data-node-kind="output" data-binding-invalid={data.bindingError ? "true" : undefined}>
         {/* Header */}
         <div className="node-header flex items-center justify-between px-3 py-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing">
           <div className="flex items-center gap-1.5">
-            <div className={`te-led w-1.5 h-1.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : "bg-[#1a1a1a]"}`}></div>
+            <div className={`te-led w-1.5 h-1.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : sessionMuted ? "bg-[#ff9f43]" : "bg-[#1a1a1a]"}`}></div>
             <span className="font-mono text-[10px] tracking-[0.08em] lowercase text-[#f5f5f5]">
               {data.label.toLowerCase()}
             </span>
@@ -147,8 +189,8 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
           </div>
           <div>
             <div className="font-mono text-[7px] text-[#b2b2b2] lowercase tracking-[0.1em]">status</div>
-            <div className={`text-xs font-medium flex items-center gap-1 ${statusRunning ? "text-[#00ff66]" : "text-[#b2b2b2]"}`}>
-              {statusRunning ? "[ active ]" : "[ idle ]"}
+            <div className={`text-xs font-medium flex items-center gap-1 ${statusRunning ? "text-[#00ff66]" : sessionMuted ? "text-[#ff9f43]" : "text-[#b2b2b2]"}`}>
+              {statusLabel}
             </div>
           </div>
 
@@ -170,6 +212,12 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
               </Handle>
             </div>
           </div>
+          <DeviceChannelMeters direction="output" channels={data.selectedChannels ?? []} />
+          {data.bindingError && (
+            <div role="alert" className="border-t border-[#ef4444]/30 pt-2 text-[9px] leading-4 text-[#ef4444]">
+              {data.bindingError.toLowerCase()}
+            </div>
+          )}
         </div>
       </div>
     );

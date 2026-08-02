@@ -1,0 +1,45 @@
+# PatchTray Documentation
+
+This directory contains durable product contracts, implementation plans that
+still describe live systems, and release/security work that still has open
+follow-ups. Temporary session handoffs, superseded designs, and raw regression
+logs should be removed once their conclusions are captured in a canonical
+document or automated test.
+
+## Audio and routing
+
+- [`handoff/general-device-io.md`](handoff/general-device-io.md) — active
+  continuation state; remove after UPD-01/UPD-02 pass and the feature lands.
+- [`general-device-io-plan.md`](general-device-io-plan.md) — architecture,
+  persistence schemas, backend rules, error contracts, and release criteria.
+- [`general-device-io-checklist.md`](general-device-io-checklist.md) — concise
+  acceptance record and the remaining manual checks.
+- [`wasapi-exclusive-advisory-cadence-policy.md`](wasapi-exclusive-advisory-cadence-policy.md)
+  — current authority for WASAPI Exclusive buffer and instability behavior.
+- [`voicemeeter-audio-pipeline.html`](voicemeeter-audio-pipeline.html) — visual
+  VoiceMeeter/PatchTray signal-flow guide.
+- [`fixtures/general-device-io-out-of-range-preset.json`](fixtures/general-device-io-out-of-range-preset.json)
+  — manual stale-binding acceptance fixture.
+
+## Installer and release
+
+- [`burn-bootstrapper-installer-plan.md`](burn-bootstrapper-installer-plan.md) —
+  implemented Burn architecture plus remaining release follow-ups.
+- [`burn-bootstrapper-handoff.md`](burn-bootstrapper-handoff.md) — concise state
+  and outstanding manual installer checks.
+
+## Licensing and hardening
+
+- [`cloudflare-licensing-plan.mdx`](cloudflare-licensing-plan.mdx) — licensing
+  service architecture and rollout record.
+- [`crack-resistance-hardening-plan.md`](crack-resistance-hardening-plan.md) —
+  desktop hardening roadmap.
+- [`phase-2-machine-bound-lease-v2-plan.md`](phase-2-machine-bound-lease-v2-plan.md)
+  — machine-bound lease design for hardening phase 2.
+
+## Maintenance rule
+
+Prefer updating one of the canonical documents above over creating another
+handoff. If a temporary investigation document is necessary, give it an
+explicit removal condition and delete it when the outcome is reflected here,
+in the relevant contract, or in automated coverage.

@@ -10,6 +10,9 @@ type HeaderProps = {
   onPresetChange: (name: string) => void;
   onLoadPreset: () => void;
   onSavePreset: () => void;
+  /** Opens the save menu anchored under the caret. */
+  onOpenSaveMenu: (anchor: { x: number; y: number }) => void;
+  saveMenuOpen: boolean;
   onRenamePreset: () => void;
   onDeletePreset: () => void;
   onToggleTheme: () => void;
@@ -27,6 +30,8 @@ export function Header({
   onPresetChange,
   onLoadPreset,
   onSavePreset,
+  onOpenSaveMenu,
+  saveMenuOpen,
   onRenamePreset,
   onDeletePreset,
   onOpenSettings,
@@ -74,14 +79,45 @@ export function Header({
             [ load ]
           </button>
 
-          <button
-            onClick={onSavePreset}
-            data-tour="save-preset"
-            className="h-7 px-2 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-            title="Save Preset"
-          >
-            [ save ]
-          </button>
+          {/* Split control: the body saves in place, the caret opens the
+              save menu. One border around both so it reads as one control. */}
+          <div className="flex h-7 items-stretch border border-[#e5e5e5]/15 transition-colors hover:border-[#e5e5e5]/30">
+            <button
+              onClick={onSavePreset}
+              data-tour="save-preset"
+              className="px-2 font-mono text-[10px] tracking-normal lowercase text-[#b2b2b2] hover:text-[#f5f5f5] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] focus-visible:ring-inset"
+              title="Save Preset"
+            >
+              [ save ]
+            </button>
+            <span aria-hidden="true" className="w-px bg-[#e5e5e5]/15" />
+            <button
+              // ContextMenu dismisses itself on a document `pointerdown`,
+              // which lands before `click` — so toggling on click would close
+              // and instantly reopen. Toggle on pointerdown and stop the event
+              // before it reaches that listener; `detail === 0` then catches
+              // keyboard activation, which never fires a pointer event.
+              onPointerDown={(event) => {
+                event.stopPropagation();
+                const rect = event.currentTarget.getBoundingClientRect();
+                onOpenSaveMenu({ x: rect.right, y: rect.bottom + 4 });
+              }}
+              onClick={(event) => {
+                if (event.detail !== 0) return;
+                const rect = event.currentTarget.getBoundingClientRect();
+                onOpenSaveMenu({ x: rect.right, y: rect.bottom + 4 });
+              }}
+              aria-haspopup="menu"
+              aria-expanded={saveMenuOpen}
+              aria-label="more save options"
+              className={`px-1.5 font-mono text-[9px] tracking-normal transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] focus-visible:ring-inset ${
+                saveMenuOpen ? "text-[#ff6600]" : "text-[#b2b2b2] hover:text-[#f5f5f5]"
+              }`}
+              title="More save options"
+            >
+              ▾
+            </button>
+          </div>
 
           <button
             onClick={onRenamePreset}

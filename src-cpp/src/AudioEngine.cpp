@@ -39,22 +39,27 @@ using engine_detail::dbg_logf;
 using engine_detail::dbg_thread_tag;
 
 namespace cmd_kind {
+// PINNED WIRE CONTRACT: existing values must never move; new commands append.
 constexpr std::uint32_t kNoop = 0;
 constexpr std::uint32_t kPing = 1;
 constexpr std::uint32_t kSetGain = 2;
 constexpr std::uint32_t kEnumerateDevices = 3;
-constexpr std::uint32_t kOpenDevice = 4;
+// 4 was the retired string-only open-device command.
 constexpr std::uint32_t kCloseDevice = 5;
 constexpr std::uint32_t kLoadPlugin = 8;
 constexpr std::uint32_t kGetPluginState = 9;
 constexpr std::uint32_t kSetPluginState = 10;
 constexpr std::uint32_t kOpenPluginEditor = 11;
 constexpr std::uint32_t kClosePluginEditor = 12;
-constexpr std::uint32_t kSetGraph = 13;
+// 13 was the retired standalone graph command.
 constexpr std::uint32_t kResizeEditor = 14;
 constexpr std::uint32_t kGetGraph = 15;
 constexpr std::uint32_t kGetPluginParams = 16;
 constexpr std::uint32_t kSetParam = 17;
+constexpr std::uint32_t kProbeDevice = 18;
+constexpr std::uint32_t kApplyAudioSession = 19;
+constexpr std::uint32_t kReloadPlugin = 20;
+constexpr std::uint32_t kSetVoiceMeeterEngineState = 21;
 }  // namespace cmd_kind
 
 namespace {
@@ -65,7 +70,7 @@ double db_to_linear(double db) noexcept {
 
 bool is_replaceable_event(std::uint32_t kind) noexcept {
     return kind == EVENT_TELEMETRY || kind == EVENT_METER_UPDATE ||
-           kind == EVENT_PARAMETER_CHANGED;
+           kind == EVENT_PARAMETER_CHANGED || kind == EVENT_IO_METERS;
 }
 
 bool add_dropped_event_count(Event& event, std::uint64_t count) {
@@ -105,15 +110,13 @@ double gain_db_from_json_property(const juce::var& value, const char* key) {
 AudioEngine::Impl::Impl(std::atomic<double>& input_gain_ref, std::atomic<double>& output_gain_ref)
     : input_gain(input_gain_ref),
       output_gain(output_gain_ref),
-      audio_callback(telemetry_fifo, input_gain, output_gain) {
+      audio_callback(telemetry_fifo, io_meter_fifo, input_gain, output_gain) {
     retired_graphs.reserve(safety_limits::kRetiredGraphs);
     plugin_format_manager.addFormat(std::make_unique<juce::VST3PluginFormat>());
 
-    // Flush denormals to zero (FTZ + DAZ) for the whole process. Denormal floats
-    // cause severe CPU stalls (~100x slower) that make the audio callback exceed
-    // its time budget → xruns → crackling. This is process-global but WebView2
-    // runs in a separate process so it's unaffected. Must be called before the
-    // audio callback starts. See issue: plugin-audio-static.md (H7).
+    // Flush denormals on the message thread for plugin setup/state operations.
+    // Windows floating-point mode is thread-local; the ASIO callback installs
+    // its own ScopedNoDenormals guard around every processing block.
     juce::FloatVectorOperations::disableDenormalisedNumberSupport();
 
     // --- Diagnostic: COM apartment model probe (H3) -------------------
@@ -153,6 +156,10 @@ AudioEngine::Impl::Impl(std::atomic<double>& input_gain_ref, std::atomic<double>
 
 AudioEngine::Impl::~Impl() {
     alive->store(false, std::memory_order_release);
+    for (auto* type : observed_device_types) {
+        if (type != nullptr) type->removeListener(this);
+    }
+    observed_device_types.clear();
     audio_callback.set_graph_snapshot(nullptr);
     audio_callback.set_active_plugin(nullptr);
     auto local_windows = std::move(editor_windows);
@@ -247,6 +254,129 @@ bool AudioEngine::Impl::push_event(Event ev) {
     return true;
 }
 
+// --- WIN-11 dedicated apply-result channel (spec A3/A6) ----------------------
+
+void AudioEngine::Impl::push_apply_result(ApplyResult result) noexcept {
+    // No size bound and no replaceable-entry eviction: an accepted apply's
+    // completion is never discarded (spec A3). The only failure mode is
+    // allocation failure, which cannot be queued through — report it loudly
+    // rather than silently dropping the completion.
+    try {
+        std::lock_guard<std::mutex> lock(apply_result_mutex);
+        apply_result_queue.push_back(std::move(result));
+    } catch (...) {
+        dbg_log("push_apply_result: FAILED to enqueue completion (allocation "
+                "failure); the Rust waiter for this request will be orphaned");
+    }
+}
+
+bool AudioEngine::Impl::poll_apply_result(ApplyResult& out) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(apply_result_mutex);
+        if (apply_result_queue.empty()) {
+            return false;
+        }
+        out = std::move(apply_result_queue.front());
+        apply_result_queue.pop_front();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void AudioEngine::Impl::register_in_flight_apply(
+    const std::shared_ptr<ApplyTransaction>& transaction) {
+    if (!transaction) return;
+    try {
+        std::lock_guard<std::mutex> lock(in_flight_applies_mutex);
+        in_flight_applies.push_back(transaction);
+    } catch (...) {
+        // Registration failure cannot stop the transaction: completion still
+        // works through the shared_ptr held by the caller/lambda. Only the
+        // shutdown-cancellation sweep would miss it, and Lane B's event-pump
+        // shutdown drain is the final orphan-prevention guarantee.
+        dbg_log("register_in_flight_apply: FAILED to track transaction");
+    }
+}
+
+void AudioEngine::Impl::complete_apply_once(
+    const std::shared_ptr<ApplyTransaction>& transaction,
+    ApplyResult result) noexcept {
+    if (!transaction) return;
+    bool expected = false;
+    if (!transaction->completed.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+        dbg_logf("complete_apply_once: duplicate completion ignored "
+                 "(request_id=%llu)",
+                 static_cast<unsigned long long>(transaction->request_id));
+        return;
+    }
+    // The transaction is the authority for correlation identity: every result
+    // carries the exact Command::id and the generation allocated for this
+    // request, regardless of what the caller stamped.
+    result.request_id = transaction->request_id;
+    result.session_generation = transaction->session_generation;
+    {
+        std::lock_guard<std::mutex> lock(in_flight_applies_mutex);
+        in_flight_applies.erase(
+            std::remove(in_flight_applies.begin(), in_flight_applies.end(),
+                        transaction),
+            in_flight_applies.end());
+    }
+    dbg_logf("complete_apply_once: request_id=%llu generation=%llu status=%d "
+             "active=%d rollback_attempted=%d rollback_succeeded=%d code=%s",
+             static_cast<unsigned long long>(result.request_id),
+             static_cast<unsigned long long>(result.session_generation),
+             static_cast<int>(result.status),
+             result.active_session_available ? 1 : 0,
+             result.rollback_attempted ? 1 : 0,
+             result.rollback_succeeded ? 1 : 0,
+             result.error_code.c_str());
+    push_apply_result(std::move(result));
+}
+
+void AudioEngine::Impl::complete_in_flight_apply(std::uint64_t request_id,
+                                                 ApplyResult result) noexcept {
+    std::shared_ptr<ApplyTransaction> transaction;
+    {
+        std::lock_guard<std::mutex> lock(in_flight_applies_mutex);
+        const auto it = std::find_if(
+            in_flight_applies.begin(), in_flight_applies.end(),
+            [request_id](const std::shared_ptr<ApplyTransaction>& candidate) {
+                return candidate && candidate->request_id == request_id;
+            });
+        if (it == in_flight_applies.end()) {
+            return;  // never registered, or already completed and removed
+        }
+        transaction = *it;
+    }
+    complete_apply_once(transaction, std::move(result));
+}
+
+void AudioEngine::Impl::cancel_in_flight_applies_on_shutdown() noexcept {
+    std::vector<std::shared_ptr<ApplyTransaction>> pending;
+    {
+        std::lock_guard<std::mutex> lock(in_flight_applies_mutex);
+        pending.swap(in_flight_applies);
+    }
+    if (pending.empty()) return;
+    // Final shutdown state is the authority for active_session_available.
+    const bool active_available =
+        audio_callback_registered.load(std::memory_order_acquire);
+    dbg_logf("cancel_in_flight_applies_on_shutdown: failing %zu in-flight "
+             "apply transaction(s) as apply_cancelled",
+             pending.size());
+    for (auto& transaction : pending) {
+        ApplyResult result;
+        result.status = ApplyResultStatus::failed;
+        result.active_session_available = active_available;
+        result.error_code = apply_result_code::kApplyCancelled;
+        result.error_message =
+            "engine shut down before the apply transaction completed";
+        complete_apply_once(transaction, std::move(result));
+    }
+}
+
 void AudioEngine::Impl::drain_retired_graphs(bool force) {
     engine_detail::PluginDisposalBag disposal_bag;
     {
@@ -278,8 +408,28 @@ void AudioEngine::Impl::shutdown_owners_on_message_thread() {
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     jassert(mm != nullptr && mm->isThisTheMessageThread());
 
+    // WIN-11 (spec A7.9): every still-in-flight apply must receive exactly one
+    // failed/apply_cancelled result before the result infrastructure and native
+    // owners are destroyed, so no accepted request silently disappears and Rust
+    // can poll the cancellation even as the engine goes away. Runs on the
+    // message thread, so no queued transaction lambda can execute concurrently;
+    // any that dispatch later observe alive==false / a completed transaction.
+    cancel_in_flight_applies_on_shutdown();
+
     alive->store(false, std::memory_order_release);
     param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
+    // Cancel any legacy in-flight cadence qualification job and release its
+    // temporary session on the message thread, where resetting it is safe.
+    if (exclusive_cadence_probe_job) {
+        exclusive_cadence_probe_job->cancel();
+        exclusive_cadence_probe_job.reset();
+    }
+    if (pending_exclusive_cadence_apply) {
+        if (pending_exclusive_cadence_apply->job) {
+            pending_exclusive_cadence_apply->job->cancel();
+        }
+        pending_exclusive_cadence_apply.reset();
+    }
     audio_callback.set_graph_snapshot(nullptr);
     audio_callback.set_active_plugin(nullptr);
 
@@ -323,8 +473,31 @@ void AudioEngine::Impl::control_loop() {
                 handle_command(*next_command);
             } catch (const std::exception& e) {
                 dbg_logf("control_loop: handle_command threw: %s", e.what());
+                // WIN-11 (spec A7.8): an accepted apply must still complete
+                // exactly once when its handler throws, or the Rust waiter is
+                // orphaned forever. Complete any still-pending transaction for
+                // this request ID; no-op when nothing was registered (the throw
+                // preceded acceptance) or it already completed.
+                if (next_command->kind == cmd_kind::kApplyAudioSession) {
+                    ApplyResult result;
+                    result.status = ApplyResultStatus::failed;
+                    result.active_session_available =
+                        audio_callback_registered.load(std::memory_order_acquire);
+                    result.error_code = apply_result_code::kNativeApplyException;
+                    result.error_message = std::string("native apply exception: ") + e.what();
+                    complete_in_flight_apply(next_command->id, std::move(result));
+                }
             } catch (...) {
                 dbg_log("control_loop: handle_command threw unknown exception");
+                if (next_command->kind == cmd_kind::kApplyAudioSession) {
+                    ApplyResult result;
+                    result.status = ApplyResultStatus::failed;
+                    result.active_session_available =
+                        audio_callback_registered.load(std::memory_order_acquire);
+                    result.error_code = apply_result_code::kNativeApplyException;
+                    result.error_message = "native apply exception: unknown";
+                    complete_in_flight_apply(next_command->id, std::move(result));
+                }
             }
             const auto processed_bytes = next_command->payload.size();
             {
@@ -391,10 +564,19 @@ void AudioEngine::Impl::handle_command(const Command& c) {
             handle_set_gain(c.payload);
             break;
         case cmd_kind::kEnumerateDevices:
-            enumerate_asio_devices();
+            enumerate_devices();
             break;
-        case cmd_kind::kOpenDevice:
-            open_device(juce::String(c.payload));
+        case cmd_kind::kProbeDevice:
+            probe_device(c.payload);
+            break;
+        case cmd_kind::kApplyAudioSession:
+            apply_audio_session(c.id, c.payload, c.max_plugin_nodes);
+            break;
+        case cmd_kind::kReloadPlugin:
+            reload_plugin(juce::String(c.payload));
+            break;
+        case cmd_kind::kSetVoiceMeeterEngineState:
+            set_voicemeeter_engine_state(c.payload);
             break;
         case cmd_kind::kCloseDevice:
             close_device();
@@ -416,9 +598,6 @@ void AudioEngine::Impl::handle_command(const Command& c) {
             break;
         case cmd_kind::kResizeEditor:
             resize_editor(juce::String(c.payload));
-            break;
-        case cmd_kind::kSetGraph:
-            set_graph(c.payload, c.max_plugin_nodes);
             break;
         case cmd_kind::kGetGraph:
             get_graph();
@@ -545,8 +724,8 @@ bool AudioEngine::start() {
         return false;
     }
     // Engine-lifetime model: start() is called ONCE at engine mount to spawn the
-    // control thread. Interactive device start/stop go through OPEN_DEVICE /
-    // CLOSE_DEVICE commands, never a thread restart, so control_thread is never
+    // control thread. Interactive start applies a complete audio session and
+    // stop uses CLOSE_DEVICE; neither restarts the control thread, so it is never
     // joinable at this point (no operator= over a live thread -> no terminate).
     //
     // Defensive hardening: if stop_engine were ever called (e.g. by future code
@@ -658,6 +837,13 @@ bool AudioEngine::poll_event(Event& out) {
         }
     }
     return true;
+}
+
+bool AudioEngine::poll_apply_result(ApplyResult& out) noexcept {
+    // Same PIMPL/lifetime discipline as poll_event: impl_ is valid for the
+    // whole lifetime of the engine object, and the FFI bridge additionally
+    // guards the boundary with try/catch.
+    return impl_->poll_apply_result(out);
 }
 
 bool AudioEngine::is_running() const {

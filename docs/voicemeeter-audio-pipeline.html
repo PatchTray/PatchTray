@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VoiceMeeter, Patch Inserts &amp; PatchTray — How the Whole Pipeline Actually Works</title>
+<style>
+  :root {
+    --bg: #0e1116;
+    --panel: #151a21;
+    --panel-2: #11151b;
+    --border: #242b36;
+    --border-soft: #1d232d;
+    --text: #d5dbe3;
+    --muted: #98a2b0;
+    --faint: #6b7482;
+    --accent: #e2a13a;
+    --accent-dim: rgba(226, 161, 58, 0.14);
+    --accent-border: rgba(226, 161, 58, 0.45);
+    --hw-bg: #16202e;
+    --hw-border: #2d4258;
+    --out-bg: #15221b;
+    --out-border: #2e523d;
+    --warn-bg: #2a1a1c;
+    --warn-border: #7d3a40;
+    --warn-text: #e6b0b5;
+    --mono: Consolas, "Cascadia Mono", "Courier New", monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 16px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 780px; margin: 0 auto; padding: 56px 24px 96px; }
+
+  /* ---------- Typography ---------- */
+  h1 {
+    font-size: 1.9rem;
+    line-height: 1.25;
+    margin: 0 0 10px;
+    letter-spacing: -0.01em;
+  }
+  .subtitle { color: var(--muted); font-size: 1.02rem; margin: 0 0 40px; }
+  h2 {
+    font-size: 1.32rem;
+    margin: 56px 0 6px;
+    padding-top: 28px;
+    border-top: 1px solid var(--border-soft);
+    letter-spacing: -0.005em;
+  }
+  h2 .num { color: var(--accent); font-family: var(--mono); font-size: 0.85em; margin-right: 10px; }
+  h2:first-of-type { border-top: none; padding-top: 0; }
+  h3 { font-size: 1.02rem; margin: 28px 0 8px; color: #e6ebf1; }
+  p { margin: 12px 0; }
+  ul, ol { margin: 12px 0; padding-left: 24px; }
+  li { margin: 6px 0; }
+  strong { color: #eceff4; }
+  code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    background: #1b212b;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 6px;
+    color: #e8d9b8;
+    white-space: nowrap;
+  }
+  a { color: var(--accent); text-decoration: none; border-bottom: 1px solid rgba(226,161,58,0.35); }
+  a:hover { border-bottom-color: var(--accent); }
+  hr { border: none; border-top: 1px solid var(--border-soft); margin: 40px 0; }
+  .muted { color: var(--muted); }
+  .small { font-size: 0.88rem; }
+
+  /* ---------- TOC ---------- */
+  .toc {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 22px;
+    margin: 28px 0 44px;
+    font-size: 0.92rem;
+  }
+  .toc-title { color: var(--faint); text-transform: uppercase; letter-spacing: 0.08em; font-size: 0.72rem; margin-bottom: 8px; }
+  .toc ol { margin: 0; padding-left: 20px; columns: 2; column-gap: 36px; }
+  .toc li { margin: 3px 0; }
+  .toc a { color: var(--muted); border-bottom: none; }
+  .toc a:hover { color: var(--accent); }
+
+  /* ---------- Callouts ---------- */
+  .callout {
+    border-radius: 10px;
+    padding: 18px 22px;
+    margin: 20px 0;
+    border: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .callout .callout-title {
+    font-size: 0.74rem;
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    color: var(--faint);
+    margin-bottom: 8px;
+  }
+  .callout.tldr { border-left: 3px solid var(--accent); background: linear-gradient(180deg, rgba(226,161,58,0.06), transparent 60%); }
+  .callout.warn { background: var(--warn-bg); border-color: var(--warn-border); }
+  .callout.warn .callout-title { color: var(--warn-text); }
+  .callout.warn strong { color: #f2d4d7; }
+  .callout ul { margin: 6px 0 2px; }
+  .callout p:last-child, .callout ul:last-child { margin-bottom: 2px; }
+
+  /* ---------- Tables ---------- */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 18px 0;
+    font-size: 0.9rem;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  th, td { padding: 10px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border-soft); }
+  th {
+    background: var(--panel-2);
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  tr:last-child td { border-bottom: none; }
+  td code { white-space: normal; }
+
+  /* ---------- Pipeline diagram ---------- */
+  .diagram {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 28px 22px;
+    margin: 24px 0;
+    overflow-x: auto;
+  }
+  .diagram-caption { color: var(--faint); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.09em; margin-bottom: 18px; }
+  .pipeline { display: flex; align-items: flex-start; gap: 0; min-width: 640px; }
+  .stage-link { display: flex; flex-direction: column; align-items: center; flex: 1 1 0; }
+  .stage {
+    width: 100%;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    border-radius: 9px;
+    padding: 10px 12px;
+    font-size: 0.8rem;
+    line-height: 1.4;
+  }
+  .stage .stage-name { font-weight: 700; font-size: 0.84rem; color: #e8edf3; display: block; margin-bottom: 3px; }
+  .stage .stage-sub { color: var(--muted); display: block; }
+  .stage.hw { background: var(--hw-bg); border-color: var(--hw-border); }
+  .stage.out { background: var(--out-bg); border-color: var(--out-border); }
+  .stage.pt { background: var(--accent-dim); border-color: var(--accent-border); }
+  .stage.pt .stage-name { color: var(--accent); }
+  .arr {
+    color: var(--faint);
+    font-family: var(--mono);
+    font-size: 1.1rem;
+    padding: 22px 7px 0;
+    flex: 0 0 auto;
+    user-select: none;
+  }
+  .arr.accent { color: var(--accent); }
+  .detour {
+    margin-top: 10px;
+    width: 100%;
+    border: 1px dashed var(--accent-border);
+    border-radius: 9px;
+    padding: 10px 10px 12px;
+    background: rgba(226, 161, 58, 0.05);
+  }
+  .detour .detour-label { font-size: 0.72rem; color: var(--accent); font-family: var(--mono); display: block; margin-bottom: 8px; }
+  .detour .stage { font-size: 0.76rem; }
+  .detour-flow { display: flex; align-items: center; gap: 6px; }
+  .detour-flow .arr { padding: 0 2px; font-size: 0.95rem; }
+  .detour-return { font-size: 0.72rem; color: var(--muted); margin-top: 8px; font-family: var(--mono); }
+  .detour-return b { color: var(--accent); font-weight: 600; }
+  .legend { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 18px; font-size: 0.78rem; color: var(--muted); }
+  .legend span::before {
+    content: "";
+    display: inline-block;
+    width: 10px; height: 10px;
+    border-radius: 3px;
+    margin-right: 7px;
+    vertical-align: -1px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .legend .l-hw::before { background: var(--hw-bg); border-color: var(--hw-border); }
+  .legend .l-vm::before { background: var(--panel); border-color: var(--border); }
+  .legend .l-pt::before { background: var(--accent-dim); border-color: var(--accent-border); }
+  .legend .l-out::before { background: var(--out-bg); border-color: var(--out-border); }
+
+  /* ---------- Misc ---------- */
+  .kicker {
+    color: var(--faint);
+    font-size: 0.74rem;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    margin-bottom: 6px;
+  }
+  .footer-sources { font-size: 0.85rem; color: var(--muted); }
+  .footer-sources li { margin: 4px 0; word-break: break-all; }
+  .footer-sources a { color: var(--muted); }
+  .footer-sources a:hover { color: var(--accent); }
+  .badge {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    padding: 2px 8px;
+    border-radius: 20px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    vertical-align: 2px;
+    margin-left: 8px;
+  }
+  .badge.banana { border-color: var(--accent-border); color: var(--accent); }
+  .badge.potato { border-color: #6a5acd55; color: #a99cf0; }
+
+  @media (max-width: 720px) {
+    .wrap { padding: 36px 16px 64px; }
+    h1 { font-size: 1.5rem; }
+    .toc ol { columns: 1; }
+    .pipeline { min-width: 0; flex-direction: column; align-items: stretch; }
+    .arr { padding: 2px 0 2px 20px; transform: rotate(90deg); transform-origin: left center; height: 26px; }
+    .stage-link { flex: none; }
+  }
+
+  @media print {
+    body { background: #fff; color: #111; }
+    .stage, .callout, table, .toc, .diagram { background: #fff !important; border-color: #ccc !important; }
+    .stage .stage-name, strong, h1, h2, h3 { color: #000 !important; }
+    .arr, .muted, .stage .stage-sub { color: #444 !important; }
+    a { color: #111; border-bottom: none; }
+    code { background: #f2f2f2; color: #111; border-color: #ddd; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="kicker">Audio Internals Explainer</div>
+  <h1>VoiceMeeter, Patch Inserts &amp; PatchTray — how the whole pipeline actually works</h1>
+  <p class="subtitle">From hardware driver to output bus: the complete, verified signal path — and exactly where PatchTray plugs into it.</p>
+
+  <div class="callout tldr">
+    <div class="callout-title">The 30-second answer</div>
+    <ul>
+      <li><strong>Patch Insert is a VoiceMeeter-exclusive feature</strong> (VB-Audio). It is not part of Windows and not part of VB-Cable — it lives inside the VoiceMeeter mixing engine.</li>
+      <li>The <code>Voicemeeter Insert Virtual ASIO</code> driver is <strong>fully virtual</strong>. It talks to the VoiceMeeter engine, never to your hardware.</li>
+      <li>Your input driver mode (<strong>WDM / KS / MME</strong>) only affects how audio is <em>captured into</em> the engine. Once audio is on a strip, inserts behave identically no matter which mode brought it there.</li>
+      <li>The insert return <strong>replaces</strong> the strip's signal. Insert enabled + no host app running = <strong>silence</strong> on that strip. PatchTray must be open whenever inserts are on.</li>
+      <li><strong>A1 is the master clock.</strong> The device on A1 (your Focusrite) sets the sample rate that everything else — including PatchTray — must match.</li>
+    </ul>
+  </div>
+
+  <nav class="toc">
+    <div class="toc-title">Contents</div>
+    <ol>
+      <li><a href="#drivers">The four driver modes</a></li>
+      <li><a href="#anatomy">VoiceMeeter's anatomy: strips &amp; buses</a></li>
+      <li><a href="#clock">The master clock: why A1 runs the show</a></li>
+      <li><a href="#insert">Patch Insert: the virtual ASIO tap</a></li>
+      <li><a href="#pipeline">The full pipeline, end to end</a></li>
+      <li><a href="#rates">Sample rates &amp; buffers: the two rules</a></li>
+      <li><a href="#faq">FAQ</a></li>
+      <li><a href="#sources">Sources</a></li>
+    </ol>
+  </nav>
+
+  <!-- ==================== 1 ==================== -->
+  <h2 id="drivers"><span class="num">1</span>The four driver modes</h2>
+  <p>Every piece of audio hardware on Windows can be reached through several different driver APIs. VoiceMeeter lets you pick which one to use per device, and the choice matters for latency and stability — but <strong>only at the boundary where audio enters or leaves the engine</strong>. Here is what each mode actually is:</p>
+
+  <table>
+    <thead>
+      <tr><th>Mode</th><th>What it is</th><th>Latency</th><th>VM default buffer</th><th>Use when</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>MME</code></td>
+        <td>Windows Multimedia API — the oldest Windows audio interface (WinMM era).</td>
+        <td>Highest (~100&nbsp;ms class)</td>
+        <td>1024 samples (min 480)</td>
+        <td>Last resort. Maximum compatibility, works with almost everything.</td>
+      </tr>
+      <tr>
+        <td><code>WDM</code></td>
+        <td>WASAPI-based, the modern Windows audio API (Vista+). Runs in exclusive mode, bypassing the Windows mixer.</td>
+        <td>Low (&lt; 30&nbsp;ms class)</td>
+        <td>512 samples (~10&nbsp;ms @ 48&nbsp;kHz)</td>
+        <td><strong>First choice</strong> for any device that has no native ASIO driver.</td>
+      </tr>
+      <tr>
+        <td><code>KS</code></td>
+        <td>Kernel Streaming — a direct kernel path that bypasses the Windows audio engine entirely.</td>
+        <td>Ultra-low</td>
+        <td>512 samples</td>
+        <td>When WDM is unstable and the hardware vendor's KS implementation is solid. Support varies by manufacturer.</td>
+      </tr>
+      <tr>
+        <td><code>ASIO</code></td>
+        <td>Vendor-supplied pro-audio driver standard (Steinberg). Talks straight to the hardware.</td>
+        <td>Lowest</td>
+        <td>Defined by the hardware's own control panel</td>
+        <td>Whenever the interface has a native ASIO driver — <strong>but only assignable to output bus A1</strong>.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>VB-Audio's official preference order is: <strong>ASIO → WDM → KS → MME</strong>.</p>
+
+  <p>Two things surprise people here:</p>
+  <ul>
+    <li><strong>You cannot select ASIO on an input strip.</strong> The strip device dropdown offers WDM, KS, MME (and DX) only. ASIO is reserved for A1.</li>
+    <li><strong>…but there is a back door.</strong> If A1 uses an ASIO driver, that driver's <em>input</em> channels can be patched directly onto physical strips via <code>PATCH ASIO Inputs to Strips</code> in Menu → System Settings. So your Focusrite's mic preamps can enter the engine over ASIO after all — routed through the A1 assignment.</li>
+  </ul>
+
+  <!-- ==================== 2 ==================== -->
+  <h2 id="anatomy"><span class="num">2</span>VoiceMeeter's anatomy: strips &amp; buses</h2>
+  <p>First, a naming correction that trips up almost everyone: <strong>A1/A2/A3 are not inputs.</strong> In VoiceMeeter, <strong>A buses are hardware outputs</strong> and <strong>B buses are virtual outputs</strong>. Inputs are called <strong>strips</strong>.</p>
+
+  <h3>Channel inventory</h3>
+  <table>
+    <thead>
+      <tr><th></th><th>VoiceMeeter Banana <span class="badge banana">5×5</span></th><th>VoiceMeeter Potato <span class="badge potato">8×8</span></th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Input strips</strong></td>
+        <td>3 hardware + 2 virtual (<code>Voicemeeter VAIO</code>, <code>Voicemeeter AUX</code>)</td>
+        <td>5 hardware + 3 virtual (<code>VAIO</code>, <code>AUX</code>, <code>VAIO3</code>)</td>
+      </tr>
+      <tr>
+        <td><strong>A buses (hardware out)</strong></td>
+        <td>A1, A2, A3</td>
+        <td>A1 – A5</td>
+      </tr>
+      <tr>
+        <td><strong>B buses (virtual out)</strong></td>
+        <td>B1, B2</td>
+        <td>B1, B2, B3</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>The virtual cables: how Windows apps connect</h3>
+  <p>Installing VoiceMeeter also installs virtual audio devices that appear in Windows like ordinary sound cards. They are the bridge between regular applications and the mixer:</p>
+  <table>
+    <thead>
+      <tr><th>Windows device</th><th>Direction</th><th>Lands on / comes from</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)</code></td><td>Playback (app → VM)</td><td>VAIO strip</td></tr>
+      <tr><td><code>VoiceMeeter Aux Input</code></td><td>Playback (app → VM)</td><td>AUX strip</td></tr>
+      <tr><td><code>VoiceMeeter VAIO3 Input</code> <span class="badge potato">Potato</span></td><td>Playback (app → VM)</td><td>VAIO3 strip</td></tr>
+      <tr><td><code>VoiceMeeter Output</code></td><td>Recording (VM → app)</td><td>Bus B1</td></tr>
+      <tr><td><code>VoiceMeeter Aux Output</code></td><td>Recording (VM → app)</td><td>Bus B2</td></tr>
+      <tr><td><code>VoiceMeeter VAIO3 Output</code> <span class="badge potato">Potato</span></td><td>Recording (VM → app)</td><td>Bus B3</td></tr>
+    </tbody>
+  </table>
+  <p>So if you set Discord's output device to <code>VoiceMeeter Input</code>, Discord's audio appears on the VAIO strip as if it were a microphone. And anything you route to bus B1 can be captured by any app (OBS, Audacity, a game voice chat) recording from <code>VoiceMeeter Output</code>. That's the whole virtual-cable trick.</p>
+
+  <!-- ==================== 3 ==================== -->
+  <h2 id="clock"><span class="num">3</span>The master clock: why A1 runs the show</h2>
+  <p>A1 is special in two ways at once:</p>
+  <ul>
+    <li>It is the <strong>only bus that can use an ASIO driver</strong>. A2–A5 are limited to WDM / KS / MME.</li>
+    <li>It is the <strong>master clock for the entire engine</strong>. Every hardware input and output, every VAIO virtual device, VBAN network streams, and the Insert ASIO driver are all synchronized — slaved — to A1's clock and sample rate.</li>
+  </ul>
+  <p>If A1 is unassigned ("No Device"), the engine falls back to its own internal clock at the <code>Preferred Main SampleRate</code> from System Settings (default 48000 Hz, range 32&nbsp;kHz–192&nbsp;kHz).</p>
+  <p>Practical consequence for your setup: with the Focusrite on A1 via its native ASIO driver, <strong>the Focusrite's clock is your studio clock</strong>. VoiceMeeter's engine, the virtual cables, and PatchTray all march to it. That's exactly what you want — one clock, no drift, no resampling.</p>
+
+  <!-- ==================== 4 ==================== -->
+  <h2 id="insert"><span class="num">4</span>Patch Insert: the virtual ASIO tap</h2>
+  <p>This is the layer PatchTray lives on, and it is a <strong>VoiceMeeter-exclusive</strong> feature — the official name in the UI and API is <em>Patch Insert</em>. The concept is borrowed from analog mixing consoles: an <em>insert point</em> interrupts a channel's signal, sends it out to external processing, and puts the processed result back in its place.</p>
+
+  <h3>Where the tap sits</h3>
+  <p>Inserts are enabled per stereo channel pair via the <code>PATCH INSERT</code> checkboxes in Menu → System Settings. Each tap has two possible positions, toggled by clicking the label:</p>
+  <ul>
+    <li><code>PRE-FX</code> (default) — tapped right after input synchronization, <strong>before</strong> the strip's gain, gate, compressor, EQ, and fader. The raw, untouched signal goes out.</li>
+    <li><code>POST-FX</code> — tapped after the strip's processing chain, but still before the bus matrix.</li>
+  </ul>
+
+  <h3>The driver and its channel map</h3>
+  <p>The send/return happens through a virtual ASIO driver installed with VoiceMeeter:</p>
+  <ul>
+    <li>Banana: <code>Voicemeeter Insert Virtual ASIO</code> — <strong>22 in / 22 out</strong></li>
+    <li>Potato: <code>Voicemeeter Potato Insert Virtual ASIO</code> — <strong>34 in / 34 out</strong></li>
+  </ul>
+  <table>
+    <thead>
+      <tr><th>Insert ASIO channels</th><th>Banana strip</th><th>Potato strip</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>1+2</code></td><td>Hardware strip 1</td><td>Hardware strip 1</td></tr>
+      <tr><td><code>3+4</code></td><td>Hardware strip 2</td><td>Hardware strip 2</td></tr>
+      <tr><td><code>5+6</code></td><td>Hardware strip 3</td><td>Hardware strip 3</td></tr>
+      <tr><td><code>7+8 … 9+10</code></td><td>— (part of VAIO 8ch)</td><td>Hardware strips 4, 5</td></tr>
+      <tr><td><code>7–14</code> (Banana) / <code>11–18</code> (Potato)</td><td>VAIO strip (8ch / 7.1)</td><td>VAIO strip (8ch)</td></tr>
+      <tr><td><code>15–22</code> (Banana) / <code>19–26</code> (Potato)</td><td>AUX strip (8ch / 7.1)</td><td>AUX strip (8ch)</td></tr>
+      <tr><td><code>27–34</code> <span class="badge potato">Potato</span></td><td>—</td><td>VAIO3 strip (8ch)</td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">Note that virtual strips carry 8 channels each (up to 7.1 surround), which is why the driver is so much wider than the mixer looks.</p>
+
+  <p>These are fixed edition maps, not channels inferred from labels: Banana is always 22 channels (three 2-channel hardware strips, then two 8-channel virtual strips); Potato is always 34 (five hardware pairs, then three 8-channel virtual strips). PatchTray shows the named map only when the reported edition and channel count agree.</p>
+
+  <h3>What PatchTray can observe</h3>
+  <p>When the optional VoiceMeeter Remote API is available, PatchTray reads the running edition, engine/A1 rate, A1 device, and every <code>Patch.Insert[k]</code> switch. The module is observed from the user's VoiceMeeter installation; PatchTray does not redistribute it or require it for ordinary ASIO and Windows-audio use. If Remote is missing or reconnecting, PatchTray falls back to the exact Insert driver name/channel count plus its generic callback watchdog.</p>
+  <ul>
+    <li><code>VoiceMeeter PATCH INSERT is ON for {channels}, but PatchTray has no routed return. That strip is silent.</code></li>
+    <li><code>PatchTray routes “{chain}” to {channels}, but VoiceMeeter PATCH INSERT is OFF. This chain is processing nothing.</code></li>
+  </ul>
+  <p class="small muted">Without Remote observability, PatchTray cannot assert either switch state. It instead gives the conditional reminder that any enabled strip without a returned output pair will be silent.</p>
+
+  <div class="callout warn">
+    <div class="callout-title">The #1 gotcha: insert on + no host = silence</div>
+    <p>The insert return <strong>replaces</strong> the strip's signal — it does not blend with it, and there is no automatic bypass. If you enable an insert but no ASIO host application (PatchTray, a DAW) has the driver open and is passing audio back, <strong>that strip goes completely silent</strong>. This is expected behavior, not a bug. If your mic suddenly dies, check: is an insert on? Is PatchTray running?</p>
+  </div>
+
+  <h3>Three hard rules for the insert path</h3>
+  <ul>
+    <li><strong>The engine must be running.</strong> VoiceMeeter (or its audio engine via the API) must be active. Close it and the Insert driver is inert — PatchTray will have nothing to talk to.</li>
+    <li><strong>The sample rate must match.</strong> The Insert driver runs strictly at the engine rate (governed by A1). A host running at a different rate gets pitch-shifted/robotic audio or fails to initialize. If A1 is your Focusrite at 48&nbsp;kHz, PatchTray must run at 48&nbsp;kHz.</li>
+    <li><strong>Latency stacks.</strong> Total insert round-trip = VoiceMeeter engine buffer + host ASIO buffer. The engine side is set by <code>Virtual ASIO I/O Buffer Size</code> in System Settings (128–2048 samples, default 512). At 128–256 samples, the round trip lands roughly under 10–15&nbsp;ms.</li>
+  </ul>
+
+  <h3>Don't confuse inserts with COMP mode <span class="badge potato">Potato</span></h3>
+  <p>Potato's <code>COMP</code> (composite) buttons on buses B1–B3 build a custom 8-channel multitrack mix of selected strips — but that mix goes to the <em>standard virtual recording driver</em> (what a DAW records from <code>VoiceMeeter Output</code>) or the built-in Tape Recorder. It has nothing to do with the Insert ASIO driver. Different feature, different driver, different purpose.</p>
+
+  <!-- ==================== 5 ==================== -->
+  <h2 id="pipeline"><span class="num">5</span>The full pipeline, end to end</h2>
+  <p>Here is the complete signal path using your setup as the concrete example: mic on hardware strip 1 captured via WDM, insert enabled, PatchTray processing, A1 = Focusrite ASIO to your headphones, B1 feeding OBS.</p>
+
+  <div class="diagram">
+    <div class="diagram-caption">Main signal chain — mic to headphones &amp; stream</div>
+    <div class="pipeline">
+      <div class="stage-link">
+        <div class="stage hw">
+          <span class="stage-name">Microphone</span>
+          <span class="stage-sub">Focusrite input</span>
+        </div>
+      </div>
+      <div class="arr">→</div>
+      <div class="stage-link">
+        <div class="stage hw">
+          <span class="stage-name">Driver mode</span>
+          <span class="stage-sub">WDM / KS / MME — capture only</span>
+        </div>
+      </div>
+      <div class="arr">→</div>
+      <div class="stage-link">
+        <div class="stage">
+          <span class="stage-name">Input strip 1</span>
+          <span class="stage-sub">Insert tap: PRE-FX</span>
+        </div>
+        <div class="detour">
+          <span class="detour-label">↓ insert send (raw, pre-processing)</span>
+          <div class="detour-flow">
+            <div class="stage">
+              <span class="stage-name">Insert Virtual ASIO</span>
+              <span class="stage-sub">ch 1+2 out</span>
+            </div>
+            <div class="arr accent">→</div>
+            <div class="stage pt">
+              <span class="stage-name">PatchTray</span>
+              <span class="stage-sub">VST3 chain</span>
+            </div>
+          </div>
+          <div class="detour-return">↩ return on ch 1+2 — <b>replaces the strip signal</b></div>
+        </div>
+      </div>
+      <div class="arr">→</div>
+      <div class="stage-link">
+        <div class="stage">
+          <span class="stage-name">Strip DSP</span>
+          <span class="stage-sub">gain · gate · comp · EQ</span>
+        </div>
+      </div>
+      <div class="arr">→</div>
+      <div class="stage-link">
+        <div class="stage">
+          <span class="stage-name">Bus matrix</span>
+          <span class="stage-sub">strip → A1 + B1</span>
+        </div>
+      </div>
+      <div class="arr">→</div>
+      <div class="stage-link">
+        <div class="stage out">
+          <span class="stage-name">A1: Focusrite ASIO</span>
+          <span class="stage-sub">headphones · master clock</span>
+        </div>
+        <div class="stage out" style="margin-top:8px;">
+          <span class="stage-name">B1: VoiceMeeter Output</span>
+          <span class="stage-sub">Windows recording device → OBS</span>
+        </div>
+      </div>
+    </div>
+    <div class="legend">
+      <span class="l-hw">Hardware / Windows boundary</span>
+      <span class="l-vm">Inside the VoiceMeeter engine</span>
+      <span class="l-pt">PatchTray (external ASIO host)</span>
+      <span class="l-out">Destinations</span>
+    </div>
+  </div>
+
+  <p>Walking it step by step:</p>
+  <ol>
+    <li><strong>Capture.</strong> The mic signal enters the engine through the WDM capture path (exclusive mode, ~10&nbsp;ms buffer). The driver mode's job ends here — from this point on, everything happens inside VoiceMeeter's virtual engine. WDM, KS, or MME would all produce the identical strip signal; they differ only in capture latency and stability.</li>
+    <li><strong>Insert tap.</strong> Strip 1's insert is on and set to PRE-FX, so before any strip processing, the raw signal is tapped and pushed out channels 1+2 of <code>Voicemeeter Insert Virtual ASIO</code>.</li>
+    <li><strong>PatchTray processes.</strong> PatchTray — an ASIO host holding that driver open — receives the signal on its ASIO inputs, runs it through your VST3 graph (e.g., noise gate → EQ), and returns the result to ASIO outputs 1+2.</li>
+    <li><strong>Return replaces.</strong> The returned audio <em>becomes</em> strip 1's signal. (If PatchTray weren't running, this is where the strip would go silent.)</li>
+    <li><strong>Strip DSP.</strong> The processed signal now flows through strip 1's own controls — fader, gate, compressor, EQ. Because the insert is PRE-FX, VoiceMeeter's processing is applied <em>after</em> PatchTray's.</li>
+    <li><strong>Bus routing.</strong> Strip 1 has A1 and B1 enabled, so the signal is summed into both buses (along with any other strips routed there), through the master bus EQ and limiter.</li>
+    <li><strong>A1 out.</strong> Bus A1 streams to the Focusrite over its native ASIO driver — the same device whose clock drives the whole engine — and into your headphones.</li>
+    <li><strong>B1 out.</strong> Bus B1 streams to the <code>VoiceMeeter Output</code> Windows recording device, where OBS captures it for the stream.</li>
+  </ol>
+
+  <p><strong>The other direction works the same way.</strong> A Windows app playing to <code>VoiceMeeter Input</code> lands on the VAIO strip, and from there follows the identical chain — including its own insert channels (7–14 on Banana), strip DSP, and bus routing. You can put VST3 processing on Discord or a game exactly the way you put it on a mic.</p>
+
+  <!-- ==================== 6 ==================== -->
+  <h2 id="rates"><span class="num">6</span>Sample rates &amp; buffers: the two rules that break everything</h2>
+
+  <h3>Rule 1 — one sample rate everywhere</h3>
+  <p>The engine rate is set by A1 (your Focusrite, typically 48&nbsp;kHz). Everything else must agree with it:</p>
+  <ul>
+    <li>Windows playback/recording device defaults → set to <strong>24-bit, 48000 Hz</strong>.</li>
+    <li>PatchTray's ASIO rate → must equal the engine rate.</li>
+  </ul>
+  <p>A mismatch doesn't just degrade quality — it causes CPU-burning resampling, robotic or pitch-shifted audio, or outright driver initialization failure.</p>
+
+  <h3>Rule 2 — crackles mean buffer underruns</h3>
+  <p>Robot-sound and crackling are almost always buffer starvation or DPC latency spikes. The official escalation path, in order:</p>
+  <ol>
+    <li>Put A1 on native ASIO (you have) or WDM.</li>
+    <li>Match all Windows device formats to 24-bit / 48&nbsp;kHz.</li>
+    <li>Raise the WDM buffer in System Settings (512 → 1024 samples).</li>
+    <li>Raise <code>Virtual ASIO I/O Buffer Size</code> (affects PatchTray's path).</li>
+    <li>Raise the VAIO internal latency (default 7168 samples) if virtual inputs crackle.</li>
+  </ol>
+  <p>If you see <code>Failed to Open Main Output Device A1</code>, another application is holding the device in exclusive mode — close it or switch that device to a shared-mode driver. ASIO drivers are commonly single-client: if the same hardware ASIO driver is assigned to VoiceMeeter A1, VoiceMeeter owns that client and PatchTray cannot open the hardware driver directly. Use the matching VoiceMeeter Insert driver for the insert path, or release the hardware driver from A1 before opening it in PatchTray.</p>
+
+  <h3>The System Settings cheat sheet</h3>
+  <table>
+    <thead><tr><th>Setting (Menu → System Settings)</th><th>Default</th><th>What it governs</th></tr></thead>
+    <tbody>
+      <tr><td><code>Preferred Main SampleRate</code></td><td>48000 Hz</td><td>Engine rate when A1 is unassigned (range 32k–192k)</td></tr>
+      <tr><td><code>Buffering WDM</code></td><td>512 smp</td><td>Capture/playback buffer for WDM-mode devices</td></tr>
+      <tr><td><code>Buffering MME</code></td><td>1024 smp</td><td>Buffer for MME-mode devices</td></tr>
+      <tr><td><code>Buffering KS</code></td><td>512 smp</td><td>Buffer for Kernel Streaming devices</td></tr>
+      <tr><td><code>Buffering ASIO</code></td><td>Hardware-defined</td><td>Set in the interface's own control panel (Focusrite)</td></tr>
+      <tr><td><code>Virtual ASIO I/O Buffer Size</code></td><td>512 smp</td><td>Engine-side buffer for the Insert driver — PatchTray's path (128–2048)</td></tr>
+      <tr><td><code>PATCH ASIO Inputs to Strips</code></td><td>off</td><td>Routes A1's ASIO input channels onto physical strips</td></tr>
+      <tr><td><code>PATCH COMPOSITE</code> <span class="badge potato">Potato</span></td><td>off</td><td>8ch bus multitrack to the standard recording driver</td></tr>
+      <tr><td><code>PATCH INSERT</code> checkboxes</td><td>off</td><td>Enable insert send/return per channel pair (1..22 / 1..34)</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ==================== 7 ==================== -->
+  <h2 id="faq"><span class="num">7</span>FAQ</h2>
+
+  <h3>Can I use inserts on the VAIO / AUX strips, or only on my mic?</h3>
+  <p>Yes — virtual strips have insert channels too. On Banana the VAIO strip maps to insert channels 7–14 and AUX to 15–22; Potato adds VAIO3 on 27–34. Processing app audio (browser, game, Discord) with VST3s works exactly like processing a microphone.</p>
+
+  <h3>Does choosing WDM vs KS for my mic change how inserts behave?</h3>
+  <p>No. The driver mode only affects how audio is captured into the engine — latency and stability at the boundary. The insert tap happens inside the engine, after capture, and is byte-identical either way.</p>
+
+  <h3>Do I need a DAW to use Patch Inserts?</h3>
+  <p>No. A DAW is just one possible ASIO host for the insert driver. PatchTray exists to be a much lighter host purpose-built for this job: it opens the Insert driver, hosts your VST3 plugins, and returns the processed audio — no timeline, no project files, no DAW overhead.</p>
+
+  <h3>What happens if I close PatchTray while inserts are still on?</h3>
+  <p>The affected strips go silent — the engine receives no return signal, and there is no automatic bypass. Either toggle the insert off in System Settings or relaunch PatchTray.</p>
+
+  <h3>Is Patch Insert part of VB-Cable?</h3>
+  <p>No. VB-Cable is a standalone virtual audio cable (one playback device, one recording device). Patch Insert is a routing feature inside the VoiceMeeter engine with its own dedicated virtual ASIO driver. They share a vendor, nothing else.</p>
+
+  <h3>Banana or Potato — does the pipeline differ?</h3>
+  <p>Only in scale: more strips, more buses, more insert channels (22 vs 34). The mechanics — driver modes, master clock, insert semantics, sample-rate rules — are identical.</p>
+
+  <h3>Can PatchTray use ordinary Windows audio instead of ASIO?</h3>
+  <p>Yes. WASAPI Shared, WASAPI Exclusive, WASAPI Low Latency, and DirectSound use separate capture and render endpoints that PatchTray pairs only when Windows reports the same physical-device container identity. Both halves must run at one common callback rate. PatchTray bridges unequal callback block sizes with a bounded FIFO but performs <strong>no sample-rate conversion</strong>; a different-container pair or unequal actual rates is rejected instead of silently resampling.</p>
+
+  <!-- ==================== 8 ==================== -->
+  <h2 id="sources"><span class="num">8</span>Verified against</h2>
+  <div class="footer-sources">
+    <ul>
+      <li>VB-Audio, <em>VoiceMeeter Banana User Manual</em> — <a href="https://vb-audio.com/Voicemeeter/VoicemeeterBanana_UserManual.pdf">vb-audio.com/Voicemeeter/VoicemeeterBanana_UserManual.pdf</a></li>
+      <li>VB-Audio, <em>VoiceMeeter Potato User Manual</em> — <a href="https://vb-audio.com/Voicemeeter/VoicemeeterPotato_UserManual.pdf">vb-audio.com/Voicemeeter/VoicemeeterPotato_UserManual.pdf</a></li>
+      <li>VB-Audio, <em>VoiceMeeter User Manual</em> — <a href="https://vb-audio.com/Voicemeeter/Voicemeeter_UserManual.pdf">vb-audio.com/Voicemeeter/Voicemeeter_UserManual.pdf</a></li>
+      <li>VB-Audio product pages — <a href="https://vb-audio.com/Voicemeeter/banana.htm">vb-audio.com/Voicemeeter/banana.htm</a> · <a href="https://vb-audio.com/Voicemeeter/potato.htm">vb-audio.com/Voicemeeter/potato.htm</a></li>
+      <li>VB-Audio, <em>Voicemeeter Remote API Specification</em> — <a href="https://download.vb-audio.com/Download_CABLE/VoicemeeterRemoteAPI.pdf">download.vb-audio.com/Download_CABLE/VoicemeeterRemoteAPI.pdf</a></li>
+      <li>VB-Audio support &amp; FAQ — <a href="https://vb-audio.com/Services/support.htm">vb-audio.com/Services/support.htm</a></li>
+      <li>VB-Audio forum (official, Vincent Burel): <a href="https://forum.vb-audio.com/viewtopic.php?t=503">A1 ASIO master clock</a> · <a href="https://forum.vb-audio.com/viewtopic.php?t=1201">Patch Insert ASIO behavior</a> · <a href="https://forum.vb-audio.com/viewtopic.php?t=962">Patch Insert &amp; Composite</a> · <a href="https://forum.vb-audio.com/viewtopic.php?t=664">Insert host usage</a> · <a href="https://forum.vb-audio.com/viewtopic.php?t=1462">Crackle troubleshooting</a> · <a href="https://forum.vb-audio.com/viewtopic.php?f=6&amp;t=498">Version history / Patch Insert API</a></li>
+    </ul>
+  </div>
+
+</div>
+</body>
+</html>

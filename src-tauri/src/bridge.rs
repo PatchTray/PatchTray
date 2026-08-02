@@ -11,12 +11,12 @@ pub mod ffi {
     /// discriminant understood by the control thread; `payload` carries any
     /// string argument (e.g. a gain value).
     ///
-    /// `max_plugin_nodes` carries the entitlement decision for `SET_GRAPH`: it
-    /// is the maximum number of plug-in nodes the authorized graph may contain,
-    /// and the control thread validates it again before instantiating anything.
-    /// Every other command kind leaves it zero. Zero is fail-closed — it permits
-    /// no plug-in nodes at all — so a graph path that forgets to authorize
-    /// breaks loudly instead of silently granting Pro.
+    /// `max_plugin_nodes` carries the entitlement decision for
+    /// `APPLY_AUDIO_SESSION`: it is the maximum number of plug-in nodes the
+    /// authorized graph may contain, and the control thread validates it again
+    /// before instantiating anything. Every other command kind leaves it zero.
+    /// Zero is fail-closed — it permits no plug-in nodes at all — so a graph
+    /// path that forgets to authorize breaks loudly instead of granting Pro.
     #[derive(Clone, Debug)]
     struct EngineCommand {
         kind: u32,
@@ -33,6 +33,27 @@ pub mod ffi {
         kind: u32,
         code: i32,
         message: String,
+    }
+
+    /// Terminal result of one accepted `APPLY_AUDIO_SESSION` transaction
+    /// (WIN-11). Delivered through a dedicated non-droppable native queue —
+    /// never the general event queue — and correlated by `request_id`, which
+    /// is the exact `EngineCommand.id` Rust supplied. Exactly one result is
+    /// produced per accepted apply, and only after the complete native
+    /// transaction reached its final state: candidate open + graph published
+    /// + session unmuted for `applied`, or failure handling AND rollback
+    /// fully finished for `failed`.
+    #[derive(Clone, Debug)]
+    struct EngineApplyResult {
+        request_id: u64,
+        session_generation: u64,
+        // 0 = applied, 1 = failed, 2 = superseded.
+        status: u8,
+        active_session_available: bool,
+        rollback_attempted: bool,
+        rollback_succeeded: bool,
+        error_code: String,
+        error_message: String,
     }
 
     unsafe extern "C++" {
@@ -62,6 +83,16 @@ pub mod ffi {
         /// Pops the next pending event into `out`. Returns false if none.
         #[cxx_name = "engine_poll_event"]
         fn engine_poll_event(engine: Pin<&mut AudioEngine>, out: &mut EngineEvent) -> bool;
+
+        /// Pops the next terminal apply-transaction result into `out`
+        /// (WIN-11). Returns false when none is pending. Backed by the
+        /// dedicated non-droppable native result queue; the event pump must
+        /// drain every available result each cycle.
+        #[cxx_name = "engine_poll_apply_result"]
+        fn engine_poll_apply_result(
+            engine: Pin<&mut AudioEngine>,
+            out: &mut EngineApplyResult,
+        ) -> bool;
 
         /// Whether the engine threads are currently running.
         #[cxx_name = "engine_is_running"]
