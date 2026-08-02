@@ -786,9 +786,100 @@ fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    const VECTORS_SHA256: &str = "a25b04b24c6ec7b1d8fac17563504d184762c12be6943f0deecf0eafa12e1f1c";
+    const LEASE_VECTORS_JSON: &str = include_str!("../tests/fixtures/lease-vectors.json");
+
+    #[derive(Debug, Deserialize)]
+    struct LeaseVectorsFixture {
+        schema: u32,
+        public_key_hex: String,
+        domain_prefix: String,
+        evaluate_at: i64,
+        cases: Vec<LeaseVectorCase>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct LeaseVectorCase {
+        name: String,
+        lease: String,
+        valid: bool,
+        #[serde(default)]
+        expect: Option<serde_json::Map<String, serde_json::Value>>,
+    }
+
     const VALID_LEASE: &str = "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.MDL5RDnPmX9gSBZZWn1F5itZ6jaMfWYXLTDNzMVEZdzflsr0n_cOo-hSlSxUyOQXGIEvgMSpVayUcmQwkK6GAg";
     const TAMPERED_SIGNATURE: &str = "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc4Mjk1MDQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODU1NDI0MDAsImxleHAiOm51bGx9.MTL5RDnPmX9gSBZZWn1F5itZ6jaMfWYXLTDNzMVEZdzflsr0n_cOo-hSlSxUyOQXGIEvgMSpVayUcmQwkK6GAg";
     const EXPIRED_LEASE: &str = "eyJ2IjoxLCJraWQiOiJ0ZXN0LWZpeGVkIiwibGlkIjoibGljXzAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6ImFjdF8wMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJlbnQiOiJwcm8iLCJkZXYiOiI5YTdmM2MyZTFkMGI4YTVmNGUzZDJjMWIwYTlmOGU3ZDZjNWI0YTM5MjgxNzA2ZjVlNGQzYzJiMWEwOTE4MjczIiwibWF4IjoyLCJzdCI6ImFjdGl2ZSIsImlhdCI6MTc3Nzc2NjQwMCwicmVmIjoxNzgzNTU1MjAwLCJleHAiOjE3ODI5NTAzOTksImxleHAiOm51bGx9.RolAuAmujaN9Pk-RLDf-Hsbu6_UV-Bx3TBB5REshhUPBgJ7G0X2xUM-s01lAw8u7ji4Yexqy85RZhN50-GFoCw";
+
+    #[test]
+    fn verifies_generated_cross_language_vectors() {
+        let fixture_hash = format!("{:x}", Sha256::digest(LEASE_VECTORS_JSON.as_bytes()));
+        assert_eq!(fixture_hash, VECTORS_SHA256);
+
+        let fixture: LeaseVectorsFixture =
+            serde_json::from_str(LEASE_VECTORS_JSON).expect("lease vector fixture must parse");
+        assert_eq!(fixture.schema, 1);
+        assert_eq!(fixture.domain_prefix, LEASE_DOMAIN_PREFIX);
+        assert_eq!(fixture.public_key_hex, TEST_PUBLIC_KEY_HEX);
+
+        for case in fixture.cases {
+            let result = verify_lease_at(&case.lease, fixture.evaluate_at);
+            if !case.valid {
+                assert!(result.is_err(), "{} unexpectedly verified", case.name);
+                continue;
+            }
+
+            let payload =
+                result.unwrap_or_else(|error| panic!("{} should verify: {error}", case.name));
+            if let Some(expected) = &case.expect {
+                if let Some(value) = expected.get("lid") {
+                    assert_eq!(
+                        payload.lid,
+                        value.as_str().expect("expected lid must be a string"),
+                        "{} lid",
+                        case.name
+                    );
+                }
+                if let Some(value) = expected.get("ent") {
+                    assert_eq!(
+                        payload.ent,
+                        value.as_str().expect("expected ent must be a string"),
+                        "{} ent",
+                        case.name
+                    );
+                }
+                if let Some(value) = expected.get("exp") {
+                    assert_eq!(
+                        payload.exp,
+                        value.as_i64().expect("expected exp must be an integer"),
+                        "{} exp",
+                        case.name
+                    );
+                }
+                if let Some(value) = expected.get("lexp") {
+                    let expected_lexp = if value.is_null() {
+                        None
+                    } else {
+                        Some(value.as_i64().expect("expected lexp must be an integer"))
+                    };
+                    assert_eq!(payload.lexp, expected_lexp, "{} lexp", case.name);
+                }
+            }
+
+            if case.name == "valid_expiring_license_exp_clamped_to_lexp" {
+                assert_eq!(payload.refresh_after, payload.exp);
+                assert_eq!(
+                    payload.exp,
+                    payload.lexp.expect("expiring vector must supply lexp")
+                );
+            }
+            assert!(
+                payload.refresh_after <= payload.exp,
+                "{} refresh_after must not exceed exp",
+                case.name
+            );
+        }
+    }
 
     #[test]
     fn verifies_cross_language_vector() {
