@@ -23,6 +23,8 @@ type SerializedGraph = {
      * Absent on older presets → fall back to path stem or "VST3 Plugin".
      */
     pluginLabel?: string;
+    /** User-defined input/output display name. Absent → the node-type default. */
+    label?: string;
     /** Page-aware grids (preferred). */
     paramPages?: ParamPages;
     /** @deprecated Legacy flat page-0 grid; still accepted on load. */
@@ -326,10 +328,15 @@ export function serializeGraph(
     nodes: nodes.map((node) => {
       const paramPages = normalizeParamPages(node.data.paramPages, node.data.paramGrid);
       const pageCount = normalizePageCount(node.data.pageCount);
-      // Persist display name for plugins only (I/O labels are fixed in graphToFlow).
+      // Plugin labels retain their legacy field; I/O labels use `label`.
       const pluginLabel =
         node.data.type === "plugin"
           ? normalizePluginLabel(node.data.pluginLabel ?? node.data.label)
+          : undefined;
+      const defaultIoLabel = node.data.type === "input" ? "Device Input" : "Device Output";
+      const label =
+        node.data.type === "input" || node.data.type === "output"
+          ? normalizePluginLabel(node.data.label)
           : undefined;
       return {
         id: node.id,
@@ -343,6 +350,7 @@ export function serializeGraph(
         num_outputs: node.data.type === "output" ? 0 : channelCount(node),
         device_binding: canonicalBinding(node),
         ...(pluginLabel ? { pluginLabel } : {}),
+        ...(label && label !== defaultIoLabel ? { label } : {}),
         // Write page-aware form only; omit legacy flat paramGrid on new saves.
         ...(paramPages ? { paramPages } : {}),
         ...(pageCount != null ? { pageCount } : {}),
@@ -412,9 +420,9 @@ export function graphSignature(
  * Dirty-check fingerprint over everything `serializeGraph` persists, plus node
  * positions. Same per-channel connection expansion + deterministic ordering as
  * `graphSignature`, but the per-node shape covers the full persisted field set
- * (param pages, page count, current page, collapsed, configureMode, pluginLabel,
+ * (param pages, page count, current page, collapsed, configureMode, pluginLabel, label,
  * x/y) so any preset-relevant edit marks the preset dirty.
- * Volatile/non-persisted fields (params, latency, driverName, label, editorOpen,
+ * Volatile/non-persisted fields (params, latency, driverName, editorOpen,
  * callbacks) are excluded.
  */
 export function presetFingerprint(
@@ -433,10 +441,15 @@ export function presetFingerprint(
     device_binding: canonicalBinding(node),
     x: node.position.x,
     y: node.position.y,
-    // Persist display name for plugins only (same rule as serializeGraph).
+    // Plugin labels retain their legacy field; I/O labels use `label`.
     pluginLabel:
       node.data.type === "plugin"
         ? normalizePluginLabel(node.data.pluginLabel ?? node.data.label)
+        : undefined,
+    label:
+      (node.data.type === "input" || node.data.type === "output") &&
+      normalizePluginLabel(node.data.label) !== (node.data.type === "input" ? "Device Input" : "Device Output")
+        ? normalizePluginLabel(node.data.label)
         : undefined,
     paramPages: normalizeParamPages(node.data.paramPages, node.data.paramGrid),
     pageCount: normalizePageCount(node.data.pageCount),
@@ -530,8 +543,8 @@ export function graphToFlow(
       const label = isPlugin
         ? resolvePluginLabel(node.pluginLabel, node.path)
         : node.type === "input"
-          ? "Device Input"
-          : "Device Output";
+          ? normalizePluginLabel(node.label) ?? "Device Input"
+          : normalizePluginLabel(node.label) ?? "Device Output";
       return {
         id: node.id,
         type: "patch",

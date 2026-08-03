@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, type Dispatch } from "react";
 import type { Edge, Node } from "@xyflow/react";
+import { isEditableContextTarget } from "../app/graphModel";
 import { useTutorial, type TutorialMachineState } from "./TutorialProvider";
 import type { TutorialSignal } from "./signals";
 import type { TutorialState } from "../types";
@@ -176,6 +177,7 @@ export function useTutorialBridge(opts: UseTutorialBridgeOptions) {
     if (status !== "active") return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (isEditableContextTarget(e.target)) return;
       // Dialog-first: if any modal/menu is open, let it handle Esc.
       if (portConfigOpen || settingsOpen || contextMenuOpen || setupWizardOpen) return;
       // Also defer to any AppDialog (role=dialog) currently in the DOM.

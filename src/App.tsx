@@ -157,6 +157,7 @@ function App() {
     suppressParamDirtyTimeoutRef,
     flushPendingParams,
     handleSetParam,
+    renameNode,
     toggleBypass,
     deletePlugin,
     openEditor,
@@ -592,10 +593,11 @@ function App() {
         onUpdateParamGrid: updateParamGrid,
         onAddParamPage: addParamPage,
         onSetParam: handleSetParam,
+        onRename: renameNode,
       },
     }]);
     tutorial.notifyPluginAdded(id);
-  }, [isProActive, nodes, toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, addParamPage, handleSetParam, setNodes, showDialogAlert, tutorial]);
+  }, [isProActive, nodes, toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, addParamPage, handleSetParam, renameNode, setNodes, showDialogAlert, tutorial]);
 
   const handleAddPluginDir = useCallback((dir: string) => {
     if (pluginDirs.includes(dir)) return;

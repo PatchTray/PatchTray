@@ -354,6 +354,8 @@ export interface PresetGraphNodeV2 {
    */
   device_binding?: DeviceBinding;
   path?: string;
+  /** User-defined input/output display name (§5.3). Absent → the node-type default. */
+  label?: string;
   state?: string;
   bypassed?: boolean;
   /** @deprecated v1 read compatibility; mapped to `device_binding` on load. */
@@ -486,6 +488,8 @@ export type PatchNodeData = {
    * a healthy session.
    */
   sessionMuted?: boolean;
+  /** Commits a user-defined node display name. */
+  onRename?: (id: string, label: string) => void;
   onToggleBypass?: (id: string) => void;
   onDelete?: (id: string) => void;
   onOpenEditor?: (id: string, name?: string) => void;

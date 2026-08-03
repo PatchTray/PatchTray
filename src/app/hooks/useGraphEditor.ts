@@ -66,6 +66,20 @@ export function useGraphEditor(showToast: ShowToast) {
     ));
   }, [setNodes]);
 
+  const renameNode = useCallback((id: string, label: string) => {
+    const nextLabel = label.trim();
+    if (!nextLabel) return;
+    setNodes((current) => current.map((node) => {
+      if (node.id !== id) return node;
+      return {
+        ...node,
+        data: node.data.type === "plugin"
+          ? { ...node.data, label: nextLabel, pluginLabel: nextLabel }
+          : { ...node.data, label: nextLabel },
+      };
+    }));
+  }, [setNodes]);
+
   const deletePlugin = useCallback((id: string) => {
     setNodes((current) => {
       const node = current.find((candidate) => candidate.id === id);
@@ -208,25 +222,50 @@ export function useGraphEditor(showToast: ShowToast) {
     if (edgesChanged) setEdges(nextEdges);
   }, [edges, nodes, setEdges, setNodes]);
 
-  const attachPluginCallbacks = useCallback((flowNodes: Node<PatchNodeData>[]) =>
-    flowNodes.map((node) => node.data.type === "plugin"
-      ? {
-          ...node,
-          data: {
-            ...node.data,
-            onToggleBypass: toggleBypass,
-            onDelete: deletePlugin,
-            onOpenEditor: openEditor,
-            onCloseEditor: closeEditor,
-            onToggleCollapse: toggleCollapse,
-            onPageChange: pageChange,
-            onToggleConfigure: toggleConfigure,
-            onUpdateParamGrid: updateParamGrid,
-            onAddParamPage: addParamPage,
-            onSetParam: handleSetParam,
-          },
-        }
-      : node),
+  const attachPluginCallbacks = useCallback((flowNodes: Node<PatchNodeData>[]) => {
+    let changed = false;
+    const attachedNodes = flowNodes.map((node) => {
+      if (node.data.type !== "plugin") {
+        if (node.data.onRename === renameNode) return node;
+        changed = true;
+        return { ...node, data: { ...node.data, onRename: renameNode } };
+      }
+
+      const callbacksAttached =
+        node.data.onRename === renameNode &&
+        node.data.onToggleBypass === toggleBypass &&
+        node.data.onDelete === deletePlugin &&
+        node.data.onOpenEditor === openEditor &&
+        node.data.onCloseEditor === closeEditor &&
+        node.data.onToggleCollapse === toggleCollapse &&
+        node.data.onPageChange === pageChange &&
+        node.data.onToggleConfigure === toggleConfigure &&
+        node.data.onUpdateParamGrid === updateParamGrid &&
+        node.data.onAddParamPage === addParamPage &&
+        node.data.onSetParam === handleSetParam;
+      if (callbacksAttached) return node;
+
+      changed = true;
+      return {
+        ...node,
+        data: {
+          ...node.data,
+          onRename: renameNode,
+          onToggleBypass: toggleBypass,
+          onDelete: deletePlugin,
+          onOpenEditor: openEditor,
+          onCloseEditor: closeEditor,
+          onToggleCollapse: toggleCollapse,
+          onPageChange: pageChange,
+          onToggleConfigure: toggleConfigure,
+          onUpdateParamGrid: updateParamGrid,
+          onAddParamPage: addParamPage,
+          onSetParam: handleSetParam,
+        },
+      };
+    });
+    return changed ? attachedNodes : flowNodes;
+  },
   [
     addParamPage,
     closeEditor,
@@ -234,6 +273,7 @@ export function useGraphEditor(showToast: ShowToast) {
     handleSetParam,
     openEditor,
     pageChange,
+    renameNode,
     toggleBypass,
     toggleCollapse,
     toggleConfigure,
@@ -242,7 +282,7 @@ export function useGraphEditor(showToast: ShowToast) {
 
   useEffect(() => {
     setNodes((current) => attachPluginCallbacks(current));
-  }, [attachPluginCallbacks, setNodes]);
+  }, [attachPluginCallbacks, nodes, setNodes]);
 
   const onConnect = useCallback<NonNullable<FlowProps["onConnect"]>>((connection: Connection) => {
     if (connection.source === connection.target || !connection.sourceHandle || !connection.targetHandle) return;
@@ -286,6 +326,7 @@ export function useGraphEditor(showToast: ShowToast) {
     suppressParamDirtyTimeoutRef,
     flushPendingParams,
     handleSetParam,
+    renameNode,
     toggleBypass,
     deletePlugin,
     openEditor,
