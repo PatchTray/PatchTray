@@ -95,7 +95,6 @@ void AudioEngine::Impl::set_voicemeeter_engine_state(const std::string& payload)
 
 void AudioEngine::Impl::publish_telemetry() {
     const auto steady_now = std::chrono::steady_clock::now();
-    const auto wall_now_ms = static_cast<std::uint64_t>(juce::Time::currentTimeMillis());
     const bool callback_error = audio_callback.consume_device_error();
     const bool device_list_change_observed =
         device_list_changed.exchange(false, std::memory_order_acq_rel);
@@ -116,6 +115,10 @@ void AudioEngine::Impl::publish_telemetry() {
         ? split_session->is_playing()
         : (current_device != nullptr && current_device->isPlaying());
     const auto last_callback_ms = audio_callback.last_callback_time_ms();
+    // Keep this sample after the callback timestamp load so a concurrent
+    // callback cannot appear future-dated and falsely trip the skew guard.
+    const auto wall_now_ms =
+        static_cast<std::uint64_t>(juce::Time::currentTimeMillis());
     // Two deliberately distinct authorities (WIN-12 hardware-regression fix).
     // callback_live (kCallbackHealthTimeoutMs, short) is the HEALTH authority:
     // it gates session_healthy / recoverable_interruption so a frozen callback
