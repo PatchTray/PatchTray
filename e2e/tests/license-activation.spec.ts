@@ -10,12 +10,32 @@ const FREE_LICENSE = {
 const PRO_LICENSE = {
   edition: "PatchTray Pro",
   is_pro: true,
+  management_mode: "customer",
   customer_email: "t***@example.com",
   product_name: "PatchTray Pro",
   provider: "patchtray",
   status: "active",
   max_activations: 3,
   valid_until: 1_788_000_000,
+};
+
+const EXPIRED_ADMIN_LICENSE = {
+  edition: "PatchTray Pro",
+  is_pro: false,
+  management_mode: "admin",
+  customer_email: "admin-issued@example.com",
+  product_name: "PatchTray Pro",
+  provider: "patchtray",
+  status: "expired",
+  max_activations: 3,
+  valid_until: 1_788_000_000,
+};
+
+const ACTIVE_ADMIN_LICENSE = {
+  ...EXPIRED_ADMIN_LICENSE,
+  is_pro: true,
+  status: "active",
+  valid_until: 1_888_000_000,
 };
 
 async function openLicenseSettings(page: Page, licenseKey?: string) {
@@ -64,6 +84,47 @@ test("shows a failure only after activation rejects", async ({ page }) => {
   await expect(page.getByText("activation failed", { exact: false })).toHaveCount(0);
   await expect(page.getByText("activation failed", { exact: false })).toBeVisible();
   await expect(page.getByRole("button", { name: "activate license" })).toContainText("activate");
+});
+
+test("keeps an expired admin-managed credential and refreshes it after an admin renewal", async ({ page }) => {
+  await page.addInitScript(({ expiredAdminLicense, activeAdminLicense }) => {
+    const overrides = ((window as any).__TAURI_MOCK_OVERRIDE__ ||= {});
+    overrides.get_license_info = () => expiredAdminLicense;
+    overrides.refresh_license = () => {
+      (window as any).__REFRESH_LICENSE_CALLS__ =
+        ((window as any).__REFRESH_LICENSE_CALLS__ ?? 0) + 1;
+      return new Promise((resolve) => window.setTimeout(() => resolve(activeAdminLicense), 300));
+    };
+  }, { expiredAdminLicense: EXPIRED_ADMIN_LICENSE, activeAdminLicense: ACTIVE_ADMIN_LICENSE });
+
+  await openLicenseSettings(page);
+
+  await expect(page.getByText("renewal can only be completed by a patchtray administrator", { exact: false })).toBeVisible();
+  await expect(page.getByText("protected key remains on this device", { exact: false })).toBeVisible();
+  await expect(page.getByLabel("patchtray license key")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "recover lost license" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "rotate or recover license" })).toHaveCount(0);
+
+  const refreshButton = page.getByRole("button", { name: "check license renewal" });
+  await refreshButton.click();
+  await expect(refreshButton).toContainText("checking");
+  await expect(page.getByLabel("pro edition active")).toBeVisible();
+  await expect(page.getByText("admin managed", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "rotate or recover license" })).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => (window as any).__REFRESH_LICENSE_CALLS__ ?? 0)).toBe(1);
+});
+
+test("keeps self-service recovery available for customer-managed licenses", async ({ page }) => {
+  await page.addInitScript(({ proLicense }) => {
+    const overrides = ((window as any).__TAURI_MOCK_OVERRIDE__ ||= {});
+    overrides.get_license_info = () => proLicense;
+  }, { proLicense: PRO_LICENSE });
+
+  await openLicenseSettings(page);
+
+  await expect(page.getByText("customer managed", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "rotate or recover license" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "check license renewal" })).toHaveCount(0);
 });
 
 test("does not claim recovery failed while the email request is pending", async ({ page }) => {

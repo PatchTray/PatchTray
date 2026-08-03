@@ -48,6 +48,17 @@ export function useLicenseManager(showToast: ShowToast) {
     })();
   }, [showToast]);
 
+  const refreshLicense = useCallback(async (): Promise<boolean> => {
+    try {
+      const info = await invoke<LicenseInfo>("refresh_license");
+      setLicenseInfo(info);
+      return info.is_pro === true;
+    } catch (error) {
+      showToast(String(error).toLowerCase(), { type: "error" });
+      return false;
+    }
+  }, [showToast]);
+
   const requestLicenseRecovery = useCallback(
     async (email: string): Promise<LicenseRecoveryRequestResult> =>
       invoke<LicenseRecoveryRequestResult>("request_license_recovery", { email }),
@@ -82,6 +93,7 @@ export function useLicenseManager(showToast: ShowToast) {
     loadLicenseInfo,
     activateLicense,
     deactivateLicense,
+    refreshLicense,
     requestLicenseRecovery,
     confirmLicenseRecovery,
     activateLicenseFromWizard,

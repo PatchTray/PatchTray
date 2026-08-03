@@ -40,7 +40,9 @@ The expected starting infrastructure cost is $0 per month, excluding Stripe tran
 - Deactivating a device immediately frees its activation slot.
 - Refunded or disputed purchases are prevented from receiving future validations.
 - Expired or revoked licensing never deletes projects, presets, or plugin configuration. It only disables Pro-only actions.
-- Internally issued licenses may be permanent or have an explicit expiration date.
+- Internally issued licenses are admin-managed and may be perpetual or have an
+  explicit expiration date. Their keys are delivered by email, they have no
+  self-service recovery, and only administrators may extend a fixed term.
 
 These values should be configuration rather than hard-coded policy so they can be adjusted without changing the database format.
 
@@ -113,6 +115,7 @@ After activation or validation, the Worker returns an asymmetrically signed leas
 - Recommended refresh time
 - Final offline expiration time
 - License schema version
+- Management mode (`admin` or `customer`), covered by the lease signature
 
 The Worker stores the private signing key as an encrypted Cloudflare secret. PatchTray embeds only the public verification key. Prefer Ed25519 if it is supported cleanly by both the Worker runtime and the selected Rust verification library; otherwise use ECDSA P-256.
 
@@ -153,7 +156,9 @@ the local operator CLI; PatchTray never calls them.
 2. Before `refresh_after`, no request is needed.
 3. After `refresh_after`, PatchTray requests a refreshed lease.
 4. If the network is unavailable, the existing lease remains usable until `valid_until`.
-5. After the 30-day grace period, PatchTray falls back to Free and presents a clear recovery message.
+5. After offline grace expires, PatchTray falls back to Free. Customer-managed
+   licenses present recovery; admin-managed licenses retain their protected
+   credential and present an administrator-renewal check instead.
 
 ### Deactivation
 
@@ -161,7 +166,7 @@ PatchTray sends the license credentials and activation ID. The Worker marks the 
 
 ### Recovery
 
-The in-app recovery flow accepts the purchaser's email but always returns the same response whether or not an account exists. If a matching active license exists, PatchTray emails a time-limited, single-use code. Confirming that code rotates the key, deactivates prior devices, activates the requesting device, and stores the replacement key only in the desktop's DPAPI-protected license state. The replacement key is also emailed to the purchaser and is never exposed to the webview. Apply rate limits to both recovery endpoints; there is no browser claim page.
+The in-app recovery flow accepts the purchaser's email but always returns the same response whether or not an account exists. Only `source=stripe` licenses are eligible. If a matching active license exists, PatchTray emails a time-limited, single-use code. Confirming that code rotates the key, deactivates prior devices, activates the requesting device, and stores the replacement key only in the desktop's DPAPI-protected license state. The replacement key is also emailed to the purchaser and is never exposed to the webview. Apply rate limits to both recovery endpoints; there is no browser claim page. `source=admin` licenses are deliberately excluded from customer recovery; a `security_admin` or `owner` may renew an eligible fixed term or rotate an active, unexpired key through an audited administrator decision.
 
 ## D1 Data Model
 
@@ -236,20 +241,32 @@ If email delivery fails, license creation must still succeed. The customer can r
 
 ## Internal and Temporary Licenses
 
-Provide an authenticated local administration command rather than a hidden endpoint or mock Pro flag:
+Provide an Access-protected dashboard with the authenticated local command kept
+only as break-glass administration rather than a hidden endpoint or mock Pro
+flag:
 
 ```powershell
 npm run license:issue -- --email owner@example.com --days 90 --devices 2
 ```
 
-The command uses the authenticated Cloudflare CLI to write through an administrative script or directly to D1. It supports:
+Both paths write through the license Worker, never directly to D1. They support:
 
 - Permanent owner licenses
 - Expiring development licenses
 - Complimentary reviewer or support licenses
 - Explicit revocation
 
-The command should print the complete key only once. The database records `source = admin` and stores only its hash.
+The Worker commits the license, records `source=admin`, and then emails the key.
+It stores only the key hash. After successful delivery neither dashboard nor
+CLI receives plaintext; provider failure permits a one-time fallback in the
+originating response. Admin-managed licenses cannot use customer recovery. A
+`security_admin` or `owner` may renew an active fixed term only by moving
+`expires_at` forward, or rotate an active, unexpired key after verification.
+Rotation atomically replaces the key hash, deactivates active devices, and
+emails the replacement with an administrator-rotation notice. Successful
+delivery and replays expose no plaintext; provider failure permits a one-time
+fallback in the originating response. Both operations are version-fenced,
+idempotent, and audited.
 
 ## License Provider Cutover
 

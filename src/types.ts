@@ -48,6 +48,7 @@ export interface DeviceState {
 export interface LicenseInfo {
   edition: string;
   is_pro: boolean;
+  management_mode?: "admin" | "customer" | null;
   provider?: string | null;
   customer_name?: string | null;
   customer_email?: string | null;

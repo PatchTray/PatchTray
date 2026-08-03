@@ -205,6 +205,22 @@ pub fn activate_license(
 }
 
 #[tauri::command]
+pub fn refresh_license(
+    license: tauri::State<'_, AppLicenseState>,
+) -> Result<license_manager::LicenseInfo, String> {
+    let current = license
+        .state
+        .read()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or_else(|| "No stored license is available to refresh.".to_string())?;
+    let updated = license_manager::validate_license(&current).map_err(|e| e.to_string())?;
+    license_manager::save_local_license(&license.license_path, &updated)?;
+    *license.state.write().map_err(|e| e.to_string())? = Some(updated.clone());
+    Ok(license_manager::LicenseInfo::from_state(&updated))
+}
+
+#[tauri::command]
 pub fn deactivate_license(license: tauri::State<'_, AppLicenseState>) -> Result<(), String> {
     let state = license.state.read().map_err(|e| e.to_string())?.clone();
     if let Some(state) = state {

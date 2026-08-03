@@ -41,12 +41,18 @@ fn default_provider() -> String {
     PROVIDER_PATCHTRAY.to_string()
 }
 
+fn default_management_mode() -> String {
+    "customer".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalLicenseState {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default = "default_provider")]
     pub provider: String,
+    #[serde(default = "default_management_mode")]
+    pub management_mode: String,
     pub license_key: String,
     pub instance_id: String,
     pub machine_uid: String,
@@ -75,6 +81,7 @@ pub struct LicenseInfo {
     pub edition: String,
     pub is_pro: bool,
     pub provider: Option<String>,
+    pub management_mode: Option<String>,
     pub customer_name: Option<String>,
     pub customer_email: Option<String>,
     pub product_name: Option<String>,
@@ -91,6 +98,7 @@ impl LicenseInfo {
             edition: "PatchTray Free".into(),
             is_pro: false,
             provider: None,
+            management_mode: None,
             customer_name: None,
             customer_email: None,
             product_name: None,
@@ -125,6 +133,7 @@ impl LicenseInfo {
             },
             is_pro,
             provider: Some(state.provider.clone()),
+            management_mode: Some(state.management_mode.clone()),
             customer_name: state.customer_name.clone(),
             customer_email: state.customer_email.clone(),
             product_name: state
@@ -155,6 +164,8 @@ struct LeasePayload {
     refresh_after: i64,
     exp: i64,
     lexp: Option<i64>,
+    #[serde(default = "default_management_mode")]
+    mgmt: String,
 }
 
 #[derive(Debug)]
@@ -189,6 +200,10 @@ impl LicenseServiceError {
                     | "device_mismatch"
             )
         )
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.code.as_deref() == Some("license_expired")
     }
 }
 
@@ -401,6 +416,8 @@ struct LicenseResponseSummary {
     max_activations: u32,
     expires_at: Option<i64>,
     customer_email_masked: Option<String>,
+    #[serde(default = "default_management_mode")]
+    management_mode: String,
 }
 
 #[derive(Deserialize)]
@@ -606,6 +623,7 @@ fn state_from_lease_response(
         || payload.ent != response.license.entitlement
         || payload.max != response.license.max_activations
         || payload.lexp != response.license.expires_at
+        || payload.mgmt != response.license.management_mode
         || payload.iat != response.policy.issued_at
         || payload.refresh_after != response.policy.refresh_after
         || payload.exp != response.policy.valid_until
@@ -618,6 +636,7 @@ fn state_from_lease_response(
     Ok(LocalLicenseState {
         schema_version: LOCAL_STATE_SCHEMA_VERSION,
         provider: PROVIDER_PATCHTRAY.to_string(),
+        management_mode: response.license.management_mode,
         license_key: license_key.to_string(),
         instance_id: response.activation_id,
         machine_uid,
@@ -813,7 +832,10 @@ mod tests {
 
     #[test]
     fn verifies_generated_cross_language_vectors() {
-        let fixture_hash = format!("{:x}", Sha256::digest(LEASE_VECTORS_JSON.as_bytes()));
+        // Git may materialize this JSON fixture with CRLF on Windows. Hash its
+        // canonical LF representation so the integrity check is portable.
+        let canonical_fixture = LEASE_VECTORS_JSON.replace("\r\n", "\n");
+        let fixture_hash = format!("{:x}", Sha256::digest(canonical_fixture.as_bytes()));
         assert_eq!(fixture_hash, VECTORS_SHA256);
 
         let fixture: LeaseVectorsFixture =
@@ -886,6 +908,7 @@ mod tests {
         let payload = verify_lease_at(VALID_LEASE, 1_782_950_460).unwrap();
         assert_eq!(payload.ent, "pro");
         assert_eq!(payload.exp, 1_785_542_400);
+        assert_eq!(payload.mgmt, "customer");
     }
 
     #[test]
@@ -914,6 +937,7 @@ mod tests {
         .unwrap();
         assert_eq!(state.schema_version, LOCAL_STATE_SCHEMA_VERSION);
         assert_eq!(state.provider, PROVIDER_PATCHTRAY);
+        assert_eq!(state.management_mode, "customer");
         assert!(!is_entitled(&state));
     }
 
@@ -923,6 +947,7 @@ mod tests {
         let state = LocalLicenseState {
             schema_version: LOCAL_STATE_SCHEMA_VERSION,
             provider: PROVIDER_PATCHTRAY.into(),
+            management_mode: "customer".into(),
             license_key: "PT-TEST".into(),
             instance_id: payload.aid.clone(),
             machine_uid: "machine".into(),

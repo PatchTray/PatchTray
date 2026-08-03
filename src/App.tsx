@@ -114,6 +114,7 @@ function App() {
     loadLicenseInfo,
     activateLicense,
     deactivateLicense,
+    refreshLicense,
     requestLicenseRecovery,
     confirmLicenseRecovery,
     activateLicenseFromWizard,
@@ -1018,6 +1019,7 @@ function App() {
           onLicenseKeyChange={setLicenseKey}
           onActivateLicense={activateLicense}
           onDeactivateLicense={deactivateLicense}
+          onRefreshLicense={refreshLicense}
           onRequestLicenseRecovery={requestLicenseRecovery}
           onConfirmLicenseRecovery={confirmLicenseRecovery}
           onClose={() => { setSettingsOpen(false); }}

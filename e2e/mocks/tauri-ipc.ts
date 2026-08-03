@@ -14,6 +14,7 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     get_license_info: () => ({
       edition: "Pro",
       is_pro: true,
+      management_mode: "customer",
       customer_name: "Test User",
       customer_email: "test@example.com",
       product_name: "PatchTray Pro",
@@ -23,6 +24,7 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     activate_license: () => ({
       edition: "Pro",
       is_pro: true,
+      management_mode: "customer",
       customer_name: "Test User",
       customer_email: "test@example.com",
       product_name: "PatchTray Pro",
@@ -30,6 +32,16 @@ export const setupTauriMocks = `(function setupTauriMocks() {
       last_verified_at: Date.now(),
     }),
     deactivate_license: () => null,
+    refresh_license: () => ({
+      edition: "Pro",
+      is_pro: true,
+      management_mode: "customer",
+      customer_name: "Test User",
+      customer_email: "test@example.com",
+      product_name: "PatchTray Pro",
+      status: "valid",
+      last_verified_at: Date.now(),
+    }),
     request_license_recovery: () => ({
       message: "If that address has a PatchTray Pro license, a recovery code has been sent.",
       expires_in_seconds: 900,
@@ -37,6 +49,7 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     confirm_license_recovery: () => ({
       edition: "PatchTray Pro",
       is_pro: true,
+      management_mode: "customer",
       customer_email: "t***@example.com",
       product_name: "PatchTray Pro",
       provider: "patchtray",

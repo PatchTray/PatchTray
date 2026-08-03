@@ -58,6 +58,7 @@ type SettingsDialogProps = {
   onLicenseKeyChange: (licenseKey: string) => void;
   onActivateLicense: () => Promise<boolean>;
   onDeactivateLicense: () => void;
+  onRefreshLicense: () => Promise<boolean>;
   onRequestLicenseRecovery: (email: string) => Promise<LicenseRecoveryRequestResult>;
   onConfirmLicenseRecovery: (email: string, code: string) => Promise<boolean>;
   onClose: () => void;
@@ -103,6 +104,7 @@ export function SettingsDialog({
   onLicenseKeyChange,
   onActivateLicense,
   onDeactivateLicense,
+  onRefreshLicense,
   onRequestLicenseRecovery,
   onConfirmLicenseRecovery,
   onClose,
@@ -333,6 +335,7 @@ export function SettingsDialog({
                   onLicenseKeyChange={onLicenseKeyChange}
                   onActivateLicense={onActivateLicense}
                   onDeactivateLicense={onDeactivateLicense}
+                  onRefreshLicense={onRefreshLicense}
                   onRequestLicenseRecovery={onRequestLicenseRecovery}
                   onConfirmLicenseRecovery={onConfirmLicenseRecovery}
                 />
@@ -810,6 +813,7 @@ type LicenseSettingsProps = {
   onLicenseKeyChange: (licenseKey: string) => void;
   onActivateLicense: () => Promise<boolean>;
   onDeactivateLicense: () => void;
+  onRefreshLicense: () => Promise<boolean>;
   onRequestLicenseRecovery: (email: string) => Promise<LicenseRecoveryRequestResult>;
   onConfirmLicenseRecovery: (email: string, code: string) => Promise<boolean>;
 };
@@ -821,11 +825,14 @@ function LicenseSettings({
   onLicenseKeyChange,
   onActivateLicense,
   onDeactivateLicense,
+  onRefreshLicense,
   onRequestLicenseRecovery,
   onConfirmLicenseRecovery,
 }: LicenseSettingsProps) {
   const [activating, setActivating] = useState(false);
   const [activationFailed, setActivationFailed] = useState(false);
+  const [renewalChecking, setRenewalChecking] = useState(false);
+  const [renewalNotFound, setRenewalNotFound] = useState(false);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [recoveryStep, setRecoveryStep] = useState<"email" | "code">("email");
   const [recoveryEmail, setRecoveryEmail] = useState("");
@@ -850,6 +857,17 @@ function LicenseSettings({
   const handleDeactivate = () => {
     setActivationFailed(false);
     onDeactivateLicense();
+  };
+
+  const handleRefresh = async () => {
+    if (renewalChecking) return;
+    setRenewalChecking(true);
+    setRenewalNotFound(false);
+    try {
+      setRenewalNotFound(!(await onRefreshLicense()));
+    } finally {
+      setRenewalChecking(false);
+    }
   };
 
   const closeRecovery = () => {
@@ -899,6 +917,8 @@ function LicenseSettings({
     }
   };
 
+  const isAdminManaged = licenseInfo.management_mode === "admin";
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex items-start justify-between gap-4">
@@ -930,6 +950,10 @@ function LicenseSettings({
                 value={licenseInfo.product_name ?? "patchtray pro"}
               />
               <LicenseField label="provider" value={licenseInfo.provider ?? "patchtray"} />
+              <LicenseField
+                label="management"
+                value={isAdminManaged ? "admin managed" : "customer managed"}
+              />
               <LicenseField label="status" value={licenseInfo.status ?? "active"} />
               <LicenseField
                 label="devices"
@@ -947,6 +971,22 @@ function LicenseSettings({
             >
               [ deactivate license ]
             </button>
+          </div>
+        ) : isAdminManaged ? (
+          <div className="flex flex-col gap-3.5">
+            <p
+              role="status"
+              className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-[10px] tracking-normal text-[#f59e0b] lowercase"
+            >
+              // this admin-managed license is {licenseInfo.status?.replaceAll("_", " ") ?? "inactive"}.
+              renewal can only be completed by a patchtray administrator. the protected key remains on this device.
+            </p>
+            <div className="grid grid-cols-2 gap-x-6 gap-y-3">
+              <LicenseField label="email" value={licenseInfo.customer_email ?? "—"} />
+              <LicenseField label="management" value="admin managed" />
+              <LicenseField label="edition" value={licenseInfo.edition} />
+              <LicenseField label="status" value={licenseInfo.status ?? "inactive"} />
+            </div>
           </div>
         ) : (
           <div className="flex flex-col gap-2">
@@ -1005,7 +1045,32 @@ function LicenseSettings({
       </SectionCard>
 
       <div className="flex flex-col gap-3 border border-[#e5e5e5]/10 bg-[#0a090d] p-4">
-        {!recoveryOpen ? (
+        {isAdminManaged ? (
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <p className="font-mono text-[11px] tracking-normal text-[#f5f5f5] lowercase">
+                administrator-managed renewal
+              </p>
+              <p className="mt-1 font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+                // this license has no self-service recovery. after an administrator renews it, check again to refresh this device.
+              </p>
+              {renewalNotFound && (
+                <p role="status" className="mt-1 font-mono text-[10px] tracking-normal text-[#f59e0b] lowercase">
+                  // no active renewal was found yet. contact your patchtray administrator if you expected access.
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={renewalChecking}
+              onClick={() => { void handleRefresh(); }}
+              aria-label="check license renewal"
+              className="shrink-0 border border-[#ff6600]/30 px-3 py-1.5 font-mono text-xs tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+            >
+              {renewalChecking ? "[ checking… ]" : "[ check renewal ]"}
+            </button>
+          </div>
+        ) : !recoveryOpen ? (
           <div className="flex items-center justify-between gap-4">
             <div className="min-w-0">
               <p className="font-mono text-[11px] tracking-normal text-[#f5f5f5] lowercase">

@@ -284,10 +284,16 @@ pub fn run() {
                                 let _ = handle.emit("license-updated", info);
                             }
                             Err(error) => {
-                                // Transport errors, throttling, service faults, and a
-                                // suspended subscription do not erase a valid offline
-                                // lease. Only the service's terminal codes may do so.
-                                if error.is_terminal() {
+                                // An expired admin-managed entitlement retains its
+                                // DPAPI-protected key so an administrator can renew the
+                                // term and the app can validate it again. Other terminal
+                                // states still remove unusable credentials.
+                                if error.is_expired() && local.management_mode == "admin" {
+                                    let _ = handle.emit(
+                                        "license-updated",
+                                        license_manager::LicenseInfo::from_state(&local),
+                                    );
+                                } else if error.is_terminal() {
                                     let _ = license_manager::delete_local_license(&license_path_clone);
                                     if let Ok(mut guard) = license_state.state.write() {
                                         *guard = None;
@@ -371,6 +377,7 @@ pub fn run() {
             commands::set_gain,
             commands::get_license_info,
             commands::activate_license,
+            commands::refresh_license,
             commands::deactivate_license,
             commands::request_license_recovery,
             commands::confirm_license_recovery,
