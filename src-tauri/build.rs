@@ -16,7 +16,10 @@ fn main() {
         .build();
 
     // CMake install lands static libs under <dst>/lib.
-    println!("cargo:rustc-link-search=native={}", dst.join("lib").display());
+    println!(
+        "cargo:rustc-link-search=native={}",
+        dst.join("lib").display()
+    );
     // Some generators place per-config archives under lib/<Config>; add both.
     println!(
         "cargo:rustc-link-search=native={}",
@@ -33,9 +36,9 @@ fn main() {
     // Explicitly link Windows system libraries required by JUCE and Win32 windowing for determinism.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         for lib in [
-            "ole32", "oleaut32", "uuid", "winmm", "wininet", "ws2_32",
-            "wsock32", "shlwapi", "version", "rpcrt4", "user32", "gdi32",
-            "kernel32", "advapi32", "shell32", "comdlg32", "imm32",
+            "ole32", "oleaut32", "uuid", "winmm", "wininet", "ws2_32", "wsock32", "shlwapi",
+            "version", "rpcrt4", "user32", "gdi32", "kernel32", "advapi32", "shell32", "comdlg32",
+            "imm32",
         ] {
             println!("cargo:rustc-link-lib=dylib={lib}");
         }

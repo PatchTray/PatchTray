@@ -1,4 +1,4 @@
-import { useMemo, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Edge, Node, ReactFlowInstance } from "@xyflow/react";
 import type { DialogOptions } from "../../components/AppDialog";
@@ -7,6 +7,7 @@ import type { ContextMenuItem } from "../../components/ContextMenu";
 import type { SettingsTab } from "../../components/SettingsDialog";
 import { FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION } from "../../constants";
 import type { PatchNodeData, PluginLibraryItem } from "../../types";
+import type { GraphCommandId } from "../graphCommands";
 import type { FlowPosition, GraphContextMenuState } from "../types";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
@@ -22,9 +23,19 @@ type ContextMenuActions = {
   addIoNode: (kind: "input" | "output", position: FlowPosition) => void | Promise<void>;
   addPluginByPath: (name: string, path: string, position?: FlowPosition) => void | Promise<unknown>;
   togglePluginDisabled: (path: string) => void;
-  clearCanvasToBlank: () => void;
+  fitView: () => void;
+  resetZoom: () => void;
+  toggleMiniMap: () => void;
+  clearGraph: () => void;
   savePreset: () => void;
   savePresetAs: () => void;
+  /** Shared graph commands: the context node is targeted even if the
+      right-click did not select it (explicit ID, not select-then-run). */
+  cutNode: (id: string) => void;
+  copyNode: (id: string) => void;
+  duplicateNode: (id: string) => void;
+  deleteEdge: (id: string) => void;
+  pasteAt: (position: FlowPosition) => void;
 };
 
 type UseContextMenuItemsOptions = {
@@ -35,15 +46,16 @@ type UseContextMenuItemsOptions = {
   selectedPreset: string;
   showMiniMap: boolean;
   reactFlowInstance: ReactFlowInstance<Node<PatchNodeData>, Edge> | null;
-  userMovedCamera: MutableRefObject<boolean>;
-  setEdges: Dispatch<SetStateAction<Edge[]>>;
-  setShowMiniMap: Dispatch<SetStateAction<boolean>>;
-  setSettingsOpen: Dispatch<SetStateAction<boolean>>;
-  setActiveTab: Dispatch<SetStateAction<SettingsTab>>;
-  setPortConfigNodeId: Dispatch<SetStateAction<string | null>>;
+  setSettingsOpen: (open: boolean) => void;
+  setActiveTab: (tab: SettingsTab) => void;
+  setPortConfigNodeId: (id: string | null) => void;
   showDialogConfirm: ShowConfirm;
   showToast: ShowToast;
   actions: ContextMenuActions;
+  /** Platform-formatted shortcut hints (from `formatGraphShortcut`). */
+  hints: Record<GraphCommandId, string[]>;
+  /** Whether an in-memory graph payload is available (pane paste item). */
+  hasInMemoryClipboard: boolean;
 };
 
 export function useContextMenuItems({
@@ -54,18 +66,19 @@ export function useContextMenuItems({
   selectedPreset,
   showMiniMap,
   reactFlowInstance,
-  userMovedCamera,
-  setEdges,
-  setShowMiniMap,
   setSettingsOpen,
   setActiveTab,
   setPortConfigNodeId,
   showDialogConfirm,
   showToast,
   actions,
+  hints,
+  hasInMemoryClipboard,
 }: UseContextMenuItemsOptions): ContextMenuItem[] {
   return useMemo(() => {
     if (!contextMenu) return [];
+
+    const deleteHint = hints["delete-selection"][0];
 
     switch (contextMenu.type) {
       case "preset-save":
@@ -73,6 +86,7 @@ export function useContextMenuItems({
           { label: "preset", isHeader: true },
           {
             label: selectedPreset ? `save to ${selectedPreset.toLowerCase()}` : "save…",
+            shortcut: hints["save-preset"][0],
             onClick: actions.savePreset,
           },
           { label: "save as…", onClick: actions.savePresetAs },
@@ -83,9 +97,9 @@ export function useContextMenuItems({
           { label: "connections / routing", isHeader: true },
           {
             label: "disconnect",
-            shortcut: "del",
+            shortcut: deleteHint,
             onClick: () => {
-              setEdges((edges) => edges.filter((edge) => edge.id !== contextMenu.targetId));
+              actions.deleteEdge(contextMenu.targetId);
             },
           },
         ];
@@ -97,6 +111,7 @@ export function useContextMenuItems({
           { label: node.data.label.toLowerCase(), isHeader: true },
           {
             label: node.data.editorOpen ? "close editor" : "open editor",
+            shortcut: hints["toggle-plugin-editor"][0],
             onClick: () => {
               if (node.data.editorOpen) actions.closeEditor(node.id);
               else actions.openEditor(node.id, node.data.label);
@@ -104,10 +119,12 @@ export function useContextMenuItems({
           },
           {
             label: node.data.configureMode ? "exit param config" : "configure params",
+            shortcut: hints["toggle-param-config"][0],
             onClick: () => { actions.toggleConfigure(node.id); },
           },
           {
             label: node.data.bypassed ? "enable plugin" : "bypass plugin",
+            shortcut: hints["toggle-bypass"][0],
             onClick: () => { actions.toggleBypass(node.id); },
           },
           {
@@ -129,8 +146,24 @@ export function useContextMenuItems({
           },
           { isDivider: true },
           {
+            label: "cut",
+            shortcut: hints.cut[0],
+            onClick: () => { actions.cutNode(node.id); },
+          },
+          {
+            label: "copy",
+            shortcut: hints.copy[0],
+            onClick: () => { actions.copyNode(node.id); },
+          },
+          {
+            label: "duplicate",
+            shortcut: hints.duplicate[0],
+            onClick: () => { actions.duplicateNode(node.id); },
+          },
+          { isDivider: true },
+          {
             label: "delete node",
-            shortcut: "del",
+            shortcut: deleteHint,
             danger: true,
             onClick: () => { actions.deletePlugin(node.id); },
           },
@@ -166,6 +199,12 @@ export function useContextMenuItems({
         return [
           { label: "canvas controls", isHeader: true },
           {
+            label: "paste",
+            shortcut: hints.paste[0],
+            disabled: !hasInMemoryClipboard,
+            onClick: () => { actions.pasteAt(contextMenu.flowPosition); },
+          },
+          {
             label: "add plugin",
             disabled: filteredPlugins.length === 0,
             submenu: filteredPlugins.length > 0
@@ -186,6 +225,7 @@ export function useContextMenuItems({
                 ? " [pro]"
                 : ""
             }`,
+            shortcut: hints["add-device-input"][0],
             onClick: () => {
               void actions.addIoNode("input", {
                 x: contextMenu.flowPosition.x - 96,
@@ -199,6 +239,7 @@ export function useContextMenuItems({
                 ? " [pro]"
                 : ""
             }`,
+            shortcut: hints["add-device-output"][0],
             onClick: () => {
               void actions.addIoNode("output", {
                 x: contextMenu.flowPosition.x - 96,
@@ -209,41 +250,25 @@ export function useContextMenuItems({
           { isDivider: true },
           {
             label: "fit view",
-            onClick: () => {
-              userMovedCamera.current = true;
-              void reactFlowInstance?.fitView({ duration: 200 });
-            },
+            shortcut: hints["fit-view"][0],
+            onClick: actions.fitView,
           },
           {
             label: "reset zoom",
-            onClick: () => {
-              userMovedCamera.current = true;
-              void reactFlowInstance?.zoomTo(1);
-            },
+            shortcut: hints["reset-zoom"][0],
+            onClick: actions.resetZoom,
           },
           {
             label: showMiniMap ? "hide minimap" : "show minimap",
-            onClick: () => { setShowMiniMap((visible) => !visible); },
+            shortcut: hints["toggle-minimap"][0],
+            onClick: actions.toggleMiniMap,
           },
           { isDivider: true },
           {
             label: "clear routing graph",
+            shortcut: hints["clear-graph"][0],
             danger: true,
-            onClick: async () => {
-              const extraIoNodes =
-                Math.max(0, nodes.filter((node) => node.data.type === "input").length - 1) +
-                Math.max(0, nodes.filter((node) => node.data.type === "output").length - 1);
-              const confirmed = await showDialogConfirm({
-                title: "system // warning",
-                message: extraIoNodes > 0
-                  ? `are you sure you want to clear the routing graph? this will delete all plugin instances and connections, and remove ${extraIoNodes} extra device i/o node${extraIoNodes === 1 ? "" : "s"} — one input and one output are kept.`
-                  : "are you sure you want to clear the routing graph? this will delete all plugin instances and connections.",
-                confirmLabel: "clear graph",
-                cancelLabel: "cancel",
-                danger: true,
-              });
-              if (confirmed) actions.clearCanvasToBlank();
-            },
+            onClick: actions.clearGraph,
           },
         ];
 
@@ -279,18 +304,17 @@ export function useContextMenuItems({
     actions,
     contextMenu,
     filteredPlugins,
+    hasInMemoryClipboard,
+    hints,
     isProActive,
     nodes,
     reactFlowInstance,
     selectedPreset,
     setActiveTab,
-    setEdges,
     setPortConfigNodeId,
     setSettingsOpen,
-    setShowMiniMap,
     showDialogConfirm,
     showMiniMap,
     showToast,
-    userMovedCamera,
   ]);
 }

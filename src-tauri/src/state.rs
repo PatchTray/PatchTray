@@ -169,7 +169,10 @@ pub const ENGINE_STOPPED_APPLY_MESSAGE: &str = "audio engine stopped before appl
 pub struct EngineState {
     pub engine: Mutex<cxx::UniquePtr<ffi::AudioEngine>>,
     pub presets_dir: PathBuf,
-    pub pending_save: Mutex<Option<PendingSave>>,
+    /// Single in-flight GET_GRAPH slot: a pending preset save OR a pending
+    /// plugin-state capture, never both. Never overwritten — a new request
+    /// while one is pending gets a busy error.
+    pub pending_graph_request: Mutex<Option<PendingGraphRequest>>,
     pub event_pump: Mutex<Option<crate::event_pump::EventPumpHandle>>,
     /// Confirmed open editor node IDs, guarding against open/close races.
     pub open_editors: Mutex<std::collections::HashSet<String>>,
@@ -194,6 +197,9 @@ pub struct EngineState {
     /// Monotonic source of nonzero correlation IDs for apply commands
     /// (WIN-11). Zero is reserved for legacy/non-correlated commands.
     pub next_command_id: AtomicU64,
+    /// Monotonic source of nonzero tokens for GET_GRAPH capture waiters.
+    /// Zero is reserved (the slot is empty when a capture starts).
+    pub next_capture_token: AtomicU64,
     /// In-flight apply waiters keyed by request ID (WIN-11). Registered
     /// before enqueue; the event pump removes and resolves the entry when the
     /// native `ApplyResult` arrives, and fails every remaining entry on
@@ -282,6 +288,45 @@ pub struct PendingSave {
     pub name: String,
     pub ui_graph: String,
 }
+
+/// The single in-flight GET_GRAPH consumer. The engine captures the graph
+/// asynchronously and its result (event kind 11) carries no correlation ID,
+/// so arbitration happens by slot occupancy: exactly one request may be
+/// pending, and the event pump takes exactly one for each kind-11 result and
+/// dispatches by variant.
+pub enum PendingGraphRequest {
+    /// A preset save awaiting the engine graph to merge with the UI graph.
+    Save(PendingSave),
+    /// A live plugin-state capture awaiting the raw engine graph.
+    Capture(PendingCapture),
+}
+
+/// A registered `capture_plugin_states` waiter. The one-shot channel carries
+/// the raw engine graph JSON on `Ok` (parsing/filtering happens in the
+/// waiting command); `Err` is reserved for the pump-shutdown orphan guard.
+/// Capacity 1 keeps the pump's send non-blocking even if the IPC future was
+/// already dropped.
+pub struct PendingCapture {
+    /// Unique token used to clear only the matching waiter on timeout. A
+    /// newer request occupying the slot must never be removed by a stale
+    /// waiter.
+    pub token: u64,
+    pub sender: std::sync::mpsc::SyncSender<Result<String, String>>,
+}
+
+/// Reported to a still-registered capture waiter when the event pump exits
+/// before the engine delivered the graph (orphan guard).
+pub const ENGINE_STOPPED_GRAPH_MESSAGE: &str =
+    "audio engine stopped before graph capture completed";
+
+/// Reported when a save/capture would overwrite the in-flight GET_GRAPH
+/// request. Replacing the existing request used to be allowed for saves; it
+/// is deliberately rejected now so no request can be lost.
+pub const GRAPH_REQUEST_BUSY_MESSAGE: &str =
+    "a preset save or plugin-state capture is already pending; retry after it completes";
+
+/// Upper bound on `capture_plugin_states` node IDs (IPC contract).
+pub const MAX_CAPTURE_NODE_IDS: usize = 256;
 
 pub struct AppLicenseState {
     pub state: RwLock<Option<license_manager::LocalLicenseState>>,
@@ -420,8 +465,7 @@ pub async fn apply_authorized_session(
     // the waiter (§B1). The capacity-1 channel makes the pump's send
     // non-blocking even if the IPC future was already dropped.
     let request_id = allocate_command_id(state);
-    let (sender, receiver) =
-        std::sync::mpsc::sync_channel::<Result<NativeApplyResult, String>>(1);
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<NativeApplyResult, String>>(1);
     state
         .pending_applies
         .lock()
@@ -551,6 +595,48 @@ pub fn fail_all_pending_applies(state: &EngineState) {
     }
 }
 
+/// Allocate the next nonzero capture token for a pending graph-capture
+/// waiter. Zero is reserved; if the counter wraps to zero it is advanced
+/// again.
+pub(crate) fn allocate_capture_token(state: &EngineState) -> u64 {
+    loop {
+        let token = state.next_capture_token.fetch_add(1, Ordering::AcqRel);
+        if token != 0 {
+            return token;
+        }
+    }
+}
+
+/// Pump-shutdown orphan guard for the single GET_GRAPH slot: a pending preset
+/// save can never be written without the pump, and a pending capture waiter
+/// must not block forever. The slot is drained wholesale — once the pump is
+/// gone no newer request can ever be served, so there is nothing to preserve.
+pub fn fail_pending_graph_request(state: &EngineState) {
+    let request = state
+        .pending_graph_request
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    match request {
+        Some(PendingGraphRequest::Save(save)) => {
+            eprintln!(
+                "state: dropping pending preset save for '{}': engine pump exited",
+                save.name
+            );
+        }
+        Some(PendingGraphRequest::Capture(capture)) => {
+            eprintln!(
+                "state: failing orphaned graph-capture waiter for token {}: engine pump exited",
+                capture.token
+            );
+            let _ = capture
+                .sender
+                .send(Err(ENGINE_STOPPED_GRAPH_MESSAGE.to_owned()));
+        }
+        None => {}
+    }
+}
+
 fn enqueue(
     state: &EngineState,
     kind: u32,
@@ -648,7 +734,7 @@ mod tests {
         EngineState {
             engine: Mutex::new(cxx::UniquePtr::null()),
             presets_dir: PathBuf::new(),
-            pending_save: Mutex::new(None),
+            pending_graph_request: Mutex::new(None),
             event_pump: Mutex::new(None),
             open_editors: Mutex::new(std::collections::HashSet::new()),
             lifecycle: Arc::new(ApplicationLifecycle::new(false)),
@@ -657,6 +743,7 @@ mod tests {
             voicemeeter_observation: RwLock::new(None),
             session_request: RwLock::new(None),
             next_command_id: AtomicU64::new(1),
+            next_capture_token: AtomicU64::new(1),
             pending_applies: Mutex::new(HashMap::new()),
         }
     }
@@ -964,11 +1051,7 @@ mod tests {
         resolve_pending_apply(&state, ffi_result(999, 0, true));
 
         assert!(
-            state
-                .pending_applies
-                .lock()
-                .expect("lock")
-                .contains_key(&1),
+            state.pending_applies.lock().expect("lock").contains_key(&1),
             "the registered waiter must survive an unrelated result"
         );
         assert!(committed_name(&state).is_none());
@@ -1105,5 +1188,86 @@ mod tests {
             .expect("delivered")
             .expect("native result");
         assert_eq!(received.status, NativeApplyStatus::Applied);
+    }
+
+    /* ─── GET_GRAPH slot arbitration ─────────────────────────────────── */
+
+    fn register_capture(
+        state: &EngineState,
+        token: u64,
+    ) -> std::sync::mpsc::Receiver<Result<String, String>> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        state
+            .pending_graph_request
+            .lock()
+            .expect("lock")
+            .get_or_insert(PendingGraphRequest::Capture(PendingCapture {
+                token,
+                sender,
+            }));
+        receiver
+    }
+
+    #[test]
+    fn capture_tokens_are_nonzero_and_monotonic() {
+        let state = detached_state();
+        let first = allocate_capture_token(&state);
+        let second = allocate_capture_token(&state);
+        assert_ne!(first, 0, "zero is reserved for the empty slot");
+        assert_eq!(second, first + 1);
+    }
+
+    #[test]
+    fn capture_token_allocation_skips_zero_on_wrap() {
+        let state = detached_state();
+        state.next_capture_token.store(u64::MAX, Ordering::SeqCst);
+        assert_eq!(allocate_capture_token(&state), u64::MAX);
+        assert_eq!(allocate_capture_token(&state), 1);
+    }
+
+    #[test]
+    fn pump_shutdown_fails_the_pending_capture_waiter() {
+        let state = detached_state();
+        let receiver = register_capture(&state, 7);
+
+        fail_pending_graph_request(&state);
+
+        let error = receiver
+            .recv()
+            .expect("delivered")
+            .expect_err("orphaned capture waiter fails");
+        assert_eq!(error, ENGINE_STOPPED_GRAPH_MESSAGE);
+        assert!(
+            state.pending_graph_request.lock().expect("lock").is_none(),
+            "the slot must be drained by the orphan guard"
+        );
+    }
+
+    #[test]
+    fn pump_shutdown_drops_a_pending_save_without_emitting() {
+        let state = detached_state();
+        state
+            .pending_graph_request
+            .lock()
+            .expect("lock")
+            .get_or_insert(PendingGraphRequest::Save(PendingSave {
+                name: "orphaned".to_string(),
+                ui_graph: "{}".to_string(),
+            }));
+
+        fail_pending_graph_request(&state);
+
+        assert!(
+            state.pending_graph_request.lock().expect("lock").is_none(),
+            "an unprocessable save must not stay registered after pump exit"
+        );
+    }
+
+    #[test]
+    fn fail_pending_graph_request_is_idempotent_on_an_empty_slot() {
+        let state = detached_state();
+        fail_pending_graph_request(&state);
+        fail_pending_graph_request(&state);
+        assert!(state.pending_graph_request.lock().expect("lock").is_none());
     }
 }

@@ -42,6 +42,8 @@ type GraphCanvasProps = {
   showMiniMap: boolean;
   onToggleMiniMap: () => void;
   onUserCameraChange: () => void;
+  /** Fired once per node-drag gesture, before the first position change. */
+  onNodeDragStart: () => void;
 };
 
 export function GraphCanvas({
@@ -65,6 +67,7 @@ export function GraphCanvas({
   showMiniMap,
   onToggleMiniMap,
   onUserCameraChange,
+  onNodeDragStart,
 }: GraphCanvasProps) {
   return (
     <section
@@ -94,7 +97,7 @@ export function GraphCanvas({
         onMoveStart={(event) => {
           if (event) onUserCameraChange();
         }}
-        onNodeDragStart={onUserCameraChange}
+        onNodeDragStart={onNodeDragStart}
         onMove={(_, viewport) => {
           flowContainerRef.current?.classList.toggle("rf-zoomed-out", viewport.zoom <= 0.6);
         }}
@@ -103,6 +106,9 @@ export function GraphCanvas({
         selectionMode={SelectionMode.Partial}
         multiSelectionKeyCode={["Shift", "Meta", "Control"]}
         deleteKeyCode={null}
+        // PatchTray owns configurable keyboard commands (arrows/F2/Page keys), so disable
+        // React Flow's native keyboard selection/movement to avoid double-handling.
+        disableKeyboardA11y={true}
         zoomOnScroll={flowInteraction.zoomOnScroll}
         zoomOnPinch={flowInteraction.zoomOnPinch}
         zoomOnDoubleClick={flowInteraction.zoomOnDoubleClick}

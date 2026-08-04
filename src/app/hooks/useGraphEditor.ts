@@ -22,8 +22,34 @@ import {
   resolveTotalParamPages,
   setParamPageGrid,
 } from "../../utils/graphUtils";
+import {
+  createGraphSnapshot,
+  GraphHistory,
+  type GraphSnapshot,
+} from "../graphCommands";
 import { createInitialNodes } from "../graphModel";
 import { useParameterControls } from "./useParameterControls";
+
+export type DeleteGraphElementsRequest = {
+  nodeIds?: Iterable<string>;
+  edgeIds?: Iterable<string>;
+};
+
+export type DeleteGraphElementsResult = {
+  removedNodeIds: string[];
+  removedEdgeIds: string[];
+  protectedNodeIds: string[];
+};
+
+/**
+ * Optional input to the history-aware deletion path.
+ * `preCapturedStates` carries live engine state that was already captured by
+ * the caller (copy/cut) so the deletion does not capture the same plugin IDs
+ * twice. Absent IDs keep their current `node.data.state`.
+ */
+export type DeleteGraphElementsWithHistoryOptions = {
+  preCapturedStates?: Record<string, string>;
+};
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
 type FlowProps = ReactFlowProps<Node<PatchNodeData>, Edge>;
@@ -38,11 +64,15 @@ export function useGraphEditor(showToast: ShowToast) {
     suppressParamDirtyTimeoutRef,
     flushPendingParams,
     handleSetParam,
+    cancelPendingParamsForNodes,
   } = useParameterControls();
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<PatchNodeData>>(createInitialNodes());
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const nodesRef = useRef(nodes);
   const edgesRef = useRef(edges);
+
+  /** Single stable undo/redo stack; one entry per user intent. */
+  const historyRef = useRef(new GraphHistory());
 
   useEffect(() => {
     nodesRef.current = nodes;
@@ -58,26 +88,306 @@ export function useGraphEditor(showToast: ShowToast) {
     });
   }, [showToast]);
 
+  /**
+   * Push a pre-change snapshot of the current graph and clear any redo branch.
+   * Callers pass an explicit snapshot when they enhanced the state (e.g. with
+   * live engine state) before mutating; otherwise the current refs are used.
+   */
+  const commitGraphHistory = useCallback((snapshot?: GraphSnapshot) => {
+    historyRef.current.push(
+      snapshot ?? createGraphSnapshot(nodesRef.current, edgesRef.current),
+    );
+  }, []);
+
+  const clearGraphHistory = useCallback(() => {
+    historyRef.current.clear();
+  }, []);
+
+  const canUndoGraph = useCallback(() => historyRef.current.canUndo, []);
+
+  const canRedoGraph = useCallback(() => historyRef.current.canRedo, []);
+
+  /**
+   * Capture current engine plugin state for the supplied plugin IDs.
+   * Pending throttled parameter writes are flushed first so the engine sees
+   * recent knob changes. Throws on capture failure: destructive callers must
+   * abort rather than proceed with stale state.
+   */
+  const capturePluginStates = useCallback(async (nodeIds: readonly string[]) => {
+    if (nodeIds.length === 0) return {};
+    await flushPendingParams();
+    try {
+      const states = await invoke<Record<string, string>>("capture_plugin_states", {
+        nodeIds: Array.from(nodeIds),
+      });
+      return states ?? {};
+    } catch (error) {
+      throw new Error(`live state capture failed: ${String(error)}`);
+    }
+  }, [flushPendingParams]);
+
+  /**
+   * Patch live engine state strings into a snapshot's plugin nodes. IDs absent
+   * from the map retain their existing `node.data.state` (the plugin may not
+   * currently be instantiated on the engine).
+   */
+  const patchSnapshotStates = useCallback((snapshot: GraphSnapshot, states: Record<string, string>) => {
+    const stateEntries = Object.entries(states);
+    if (stateEntries.length === 0) return;
+    const stateById = new Map(stateEntries);
+    let changed = false;
+    const nextNodes = snapshot.nodes.map((node) => {
+      if (node.data.type !== "plugin") return node;
+      const state = stateById.get(node.id);
+      if (state === undefined || state === node.data.state) return node;
+      changed = true;
+      return { ...node, data: { ...node.data, state } };
+    });
+    if (changed) snapshot.nodes = nextNodes;
+  }, []);
+
   const toggleBypass = useCallback((id: string) => {
+    const target = nodesRef.current.find((node) => node.id === id);
+    if (!target) return;
+    commitGraphHistory();
     setNodes((current) => current.map((node) =>
       node.id === id
         ? { ...node, data: { ...node.data, bypassed: !node.data.bypassed } }
         : node,
     ));
-  }, [setNodes]);
+  }, [commitGraphHistory, setNodes]);
 
-  const deletePlugin = useCallback((id: string) => {
-    setNodes((current) => {
-      const node = current.find((candidate) => candidate.id === id);
-      for (const parameter of node?.data.params ?? []) {
-        const key = `${id}:${parameter.id}`;
+  const renameNode = useCallback((id: string, label: string) => {
+    const nextLabel = label.trim();
+    if (!nextLabel) return;
+    const target = nodesRef.current.find((node) => node.id === id);
+    if (!target || target.data.label === nextLabel) return;
+    commitGraphHistory();
+    setNodes((current) => current.map((node) => {
+      if (node.id !== id) return node;
+      return {
+        ...node,
+        data: node.data.type === "plugin"
+          ? { ...node.data, label: nextLabel, pluginLabel: nextLabel }
+          : { ...node.data, label: nextLabel },
+      };
+    }));
+  }, [commitGraphHistory, setNodes]);
+
+  /**
+   * Idempotent resource cleanup for plugin nodes leaving the graph (deletion,
+   * undo/redo transitions). Safe to call more than once per node: store
+   * removals are no-ops for already-missing keys, and editor close is
+   * best-effort via the existing runCommand pattern.
+   */
+  const cleanupRemovedPluginNodes = useCallback((removedNodes: readonly Node<PatchNodeData>[]) => {
+    for (const node of removedNodes) {
+      if (node.data.type !== "plugin") continue;
+      cancelPendingParamsForNodes([node.id]);
+      for (const parameter of node.data.params ?? []) {
+        const key = `${node.id}:${parameter.id}`;
         parameterStore.remove(key);
         meterStore.unsubscribe(key);
       }
-      return current.filter((candidate) => candidate.id !== id);
+      if (node.data.editorOpen) {
+        runCommand(async () => {
+          await invoke("close_plugin_editor", { nodeId: node.id });
+        });
+      }
+    }
+  }, [cancelPendingParamsForNodes, runCommand]);
+
+  /**
+   * Synchronous, batch-capable graph deletion. Reads current graph from the
+   * refs (not render closures) and writes refs + state before returning, so
+   * rapid consecutive commands always operate on the freshest graph.
+   * Invariants: unknown IDs are ignored, `deletable === false` nodes are
+   * protected, at least one input and one output node always survive, and
+   * every edge incident to a removed node is removed. No toast is shown here;
+   * callers own feedback based on the returned result.
+   */
+  const deleteGraphElements = useCallback((request: DeleteGraphElementsRequest): DeleteGraphElementsResult => {
+    const requestedNodeIds = new Set(Array.from(request.nodeIds ?? []));
+    const requestedEdgeIds = new Set(Array.from(request.edgeIds ?? []));
+    const currentNodes = nodesRef.current;
+    const currentEdges = edgesRef.current;
+
+    const protectedNodeIds: string[] = [];
+    const removableIds = new Set<string>();
+
+    // Partition requested nodes: unknown IDs are ignored; non-deletable nodes
+    // are protected and reported; the rest are removal candidates.
+    for (const node of currentNodes) {
+      if (!requestedNodeIds.has(node.id)) continue;
+      if (node.deletable === false) {
+        protectedNodeIds.push(node.id);
+      } else {
+        removableIds.add(node.id);
+      }
+    }
+
+    // I/O minimum-count rule: keep at least one input and one output. When a
+    // request would remove every node of a kind, the earliest-in-graph-order
+    // requested nodes are the ones kept (deterministic, not request order).
+    for (const kind of ["input", "output"] as const) {
+      const kindNodes = currentNodes.filter((node) => node.data.type === kind);
+      const kindRequested = kindNodes.filter((node) => removableIds.has(node.id));
+      const maxRemovable = Math.max(0, kindNodes.length - 1);
+      const excess = kindRequested.length - maxRemovable;
+      for (let index = 0; index < excess; index += 1) {
+        const kept = kindRequested[index];
+        removableIds.delete(kept.id);
+        protectedNodeIds.push(kept.id);
+      }
+    }
+
+    const removedNodeIds = currentNodes
+      .filter((node) => removableIds.has(node.id))
+      .map((node) => node.id);
+    const removedNodeIdSet = new Set(removedNodeIds);
+
+    // Explicitly requested edges plus every edge incident to a removed node.
+    const removedEdgeIds = currentEdges
+      .filter((edge) =>
+        requestedEdgeIds.has(edge.id) ||
+        removedNodeIdSet.has(edge.source) ||
+        removedNodeIdSet.has(edge.target),
+      )
+      .map((edge) => edge.id);
+
+    if (removedNodeIds.length > 0 || removedEdgeIds.length > 0) {
+      const removedEdgeIdSet = new Set(removedEdgeIds);
+      const removedNodes = currentNodes.filter((node) => removedNodeIdSet.has(node.id));
+      const nextNodes = currentNodes.filter((node) => !removedNodeIdSet.has(node.id));
+      const nextEdges = currentEdges.filter((edge) => !removedEdgeIdSet.has(edge.id));
+      cleanupRemovedPluginNodes(removedNodes);
+      nodesRef.current = nextNodes;
+      edgesRef.current = nextEdges;
+      setNodes(nextNodes);
+      setEdges(nextEdges);
+    }
+
+    return { removedNodeIds, removedEdgeIds, protectedNodeIds };
+  }, [cleanupRemovedPluginNodes, setEdges, setNodes]);
+
+  /**
+   * Apply a target snapshot as one transition: clean resources for plugin
+   * nodes present in the current graph but absent from the target, then write
+   * refs + state synchronously. Derived/derived-style effects heal restored
+   * edge styling and routing flags afterwards.
+   */
+  const applyGraphSnapshot = useCallback((snapshot: GraphSnapshot) => {
+    const currentNodes = nodesRef.current;
+    const targetNodeIds = new Set(snapshot.nodes.map((node) => node.id));
+    const removedNodes = currentNodes.filter((node) => !targetNodeIds.has(node.id));
+    cleanupRemovedPluginNodes(removedNodes);
+    nodesRef.current = snapshot.nodes;
+    edgesRef.current = snapshot.edges;
+    setNodes(snapshot.nodes);
+    setEdges(snapshot.edges);
+  }, [cleanupRemovedPluginNodes, setEdges, setNodes]);
+
+  /**
+   * Move one step backward through history. Before mutating, the current
+   * plugin instances that will disappear have their live state captured into
+   * the current snapshot (stored on the redo stack). Capture failure aborts
+   * the transition entirely.
+   */
+  const undoGraph = useCallback(async () => {
+    const target = historyRef.current.peekUndo();
+    if (!target) return;
+    const current = createGraphSnapshot(nodesRef.current, edgesRef.current);
+    const targetIds = new Set(target.nodes.map((node) => node.id));
+    const disappearingPlugins = current.nodes
+      .filter((node) => node.data.type === "plugin" && !targetIds.has(node.id))
+      .map((node) => node.id);
+    if (disappearingPlugins.length > 0) {
+      patchSnapshotStates(current, await capturePluginStates(disappearingPlugins));
+    }
+    const resolved = historyRef.current.undo(current);
+    if (!resolved) return;
+    applyGraphSnapshot(resolved);
+  }, [applyGraphSnapshot, capturePluginStates, patchSnapshotStates]);
+
+  /**
+   * Move one step forward through history; mirror of `undoGraph` for the redo
+   * stack.
+   */
+  const redoGraph = useCallback(async () => {
+    const target = historyRef.current.peekRedo();
+    if (!target) return;
+    const current = createGraphSnapshot(nodesRef.current, edgesRef.current);
+    const targetIds = new Set(target.nodes.map((node) => node.id));
+    const disappearingPlugins = current.nodes
+      .filter((node) => node.data.type === "plugin" && !targetIds.has(node.id))
+      .map((node) => node.id);
+    if (disappearingPlugins.length > 0) {
+      patchSnapshotStates(current, await capturePluginStates(disappearingPlugins));
+    }
+    const resolved = historyRef.current.redo(current);
+    if (!resolved) return;
+    applyGraphSnapshot(resolved);
+  }, [applyGraphSnapshot, capturePluginStates, patchSnapshotStates]);
+
+  /**
+   * High-level, history-aware deletion used by every user-facing delete path
+   * (keyboard delete, cut, context menu, node X button, I/O deletion, edge
+   * disconnect). Builds a live-state-enhanced pre-change snapshot, runs the
+   * low-level transition once, and pushes a single history entry when
+   * something actually changed. Edge-only deletions never touch the engine.
+   * Throws (after aborting) when live-state capture fails.
+   */
+  const deleteGraphElementsWithHistory = useCallback(async (
+    request: DeleteGraphElementsRequest,
+    options?: DeleteGraphElementsWithHistoryOptions,
+  ): Promise<DeleteGraphElementsResult> => {
+    const currentNodes = nodesRef.current;
+    const currentEdges = edgesRef.current;
+    const requestedNodeIds = new Set(Array.from(request.nodeIds ?? []));
+    const requestedEdgeIds = new Set(Array.from(request.edgeIds ?? []));
+
+    if (requestedNodeIds.size === 0 && requestedEdgeIds.size === 0) {
+      return { removedNodeIds: [], removedEdgeIds: [], protectedNodeIds: [] };
+    }
+
+    // Only plugin instances that will actually disappear need live capture.
+    const removablePluginIds = currentNodes
+      .filter((node) =>
+        requestedNodeIds.has(node.id) &&
+        node.data.type === "plugin" &&
+        node.deletable !== false,
+      )
+      .map((node) => node.id);
+
+    const states: Record<string, string> = {};
+    if (removablePluginIds.length > 0) {
+      if (options?.preCapturedStates) {
+        Object.assign(states, options.preCapturedStates);
+      } else {
+        Object.assign(states, await capturePluginStates(removablePluginIds));
+      }
+    }
+
+    const snapshot = createGraphSnapshot(currentNodes, currentEdges);
+    patchSnapshotStates(snapshot, states);
+
+    const result = deleteGraphElements(request);
+    if (result.removedNodeIds.length > 0 || result.removedEdgeIds.length > 0) {
+      commitGraphHistory(snapshot);
+    }
+    return result;
+  }, [capturePluginStates, commitGraphHistory, deleteGraphElements, patchSnapshotStates]);
+
+  /**
+   * User-facing single-node deletion (node X button, context menu). Routes
+   * through the history-aware path so live state is captured and undo/redo
+   * stay consistent. Errors surface through the shared toast channel.
+   */
+  const deletePlugin = useCallback((id: string) => {
+    runCommand(async () => {
+      await deleteGraphElementsWithHistory({ nodeIds: [id] });
     });
-    setEdges((current) => current.filter((edge) => edge.source !== id && edge.target !== id));
-  }, [setEdges, setNodes]);
+  }, [deleteGraphElementsWithHistory, runCommand]);
 
   const openEditor = useCallback((id: string, name?: string) => {
     runCommand(async () => {
@@ -208,25 +518,50 @@ export function useGraphEditor(showToast: ShowToast) {
     if (edgesChanged) setEdges(nextEdges);
   }, [edges, nodes, setEdges, setNodes]);
 
-  const attachPluginCallbacks = useCallback((flowNodes: Node<PatchNodeData>[]) =>
-    flowNodes.map((node) => node.data.type === "plugin"
-      ? {
-          ...node,
-          data: {
-            ...node.data,
-            onToggleBypass: toggleBypass,
-            onDelete: deletePlugin,
-            onOpenEditor: openEditor,
-            onCloseEditor: closeEditor,
-            onToggleCollapse: toggleCollapse,
-            onPageChange: pageChange,
-            onToggleConfigure: toggleConfigure,
-            onUpdateParamGrid: updateParamGrid,
-            onAddParamPage: addParamPage,
-            onSetParam: handleSetParam,
-          },
-        }
-      : node),
+  const attachPluginCallbacks = useCallback((flowNodes: Node<PatchNodeData>[]) => {
+    let changed = false;
+    const attachedNodes = flowNodes.map((node) => {
+      if (node.data.type !== "plugin") {
+        if (node.data.onRename === renameNode) return node;
+        changed = true;
+        return { ...node, data: { ...node.data, onRename: renameNode } };
+      }
+
+      const callbacksAttached =
+        node.data.onRename === renameNode &&
+        node.data.onToggleBypass === toggleBypass &&
+        node.data.onDelete === deletePlugin &&
+        node.data.onOpenEditor === openEditor &&
+        node.data.onCloseEditor === closeEditor &&
+        node.data.onToggleCollapse === toggleCollapse &&
+        node.data.onPageChange === pageChange &&
+        node.data.onToggleConfigure === toggleConfigure &&
+        node.data.onUpdateParamGrid === updateParamGrid &&
+        node.data.onAddParamPage === addParamPage &&
+        node.data.onSetParam === handleSetParam;
+      if (callbacksAttached) return node;
+
+      changed = true;
+      return {
+        ...node,
+        data: {
+          ...node.data,
+          onRename: renameNode,
+          onToggleBypass: toggleBypass,
+          onDelete: deletePlugin,
+          onOpenEditor: openEditor,
+          onCloseEditor: closeEditor,
+          onToggleCollapse: toggleCollapse,
+          onPageChange: pageChange,
+          onToggleConfigure: toggleConfigure,
+          onUpdateParamGrid: updateParamGrid,
+          onAddParamPage: addParamPage,
+          onSetParam: handleSetParam,
+        },
+      };
+    });
+    return changed ? attachedNodes : flowNodes;
+  },
   [
     addParamPage,
     closeEditor,
@@ -234,6 +569,7 @@ export function useGraphEditor(showToast: ShowToast) {
     handleSetParam,
     openEditor,
     pageChange,
+    renameNode,
     toggleBypass,
     toggleCollapse,
     toggleConfigure,
@@ -242,10 +578,13 @@ export function useGraphEditor(showToast: ShowToast) {
 
   useEffect(() => {
     setNodes((current) => attachPluginCallbacks(current));
-  }, [attachPluginCallbacks, setNodes]);
+  }, [attachPluginCallbacks, nodes, setNodes]);
 
   const onConnect = useCallback<NonNullable<FlowProps["onConnect"]>>((connection: Connection) => {
     if (connection.source === connection.target || !connection.sourceHandle || !connection.targetHandle) return;
+    // One history entry per connection, committed after validation and
+    // immediately before the edge is added.
+    commitGraphHistory();
     const sourceNode = nodes.find((node) => node.id === connection.source);
     const stroke = sourceNode?.data.type === "input" || sourceNode?.data.bypassed ? "#ff6600" : "#00ff66";
     setEdges((current) => addEdge({
@@ -253,11 +592,14 @@ export function useGraphEditor(showToast: ShowToast) {
       animated: true,
       style: { stroke, strokeWidth: 2, strokeDasharray: "6, 4" },
     }, current));
-  }, [nodes, setEdges]);
+  }, [nodes, setEdges, commitGraphHistory]);
 
   const onReconnectStart = useCallback<NonNullable<FlowProps["onReconnectStart"]>>(() => {
     edgeReconnectSuccessful.current = false;
-  }, []);
+    // One entry for the whole reconnect gesture: a successful reconnect or a
+    // drop-to-delete both land on this pre-gesture snapshot.
+    commitGraphHistory();
+  }, [commitGraphHistory]);
 
   const onReconnect = useCallback<NonNullable<FlowProps["onReconnect"]>>((oldEdge, connection) => {
     edgeReconnectSuccessful.current = true;
@@ -286,8 +628,19 @@ export function useGraphEditor(showToast: ShowToast) {
     suppressParamDirtyTimeoutRef,
     flushPendingParams,
     handleSetParam,
+    renameNode,
     toggleBypass,
     deletePlugin,
+    deleteGraphElements,
+    deleteGraphElementsWithHistory,
+    cleanupRemovedPluginNodes,
+    commitGraphHistory,
+    clearGraphHistory,
+    canUndoGraph,
+    canRedoGraph,
+    undoGraph,
+    redoGraph,
+    capturePluginStates,
     openEditor,
     closeEditor,
     toggleCollapse,

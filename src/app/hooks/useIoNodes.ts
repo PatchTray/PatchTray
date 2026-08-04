@@ -7,7 +7,7 @@ import {
   type MutableRefObject,
   type SetStateAction,
 } from "react";
-import type { Edge, Node } from "@xyflow/react";
+import type { Node } from "@xyflow/react";
 import type { DialogOptions } from "../../components/AppDialog";
 import type { ToastOptions } from "../../components/AppToast";
 import {
@@ -23,14 +23,26 @@ import type {
 } from "../../types";
 import { nodeBinding, validateIoBindings } from "../graphModel";
 import type { FlowPosition } from "../types";
+import type {
+  DeleteGraphElementsRequest,
+  DeleteGraphElementsResult,
+} from "./useGraphEditor";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
 type ShowAlert = (options: DialogOptions | string) => Promise<void>;
 
 type UseIoNodesOptions = {
   nodes: Node<PatchNodeData>[];
+  nodesRef: MutableRefObject<Node<PatchNodeData>[]>;
   setNodes: Dispatch<SetStateAction<Node<PatchNodeData>[]>>;
-  setEdges: Dispatch<SetStateAction<Edge[]>>;
+  deleteGraphElementsWithHistory: (
+    request: DeleteGraphElementsRequest,
+  ) => Promise<DeleteGraphElementsResult>;
+  /**
+   * Called at the exact point an I/O node will actually be inserted (after
+   * entitlement and binding checks pass). Used to commit a history entry.
+   */
+  onBeforeGraphMutation: () => void;
   deviceCapabilities: DeviceCapabilities | null;
   deviceDriverName: string;
   selectedDevice: string;
@@ -44,8 +56,10 @@ type UseIoNodesOptions = {
 /** Owns device I/O node limits, bindings, validation, and affinity. */
 export function useIoNodes({
   nodes,
+  nodesRef,
   setNodes,
-  setEdges,
+  deleteGraphElementsWithHistory,
+  onBeforeGraphMutation,
   deviceCapabilities,
   deviceDriverName,
   selectedDevice,
@@ -75,19 +89,22 @@ export function useIoNodes({
   }, [setNodes]);
 
   const deleteIoNode = useCallback((id: string) => {
-    const node = nodes.find((candidate) => candidate.id === id);
+    const node = nodesRef.current.find((candidate) => candidate.id === id);
     if (!node || (node.data.type !== "input" && node.data.type !== "output")) return;
-    const sameKindCount = nodes.filter((candidate) => candidate.data.type === node.data.type).length;
-    if (sameKindCount <= 1) {
-      showToast(`the graph must keep at least one ${node.data.type} node`, { type: "warning" });
-      return;
-    }
-    setNodes((current) => current.filter((candidate) => candidate.id !== id));
-    setEdges((current) => current.filter((edge) => edge.source !== id && edge.target !== id));
-  }, [nodes, setEdges, setNodes, showToast]);
+    void deleteGraphElementsWithHistory({ nodeIds: [id] })
+      .then((result) => {
+        if (result.protectedNodeIds.includes(id)) {
+          showToast(`the graph must keep at least one ${node.data.type} node`, { type: "warning" });
+        }
+      })
+      .catch((error) => {
+        showToast(String(error).toLowerCase(), { type: "error" });
+      });
+  }, [deleteGraphElementsWithHistory, nodesRef, showToast]);
 
   const addIoNode = useCallback(async (kind: "input" | "output", position: FlowPosition) => {
-    const existingCount = nodes.filter((node) => node.data.type === kind).length;
+    const current = nodesRef.current;
+    const existingCount = current.filter((node) => node.data.type === kind).length;
     if (!isProActive && existingCount >= FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION) {
       await showDialogAlert({
         title: "system // pro feature",
@@ -98,63 +115,67 @@ export function useIoNodes({
       return;
     }
 
-    setNodes((current) => {
-      const configuredNames = kind === "input"
-        ? deviceCapabilities?.input_channel_names
-        : deviceCapabilities?.output_channel_names;
-      const boundChannels = current
-        .filter((node) => node.data.type === kind)
-        .flatMap((node) => nodeBinding(node)?.channels ?? []);
-      const channelCount = configuredNames?.length ?? Math.max(2, ...boundChannels.map((channel) => channel + 1));
-      const occupied = new Set(
-        kind === "output"
-          ? current
-              .filter((node) => node.data.type === "output")
-              .flatMap((node) => nodeBinding(node)?.channels ?? [])
-          : [],
-      );
+    const configuredNames = kind === "input"
+      ? deviceCapabilities?.input_channel_names
+      : deviceCapabilities?.output_channel_names;
+    const boundChannels = current
+      .filter((node) => node.data.type === kind)
+      .flatMap((node) => nodeBinding(node)?.channels ?? []);
+    const channelCount = configuredNames?.length ?? Math.max(2, ...boundChannels.map((channel) => channel + 1));
+    const occupied = new Set(
+      kind === "output"
+        ? current
+            .filter((node) => node.data.type === "output")
+            .flatMap((node) => nodeBinding(node)?.channels ?? [])
+        : [],
+    );
 
-      let binding: DeviceBinding | null = null;
-      for (let channel = 0; channel + 1 < channelCount; channel += 2) {
-        if (kind === "input" || (!occupied.has(channel) && !occupied.has(channel + 1))) {
-          binding = { mode: "stereo", channels: [channel, channel + 1] };
-          break;
-        }
+    let binding: DeviceBinding | null = null;
+    for (let channel = 0; channel + 1 < channelCount; channel += 2) {
+      if (kind === "input" || (!occupied.has(channel) && !occupied.has(channel + 1))) {
+        binding = { mode: "stereo", channels: [channel, channel + 1] };
+        break;
       }
-      if (!binding) {
-        const mono = Array.from({ length: channelCount }, (_, channel) => channel)
-          .find((channel) => kind === "input" || !occupied.has(channel));
-        if (mono !== undefined) binding = { mode: "mono", channels: [mono] };
-      }
-      if (!binding) {
-        showToast("all available output channels are already owned", { type: "warning" });
-        return current;
-      }
+    }
+    if (!binding) {
+      const mono = Array.from({ length: channelCount }, (_, channel) => channel)
+        .find((channel) => kind === "input" || !occupied.has(channel));
+      if (mono !== undefined) binding = { mode: "mono", channels: [mono] };
+    }
+    if (!binding) {
+      showToast("all available output channels are already owned", { type: "warning" });
+      return;
+    }
 
-      const ordinal = current.filter((node) => node.data.type === kind).length + 1;
-      const id = `device-${kind}-${Date.now()}-${nextIoNodeId.current++}`;
-      return [...current, {
-        id,
-        type: "patch",
-        position,
-        draggable: true,
-        deletable: true,
-        data: {
-          label: `Device ${kind === "input" ? "Input" : "Output"} ${ordinal}`,
-          type: kind,
-          channels: binding.channels.length,
-          portType: binding.mode,
-          selectedChannels: [...binding.channels],
-          device_binding: binding,
-          driverName: deviceDriverName,
-        },
-      }];
-    });
+    // The node will actually be inserted: commit the pre-change history entry
+    // and write refs + state synchronously so rapid commands stay current.
+    onBeforeGraphMutation();
+    const ordinal = current.filter((node) => node.data.type === kind).length + 1;
+    const id = `device-${kind}-${Date.now()}-${nextIoNodeId.current++}`;
+    const next = [...current, {
+      id,
+      type: "patch",
+      position,
+      draggable: true,
+      deletable: true,
+      data: {
+        label: `Device ${kind === "input" ? "Input" : "Output"} ${ordinal}`,
+        type: kind,
+        channels: binding.channels.length,
+        portType: binding.mode,
+        selectedChannels: [...binding.channels],
+        device_binding: binding,
+        driverName: deviceDriverName,
+      },
+    }];
+    nodesRef.current = next;
+    setNodes(next);
   }, [
     deviceCapabilities,
     deviceDriverName,
     isProActive,
-    nodes,
+    nodesRef,
+    onBeforeGraphMutation,
     openLicenseSettings,
     setNodes,
     showDialogAlert,

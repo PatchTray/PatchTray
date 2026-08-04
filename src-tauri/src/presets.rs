@@ -162,6 +162,9 @@ pub fn merge_ui_graph(engine_graph: &str, ui_graph: &str) -> Result<String, Stri
                 if let Some(plugin_label) = ui_node.get("pluginLabel").cloned() {
                     node["pluginLabel"] = plugin_label;
                 }
+                if let Some(label) = ui_node.get("label").cloned() {
+                    node["label"] = label;
+                }
                 if let Some(current_page) = ui_node.get("currentPage").cloned() {
                     node["currentPage"] = current_page;
                 }
@@ -203,6 +206,18 @@ mod tests {
         assert_eq!(v["nodes"][0]["pluginLabel"], "My Cool Plugin");
         assert_eq!(v["nodes"][0]["x"], 10.0);
         assert_eq!(v["nodes"][0]["path"], "C:/x/MyPlugin.vst3");
+    }
+
+    #[test]
+    fn merge_ui_graph_merges_io_node_label() {
+        let engine = r#"{"nodes":[{"id":"asio-input","type":"input","num_inputs":0,"num_outputs":2}],"connections":[],"latency_samples":64}"#;
+        let ui = r#"{"nodes":[{"id":"asio-input","type":"input","x":10,"y":20,"label":"Main Interface In"}],"connections":[]}"#;
+        let out = merge_ui_graph(engine, ui).expect("merge");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["nodes"][0]["label"], "Main Interface In");
+        assert_eq!(v["nodes"][0]["x"], 10.0);
+        assert_eq!(v["nodes"][0]["num_outputs"], 2);
+        assert_eq!(v["latency_samples"], 64);
     }
 
     #[test]

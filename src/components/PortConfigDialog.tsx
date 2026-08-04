@@ -112,7 +112,12 @@ export function PortConfigDialog({
   const gridColumns = mode === "mono" ? 8 : 6;
 
   return (
-    <div className="fixed inset-0 z-[130] flex items-center justify-center bg-black/75 p-6">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="port configuration"
+      className="fixed inset-0 z-[130] flex items-center justify-center bg-black/75 p-6"
+    >
       <div
         data-tour="port-config-dialog"
         className="flex max-h-[calc(100%-4rem)] w-full max-w-xl select-none flex-col overflow-hidden border border-[#e5e5e5]/20 bg-[#0f0e12] font-mono text-[11px] font-light lowercase tracking-[0.08em] text-[#b2b2b2]"

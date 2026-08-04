@@ -1,7 +1,9 @@
 use crate::audio_config::{DeviceCapabilities, VmObservability};
 use crate::bridge::ffi;
 use crate::presets;
-use crate::state::{DeviceCatalogCache, EngineEventPayload, EngineState};
+use crate::state::{
+    DeviceCatalogCache, EngineEventPayload, EngineState, PendingGraphRequest, PendingSave,
+};
 use std::fs;
 use std::thread;
 use std::time::Duration;
@@ -122,6 +124,80 @@ impl EventPumpHandle {
     }
 }
 
+/// Process one kind-11 GET_GRAPH result for a pending preset save. This is
+/// the preset-save completion path, preserved verbatim from the pre-slot
+/// implementation: engine graph merged with the UI graph, UI fallback when
+/// the engine capture is empty/failed, `preset-saved` event on success and
+/// failure, plus an `engine-event` diagnostic on failure.
+fn resolve_preset_save(
+    app: &tauri::AppHandle,
+    state: &EngineState,
+    save: PendingSave,
+    engine_graph: &str,
+) {
+    let write_ui_fallback =
+        |presets_dir: &std::path::Path, preset_name: &str, ui_graph: &str| -> Result<(), String> {
+            let path = presets::preset_path(presets_dir, preset_name);
+            let body = match serde_json::from_str::<serde_json::Value>(ui_graph) {
+                Ok(v) => presets::format_preset_json(v)?,
+                Err(_) => ui_graph.to_string(),
+            };
+            fs::write(path, body).map_err(|e| e.to_string())
+        };
+
+    let result = if engine_graph.trim().is_empty() || engine_graph.trim() == "{}" {
+        // Engine capture failed/empty — still persist UI layout/routing.
+        write_ui_fallback(&state.presets_dir, &save.name, &save.ui_graph).map(|_| {
+            // Mark as partial so UI can still treat as success.
+            "ui-fallback".to_string()
+        })
+    } else {
+        match presets::merge_ui_graph(engine_graph, &save.ui_graph) {
+            Ok(final_json) => {
+                let path = presets::preset_path(&state.presets_dir, &save.name);
+                fs::write(&path, final_json)
+                    .map(|_| "merged".to_string())
+                    .map_err(|e| e.to_string())
+            }
+            Err(err) => {
+                // Merge failed — fall back to UI graph write.
+                write_ui_fallback(&state.presets_dir, &save.name, &save.ui_graph)
+                    .map(|_| format!("ui-fallback-after-merge-error: {err}"))
+            }
+        }
+    };
+
+    match result {
+        Ok(_) => {
+            let _ = app.emit(
+                "preset-saved",
+                serde_json::json!({
+                    "ok": true,
+                    "name": save.name,
+                }),
+            );
+        }
+        Err(err) => {
+            let _ = app.emit(
+                "preset-saved",
+                serde_json::json!({
+                    "ok": false,
+                    "name": save.name,
+                    "error": err,
+                }),
+            );
+            let _ = app.emit(
+                "engine-event",
+                EngineEventPayload {
+                    kind: 5,
+                    code: 1,
+                    message: format!("preset save failed: {err}"),
+                },
+            );
+        }
+    }
+}
+
 /// Spawns a background thread to drain the C++ engine events and emit them to the frontend.
 pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
     struct PolledEvent {
@@ -162,9 +238,15 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
 
             // Remote is strictly capability-gated. Bare ASIO/WASAPI sessions
             // never discover, load, login, or poll the VoiceMeeter DLL.
-            let voicemeeter_active = app.try_state::<EngineState>()
-                .and_then(|state| state.device_capabilities.read().ok()
-                    .map(|caps| caps.as_ref().is_some_and(|caps| caps.vm_profile.is_some())))
+            let voicemeeter_active = app
+                .try_state::<EngineState>()
+                .and_then(|state| {
+                    state
+                        .device_capabilities
+                        .read()
+                        .ok()
+                        .map(|caps| caps.as_ref().is_some_and(|caps| caps.vm_profile.is_some()))
+                })
                 .unwrap_or(false);
             if voicemeeter_active {
                 if !remote_discovery_attempted {
@@ -292,92 +374,32 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                     let _ = app.emit("meter-update", payload.clone());
                 }
                 if payload.kind == 11 {
+                    // EVENT_GET_GRAPH result. The event carries no correlation
+                    // ID: arbitration happens by slot occupancy. The engine
+                    // supports one outstanding GET_GRAPH, so the pump takes
+                    // exactly one pending request and dispatches by variant.
                     if let Some(ref state) = state_opt {
-                        if let Ok(mut pending) = state.pending_save.lock() {
-                            if let Some(save) = pending.take() {
-                                let write_ui_fallback =
-                                    |presets_dir: &std::path::Path,
-                                     preset_name: &str,
-                                     ui_graph: &str|
-                                     -> Result<(), String> {
-                                        let path = presets::preset_path(presets_dir, preset_name);
-                                        let body = match serde_json::from_str::<serde_json::Value>(
-                                            ui_graph,
-                                        ) {
-                                            Ok(v) => presets::format_preset_json(v)?,
-                                            Err(_) => ui_graph.to_string(),
-                                        };
-                                        fs::write(path, body).map_err(|e| e.to_string())
-                                    };
-
-                                let result = if payload.message.trim().is_empty()
-                                    || payload.message.trim() == "{}"
-                                {
-                                    // Engine capture failed/empty — still persist UI layout/routing.
-                                    write_ui_fallback(
-                                        &state.presets_dir,
-                                        &save.name,
-                                        &save.ui_graph,
-                                    )
-                                    .map(|_| {
-                                        // Mark as partial so UI can still treat as success.
-                                        "ui-fallback".to_string()
-                                    })
-                                } else {
-                                    match presets::merge_ui_graph(&payload.message, &save.ui_graph)
-                                    {
-                                        Ok(final_json) => {
-                                            let path = presets::preset_path(
-                                                &state.presets_dir,
-                                                &save.name,
-                                            );
-                                            fs::write(&path, final_json)
-                                                .map(|_| "merged".to_string())
-                                                .map_err(|e| e.to_string())
-                                        }
-                                        Err(err) => {
-                                            // Merge failed — fall back to UI graph write.
-                                            write_ui_fallback(
-                                                &state.presets_dir,
-                                                &save.name,
-                                                &save.ui_graph,
-                                            )
-                                            .map(
-                                                |_| format!("ui-fallback-after-merge-error: {err}"),
-                                            )
-                                        }
-                                    }
-                                };
-
-                                match result {
-                                    Ok(_) => {
-                                        let _ = app.emit(
-                                            "preset-saved",
-                                            serde_json::json!({
-                                                "ok": true,
-                                                "name": save.name,
-                                            }),
-                                        );
-                                    }
-                                    Err(err) => {
-                                        let _ = app.emit(
-                                            "preset-saved",
-                                            serde_json::json!({
-                                                "ok": false,
-                                                "name": save.name,
-                                                "error": err,
-                                            }),
-                                        );
-                                        let _ = app.emit(
-                                            "engine-event",
-                                            EngineEventPayload {
-                                                kind: 5,
-                                                code: 1,
-                                                message: format!("preset save failed: {err}"),
-                                            },
-                                        );
-                                    }
-                                }
+                        let request = state
+                            .pending_graph_request
+                            .lock()
+                            .ok()
+                            .and_then(|mut slot| slot.take());
+                        match request {
+                            Some(PendingGraphRequest::Save(save)) => {
+                                resolve_preset_save(&app, state, save, &payload.message);
+                            }
+                            Some(PendingGraphRequest::Capture(capture)) => {
+                                // The raw graph travels as Ok; parsing and
+                                // filtering happen in the capture command's
+                                // waiter. A send error only means the IPC
+                                // future was dropped (window closed) — the
+                                // slot is already taken, nothing to clean up.
+                                let _ = capture.sender.send(Ok(payload.message.clone()));
+                            }
+                            None => {
+                                eprintln!(
+                                    "event_pump: dropping kind-11 graph result with no pending request"
+                                );
                             }
                         }
                     }
@@ -523,6 +545,10 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
         // blocks forever.
         if let Some(state) = app.try_state::<EngineState>() {
             crate::state::fail_all_pending_applies(&state);
+            // Same guarantee for the single GET_GRAPH slot: a capture waiter
+            // gets an error, a pending save is dropped (it can never be
+            // written without the pump).
+            crate::state::fail_pending_graph_request(&state);
         }
     });
 

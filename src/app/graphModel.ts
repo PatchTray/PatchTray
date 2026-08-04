@@ -22,7 +22,10 @@ export function suggestPresetName(base: string, existing: string[]): string {
 
 export function isEditableContextTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  return target.isContentEditable || target.closest("input, textarea, [contenteditable]") !== null;
+  return (
+    target.isContentEditable ||
+    target.closest("input, textarea, select, [contenteditable]") !== null
+  );
 }
 
 export function nodeBinding(node: Node<PatchNodeData>): DeviceBinding | null {

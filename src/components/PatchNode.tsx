@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { Handle, Position, useUpdateNodeInternals, type Node, type NodeProps } from "@xyflow/react";
+import { Handle, Position, useStoreApi, useUpdateNodeInternals, type Node, type NodeProps } from "@xyflow/react";
 
 import type { PatchNodeData, ParamDescriptor } from "../types";
 import { PARAM_GRID_SLOTS } from "../types";
+import {
+  GRAPH_RENAME_SELECTED_EVENT,
+  type GraphRenameSelectedEventDetail,
+} from "../app/graphCommands";
 import {
   clampParamPage,
   filterEligibleNodeParams,
@@ -59,7 +63,167 @@ function useNodeEntrance() {
   return { entering, onAnimationEnd };
 }
 
-export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
+/** Header label that doubles as the node's drag surface. Display state is a
+    plain button the pointer can drag; double-click (or Enter/Space on the
+    focused button, or the keymap's rename-selection command) swaps in a
+    `nodrag` input for inline renaming. */
+function EditableNodeLabel({
+  label,
+  nodeId,
+  selected,
+  commandRename = false,
+  onRename,
+}: {
+  label: string;
+  nodeId: string;
+  selected: boolean;
+  /** When true, the rename-selection command event can start editing. */
+  commandRename?: boolean;
+  onRename?: (label: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(label);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const ignoreBlurRef = useRef(false);
+  const storeApi = useStoreApi();
+
+  useEffect(() => {
+    if (!editing) setDraft(label);
+  }, [editing, label]);
+
+  useEffect(() => {
+    if (!editing) return;
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [editing]);
+
+  const stopPointerPropagation = (event: React.PointerEvent | React.MouseEvent) => {
+    event.stopPropagation();
+  };
+
+  const startEditing = useCallback(() => {
+    ignoreBlurRef.current = false;
+    setDraft(label);
+    setEditing(true);
+  }, [label]);
+
+  // The rename-selection command owns the key (keymap-rebindable) and
+  // dispatches GRAPH_RENAME_SELECTED_EVENT with the target node id after its
+  // own eligibility checks. This listener starts editing only when this node
+  // is that target, re-verifying the safety checks: typing contexts (incl.
+  // this component's own input) and open dialogs win, and the store is read
+  // lazily at event time to confirm the unique selection. Mounted only while
+  // this node is selected, so dragging never pays for a subscription. No
+  // local key path remains: unbinding the command makes the key inactive.
+  useEffect(() => {
+    if (!selected || !commandRename) return;
+    const onRenameRequested = (event: Event) => {
+      const detail = (event as CustomEvent<GraphRenameSelectedEventDetail>).detail;
+      if (detail?.nodeId !== nodeId) return;
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          active.isContentEditable)
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"]')) return;
+      const selectedCount = storeApi.getState().nodes.filter((node) => node.selected).length;
+      if (selectedCount !== 1) return;
+      startEditing();
+    };
+    window.addEventListener(GRAPH_RENAME_SELECTED_EVENT, onRenameRequested);
+    return () => window.removeEventListener(GRAPH_RENAME_SELECTED_EVENT, onRenameRequested);
+  }, [selected, commandRename, nodeId, startEditing, storeApi]);
+
+  const commit = (suppressBlur = false) => {
+    if (!suppressBlur && ignoreBlurRef.current) {
+      ignoreBlurRef.current = false;
+      return;
+    }
+    if (suppressBlur) ignoreBlurRef.current = true;
+    const nextLabel = draft.trim();
+    if (nextLabel) onRename?.(nextLabel);
+    else setDraft(label);
+    setEditing(false);
+  };
+
+  const cancel = () => {
+    ignoreBlurRef.current = true;
+    setDraft(label);
+    setEditing(false);
+  };
+
+  if (editing) {
+    return (
+      <input
+        ref={inputRef}
+        autoFocus
+        className="nodrag h-[15px] w-full min-w-0 select-text border border-transparent bg-[#0f0e12] px-1 font-mono text-[10px] tracking-[0.08em] text-[#f5f5f5] outline-none focus:border-[#ff6600]"
+        value={draft}
+        title={label}
+        aria-label="node label"
+        spellCheck={false}
+        onChange={(event) => { setDraft(event.target.value); }}
+        onPointerDown={stopPointerPropagation}
+        onMouseDown={stopPointerPropagation}
+        onClick={stopPointerPropagation}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        }}
+        onKeyDown={(event) => {
+          event.stopPropagation();
+          if (event.key === "Enter") {
+            event.preventDefault();
+            commit(true);
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            cancel();
+          }
+        }}
+        onKeyUp={(event) => { event.stopPropagation(); }}
+        onBlur={() => { commit(); }}
+      />
+    );
+  }
+
+  // Display state stays part of the node's drag surface: no `nodrag`, no
+  // pointer stop-propagation: press-and-move drags the node and a single
+  // click selects it through React Flow. Only a double-click (or Enter /
+  // Space on the focused button) swaps in the rename input; the keymap's
+  // rename-selection command starts it through GRAPH_RENAME_SELECTED_EVENT,
+  // so no key handled here can bypass the configurable keymap. The
+  // double-click is stopped so it cannot also trigger pane zoom
+  // (zoomOnDoubleClick is enabled by default).
+  return (
+    <button
+      type="button"
+      className="w-full min-w-0 truncate bg-transparent p-0 text-left font-mono text-[10px] lowercase tracking-[0.08em] text-[#f5f5f5] decoration-[#ff6600]/60 underline-offset-[3px] transition-colors hover:text-white hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+      title={`${label} - double-click to rename`}
+      aria-label={`rename ${label}`}
+      onClick={(event) => { event.stopPropagation(); }}
+      onDoubleClick={(event) => {
+        event.stopPropagation();
+        startEditing();
+      }}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          startEditing();
+        }
+      }}
+    >
+      {label.toLowerCase()}
+    </button>
+  );
+}
+
+export function PatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>>) {
   const isInput = data.type === "input";
   const isOutput = data.type === "output";
   const updateNodeInternals = useUpdateNodeInternals();
@@ -116,11 +280,9 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
       <div className={`node-card w-48 flex flex-col select-none relative ${data.bindingError ? "!border-[#ef4444]" : ""}`} data-node-kind="input" data-binding-invalid={data.bindingError ? "true" : undefined}>
         {/* Header */}
         <div className="node-header flex items-center justify-between px-3 py-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing">
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <div className={`te-led w-1.5 h-1.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : sessionMuted ? "bg-[#ff9f43]" : "bg-[#1a1a1a]"}`}></div>
-            <span className="font-mono text-[10px] tracking-[0.08em] lowercase text-[#f5f5f5]">
-              {data.label.toLowerCase()}
-            </span>
+            <EditableNodeLabel label={data.label} nodeId={id} selected={!!selected} onRename={(label) => data.onRename?.(id, label)} />
           </div>
         </div>
         {/* Body */}
@@ -172,11 +334,9 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
       <div className={`node-card w-48 flex flex-col select-none relative ${data.bindingError ? "!border-[#ef4444]" : ""}`} data-node-kind="output" data-binding-invalid={data.bindingError ? "true" : undefined}>
         {/* Header */}
         <div className="node-header flex items-center justify-between px-3 py-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing">
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <div className={`te-led w-1.5 h-1.5 rounded-none ${statusRunning ? "bg-[#00ff66]" : sessionMuted ? "bg-[#ff9f43]" : "bg-[#1a1a1a]"}`}></div>
-            <span className="font-mono text-[10px] tracking-[0.08em] lowercase text-[#f5f5f5]">
-              {data.label.toLowerCase()}
-            </span>
+            <EditableNodeLabel label={data.label} nodeId={id} selected={!!selected} onRename={(label) => data.onRename?.(id, label)} />
           </div>
         </div>
         {/* Body */}
@@ -424,13 +584,7 @@ export function PatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
             style={ledStyle}
             aria-label={isBypassed ? "Bypassed" : isRouted ? "Active" : "Disconnected"}
           />
-          <span
-            className="font-mono text-[10px] tracking-[0.08em] lowercase text-[#f5f5f5] truncate min-w-0"
-            title={data.label}
-            aria-label={data.label}
-          >
-            {data.label.toLowerCase()}
-          </span>
+          <EditableNodeLabel label={data.label} nodeId={id} selected={!!selected} commandRename onRename={(label) => data.onRename?.(id, label)} />
         </div>
 
         {/* Right: flat bypass + settings (GUI) + delete */}

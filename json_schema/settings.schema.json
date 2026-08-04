@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
   "title": "PatchTray App Settings",
-  "description": "User settings document stored at %APPDATA%/io.patchtray.desktop/settings.json. Validated by the Rust backend before save; this schema is for editor tooling and documentation.\n\nVersion 2 (General Device I/O — docs/general-device-io-plan.md §5.2): documents with schema_version=2 persist a nullable structured audio_device object in place of the legacy flat selected_device string. Migration (implemented in src-tauri/src/settings.rs): a missing schema_version means v1; a non-empty v1 selected_device becomes an audio_device with backend \"asio\", juce_type_name \"ASIO\", identical input/output endpoint names, null sample_rate_hz/buffer_size_samples, and auto_reconnect=true; an empty selected_device becomes audio_device=null. Migration does not assert the driver still exists. Before the first successful v2 write the original file is copied to settings.v1.backup.json; invalid JSON is preserved as settings.corrupt-<UTC timestamp>.json; unknown future versions are not rewritten (fail-closed).",
+  "description": "User settings document stored at %APPDATA%/io.patchtray.desktop/settings.json. Validated by the Rust backend before save; this schema is for editor tooling and documentation.\n\nVersion 2 (General Device I/O — docs/general-device-io-plan.md §5.2): documents with schema_version=2 persist a nullable structured audio_device object in place of the legacy flat selected_device string. Migration (implemented in src-tauri/src/settings.rs): a missing schema_version means v1; a non-empty v1 selected_device becomes an audio_device with backend \"asio\", juce_type_name \"ASIO\", identical input/output endpoint names, null sample_rate_hz/buffer_size_samples, and auto_reconnect=true; an empty selected_device becomes audio_device=null. Migration does not assert the driver still exists. Before the first successful v2 write the original file is copied to settings.v1.backup.json; invalid JSON is preserved as settings.corrupt-<UTC timestamp>.json; unknown future versions are not rewritten (fail-closed).\n\nEditable keybindings are an additive v2 field (no version bump; corrected to per-command arrays without bumping): a missing keybindings key means no overrides (empty map). On update_settings, an omitted or null keybindings value preserves the persisted map, an empty object resets all overrides, and a map replaces it. Each command maps to an array of 0–2 bindings; an empty array explicitly unbinds that command, and duplicate chords are rejected both within a command and across commands. Documents written by the pre-array implementation (one binding object per command) are accepted by the backend and migrated to one-element arrays on load; saves always write arrays.",
   "type": "object",
   "additionalProperties": false,
   "required": ["preferences", "plugin_directories"],
@@ -57,6 +57,33 @@
     "tutorial": {
       "$ref": "#/$defs/tutorial",
       "description": "Interactive tutorial state. Optional; missing key → keeps defaults (completed: false)."
+    },
+    "keybindings": {
+      "type": "object",
+      "maxProperties": 128,
+      "default": {},
+      "description": "Editable per-command keybinding overrides: command id → array of 0–2 bindings (the settings UI emits a full shortcut map with arrays). An empty array explicitly unbinds the command; a missing keybindings key on older documents means no overrides. On update_settings, omitting keybindings (or passing null) preserves the persisted map, an empty object resets all overrides, and a non-empty map replaces it. Command ids are deliberately NOT allowlisted: unknown ids are forward-compatible with commands added by newer frontends and are preserved as long as the shape is valid. Each binding must have exactly one of code (physical KeyboardEvent.code) or key (logical KeyboardEvent.key); modifiers are a 0-15 bitmask (Ctrl=1, Alt=2, Shift=4, Meta=8); an explicit shift must agree with the Shift bit of mod. Chords (code/key + effective modifiers) must be unique within a command and across all commands. The backend also accepts (and migrates on load) the legacy pre-array single-binding-object form; saves always write arrays.",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[^\\u0000-\\u001F\\u007F]+$"
+      },
+      "additionalProperties": {
+        "type": "array",
+        "maxItems": 2,
+        "description": "Bindings for one command. Empty array = the command is explicitly unbound; omitting the command restores its app defaults. At most 2 bindings; each chord may appear only once within the command and across all commands.",
+        "items": {
+          "$ref": "#/$defs/keyBinding"
+        }
+      },
+      "examples": [
+        {
+          "graph.toggle_bypass": [{ "code": "KeyB", "mod": 1 }],
+          "graph.delete_selection": [{ "key": "Delete", "shift": true }],
+          "graph.mute_all": []
+        }
+      ]
     },
     "active_preset": {
       "type": "string",
@@ -301,6 +328,73 @@
           "description": "0 = not in progress; 1-5 = last active step"
         }
       }
+    },
+    "keyBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One editable keybinding. Exactly one of code (physical KeyboardEvent.code, e.g. \"KeyA\" / \"Digit1\") or key (logical KeyboardEvent.key, e.g. \"a\" / \"Enter\") must be present. `mod` is a bitmask over Ctrl=1, Alt=2, Shift=4, Meta=8 (0 = no modifiers; max 15). `shift` is an explicit shift flag that must agree with the Shift bit of `mod` when both are present (rules enforced by the Rust backend on save).",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[A-Za-z][A-Za-z0-9]*$",
+          "description": "Physical key code (KeyboardEvent.code): a letter followed by letters/digits (KeyA, Digit1, F5, Space, NumpadAdd, ...)."
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+          "description": "Logical key (KeyboardEvent.key): any non-empty string without control characters (\"a\", \"Enter\", \"ArrowUp\", \"F5\", \" \")."
+        },
+        "mod": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 15,
+          "description": "Modifier bitmask: Ctrl=1, Alt=2, Shift=4, Meta=8; 0 = no modifiers. Missing means no modifiers."
+        },
+        "shift": {
+          "type": "boolean",
+          "description": "Explicit shift flag; when present it must agree with the Shift bit of `mod` (shift:true requires the Shift bit; shift:false forbids it)."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "shift": { "const": true } },
+            "required": ["shift"]
+          },
+          "then": {
+            "properties": {
+              "mod": { "enum": [4, 5, 6, 7, 12, 13, 14, 15] }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "shift": { "const": false } },
+            "required": ["shift"]
+          },
+          "then": {
+            "properties": {
+              "mod": { "enum": [0, 1, 2, 3, 8, 9, 10, 11] }
+            }
+          }
+        }
+      ],
+      "oneOf": [
+        {
+          "required": ["code"],
+          "not": { "required": ["key"] },
+          "description": "Physical-code binding."
+        },
+        {
+          "required": ["key"],
+          "not": { "required": ["code"] },
+          "description": "Logical-key binding."
+        }
+      ]
     }
   },
   "examples": [
@@ -361,6 +455,7 @@
         "skipped": false,
         "current_step": 0
       },
+      "keybindings": {},
       "active_preset": "Default"
     }
   ]
