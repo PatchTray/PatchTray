@@ -2,7 +2,8 @@ use crate::audio_config::{DeviceCapabilities, VmObservability};
 use crate::bridge::ffi;
 use crate::presets;
 use crate::state::{
-    DeviceCatalogCache, EngineEventPayload, EngineState, PendingGraphRequest, PendingSave,
+    DeviceCatalogCache, EngineEventPayload, EngineState, MainWindowActivityState,
+    PendingGraphRequest, PendingSave,
 };
 use std::fs;
 use std::thread;
@@ -12,9 +13,30 @@ use tauri::{Emitter, Manager};
 /// Engine event kinds consumed by the pump beyond the generic pass-through.
 /// Values are pinned with `AudioEngine.cpp` (Lane C3): 6/7 remain
 /// EVENT_DEVICES_LIST / EVENT_DEVICE_STATE.
+const EVENT_TELEMETRY: u32 = 3;
 const EVENT_DEVICE_CATALOG: u32 = 16;
 const EVENT_DEVICE_CAPABILITIES: u32 = 17;
+const EVENT_PLUGIN_METERS: u32 = 15;
 const EVENT_IO_METERS: u32 = 18;
+
+/// Events with a typed frontend channel (or a native-only consumer) must not
+/// also cross the WebView2 bridge as `engine-event`. The old double delivery
+/// was particularly expensive for meter frames, and the generic React listener
+/// used to log every duplicate frame to Chromium's production console.
+fn needs_generic_frontend_event(kind: u32) -> bool {
+    !matches!(kind, 9 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18)
+}
+
+/// Meter and telemetry frames are presentation-only. The audio engine keeps
+/// processing while the UI is backgrounded, but these frames must not allocate
+/// IPC payloads or wake Chromium until the main window is visible again.
+fn should_forward_to_frontend(kind: u32, backgrounded: bool) -> bool {
+    !backgrounded
+        || !matches!(
+            kind,
+            EVENT_TELEMETRY | EVENT_PLUGIN_METERS | EVENT_IO_METERS
+        )
+}
 
 /// Forwards a VoiceMeeter observability transition to the native session gate
 /// (V17) and records what was actually accepted.
@@ -43,8 +65,7 @@ fn sync_voicemeeter_engine_state(
 
 /// Outcome of merging one device event payload into the runtime caches.
 /// Only `Updated` payloads are re-emitted to the frontend; stale and
-/// malformed payloads are dropped silently (the generic `engine-event`
-/// pass-through still carries them for diagnostics).
+/// malformed payloads are dropped after the native diagnostic is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CacheIngest {
     /// Cache replaced/refreshed; re-emit the typed payload.
@@ -169,7 +190,8 @@ fn resolve_preset_save(
 
     match result {
         Ok(_) => {
-            let _ = app.emit(
+            let _ = app.emit_to(
+                "main",
                 "preset-saved",
                 serde_json::json!({
                     "ok": true,
@@ -178,7 +200,8 @@ fn resolve_preset_save(
             );
         }
         Err(err) => {
-            let _ = app.emit(
+            let _ = app.emit_to(
+                "main",
                 "preset-saved",
                 serde_json::json!({
                     "ok": false,
@@ -186,7 +209,8 @@ fn resolve_preset_save(
                     "error": err,
                 }),
             );
-            let _ = app.emit(
+            let _ = app.emit_to(
+                "main",
                 "engine-event",
                 EngineEventPayload {
                     kind: 5,
@@ -270,7 +294,7 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                             observation.status,
                             observation.option_sample_rate_hz,
                         );
-                        let _ = app.emit("voicemeeter-observation", observation);
+                        let _ = app.emit_to("main", "voicemeeter-observation", observation);
                         forwarded_any = true;
                     }
                 } else {
@@ -343,6 +367,10 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
             }
 
             let state_opt = app.try_state::<EngineState>();
+            let main_window_backgrounded = app
+                .try_state::<MainWindowActivityState>()
+                .map(|state| state.is_backgrounded())
+                .unwrap_or(false);
 
             // WIN-11: resolve apply-transaction results outside the engine
             // lock. The coordinator commits/retains/clears `session_request`
@@ -362,16 +390,18 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                     message: ev.message,
                 };
                 if payload.kind == 9 {
-                    let _ = app.emit("latency-changed", payload.clone());
+                    let _ = app.emit_to("main", "latency-changed", payload.clone());
                 }
                 if payload.kind == 13 {
-                    let _ = app.emit("plugin-params", payload.clone());
+                    let _ = app.emit_to("main", "plugin-params", payload.clone());
                 }
                 if payload.kind == 14 {
-                    let _ = app.emit("parameter-changed", payload.clone());
+                    let _ = app.emit_to("main", "parameter-changed", payload.clone());
                 }
-                if payload.kind == 15 {
-                    let _ = app.emit("meter-update", payload.clone());
+                if payload.kind == EVENT_PLUGIN_METERS
+                    && should_forward_to_frontend(payload.kind, main_window_backgrounded)
+                {
+                    let _ = app.emit_to("main", "meter-update", payload.clone());
                 }
                 if payload.kind == 11 {
                     // EVENT_GET_GRAPH result. The event carries no correlation
@@ -499,7 +529,7 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                             if ingest_device_catalog(&mut cache, &payload.message)
                                 == CacheIngest::Updated
                             {
-                                let _ = app.emit("audio-device-catalog", cache.clone());
+                                let _ = app.emit_to("main", "audio-device-catalog", cache.clone());
                             }
                         }
                     }
@@ -511,16 +541,26 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                                 == CacheIngest::Updated
                             {
                                 if let Some(ref caps) = *slot {
-                                    let _ = app.emit("audio-device-capabilities", caps.clone());
+                                    let _ = app.emit_to(
+                                        "main",
+                                        "audio-device-capabilities",
+                                        caps.clone(),
+                                    );
                                 }
                             }
                         }
                     }
                 }
-                if payload.kind == EVENT_IO_METERS {
-                    let _ = app.emit("io-meter-update", payload.clone());
+                if payload.kind == EVENT_IO_METERS
+                    && should_forward_to_frontend(payload.kind, main_window_backgrounded)
+                {
+                    let _ = app.emit_to("main", "io-meter-update", payload.clone());
                 }
-                let _ = app.emit("engine-event", payload);
+                if needs_generic_frontend_event(payload.kind)
+                    && should_forward_to_frontend(payload.kind, main_window_backgrounded)
+                {
+                    let _ = app.emit_to("main", "engine-event", payload);
+                }
             }
 
             if shutdown_clone.load(std::sync::atomic::Ordering::SeqCst) {
@@ -765,5 +805,26 @@ mod tests {
             2,
             "malformed payloads must not mutate the slot"
         );
+    }
+
+    #[test]
+    fn typed_and_native_only_events_are_not_delivered_twice() {
+        for kind in [9, 11, 12, 13, 14, 15, 16, 17, 18] {
+            assert!(!needs_generic_frontend_event(kind), "event kind {kind}");
+        }
+        for kind in [1, 2, 3, 4, 5, 6, 7, 8, 19] {
+            assert!(needs_generic_frontend_event(kind), "event kind {kind}");
+        }
+    }
+
+    #[test]
+    fn background_mode_suppresses_only_ephemeral_presentation_events() {
+        for kind in [EVENT_TELEMETRY, EVENT_PLUGIN_METERS, EVENT_IO_METERS] {
+            assert!(!should_forward_to_frontend(kind, true), "event kind {kind}");
+            assert!(should_forward_to_frontend(kind, false), "event kind {kind}");
+        }
+        for kind in [1, 2, 4, 5, 7, 9, 11, 13, 14, 16, 17, 19] {
+            assert!(should_forward_to_frontend(kind, true), "event kind {kind}");
+        }
     }
 }

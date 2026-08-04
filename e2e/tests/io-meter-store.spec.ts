@@ -52,3 +52,36 @@ test("an interrupted session clears retained meter levels", async ({ page }) => 
   });
   await expect(meter).toHaveAttribute("data-peak", "0.0000");
 });
+
+test("background activity state drops transient meter frames until the window resumes", async ({ page }) => {
+  const meter = page.locator('[data-io-meters="input"] [data-io-meter-channel="0"]').first();
+  const frame = (generation: number, peak: number) => ({
+    kind: 18,
+    code: 0,
+    message: JSON.stringify({
+      generation,
+      inputs: [{ channel: 0, peak, rms: peak / 2, clipped: false }],
+      outputs: [],
+    }),
+  });
+
+  await emitMockEvent(page, "io-meter-update", frame(1, 0.25));
+  await expect(meter).toHaveAttribute("data-peak", "0.2500");
+
+  await emitMockEvent(page, "main-window-backgrounded", true);
+  await emitMockEvent(page, "io-meter-update", frame(2, 0.9));
+  await expect(meter).toHaveAttribute("data-peak", "0.2500");
+
+  await emitMockEvent(page, "main-window-backgrounded", false);
+  await emitMockEvent(page, "io-meter-update", frame(3, 0.75));
+  await expect(meter).toHaveAttribute("data-peak", "0.7500");
+});
+
+test("the header tray button uses the native lifecycle command", async ({ page }) => {
+  await page.locator('button[title="Minimize to Tray"]').click();
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__TAURI_MOCK_INVOKE_LOG__.some(
+      (entry: { cmd: string }) => entry.cmd === "hide_main_to_tray",
+    ),
+  )).toBe(true);
+});

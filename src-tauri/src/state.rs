@@ -337,6 +337,30 @@ pub struct MinimizeToTrayState {
     pub enabled: RwLock<bool>,
 }
 
+/// Authoritative lifecycle state for the main WebView. WebView2 does not
+/// reliably update the Page Visibility API when a Tauri window is minimized
+/// or hidden, so both the native event pump and React use this explicit flag.
+pub struct MainWindowActivityState {
+    backgrounded: AtomicBool,
+}
+
+impl MainWindowActivityState {
+    pub fn new(backgrounded: bool) -> Self {
+        Self {
+            backgrounded: AtomicBool::new(backgrounded),
+        }
+    }
+
+    pub fn is_backgrounded(&self) -> bool {
+        self.backgrounded.load(Ordering::Acquire)
+    }
+
+    /// Stores the new state and returns true only when it changed.
+    pub fn set_backgrounded(&self, backgrounded: bool) -> bool {
+        self.backgrounded.swap(backgrounded, Ordering::AcqRel) != backgrounded
+    }
+}
+
 /// Persisted app settings (`settings.json` under app data dir).
 pub struct AppSettingsState {
     pub path: PathBuf,
@@ -675,6 +699,18 @@ fn enqueue_with_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_window_activity_reports_only_real_transitions() {
+        let activity = MainWindowActivityState::new(false);
+        assert!(!activity.is_backgrounded());
+        assert!(!activity.set_backgrounded(false));
+        assert!(activity.set_backgrounded(true));
+        assert!(activity.is_backgrounded());
+        assert!(!activity.set_backgrounded(true));
+        assert!(activity.set_backgrounded(false));
+        assert!(!activity.is_backgrounded());
+    }
 
     #[test]
     fn lifecycle_recovery_gate_is_authoritative_and_retryable() {

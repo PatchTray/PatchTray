@@ -42,6 +42,7 @@ type UseEngineEventsOptions = {
   setNodes: Dispatch<SetStateAction<Node<PatchNodeData>[]>>;
   paramsDirtyRef: MutableRefObject<boolean>;
   suppressParamDirtyRef: MutableRefObject<boolean>;
+  backgroundedRef: MutableRefObject<boolean>;
   showToast: ShowToast;
 };
 
@@ -54,6 +55,7 @@ export function useEngineEvents({
   setNodes,
   paramsDirtyRef,
   suppressParamDirtyRef,
+  backgroundedRef,
   showToast,
 }: UseEngineEventsOptions) {
   const [deviceState, setDeviceState] = useState<DeviceState>(INITIAL_DEVICE_STATE);
@@ -126,8 +128,16 @@ export function useEngineEvents({
     const unlistenEngine = listen<EngineEvent>("engine-event", (event) => {
       const { kind, message } = event.payload;
       const label = eventLabels[kind] ?? `KIND_${kind}`;
-      if (kind !== 3) console.log(`${new Date().toLocaleTimeString()} ${label}: ${message}`);
-      if (kind === 3) setTelemetry(parseJson<Telemetry>(message) ?? INITIAL_TELEMETRY);
+      // Production consoles retain messages for later DevTools inspection.
+      // High-rate engine diagnostics therefore inflated the renderer's
+      // working set even with DevTools closed. Keep the useful trace in dev
+      // builds only; release errors still use the explicit warning/error paths.
+      if (import.meta.env.DEV && kind !== 3) {
+        console.debug(`${new Date().toLocaleTimeString()} ${label}: ${message}`);
+      }
+      if (kind === 3 && !backgroundedRef.current) {
+        setTelemetry(parseJson<Telemetry>(message) ?? INITIAL_TELEMETRY);
+      }
       if (kind === 7) {
         const parsed = parseJson<DeviceState>(message);
         if (parsed) {
@@ -242,6 +252,7 @@ export function useEngineEvents({
       }));
     });
     const unlistenMeterUpdate = listen<EngineEvent>("meter-update", (event) => {
+      if (backgroundedRef.current) return;
       const parsed = parseJson<{
         node_id: string;
         meters: Array<{ param_id: number; value_norm: number; plain: string }>;
@@ -252,6 +263,7 @@ export function useEngineEvents({
       }
     });
     const unlistenIoMeterUpdate = listen<EngineEvent>("io-meter-update", (event) => {
+      if (backgroundedRef.current) return;
       const parsed = parseJson<IoMeterFrame>(event.payload.message);
       if (parsed) ioMeterStore.ingest(parsed);
     });

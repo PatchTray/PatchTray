@@ -651,8 +651,8 @@ function StepWindowBehaviour({
       />
       <WizardToggleRow
         id="setup-hardware-acceleration"
-        title="hardware acceleration"
-        description="use gpu rendering for the node graph and cables"
+        title="animated signal flow"
+        description="animate routing cables (off uses fewer graphics resources)"
         checked={hardwareAcceleration}
         onChange={onHardwareAccelerationChange}
       />
@@ -873,7 +873,7 @@ function StepFinish({
         value: draft.minimizeToTray ? "on" : "off",
       },
       {
-        label: "hardware acceleration",
+        label: "animated signal flow",
         value: draft.hardwareAcceleration ? "on" : "off",
       },
       {

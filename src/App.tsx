@@ -39,6 +39,7 @@ import { useGainControls } from "./app/hooks/useGainControls";
 import { useLicenseManager } from "./app/hooks/useLicenseManager";
 import { useGraphEditor } from "./app/hooks/useGraphEditor";
 import { useEngineEvents } from "./app/hooks/useEngineEvents";
+import { useMainWindowActivity } from "./app/hooks/useMainWindowActivity";
 import { useGraphContextMenu } from "./app/hooks/useGraphContextMenu";
 import { useContextMenuItems } from "./app/hooks/useContextMenuItems";
 import { useGraphViewport } from "./app/hooks/useGraphViewport";
@@ -257,6 +258,10 @@ function App() {
   const appWindow = getCurrentWindow();
 
   const { theme, toggleTheme } = useAppTheme();
+  const {
+    isBackgrounded: mainWindowBackgrounded,
+    backgroundedRef: mainWindowBackgroundedRef,
+  } = useMainWindowActivity();
   const windowRevealed = useWindowReveal();
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -418,6 +423,7 @@ function App() {
     setNodes,
     paramsDirtyRef,
     suppressParamDirtyRef,
+    backgroundedRef: mainWindowBackgroundedRef,
     showToast,
   });
 
@@ -1297,7 +1303,11 @@ function App() {
         onDeletePreset={deletePreset}
         onToggleTheme={toggleTheme}
         onOpenSettings={() => { setSettingsOpen(true); }}
-        onMinimizeToTray={() => appWindow.hide()}
+        onMinimizeToTray={() => {
+          void invoke<void>("hide_main_to_tray").catch((error) => {
+            console.error("Failed to hide main window to tray:", error);
+          });
+        }}
         onMinimize={() => appWindow.minimize()}
         onToggleMaximize={() => appWindow.toggleMaximize()}
         onClose={() => appWindow.close()}
@@ -1321,6 +1331,7 @@ function App() {
           inputGain={inputGain}
           outputGain={outputGain}
           onGainChange={handleGainChange}
+          isBackgrounded={mainWindowBackgrounded}
           onPluginContextMenu={handleSidebarPluginContextMenu}
         />
 
@@ -1328,6 +1339,7 @@ function App() {
           flowContainerRef={flowContainerRef}
           nodes={nodes}
           edges={edges}
+          graphAnimationsEnabled={hardwareAcceleration && !mainWindowBackgrounded}
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}

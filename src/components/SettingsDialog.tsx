@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useEffect,
   useMemo,
   useRef,
@@ -34,8 +36,14 @@ import { DevicePicker } from "./DevicePicker";
 import { KeybindSettings } from "./KeybindSettings";
 import { PanelSection, SwitchField } from "./controls/SettingsFields";
 import type { UpdateUiState } from "./UpdateUi";
-import { LicensesDialog } from "./LicensesDialog";
 import appIcon from "../../src-tauri/icons/32x32.png";
+
+// The generated notices contain roughly 440 KiB of license text. Keep that
+// data out of the initial WebView2 parse/heap and load it only when requested.
+const LicensesDialog = lazy(async () => {
+  const module = await import("./LicensesDialog");
+  return { default: module.LicensesDialog };
+});
 
 export type SettingsTab = "audio" | "preferences" | "keyboard" | "plugins" | "license" | "about";
 
@@ -580,7 +588,11 @@ function AboutSettings({
         </button>
       </SectionCard>
 
-      <LicensesDialog open={licensesOpen} onClose={() => { setLicensesOpen(false); }} />
+      {licensesOpen && (
+        <Suspense fallback={null}>
+          <LicensesDialog open onClose={() => { setLicensesOpen(false); }} />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -807,8 +819,8 @@ function PreferencesSettings({
         <Hairline />
         <SwitchField
           id="pref-hardware-acceleration"
-          title="hardware acceleration"
-          description="use gpu rendering for the node graph and live cable animations."
+          title="animated signal flow"
+          description="animate live routing cables. turn this off to reduce renderer and gpu activity."
           checked={hardwareAcceleration}
           onChange={onHardwareAccelerationChange}
         />

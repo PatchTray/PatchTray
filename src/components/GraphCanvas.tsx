@@ -4,6 +4,7 @@ import type {
   PointerEventHandler,
   RefObject,
 } from "react";
+import { useMemo } from "react";
 import {
   MiniMap,
   ReactFlow,
@@ -44,6 +45,8 @@ type GraphCanvasProps = {
   onUserCameraChange: () => void;
   /** Fired once per node-drag gesture, before the first position change. */
   onNodeDragStart: () => void;
+  /** Enables the continuously animated signal-flow cable strokes. */
+  graphAnimationsEnabled: boolean;
 };
 
 export function GraphCanvas({
@@ -68,7 +71,15 @@ export function GraphCanvas({
   onToggleMiniMap,
   onUserCameraChange,
   onNodeDragStart,
+  graphAnimationsEnabled,
 }: GraphCanvasProps) {
+  const renderedEdges = useMemo(
+    () => graphAnimationsEnabled
+      ? edges
+      : edges.map((edge) => edge.animated ? { ...edge, animated: false } : edge),
+    [edges, graphAnimationsEnabled],
+  );
+
   return (
     <section
       ref={flowContainerRef}
@@ -81,7 +92,7 @@ export function GraphCanvas({
     >
       <ReactFlow
         nodes={nodes}
-        edges={edges}
+        edges={renderedEdges}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}

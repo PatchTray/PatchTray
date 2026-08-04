@@ -3021,7 +3021,7 @@ dependencies = [
 
 [[package]]
 name = "patchtray"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "base64 0.22.1",
  "cmake",
@@ -3044,7 +3044,9 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tempfile",
+ "webview2-com",
  "windows 0.58.0",
+ "windows-core 0.61.2",
  "winreg 0.55.0",
 ]
 

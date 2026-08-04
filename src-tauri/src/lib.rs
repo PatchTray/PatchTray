@@ -26,6 +26,113 @@ use tauri_plugin_autostart::ManagerExt;
 #[derive(Default)]
 struct TrayMenuAnchor(std::sync::Mutex<Option<(tauri::Rect, tauri::PhysicalPosition<f64>)>>);
 
+const MAIN_WINDOW_BACKGROUNDED_EVENT: &str = "main-window-backgrounded";
+
+#[cfg(windows)]
+static MAIN_WEBVIEW_LOW_MEMORY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Ask WebView2 to shed caches and lower its working-set target while the main
+/// UI is hidden or minimized. Scripts remain functional; the runtime treats
+/// this as best effort and we restore Normal before the window is activated.
+#[cfg(windows)]
+fn set_main_webview_memory_usage(app: &tauri::AppHandle, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL,
+    };
+    use windows_core::Interface;
+
+    if MAIN_WEBVIEW_LOW_MEMORY.swap(low, std::sync::atomic::Ordering::AcqRel) == low {
+        return;
+    }
+
+    let Some(window) = app.get_webview_window("main") else {
+        MAIN_WEBVIEW_LOW_MEMORY.store(!low, std::sync::atomic::Ordering::Release);
+        return;
+    };
+    let dispatch_result = window.with_webview(move |platform_webview| {
+        let result = (|| -> windows_core::Result<()> {
+            let core_webview = unsafe { platform_webview.controller().CoreWebView2()? };
+            let core_webview_19: ICoreWebView2_19 = core_webview.cast()?;
+            let level = COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL(if low { 1 } else { 0 });
+            unsafe { core_webview_19.SetMemoryUsageTargetLevel(level)? };
+            Ok(())
+        })();
+        if let Err(error) = result {
+            MAIN_WEBVIEW_LOW_MEMORY.store(!low, std::sync::atomic::Ordering::Release);
+            eprintln!("webview memory target update failed: {error}");
+        }
+    });
+    if let Err(error) = dispatch_result {
+        MAIN_WEBVIEW_LOW_MEMORY.store(!low, std::sync::atomic::Ordering::Release);
+        eprintln!("webview memory target dispatch failed: {error}");
+    }
+}
+
+#[cfg(not(windows))]
+fn set_main_webview_memory_usage(_app: &tauri::AppHandle, _low: bool) {}
+
+/// Updates every consumer of the main-window lifecycle from one authoritative
+/// native state. WebView2 leaves `document.hidden` false for hidden/minimized
+/// Tauri windows, so the frontend cannot infer this reliably on its own.
+fn set_main_window_backgrounded(app: &tauri::AppHandle, backgrounded: bool) {
+    set_main_webview_memory_usage(app, backgrounded);
+    let Some(activity) = app.try_state::<state::MainWindowActivityState>() else {
+        return;
+    };
+    if activity.set_backgrounded(backgrounded) {
+        let _ = app.emit_to("main", MAIN_WINDOW_BACKGROUNDED_EVENT, backgrounded);
+    }
+}
+
+fn hide_main_window_to_tray(app: &tauri::AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window is unavailable".to_string())?;
+
+    // Pause frontend work and lower WebView2's target before the native hide.
+    // A Focused(false) event can arrive while the HWND still reports visible;
+    // the focus handler deliberately does not undo this transition.
+    set_main_window_backgrounded(app, true);
+    if let Err(error) = window.hide() {
+        set_main_window_backgrounded(app, false);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+fn reveal_main_window(app: &tauri::AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window is unavailable".to_string())?;
+
+    // Restore Normal before the WebView becomes visible so its first frame is
+    // not rendered under the background working-set target.
+    set_main_window_backgrounded(app, false);
+    if let Err(error) = window.show() {
+        set_main_window_backgrounded(app, true);
+        return Err(error.to_string());
+    }
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_main_to_tray(app: tauri::AppHandle) -> Result<(), String> {
+    hide_main_window_to_tray(&app)
+}
+
+#[tauri::command]
+fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    reveal_main_window(&app)
+}
+
+#[tauri::command]
+fn get_main_window_backgrounded(state: tauri::State<'_, state::MainWindowActivityState>) -> bool {
+    state.is_backgrounded()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -52,11 +159,7 @@ pub fn run() {
                 return;
             }
 
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            let _ = reveal_main_window(app);
         }))
         .plugin(tauri_plugin_opener::init())
         // Official clipboard plugin: only read_text/write_text are granted in
@@ -89,7 +192,7 @@ pub fn run() {
                             .unwrap_or(true);
                         if should_minimize {
                             api.prevent_close();
-                            let _ = window.hide();
+                            let _ = hide_main_window_to_tray(app);
                         }
                         // If should_minimize is false, do nothing — the window closes normally
                     } else if label == "tray-menu" {
@@ -116,7 +219,11 @@ pub fn run() {
                 tauri::WindowEvent::Resized(physical_size) => {
                     // Synchronously resize the child webview and JUCE editor via direct FFI to avoid control thread lag.
                     let label = window.label();
-                    if label.starts_with("editor-") {
+                    if label == "main" {
+                        let minimized = window.is_minimized().unwrap_or(false);
+                        let visible = window.is_visible().unwrap_or(false);
+                        set_main_window_backgrounded(window.app_handle(), minimized || !visible);
+                    } else if label.starts_with("editor-") {
                         let app = window.app_handle();
                         let node_id = label.strip_prefix("editor-").unwrap_or("").to_string();
                         if !node_id.is_empty() {
@@ -157,6 +264,19 @@ pub fn run() {
                                 }
                             }
                         }
+                    }
+                }
+                tauri::WindowEvent::Focused(focused) if window.label() == "main" => {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    let visible = window.is_visible().unwrap_or(false);
+                    if *focused {
+                        set_main_window_backgrounded(window.app_handle(), false);
+                    } else if minimized || !visible {
+                        // Losing focus while still visible is not a background
+                        // transition. Hide can deliver Focused(false) before
+                        // its HWND visibility flag changes, so only commit the
+                        // transition when the OS state confirms it.
+                        set_main_window_backgrounded(window.app_handle(), true);
                     }
                 }
                 _ => {}
@@ -223,6 +343,8 @@ pub fn run() {
             app.manage(state::MinimizeToTrayState {
                 enabled: RwLock::new(loaded_settings.preferences.minimize_to_system_tray),
             });
+            let launched_with_autostart = commands::was_launched_with_autostart();
+            app.manage(state::MainWindowActivityState::new(launched_with_autostart));
 
             // Respect the user's Windows-level Startup enable/disable. Query the
             // OS autostart manager once and treat a successful OS result as
@@ -283,7 +405,7 @@ pub fn run() {
                                 if let Ok(mut guard) = license_state.state.write() {
                                     *guard = Some(updated);
                                 }
-                                let _ = handle.emit("license-updated", info);
+                                let _ = handle.emit_to("main", "license-updated", info);
                             }
                             Err(error) => {
                                 // An expired admin-managed entitlement retains its
@@ -291,7 +413,8 @@ pub fn run() {
                                 // term and the app can validate it again. Other terminal
                                 // states still remove unusable credentials.
                                 if error.is_expired() && local.management_mode == "admin" {
-                                    let _ = handle.emit(
+                                    let _ = handle.emit_to(
+                                        "main",
                                         "license-updated",
                                         license_manager::LicenseInfo::from_state(&local),
                                     );
@@ -301,7 +424,8 @@ pub fn run() {
                                     if let Ok(mut guard) = license_state.state.write() {
                                         *guard = None;
                                     }
-                                    let _ = handle.emit(
+                                    let _ = handle.emit_to(
+                                        "main",
                                         "license-updated",
                                         license_manager::LicenseInfo::free(),
                                     );
@@ -328,10 +452,9 @@ pub fn run() {
                                 if let Some(window) = app.get_webview_window("main") {
                                     let is_visible = window.is_visible().unwrap_or(false);
                                     if is_visible {
-                                        let _ = window.hide();
+                                        let _ = hide_main_window_to_tray(app);
                                     } else {
-                                        let _ = window.show();
-                                        let _ = window.set_focus();
+                                        let _ = reveal_main_window(app);
                                     }
                                 }
                             }
@@ -369,11 +492,18 @@ pub fn run() {
                 let _ = window.set_position(tauri::PhysicalPosition { x, y });
             }
 
+            if launched_with_autostart {
+                set_main_window_backgrounded(app.handle(), true);
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             finalize_tray_menu,
             tray_action,
+            hide_main_to_tray,
+            show_main_window,
+            get_main_window_backgrounded,
             commands::start_engine,
             commands::stop_engine,
             commands::engine_running,
@@ -583,20 +713,14 @@ fn tray_action(action: String, app: tauri::AppHandle) {
     use tauri::Manager;
     match action.as_str() {
         "show" => {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            let _ = reveal_main_window(&app);
         }
         "hide" => {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.hide();
-            }
+            let _ = hide_main_window_to_tray(&app);
         }
         "settings" => {
             if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.set_focus();
+                let _ = reveal_main_window(&app);
                 let _ = w.emit("open-settings", ());
             }
         }

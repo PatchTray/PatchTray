@@ -8,8 +8,11 @@ interface IOPanelProps {
   outputGain: number;
   onGainChange: (type: "input" | "output", value: number) => void;
   isCollapsed?: boolean;
+  isBackgrounded: boolean;
   onExpandSection?: () => void;
 }
+
+const METER_FRAME_INTERVAL_MS = 1000 / 60;
 
 export function IOPanel({
   telemetry,
@@ -17,6 +20,7 @@ export function IOPanel({
   outputGain,
   onGainChange,
   isCollapsed = false,
+  isBackgrounded,
   onExpandSection,
 }: IOPanelProps) {
   const [inClipped, setInClipped] = useState(false);
@@ -121,7 +125,9 @@ export function IOPanel({
 
 
   useEffect(() => {
-    let lastTime = performance.now();
+    if (isBackgrounded) return;
+
+    let lastPaintTime = performance.now();
     let animFrameId: number;
 
     const dbToPercent = (db: number): number => {
@@ -131,10 +137,16 @@ export function IOPanel({
       return ((db + 60) / 72) * 100;
     };
 
-    const updateMeters = () => {
-      const now = performance.now();
-      const dt = (now - lastTime) / 1000; // in seconds
-      lastTime = now;
+    const updateMeters = (now: number) => {
+      const elapsed = now - lastPaintTime;
+      if (elapsed < METER_FRAME_INTERVAL_MS) {
+        animFrameId = requestAnimationFrame(updateMeters);
+        return;
+      }
+      const dt = Math.min(elapsed / 1000, 0.1);
+      // Preserve the fractional remainder so high-refresh displays maintain a
+      // stable 60 Hz cadence instead of drifting toward a lower divisor.
+      lastPaintTime = now - (elapsed % METER_FRAME_INTERVAL_MS);
 
       const s = animState.current;
 
@@ -216,7 +228,7 @@ export function IOPanel({
 
     animFrameId = requestAnimationFrame(updateMeters);
     return () => { cancelAnimationFrame(animFrameId); };
-  }, []);
+  }, [isBackgrounded]);
 
   const formatDb = (db: number) => {
     if (db <= -60) return "-∞ db";

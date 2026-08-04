@@ -21,6 +21,7 @@ type SidebarProps = {
   inputGain: number;
   outputGain: number;
   onGainChange: (type: "input" | "output", value: number) => void;
+  isBackgrounded: boolean;
   onPluginContextMenu?: (event: MouseEvent, plugin: PluginLibraryItem) => void;
 };
 
@@ -42,6 +43,7 @@ export function Sidebar({
   inputGain,
   outputGain,
   onGainChange,
+  isBackgrounded,
   onPluginContextMenu,
 }: SidebarProps) {
   const [isCollapsed, setIsCollapsed] = useState(false);
@@ -111,6 +113,7 @@ export function Sidebar({
               outputGain={outputGain}
               onGainChange={onGainChange}
               isCollapsed={true}
+              isBackgrounded={isBackgrounded}
               onExpandSection={() => { expandAndFocusSection("io-panel"); }}
             />
 
@@ -274,6 +277,7 @@ export function Sidebar({
               outputGain={outputGain}
               onGainChange={onGainChange}
               isCollapsed={false}
+              isBackgrounded={isBackgrounded}
             />
           </div>
         </section>

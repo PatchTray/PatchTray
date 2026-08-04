@@ -18,8 +18,7 @@ export function useWindowReveal(): boolean {
             return;
           }
 
-          return getCurrentWindow()
-            .show()
+          return invoke<void>("show_main_window")
             .then(async () => {
               if (cancelled) return;
               try {

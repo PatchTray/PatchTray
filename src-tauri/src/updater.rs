@@ -399,7 +399,7 @@ pub fn unix_timestamp() -> u64 {
 }
 
 fn emit_status(app: &tauri::AppHandle, status: UpdateStatusPayload) {
-    let _ = app.emit("update-status", status);
+    let _ = app.emit_to("main", "update-status", status);
 }
 
 pub fn spawn_health_check(app: tauri::AppHandle) {
@@ -455,7 +455,7 @@ pub fn spawn_health_check(app: tauri::AppHandle) {
             }
             // Notify the frontend so it can resume normal initialization
             // automatically after the five-second health check clears.
-            let _ = app.emit("update-recovery-complete", ());
+            let _ = app.emit_to("main", "update-recovery-complete", ());
         }
     });
 }

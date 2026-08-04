@@ -5,10 +5,21 @@ import type { Page } from '@playwright/test';
  * It mocks window.__TAURI_INTERNALS__ and window.__TAURI_EVENT_PLUGIN_INTERNALS__.
  */
 export const setupTauriMocks = `(function setupTauriMocks() {
+  let mainWindowBackgrounded = false;
+  const setMainWindowBackgrounded = (backgrounded) => {
+    mainWindowBackgrounded = backgrounded;
+    if (typeof window.__TAURI_MOCK_EMIT__ === "function") {
+      window.__TAURI_MOCK_EMIT__("main-window-backgrounded", backgrounded);
+    }
+    return null;
+  };
   const MOCK_RESPONSES = {
     "plugin:window|show": () => null,
     "plugin:window|is_visible": () => true,
     "plugin:webview|set_webview_zoom": () => null,
+    hide_main_to_tray: () => setMainWindowBackgrounded(true),
+    show_main_window: () => setMainWindowBackgrounded(false),
+    get_main_window_backgrounded: () => mainWindowBackgrounded,
     start_engine: () => true,
     stop_engine: () => null,
     engine_running: () => false,
