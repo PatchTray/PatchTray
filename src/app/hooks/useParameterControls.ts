@@ -74,6 +74,34 @@ export function useParameterControls() {
     await new Promise<void>((resolve) => { setTimeout(resolve, 30); });
   }, []);
 
+  /**
+   * Cancel throttled writes for a batch of nodes (used when nodes leave the
+   * graph). For every pending key with prefix `${nodeId}:`, clears the timeout
+   * and drops pending value + throttle bookkeeping. Never invokes `set_param`.
+   */
+  const cancelPendingParamsForNodes = useCallback((nodeIds: Iterable<string>) => {
+    const prefixes = Array.from(nodeIds, (nodeId) => `${nodeId}:`);
+    if (prefixes.length === 0) return;
+    const matches = (key: string) => prefixes.some((prefix) => key.startsWith(prefix));
+
+    for (const [key, timeout] of pendingParamTimeouts.current) {
+      if (matches(key)) clearTimeout(timeout);
+    }
+    for (const map of [
+      pendingParamTimeouts.current,
+      pendingParamValues.current,
+      lastSentParams.current,
+    ]) {
+      for (const key of Array.from(map.keys())) {
+        if (matches(key)) map.delete(key);
+      }
+    }
+  }, []);
+
+  const cancelPendingParamsForNode = useCallback((nodeId: string) => {
+    cancelPendingParamsForNodes([nodeId]);
+  }, [cancelPendingParamsForNodes]);
+
   const handleSetParam = useCallback((id: string, paramId: number, valueNorm: number) => {
     if (!suppressParamDirtyRef.current) paramsDirtyRef.current = true;
     parameterStore.update(`${id}:${paramId}`, valueNorm);
@@ -94,5 +122,7 @@ export function useParameterControls() {
     suppressParamDirtyTimeoutRef,
     flushPendingParams,
     handleSetParam,
+    cancelPendingParamsForNode,
+    cancelPendingParamsForNodes,
   };
 }

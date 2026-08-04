@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +13,25 @@ pub const SELECTED_DEVICE_MAX_LEN: usize = 256;
 pub const PLUGIN_DIR_MAX_LEN: usize = 512;
 pub const PLUGIN_DIRS_MAX: usize = 64;
 pub const ACTIVE_PRESET_MAX_LEN: usize = 256;
+
+/// Maximum number of persisted keybinding overrides.
+pub const KEYBINDINGS_MAX: usize = 128;
+/// Maximum length of a keybinding command id (map key).
+pub const KEYBINDING_COMMAND_MAX_LEN: usize = 128;
+/// Maximum length of a `code` or `key` token.
+pub const KEYBINDING_TOKEN_MAX_LEN: usize = 32;
+/// Maximum number of bindings per command (the settings UI binds at most two).
+pub const KEYBINDINGS_PER_COMMAND_MAX: usize = 2;
+
+/// Bitmask bits for [`KeyBinding::modifier`] (mirrors the standard
+/// `KeyboardEvent` modifier set; persisted in the JSON `mod` field).
+pub const KEYBINDING_MOD_CTRL: u32 = 1;
+pub const KEYBINDING_MOD_ALT: u32 = 2;
+pub const KEYBINDING_MOD_SHIFT: u32 = 4;
+pub const KEYBINDING_MOD_META: u32 = 8;
+/// All valid modifier bits OR-ed together (0..=15 is the valid range).
+pub const KEYBINDING_MOD_ALL: u32 =
+    KEYBINDING_MOD_CTRL | KEYBINDING_MOD_ALT | KEYBINDING_MOD_SHIFT | KEYBINDING_MOD_META;
 
 /// GitHub raw URL for the committed JSON Schema (editor `$schema` + docs).
 pub const SETTINGS_SCHEMA_URL: &str =
@@ -82,6 +102,36 @@ pub struct TutorialState {
     pub current_step: u32,
 }
 
+/// One editable keybinding under `keybindings` in settings.json. Each command
+/// id maps to an array of 0..=[`KEYBINDINGS_PER_COMMAND_MAX`] bindings; an
+/// empty array explicitly unbinds the command.
+///
+/// The JSON field for modifiers is the reserved word `mod`, so the Rust field
+/// is named `modifier` and renamed via `#[serde(rename = "mod")]`.
+///
+/// Shape rules (enforced by [`validate_settings`]):
+/// - exactly one of `code` (physical `KeyboardEvent.code`, e.g. `"KeyA"`) or
+///   `key` (logical `KeyboardEvent.key`, e.g. `"a"`) must be present;
+/// - `mod` is a bitmask over [`KEYBINDING_MOD_ALL`] (Ctrl=1, Alt=2, Shift=4,
+///   Meta=8);
+/// - `shift` is an explicit shift flag that must agree with the Shift bit of
+///   `mod` when both are present.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyBinding {
+    /// Physical key code (`KeyboardEvent.code`), e.g. `"KeyA"` / `"Digit1"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Logical key (`KeyboardEvent.key`), e.g. `"a"` / `"Enter"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Modifier bitmask (Ctrl=1, Alt=2, Shift=4, Meta=8); 0 = no modifiers.
+    #[serde(rename = "mod", default, skip_serializing_if = "Option::is_none")]
+    pub modifier: Option<u32>,
+    /// Explicit shift flag; must be consistent with `mod`'s Shift bit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift: Option<bool>,
+}
+
 /// User settings stored at `%APPDATA%/<identifier>/settings.json`.
 ///
 /// Schema v2 (see `json_schema/settings.schema.json` and
@@ -122,6 +172,7 @@ pub struct TutorialState {
 ///     "skipped": false,
 ///     "current_step": 0
 ///   },
+///   "keybindings": {},
 ///   "active_preset": "Default"
 /// }
 /// ```
@@ -154,6 +205,16 @@ pub struct AppSettings {
     /// Interactive tutorial state (additive; missing key keeps defaults).
     #[serde(default)]
     pub tutorial: TutorialState,
+    /// Editable per-command keybinding overrides (additive; missing key on
+    /// older documents defaults to the empty map, meaning "no overrides").
+    /// Map: command id → up to [`KEYBINDINGS_PER_COMMAND_MAX`] [`KeyBinding`]s.
+    /// An empty vector explicitly unbinds the command. Documents written by
+    /// the pre-array implementation (one binding object per command) are
+    /// migrated to one-element arrays on load (see
+    /// [`deserialize_keybindings`]). Written only via the settings update
+    /// path; see [`SettingsUpdate::keybindings`] for patch semantics.
+    #[serde(default, deserialize_with = "deserialize_keybindings")]
+    pub keybindings: HashMap<String, Vec<KeyBinding>>,
     /// Last selected/saved preset name. Free tier may only use this single
     /// preset when multiple files exist. Empty string means none selected.
     ///
@@ -171,6 +232,12 @@ pub struct AppSettings {
 /// representation in which a submitted `active_preset` exists at all, so no
 /// future edit to the update path can accidentally begin honouring one. Unknown
 /// keys are ignored rather than rejected, keeping older frontends compatible.
+///
+/// `keybindings` follows the same patch semantics as `audio_device`: `None`
+/// (key absent or explicit null) leaves the persisted map unchanged,
+/// `Some(empty map)` resets all overrides, and `Some(map)` replaces the map
+/// (each command maps to 0..=[`KEYBINDINGS_PER_COMMAND_MAX`] bindings; an
+/// empty vector explicitly unbinds the command).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SettingsUpdate {
@@ -189,6 +256,14 @@ pub struct SettingsUpdate {
     pub setup: SetupState,
     #[serde(default)]
     pub tutorial: TutorialState,
+    /// Editable keybinding overrides, patch semantics: `None` (key absent or
+    /// explicit null) preserves the persisted map; `Some(empty map)` resets
+    /// all overrides; `Some(map)` replaces the map. Each command maps to up
+    /// to [`KEYBINDINGS_PER_COMMAND_MAX`] bindings (an empty vector is an
+    /// explicit unbind). The legacy pre-array single-object shape is accepted
+    /// and migrated to one-element arrays. Validated on update.
+    #[serde(default, deserialize_with = "deserialize_keybindings_update")]
+    pub keybindings: Option<HashMap<String, Vec<KeyBinding>>>,
 }
 
 impl Default for SettingsUpdate {
@@ -204,23 +279,27 @@ impl Default for SettingsUpdate {
             plugin_directories: defaults.plugin_directories,
             setup: defaults.setup,
             tutorial: defaults.tutorial,
+            keybindings: None,
         }
     }
 }
 
 impl SettingsUpdate {
     /// Combine a frontend-submitted document with the server-held
-    /// `active_preset` and the prior `audio_device` selection, both read from
-    /// authoritative state.
+    /// `active_preset`, the prior `audio_device` selection, and the prior
+    /// `keybindings` map, all read from authoritative state.
     ///
     /// A submitted `audio_device` wins; `None` carries the prior selection
-    /// over unchanged. When nothing was ever selected, a legacy
-    /// `selected_device` string is still migrated into `audio_device` by
-    /// [`normalize_settings`] (spec §5.2 rule 2).
+    /// over unchanged. A submitted `keybindings` map wins (an empty map resets
+    /// all overrides); `None` carries the prior map over unchanged. When
+    /// nothing was ever selected, a legacy `selected_device` string is still
+    /// migrated into `audio_device` by [`normalize_settings`] (spec §5.2
+    /// rule 2).
     pub fn into_settings(
         self,
         active_preset: String,
         prior_audio_device: Option<AudioDeviceConfig>,
+        prior_keybindings: HashMap<String, Vec<KeyBinding>>,
     ) -> AppSettings {
         AppSettings {
             schema: self.schema,
@@ -231,6 +310,7 @@ impl SettingsUpdate {
             plugin_directories: self.plugin_directories,
             setup: self.setup,
             tutorial: self.tutorial,
+            keybindings: self.keybindings.unwrap_or(prior_keybindings),
             active_preset,
         }
     }
@@ -248,9 +328,82 @@ impl Default for AppSettings {
             // Missing settings.json = cold install → show wizard.
             setup: SetupState::default(),
             tutorial: TutorialState::default(),
+            keybindings: HashMap::new(),
             active_preset: String::new(),
         }
     }
+}
+
+/// Deserialize a `keybindings` map value (a per-command entry): an array of
+/// bindings (canonical shape, empty = explicitly unbound) or a single binding
+/// object (legacy pre-array contract, migrated to a one-element array so
+/// existing documents keep their overrides). Any other value is an error.
+fn deserialize_keybindings_entry(
+    command_id: &str,
+    entry: &serde_json::Value,
+) -> Result<Vec<KeyBinding>, String> {
+    match entry {
+        serde_json::Value::Array(_) => serde_json::from_value::<Vec<KeyBinding>>(entry.clone())
+            .map_err(|e| format!("keybindings[{command_id:?}]: {e}")),
+        serde_json::Value::Object(_) => {
+            // Legacy single-object shape → one-element array (never discarded).
+            let binding = serde_json::from_value::<KeyBinding>(entry.clone())
+                .map_err(|e| format!("keybindings[{command_id:?}]: {e}"))?;
+            Ok(vec![binding])
+        }
+        _ => Err(format!(
+            "keybindings[{command_id:?}]: must be an array of bindings or a single binding object"
+        )),
+    }
+}
+
+/// Deserialize the persisted `keybindings` field. `null`/missing → empty map;
+/// each command id maps to an array (canonical) or is migrated from the legacy
+/// single-binding-object shape.
+fn deserialize_keybindings<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, Vec<KeyBinding>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None => Ok(HashMap::new()),
+        Some(value) => deserialize_keybindings_value(&value).map_err(serde::de::Error::custom),
+    }
+}
+
+/// Deserialize the `SettingsUpdate.keybindings` field: `None` (absent or
+/// explicit null) keeps the patch semantics; `Some(map)` accepts the same two
+/// shapes as [`deserialize_keybindings`].
+fn deserialize_keybindings_update<'de, D>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, Vec<KeyBinding>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    value
+        .map(|v| deserialize_keybindings_value(&v).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
+/// Shared map-level conversion for both deserializers: the top-level value
+/// must be an object of command id → per-command entry.
+fn deserialize_keybindings_value(
+    value: &serde_json::Value,
+) -> Result<HashMap<String, Vec<KeyBinding>>, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "keybindings must be an object of command id → bindings".to_string())?;
+    let mut out = HashMap::with_capacity(object.len());
+    for (command_id, entry) in object {
+        out.insert(
+            command_id.clone(),
+            deserialize_keybindings_entry(command_id, entry)?,
+        );
+    }
+    Ok(out)
 }
 
 /// Legacy flat shape (pre nested preferences) for one-time migration.
@@ -314,6 +467,156 @@ fn validate_device_string(field: &str, value: &str) -> Result<(), String> {
     }
     if value.chars().any(|c| c.is_control() || c == '\0') {
         return Err(format!("{field} contains invalid control characters"));
+    }
+    Ok(())
+}
+
+/// Effective modifier bits of a binding, folding the explicit `shift` flag
+/// into the Shift bit so `{ shift: true }` and `{ mod: 4 }` compare equal.
+fn effective_modifier(binding: &KeyBinding) -> u32 {
+    let base = binding.modifier.unwrap_or(0);
+    match binding.shift {
+        Some(true) => base | KEYBINDING_MOD_SHIFT,
+        Some(false) => base & !KEYBINDING_MOD_SHIFT,
+        None => base,
+    }
+}
+
+/// The canonical chord of a binding: the physical code or logical key plus
+/// its effective modifier bits. `None` when the binding has no token (the
+/// exact-one-of rule is enforced separately).
+fn binding_chord(binding: &KeyBinding) -> Option<(String, u32)> {
+    let token = binding.code.clone().or_else(|| binding.key.clone())?;
+    Some((token, effective_modifier(binding)))
+}
+
+/// Validate a keybinding command id (the map key). Unknown command ids are
+/// deliberately accepted — the map is forward-compatible with commands added
+/// by newer frontends — so only shape is checked here.
+fn validate_keybinding_command_id(command_id: &str) -> Result<(), String> {
+    if command_id.is_empty() {
+        return Err("keybindings: command id must not be empty".into());
+    }
+    if command_id.len() > KEYBINDING_COMMAND_MAX_LEN {
+        return Err(format!(
+            "keybindings: command id too long (max {KEYBINDING_COMMAND_MAX_LEN} characters)"
+        ));
+    }
+    if command_id.chars().any(|c| c.is_control() || c == '\0') {
+        return Err("keybindings: command id contains invalid control characters".into());
+    }
+    Ok(())
+}
+
+/// Validate one keybinding. Rules:
+/// - exactly one of `code` / `key` must be present;
+/// - `code` is a conservative `KeyboardEvent.code` allowlist (a letter
+///   followed by letters/digits: `KeyA`, `Digit1`, `F5`, `Space`, ...);
+/// - `key` is any 1–32 char string without control characters;
+/// - `mod` is a bitmask in 0..=15 (Ctrl=1, Alt=2, Shift=4, Meta=8);
+/// - an explicit `shift` must agree with the Shift bit of `mod`.
+fn validate_keybinding(binding: &KeyBinding) -> Result<(), String> {
+    match (&binding.code, &binding.key) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "keybindings: a binding must have exactly one of `code` or `key`, not both".into(),
+            )
+        }
+        (None, None) => {
+            return Err("keybindings: a binding must have exactly one of `code` or `key`".into())
+        }
+        _ => {}
+    }
+    if let Some(code) = &binding.code {
+        if code.is_empty() || code.len() > KEYBINDING_TOKEN_MAX_LEN {
+            return Err(format!(
+                "keybindings: `code` must be 1..={KEYBINDING_TOKEN_MAX_LEN} characters"
+            ));
+        }
+        let mut chars = code.chars();
+        let starts_with_letter = chars
+            .next()
+            .map(|c| c.is_ascii_alphabetic())
+            .unwrap_or(false);
+        let rest_is_alphanumeric = chars.all(|c| c.is_ascii_alphanumeric());
+        if !starts_with_letter || !rest_is_alphanumeric {
+            return Err(format!(
+                "keybindings: `code` {code:?} is not a valid key code"
+            ));
+        }
+    }
+    if let Some(key) = &binding.key {
+        if key.is_empty() || key.len() > KEYBINDING_TOKEN_MAX_LEN {
+            return Err(format!(
+                "keybindings: `key` must be 1..={KEYBINDING_TOKEN_MAX_LEN} characters"
+            ));
+        }
+        if key.chars().any(|c| c.is_control() || c == '\0') {
+            return Err("keybindings: `key` contains invalid control characters".into());
+        }
+    }
+    if let Some(modifier) = binding.modifier {
+        if modifier > KEYBINDING_MOD_ALL {
+            return Err(format!(
+                "keybindings: `mod` must be a bitmask of 0..={KEYBINDING_MOD_ALL} \
+                 (Ctrl=1, Alt=2, Shift=4, Meta=8), got {modifier}"
+            ));
+        }
+    }
+    if let Some(shift) = binding.shift {
+        // Consistency is only meaningful when both fields are present; a bare
+        // `shift` (with `mod` absent) is the whole modifier spec and is valid.
+        if let Some(modifier) = binding.modifier {
+            let raw_shift_bit = modifier & KEYBINDING_MOD_SHIFT != 0;
+            if shift && !raw_shift_bit {
+                return Err(
+                    "keybindings: `shift: true` conflicts with `mod` (missing Shift bit)".into(),
+                );
+            }
+            if !shift && raw_shift_bit {
+                return Err(
+                    "keybindings: `shift: false` conflicts with `mod` (Shift bit set)".into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate the persisted keybinding map: bounded map size, bounded per-command
+/// binding count, per-entry shape, and duplicate-chord rejection (no chord may
+/// appear twice — within one command or across commands). Empty vectors are
+/// valid: they explicitly unbind the command.
+fn validate_keybindings(keybindings: &HashMap<String, Vec<KeyBinding>>) -> Result<(), String> {
+    if keybindings.len() > KEYBINDINGS_MAX {
+        return Err(format!(
+            "keybindings exceeds max of {KEYBINDINGS_MAX} entries"
+        ));
+    }
+    for (command_id, bindings) in keybindings {
+        validate_keybinding_command_id(command_id)?;
+        if bindings.len() > KEYBINDINGS_PER_COMMAND_MAX {
+            return Err(format!(
+                "keybindings: {command_id:?} exceeds max of {KEYBINDINGS_PER_COMMAND_MAX} bindings"
+            ));
+        }
+        for binding in bindings {
+            validate_keybinding(binding)?;
+        }
+    }
+    let mut chord_owners: HashMap<(String, u32), &str> = HashMap::new();
+    for (command_id, bindings) in keybindings {
+        for binding in bindings {
+            let Some(chord) = binding_chord(binding) else {
+                continue; // exact-one-of violations were already rejected above.
+            };
+            if let Some(owner) = chord_owners.insert(chord, command_id) {
+                return Err(format!(
+                    "keybindings: {command_id:?} conflicts with {owner:?}: \
+                     the same key with the same modifiers is already bound"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -420,6 +723,8 @@ pub fn validate_settings(settings: &AppSettings) -> Result<(), String> {
             return Err(format!("plugin_directories[{i}] is not a valid path"));
         }
     }
+
+    validate_keybindings(&settings.keybindings)?;
 
     Ok(())
 }
@@ -1421,5 +1726,505 @@ mod tests {
         assert_eq!(format_utc_timestamp(1_700_000_000), "20231114T221320Z");
         assert_eq!(format_utc_timestamp(86_399), "19700101T235959Z");
         assert_eq!(format_utc_timestamp(86_400), "19700102T000000Z");
+    }
+
+    // ---- Editable keybindings (additive v2 field) ----
+
+    fn binding(
+        code: Option<&str>,
+        key: Option<&str>,
+        modifier: Option<u32>,
+        shift: Option<bool>,
+    ) -> KeyBinding {
+        KeyBinding {
+            code: code.map(str::to_string),
+            key: key.map(str::to_string),
+            modifier,
+            shift,
+        }
+    }
+
+    /// One binding per command (wrapped in a one-element vector).
+    fn binding_map(entries: Vec<(&str, KeyBinding)>) -> HashMap<String, Vec<KeyBinding>> {
+        entries
+            .into_iter()
+            .map(|(id, b)| (id.to_string(), vec![b]))
+            .collect()
+    }
+
+    /// Explicit per-command binding vectors (multiple or empty).
+    fn binding_map_multi(
+        entries: Vec<(&str, Vec<KeyBinding>)>,
+    ) -> HashMap<String, Vec<KeyBinding>> {
+        entries
+            .into_iter()
+            .map(|(id, bs)| (id.to_string(), bs))
+            .collect()
+    }
+
+    #[test]
+    fn keybindings_default_is_empty_map() {
+        assert!(AppSettings::default().keybindings.is_empty());
+        assert!(validate_settings(&AppSettings::default()).is_ok());
+    }
+
+    #[test]
+    fn missing_keybindings_key_on_load_defaults_to_empty_map() {
+        let raw = r#"{
+          "schema_version": 2,
+          "audio_device": null,
+          "preferences": {
+            "ui_scale": 100,
+            "start_with_windows": false,
+            "minimize_to_system_tray": true,
+            "hardware_acceleration": true
+          },
+          "plugin_directories": ["C:\\Program Files\\Common Files\\VST3"],
+          "setup": { "completed": true, "skipped": false },
+          "tutorial": { "completed": false, "skipped": false, "current_step": 0 }
+        }"#;
+        let s = parse_settings_json(raw);
+        assert!(s.keybindings.is_empty());
+    }
+
+    #[test]
+    fn keybindings_round_trip_through_save_and_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let settings = AppSettings {
+            keybindings: binding_map_multi(vec![
+                (
+                    "graph.toggle_bypass",
+                    vec![
+                        binding(Some("KeyB"), None, Some(KEYBINDING_MOD_CTRL), None),
+                        binding(None, Some("b"), None, None),
+                    ],
+                ),
+                (
+                    "graph.delete_selection",
+                    vec![binding(
+                        None,
+                        Some("Delete"),
+                        Some(KEYBINDING_MOD_SHIFT),
+                        None,
+                    )],
+                ),
+                // An explicit empty vector is preserved: the command is unbound.
+                ("graph.mute_all", vec![]),
+            ]),
+            ..Default::default()
+        };
+        let saved = save_settings(&path, &settings).expect("save");
+        assert_eq!(saved.keybindings, settings.keybindings);
+        // The canonical shape on disk is arrays per command, including the
+        // empty vector for the explicitly unbound command.
+        let raw = fs::read_to_string(&path).expect("read saved");
+        assert!(raw.contains("\"graph.toggle_bypass\": ["), "got {raw}");
+        assert!(raw.contains("\"graph.mute_all\": []"), "got {raw}");
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.keybindings, settings.keybindings);
+    }
+
+    #[test]
+    fn serde_writes_mod_key_and_round_trips_binding() {
+        // The JSON key for modifiers is the reserved word `mod`.
+        let b = binding(Some("KeyA"), None, Some(1), Some(false));
+        let json = serde_json::to_string(&b).unwrap();
+        assert!(json.contains("\"mod\":1"), "got {json}");
+        assert!(json.contains("\"code\":\"KeyA\""), "got {json}");
+        assert!(json.contains("\"shift\":false"), "got {json}");
+
+        let parsed: KeyBinding =
+            serde_json::from_str(r#"{"code":"KeyA","mod":1,"shift":false}"#).unwrap();
+        assert_eq!(parsed, b);
+
+        // Absent fields stay absent on save (skip_serializing_if).
+        let sparse = binding(Some("KeyB"), None, None, None);
+        let json = serde_json::to_string(&sparse).unwrap();
+        assert_eq!(json, r#"{"code":"KeyB"}"#);
+    }
+
+    #[test]
+    fn settings_update_omitted_keybindings_preserves_prior_map() {
+        let prior = binding_map(vec![(
+            "graph.toggle_bypass",
+            binding(Some("KeyB"), None, None, None),
+        )]);
+        let update = SettingsUpdate::default();
+        assert_eq!(update.keybindings, None);
+        let merged = update.into_settings(String::new(), None, prior.clone());
+        assert_eq!(merged.keybindings, prior);
+    }
+
+    #[test]
+    fn settings_update_explicit_empty_map_resets_overrides() {
+        let prior = binding_map(vec![(
+            "graph.toggle_bypass",
+            binding(Some("KeyB"), None, None, None),
+        )]);
+        let update = SettingsUpdate {
+            keybindings: Some(HashMap::new()),
+            ..Default::default()
+        };
+        let merged = update.into_settings(String::new(), None, prior);
+        assert!(merged.keybindings.is_empty());
+    }
+
+    #[test]
+    fn settings_update_submitted_map_replaces_prior() {
+        let prior = binding_map(vec![("a", binding(Some("KeyA"), None, None, None))]);
+        let replacement = binding_map(vec![("b", binding(None, Some("b"), None, None))]);
+        let update = SettingsUpdate {
+            keybindings: Some(replacement.clone()),
+            ..Default::default()
+        };
+        let merged = update.into_settings(String::new(), None, prior);
+        assert_eq!(merged.keybindings, replacement);
+    }
+
+    #[test]
+    fn unrelated_update_preserves_keybindings_audio_device_and_active_preset() {
+        let prior_audio = Some(AudioDeviceConfig {
+            backend: crate::audio_config::DeviceBackend::Asio,
+            juce_type_name: "ASIO".to_string(),
+            display_name: "Driver".to_string(),
+            input_endpoint_id: None,
+            output_endpoint_id: None,
+            container_id: None,
+            input_endpoint_name: None,
+            output_endpoint_name: None,
+            sample_rate_hz: None,
+            buffer_size_samples: None,
+            auto_reconnect: true,
+            last_layout_fingerprint: None,
+        });
+        let prior_keybindings = binding_map(vec![
+            ("a", binding(Some("KeyA"), None, None, None)),
+            ("b", binding(None, Some("b"), None, None)),
+        ]);
+        let update = SettingsUpdate::default();
+        let merged = update.into_settings(
+            "My Preset".to_string(),
+            prior_audio.clone(),
+            prior_keybindings.clone(),
+        );
+        assert_eq!(merged.keybindings, prior_keybindings);
+        assert_eq!(merged.audio_device, prior_audio);
+        assert_eq!(merged.active_preset, "My Preset");
+    }
+
+    #[test]
+    fn rejects_binding_with_both_code_and_key() {
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![("a", binding(Some("KeyA"), Some("a"), None, None))]);
+        let err = validate_settings(&s).unwrap_err();
+        assert!(err.contains("exactly one of `code` or `key`"), "got {err}");
+    }
+
+    #[test]
+    fn rejects_binding_without_code_or_key() {
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![("a", binding(None, None, Some(1), None))]);
+        let err = validate_settings(&s).unwrap_err();
+        assert!(err.contains("exactly one of `code` or `key`"), "got {err}");
+    }
+
+    #[test]
+    fn rejects_code_outside_allowlist() {
+        for bad in ["Key A", "key-a", "1Key", "Key.A", "Space!", ""] {
+            let mut s = AppSettings::default();
+            s.keybindings = binding_map(vec![("a", binding(Some(bad), None, None, None))]);
+            assert!(validate_settings(&s).is_err(), "code {bad:?} accepted");
+        }
+        // Valid KeyboardEvent.code shapes pass.
+        for good in ["KeyA", "Digit1", "F5", "Space", "NumpadAdd", "ShiftLeft"] {
+            let mut s = AppSettings::default();
+            s.keybindings = binding_map(vec![("a", binding(Some(good), None, None, None))]);
+            assert!(validate_settings(&s).is_ok(), "code {good:?} rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_key_with_control_characters() {
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![("a", binding(None, Some("bad\nkey"), None, None))]);
+        let err = validate_settings(&s).unwrap_err();
+        assert!(err.contains("control characters"), "got {err}");
+    }
+
+    #[test]
+    fn rejects_modifier_out_of_range() {
+        for bad in [16u32, u32::MAX] {
+            let mut s = AppSettings::default();
+            s.keybindings = binding_map(vec![("a", binding(Some("KeyA"), None, Some(bad), None))]);
+            let err = validate_settings(&s).unwrap_err();
+            assert!(err.contains("bitmask"), "got {err}");
+        }
+        // 0..=15 (all four bits) are valid.
+        for good in [0u32, 1, 4, 15] {
+            let mut s = AppSettings::default();
+            s.keybindings = binding_map(vec![("a", binding(Some("KeyA"), None, Some(good), None))]);
+            assert!(validate_settings(&s).is_ok(), "mod {good} rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_shift_modifier_conflict() {
+        // shift: true but mod lacks the Shift bit.
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![(
+            "a",
+            binding(Some("KeyA"), None, Some(1), Some(true)),
+        )]);
+        let err = validate_settings(&s).unwrap_err();
+        assert!(err.contains("conflicts"), "got {err}");
+
+        // shift: false but mod has the Shift bit.
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![(
+            "a",
+            binding(Some("KeyA"), None, Some(4), Some(false)),
+        )]);
+        assert!(validate_settings(&s).is_err());
+
+        // Consistent combinations pass.
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![
+            ("a", binding(Some("KeyA"), None, Some(4), Some(true))),
+            ("b", binding(Some("KeyB"), None, Some(0), Some(false))),
+            ("c", binding(Some("KeyC"), None, None, Some(true))),
+        ]);
+        assert!(validate_settings(&s).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_chords() {
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![
+            ("a", binding(Some("KeyA"), None, Some(1), None)),
+            ("b", binding(Some("KeyA"), None, Some(1), None)),
+        ]);
+        let err = validate_settings(&s).unwrap_err();
+        assert!(err.contains("conflicts"), "got {err}");
+    }
+
+    #[test]
+    fn duplicate_chord_detection_folds_shift_into_mod() {
+        // `shift: true` and `mod: 4` are the same chord.
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![
+            ("a", binding(Some("KeyA"), None, Some(4), None)),
+            ("b", binding(Some("KeyA"), None, None, Some(true))),
+        ]);
+        assert!(validate_settings(&s).is_err());
+
+        // Different modifier sets are different chords.
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![
+            ("a", binding(Some("KeyA"), None, Some(1), None)),
+            ("b", binding(Some("KeyA"), None, Some(2), None)),
+        ]);
+        assert!(validate_settings(&s).is_ok());
+
+        // Physical code and logical key namespaces are distinct chords.
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![
+            ("a", binding(Some("KeyA"), None, None, None)),
+            ("b", binding(None, Some("a"), None, None)),
+        ]);
+        assert!(validate_settings(&s).is_ok());
+    }
+
+    #[test]
+    fn rejects_too_many_keybindings() {
+        let mut s = AppSettings::default();
+        s.keybindings = (0..=KEYBINDINGS_MAX)
+            .map(|i| {
+                (
+                    format!("cmd.{i}"),
+                    vec![binding(Some("KeyA"), None, None, None)],
+                )
+            })
+            .collect();
+        let err = validate_settings(&s).unwrap_err();
+        assert!(err.contains("exceeds max"), "got {err}");
+
+        let mut s = AppSettings::default();
+        s.keybindings = (0..KEYBINDINGS_MAX)
+            .map(|i| {
+                (
+                    format!("cmd.{i}"),
+                    vec![binding(Some(&format!("Key{i}")), None, None, None)],
+                )
+            })
+            .collect();
+        assert!(validate_settings(&s).is_ok());
+    }
+
+    #[test]
+    fn rejects_oversized_or_control_command_ids() {
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![(
+            &"x".repeat(KEYBINDING_COMMAND_MAX_LEN + 1),
+            binding(Some("KeyA"), None, None, None),
+        )]);
+        let err = validate_settings(&s).unwrap_err();
+        assert!(err.contains("command id too long"), "got {err}");
+
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![("bad\nid", binding(Some("KeyA"), None, None, None))]);
+        let err = validate_settings(&s).unwrap_err();
+        assert!(err.contains("control characters"), "got {err}");
+    }
+
+    #[test]
+    fn unknown_command_ids_are_forward_compatible() {
+        // Deliberate: command ids are not allowlisted so newer frontends can
+        // bind new commands against an older backend without data loss.
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map(vec![(
+            "future.command.not.known.to.this.build",
+            binding(None, Some("F24"), None, None),
+        )]);
+        assert!(validate_settings(&s).is_ok());
+    }
+
+    #[test]
+    fn empty_binding_vector_means_explicitly_unbound() {
+        // An explicit empty array is valid and distinct from a missing entry:
+        // it unbinds the command instead of leaving the app default in place.
+        let mut s = AppSettings::default();
+        s.keybindings =
+            HashMap::from([("graph.toggle_bypass".to_string(), Vec::<KeyBinding>::new())]);
+        assert!(validate_settings(&s).is_ok());
+
+        // And it round-trips through save/load as an explicit empty array.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let saved = save_settings(&path, &s).expect("save");
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("\"graph.toggle_bypass\": []"), "got {raw}");
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.keybindings, saved.keybindings);
+        assert!(loaded.keybindings["graph.toggle_bypass"].is_empty());
+    }
+
+    #[test]
+    fn rejects_more_than_two_bindings_per_command() {
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map_multi(vec![(
+            "graph.toggle_bypass",
+            vec![
+                binding(Some("KeyB"), None, None, None),
+                binding(None, Some("b"), None, None),
+                binding(Some("KeyC"), None, None, None),
+            ],
+        )]);
+        let err = validate_settings(&s).unwrap_err();
+        assert!(err.contains("exceeds max of 2 bindings"), "got {err}");
+    }
+
+    #[test]
+    fn allows_up_to_two_bindings_per_command() {
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map_multi(vec![(
+            "graph.toggle_bypass",
+            vec![
+                binding(Some("KeyB"), None, Some(KEYBINDING_MOD_CTRL), None),
+                binding(Some("KeyB"), None, Some(KEYBINDING_MOD_ALT), None),
+            ],
+        )]);
+        assert!(validate_settings(&s).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_chord_within_one_command() {
+        // The same chord bound twice in one command is a conflict, not an
+        // alternate binding.
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map_multi(vec![(
+            "graph.toggle_bypass",
+            vec![
+                binding(Some("KeyB"), None, Some(1), None),
+                binding(Some("KeyB"), None, Some(1), None),
+            ],
+        )]);
+        let err = validate_settings(&s).unwrap_err();
+        assert!(err.contains("conflicts"), "got {err}");
+    }
+
+    #[test]
+    fn distinct_chords_within_one_command_are_allowed() {
+        let mut s = AppSettings::default();
+        s.keybindings = binding_map_multi(vec![(
+            "graph.toggle_bypass",
+            vec![
+                binding(Some("KeyB"), None, None, None),
+                binding(None, Some("b"), None, None),
+            ],
+        )]);
+        assert!(validate_settings(&s).is_ok());
+    }
+
+    #[test]
+    fn legacy_single_object_keybindings_migrate_on_load() {
+        // Documents written by the pre-array implementation stored one binding
+        // object per command; they load as one-element arrays, never dropped.
+        let raw = r#"{
+          "schema_version": 2,
+          "audio_device": null,
+          "keybindings": {
+            "graph.toggle_bypass": { "code": "KeyB", "mod": 1 },
+            "graph.mute_all": { "key": "m", "shift": true }
+          }
+        }"#;
+        let s = parse_settings_json(raw);
+        assert_eq!(
+            s.keybindings["graph.toggle_bypass"],
+            vec![binding(Some("KeyB"), None, Some(1), None)]
+        );
+        assert_eq!(
+            s.keybindings["graph.mute_all"],
+            vec![binding(None, Some("m"), None, Some(true))]
+        );
+    }
+
+    #[test]
+    fn settings_update_accepts_arrays_null_and_legacy_shape() {
+        // Canonical array shape, including an explicit empty (unbound) array.
+        let raw = r#"{
+          "keybindings": {
+            "graph.toggle_bypass": [
+              { "code": "KeyB", "mod": 1 },
+              { "key": "b", "shift": true }
+            ],
+            "graph.mute_all": []
+          }
+        }"#;
+        let update: SettingsUpdate = serde_json::from_str(raw).unwrap();
+        let keybindings = update.keybindings.expect("keybindings present");
+        assert_eq!(
+            keybindings["graph.toggle_bypass"],
+            vec![
+                binding(Some("KeyB"), None, Some(1), None),
+                binding(None, Some("b"), None, Some(true)),
+            ]
+        );
+        assert!(keybindings["graph.mute_all"].is_empty());
+
+        // Explicit null keeps the patch-preserves semantics.
+        let update: SettingsUpdate = serde_json::from_str(r#"{"keybindings": null}"#).unwrap();
+        assert_eq!(update.keybindings, None);
+
+        // Legacy single-object shape is accepted and migrated to a vector.
+        let raw = r#"{
+          "keybindings": { "graph.toggle_bypass": { "code": "KeyB", "mod": 1 } }
+        }"#;
+        let update: SettingsUpdate = serde_json::from_str(raw).unwrap();
+        let keybindings = update.keybindings.expect("keybindings present");
+        assert_eq!(
+            keybindings["graph.toggle_bypass"],
+            vec![binding(Some("KeyB"), None, Some(1), None)]
+        );
     }
 }

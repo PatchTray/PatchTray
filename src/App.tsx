@@ -24,8 +24,8 @@ import { GraphCanvas } from "./components/GraphCanvas";
 import {
   FREE_TIER_VST3_NODE_LIMIT,
 } from "./constants";
-import type { AppSettings, DeviceBinding, PatchNodeData, SettingsUpdate, TutorialState } from "./types";
-import { DEFAULT_APP_SETTINGS, DEFAULT_TUTORIAL_STATE } from "./types";
+import type { AppSettings, DeviceBinding, KeyBinding, PatchNodeData, SettingsUpdate, TutorialState } from "./types";
+import { DEFAULT_APP_SETTINGS, DEFAULT_TUTORIAL_STATE, KEYBINDING_MOD } from "./types";
 import { TutorialChrome } from "./tutorial/TutorialChrome";
 import { useTutorialBridge } from "./tutorial/useTutorialBridge";
 import { serializeGraph, graphSignature } from "./utils/graphUtils";
@@ -45,6 +45,191 @@ import { useGraphViewport } from "./app/hooks/useGraphViewport";
 import { useAudioSessionSync } from "./app/hooks/useAudioSessionSync";
 import { usePresets } from "./app/hooks/usePresets";
 import { useIoNodes } from "./app/hooks/useIoNodes";
+import { useGraphCommands } from "./app/hooks/useGraphCommands";
+import { useGraphShortcuts } from "./app/hooks/useGraphShortcuts";
+import {
+  detectGraphPlatform,
+  formatGraphShortcut,
+  GRAPH_COMMAND_IDS,
+  resolveGraphShortcutBindings,
+  validateGraphShortcutBinding,
+  type GraphCommandId,
+  type GraphPlatform,
+  type GraphShortcutBinding,
+  type GraphShortcutMap,
+  type GraphShortcutOverrides,
+} from "./app/graphCommands";
+import { createPluginNodeId } from "./app/graphCommands";
+
+/* ---------------------------------------------------------------------- */
+/* Graph-shortcut persistence bridge                                      */
+/*                                                                        */
+/* `AppSettings.keybindings` uses the backend's numeric modifier bitmask   */
+/* (`KeyBinding.mod`: Ctrl=1, Alt=2, Shift=4, Meta=8) with 0–2 bindings    */
+/* per command id (an empty array explicitly unbinds the command); the     */
+/* runtime graph keymap uses abstract `GraphShortcutBinding` rows          */
+/* (`mod: boolean` for the platform's primary modifier, `shift: boolean`)  */
+/* in sparse `GraphShortcutOverrides`. These pure helpers convert both     */
+/* directions without ever casting through any.                            */
+/* ---------------------------------------------------------------------- */
+
+/**
+ * Convert one persisted `KeyBinding` (numeric modifier bitmask) into an
+ * abstract graph binding for `platform`, or `null` when the entry cannot be
+ * represented: both/neither of code/key, any unsupported secondary modifier
+ * bit (Alt, or the non-primary Ctrl/Meta), or an explicit `shift` flag that
+ * contradicts the Shift bit. `mod` 0 is accepted and yields a bare binding.
+ */
+function persistedBindingToGraph(
+  persisted: KeyBinding,
+  platform: GraphPlatform,
+): GraphShortcutBinding | null {
+  const hasCode = typeof persisted.code === "string" && persisted.code.length > 0;
+  const hasKey = typeof persisted.key === "string" && persisted.key.length > 0;
+  if (hasCode === hasKey) return null; // exactly one of code/key is required
+
+  const primaryBit = platform === "mac" ? KEYBINDING_MOD.META : KEYBINDING_MOD.CTRL;
+  const allowedBits = primaryBit | KEYBINDING_MOD.SHIFT;
+  const bits = typeof persisted.mod === "number" ? persisted.mod : 0;
+  if ((bits & ~allowedBits) !== 0) return null; // Alt / non-primary bit unsupported
+  const shift = (bits & KEYBINDING_MOD.SHIFT) !== 0;
+  if (persisted.shift !== undefined && persisted.shift !== shift) return null;
+
+  return {
+    ...(hasCode ? { code: persisted.code } : { key: persisted.key }),
+    mod: (bits & primaryBit) !== 0,
+    shift,
+  };
+}
+
+/**
+ * Build the runtime override table from a persisted map.
+ *
+ * Only known graph command IDs are considered (the backend deliberately keeps
+ * unknown ids for forward compatibility, but the runtime cannot use them).
+ * Each command's array is converted entry by entry: `[]` survives as an
+ * explicit unbound override, and individual entries that fail conversion or
+ * `validateGraphShortcutBinding` — including conflicts with the built-in
+ * defaults or already-accepted rows — are dropped defensively without
+ * discarding valid sibling entries, so no invalid runtime binding ever
+ * reaches the matcher.
+ */
+function hydrateGraphShortcutOverrides(
+  persisted: Record<string, KeyBinding[]> | undefined,
+  platform: GraphPlatform,
+): GraphShortcutOverrides {
+  const overrides: GraphShortcutOverrides = {};
+  if (!persisted) return overrides;
+  // Accept rows in GRAPH_COMMAND_IDS order against an accumulating view so
+  // the conflict check sees previously accepted rows (first valid row wins).
+  let resolved = resolveGraphShortcutBindings({}, platform);
+  for (const commandId of GRAPH_COMMAND_IDS) {
+    const entries = persisted[commandId];
+    if (!Array.isArray(entries)) continue;
+    if (entries.length === 0) {
+      // An empty persisted array is an explicit unbind: keep it, don't fall
+      // back to the built-in default binding. Resolve it into the view too,
+      // so later rows are not rejected against this command's now-removed
+      // built-in defaults (mirroring runtime resolution).
+      overrides[commandId] = [];
+      resolved = resolveGraphShortcutBindings(overrides, platform);
+      continue;
+    }
+    const row: GraphShortcutBinding[] = [];
+    for (const entry of entries) {
+      const binding = persistedBindingToGraph(entry, platform);
+      if (binding === null) continue;
+      // Drop same-chord duplicates inside one row and conflicts with the
+      // defaults / previously accepted rows.
+      if (row.some((existing) => bindingIdentity(existing) === bindingIdentity(binding))) continue;
+      if (validateGraphShortcutBinding(binding, commandId, resolved, platform) !== null) continue;
+      row.push(binding);
+    }
+    if (row.length === 0) continue;
+    overrides[commandId] = row;
+    resolved = resolveGraphShortcutBindings(overrides, platform);
+  }
+  return overrides;
+}
+
+/** Structural identity of one binding; `platforms` is metadata, not identity. */
+function bindingIdentity(binding: GraphShortcutBinding): string {
+  return [
+    binding.code ?? "",
+    binding.key ?? "",
+    binding.mod ? "mod" : "",
+    binding.shift ? "shift" : "",
+  ].join("|");
+}
+
+/** Copy of one binding without `platforms` metadata (overrides never carry it). */
+function withoutPlatforms(binding: GraphShortcutBinding): GraphShortcutBinding {
+  return binding.platforms === undefined
+    ? binding
+    : { code: binding.code, key: binding.key, mod: binding.mod, shift: binding.shift };
+}
+
+/** Order-sensitive row equality, mirroring the matcher's first-match order. */
+function sameBindingRow(
+  left: readonly GraphShortcutBinding[],
+  right: readonly GraphShortcutBinding[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every((binding, index) => bindingIdentity(binding) === bindingIdentity(right[index]))
+  );
+}
+
+/**
+ * Diff the UI's full effective map against the platform-resolved defaults
+ * into sparse overrides: equal rows are omitted, `[]` rows stay explicitly
+ * unbound, and changed rows are kept with `platforms` stripped.
+ */
+function effectiveMapToOverrides(
+  effective: GraphShortcutMap,
+  platform: GraphPlatform,
+): GraphShortcutOverrides {
+  const defaults = resolveGraphShortcutBindings({}, platform);
+  const overrides: GraphShortcutOverrides = {};
+  for (const commandId of GRAPH_COMMAND_IDS) {
+    const row = (effective[commandId] ?? []).map(withoutPlatforms);
+    if (sameBindingRow(row, defaults[commandId])) continue;
+    overrides[commandId] = row;
+  }
+  return overrides;
+}
+
+/**
+ * Project runtime overrides onto the backend's sparse map: every graph
+ * binding in a row (up to two, the UI's cap) becomes one persisted
+ * `KeyBinding`, and an explicitly unbound row stays `[commandId]: []` rather
+ * than being omitted, so the unbind survives reloads. Abstract `mod` folds
+ * into the platform's numeric primary bit; Shift joins the bitmask.
+ */
+function overridesToPersisted(
+  overrides: GraphShortcutOverrides,
+  platform: GraphPlatform,
+): Record<string, KeyBinding[]> {
+  const primaryBit = platform === "mac" ? KEYBINDING_MOD.META : KEYBINDING_MOD.CTRL;
+  const persisted: Record<string, KeyBinding[]> = {};
+  for (const commandId of GRAPH_COMMAND_IDS) {
+    const row = overrides[commandId];
+    if (!row) continue;
+    if (row.length === 0) {
+      // Explicit unbound: an empty array is the persisted representation.
+      persisted[commandId] = [];
+      continue;
+    }
+    persisted[commandId] = row.map((binding) => {
+      const mod = (binding.mod ? primaryBit : 0) | (binding.shift ? KEYBINDING_MOD.SHIFT : 0);
+      const entry: KeyBinding = { mod };
+      if (binding.code !== undefined) entry.code = binding.code;
+      else if (binding.key !== undefined) entry.key = binding.key;
+      return entry;
+    });
+  }
+  return persisted;
+}
 
 function App() {
   const {
@@ -80,6 +265,22 @@ function App() {
   const [selectedDevice, setSelectedDevice] = useState("");
   const settingsHydrated = useRef(false);
   const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
+
+  // Graph keyboard shortcuts: reactive overrides hydrated from
+  // settings.json `keybindings`, edited via the settings "keyboard" tab.
+  // `graphShortcutBindings` is the single effective table driving the
+  // matcher and every menu hint; `graphShortcutDefaults` is the
+  // platform-resolved built-in view the settings UI diffs/resets against.
+  const shortcutPlatform = useMemo(() => detectGraphPlatform(), []);
+  const [graphShortcutOverrides, setGraphShortcutOverrides] = useState<GraphShortcutOverrides>({});
+  const graphShortcutDefaults = useMemo(
+    () => resolveGraphShortcutBindings({}, shortcutPlatform),
+    [shortcutPlatform],
+  );
+  const graphShortcutBindings = useMemo(
+    () => resolveGraphShortcutBindings(graphShortcutOverrides, shortcutPlatform),
+    [graphShortcutOverrides, shortcutPlatform],
+  );
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showSetupWizard, setShowSetupWizard] = useState<boolean | null>(null);
@@ -168,6 +369,14 @@ function App() {
     updateParamGrid,
     addParamPage,
     attachPluginCallbacks,
+    deleteGraphElementsWithHistory,
+    commitGraphHistory,
+    clearGraphHistory,
+    canUndoGraph,
+    canRedoGraph,
+    undoGraph,
+    redoGraph,
+    capturePluginStates,
     onConnect,
     onReconnectStart,
     onReconnect,
@@ -219,8 +428,10 @@ function App() {
     currentDeviceAffinityRef,
   } = useIoNodes({
     nodes,
+    nodesRef,
     setNodes,
-    setEdges,
+    deleteGraphElementsWithHistory,
+    onBeforeGraphMutation: commitGraphHistory,
     deviceCapabilities,
     deviceDriverName: deviceState.driver_name,
     selectedDevice,
@@ -276,10 +487,17 @@ function App() {
       // Preserve setup gate across partial preference writes.
       setup: patch.setup ?? prev.setup ?? DEFAULT_APP_SETTINGS.setup,
       tutorial: patch.tutorial ?? prev.tutorial ?? DEFAULT_APP_SETTINGS.tutorial,
+      // Always carry the keybinding map: the backend's patch semantics make
+      // the submitted map replace (or with `{}` reset) the persisted one, so
+      // unrelated saves must echo the current map to keep it intact.
+      keybindings: patch.keybindings ?? prev.keybindings,
     };
     try {
       const saved = await invoke<AppSettings>("update_settings", { next });
       settingsRef.current = saved;
+      // Backend-echoed keybindings are authoritative: re-hydrate runtime
+      // overrides so the matcher/menu hints never go stale after any save.
+      setGraphShortcutOverrides(hydrateGraphShortcutOverrides(saved.keybindings, shortcutPlatform));
       // Keep UI in sync with server-side clamp/normalize.
       if (saved.audio_device?.display_name) setSelectedDevice(saved.audio_device.display_name);
       setUiScale(saved.preferences.ui_scale);
@@ -289,11 +507,12 @@ function App() {
       setMatchDeviceSampleRateOnStartup(saved.preferences.match_device_sample_rate_on_startup !== false);
       setPluginDirs(saved.plugin_directories);
       setTutorialState(saved.tutorial ?? DEFAULT_TUTORIAL_STATE);
+      return saved;
     } catch (e) {
       console.error("Failed to persist settings:", e);
       showToast("failed to save settings: " + String(e).toLowerCase(), { type: "error" });
     }
-  }, [showToast, setTutorialState]);
+  }, [showToast, setTutorialState, shortcutPlatform]);
 
   /** Persist a tutorial-state patch through the settings pipeline. */
   const persistTutorial = useCallback((patch: Partial<TutorialState>) => {
@@ -318,6 +537,9 @@ function App() {
     // Single stereo/mono port per side — the handle id is always "out-stereo" (input node) or "in-stereo" (output node).
     const configuredNode = nodes.find((node) => node.id === nodeId);
     if (!configuredNode) return;
+    // Port binding is a persisted graph edit: one history entry, committed
+    // after the target is located and before any node/edge mutation.
+    commitGraphHistory();
     const activeHandle = configuredNode.data.type === "input" ? "out-stereo" : "in-stereo";
     const activeHandles = new Set<string>([activeHandle]);
 
@@ -356,7 +578,7 @@ function App() {
     if (configuredNode.data.type === "input" || configuredNode.data.type === "output") {
       tutorial.notifyPortSaved(configuredNode.data.type, binding.channels.length);
     }
-  }, [nodes, setNodes, setEdges, tutorial]);
+  }, [nodes, setNodes, setEdges, tutorial, commitGraphHistory]);
 
   const configNode = useMemo(() => {
     return nodes.find((n) => n.id === portConfigNodeId);
@@ -449,6 +671,7 @@ function App() {
         try {
           const settings = await invoke<AppSettings>("get_settings");
           settingsRef.current = settings;
+          setGraphShortcutOverrides(hydrateGraphShortcutOverrides(settings.keybindings, shortcutPlatform));
           setTutorialState(settings.tutorial ?? DEFAULT_TUTORIAL_STATE);
           const savedDevice = (settings.audio_device?.display_name ?? "").trim();
           if (savedDevice) setSelectedDevice(savedDevice);
@@ -553,9 +776,10 @@ function App() {
   });
 
   const addPluginByPath = useCallback(async (name: string, path: string, customPosition?: FlowPosition) => {
+    const current = nodesRef.current;
     if (
       !isProActive
-      && nodes.filter((node) => node.data.type === "plugin").length >= FREE_TIER_VST3_NODE_LIMIT
+      && current.filter((node) => node.data.type === "plugin").length >= FREE_TIER_VST3_NODE_LIMIT
     ) {
       await showDialogAlert({
         title: "system // limit",
@@ -565,15 +789,15 @@ function App() {
       setSettingsOpen(true);
       return;
     }
-    const id = `plugin-${Date.now()}`;
+    const id = createPluginNodeId();
     const defaultPosition = (nds: Node<PatchNodeData>[]) => ({
       x: 380,
       y: 140 + nds.filter((node) => node.data.type === "plugin").length * 120
     });
-    setNodes((nds) => [...nds, {
+    const pluginNode: Node<PatchNodeData> = {
       id,
       type: "patch",
-      position: customPosition ?? defaultPosition(nds),
+      position: customPosition ?? defaultPosition(current),
       draggable: true,
       deletable: true,
       data: {
@@ -595,9 +819,15 @@ function App() {
         onSetParam: handleSetParam,
         onRename: renameNode,
       },
-    }]);
+    };
+    // One history entry per add; write refs + state together so rapid
+    // commands always see the freshest graph.
+    commitGraphHistory();
+    const next = [...current, pluginNode];
+    nodesRef.current = next;
+    setNodes(next);
     tutorial.notifyPluginAdded(id);
-  }, [isProActive, nodes, toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, addParamPage, handleSetParam, renameNode, setNodes, showDialogAlert, tutorial]);
+  }, [isProActive, nodesRef, toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, addParamPage, handleSetParam, renameNode, commitGraphHistory, setNodes, showDialogAlert, tutorial]);
 
   const handleAddPluginDir = useCallback((dir: string) => {
     if (pluginDirs.includes(dir)) return;
@@ -813,6 +1043,103 @@ function App() {
     }
   }, [markStartupPolicyComplete, setupFinishing, showToast, setTutorialState, tutorial]);
 
+  // Preset load/clear is a history boundary: both undo and redo stacks reset
+  // whenever presetLoadedEpoch advances (initial epoch 0 is skipped).
+  const lastPresetEpochRef = useRef(presetLoadedEpoch);
+  useEffect(() => {
+    if (lastPresetEpochRef.current === presetLoadedEpoch) return;
+    lastPresetEpochRef.current = presetLoadedEpoch;
+    if (presetLoadedEpoch > 0) {
+      clearGraphHistory();
+    }
+  }, [clearGraphHistory, presetLoadedEpoch]);
+
+  const graphCommands = useGraphCommands({
+    nodesRef,
+    edgesRef,
+    setNodes,
+    setEdges,
+    capturePluginStates,
+    deleteGraphElementsWithHistory,
+    commitGraphHistory,
+    canUndoGraph,
+    canRedoGraph,
+    undoGraph,
+    redoGraph,
+    libraryPlugins,
+    disabledPlugins,
+    isProActive,
+    showDialogAlert,
+    openLicenseSettings,
+    showToast,
+    reactFlowInstance,
+  });
+
+  // Platform-formatted shortcut hints shared by context menus and the keymap.
+  // Derived from the effective (overridden) table so rebinds are reflected
+  // in every menu without duplicating keymap resolution elsewhere.
+  const shortcutHints = useMemo(() => {
+    const hints = {} as Record<GraphCommandId, string[]>;
+    for (const commandId of GRAPH_COMMAND_IDS) {
+      hints[commandId] = formatGraphShortcut(commandId, shortcutPlatform, graphShortcutBindings);
+    }
+    return hints;
+  }, [shortcutPlatform, graphShortcutBindings]);
+
+  // Shortcuts are suppressed while any blocking surface owns the UI: settings,
+  // context menu, port config, setup wizard/intro, recovery, active tutorial.
+  // (Open app dialogs are additionally checked at keypress time via
+  // [role="dialog"].)
+  const shortcutsSuppressed =
+    settingsOpen ||
+    contextMenu !== null ||
+    portConfigNodeId !== null ||
+    showSetupWizard === true ||
+    showSetupIntro ||
+    startupStatus?.recovery_mode === true ||
+    tutorial.state.status === "active";
+
+  const executeGraphCommand = useCallback((command: GraphCommandId) => {
+    graphCommands.commands[command]();
+  }, [graphCommands]);
+
+  /** Rebind/clear one command from the settings UI: diff the emitted full
+   * effective map into sparse overrides, apply them optimistically, then
+   * adopt the backend's authoritative echo after the save (reverting to the
+   * persisted map when the save fails). */
+  const handleGraphShortcutsChange = useCallback(async (
+    _commandId: GraphCommandId,
+    nextBindings: GraphShortcutMap,
+  ) => {
+    const nextOverrides = effectiveMapToOverrides(nextBindings, shortcutPlatform);
+    // Optimistic: the matcher and menu hints switch immediately.
+    setGraphShortcutOverrides(nextOverrides);
+    const saved = await persistSettings({
+      keybindings: overridesToPersisted(nextOverrides, shortcutPlatform),
+    });
+    if (!saved) {
+      // Failed save: the persisted map is still authoritative.
+      setGraphShortcutOverrides(hydrateGraphShortcutOverrides(settingsRef.current.keybindings, shortcutPlatform));
+    }
+  }, [persistSettings, shortcutPlatform]);
+
+  /** Reset every command to its default: clear runtime state immediately and
+   * persist an explicit empty map (backend resets all overrides). */
+  const handleGraphShortcutsResetAll = useCallback(async () => {
+    setGraphShortcutOverrides({});
+    const saved = await persistSettings({ keybindings: {} });
+    if (!saved) {
+      setGraphShortcutOverrides(hydrateGraphShortcutOverrides(settingsRef.current.keybindings, shortcutPlatform));
+    }
+  }, [persistSettings, shortcutPlatform]);
+
+  useGraphShortcuts({
+    execute: executeGraphCommand,
+    suppressed: shortcutsSuppressed,
+    platform: shortcutPlatform,
+    bindings: graphShortcutBindings,
+  });
+
   const contextMenuItems = useContextMenuItems({
     contextMenu,
     nodes,
@@ -822,13 +1149,14 @@ function App() {
     showMiniMap,
     reactFlowInstance,
     userMovedCamera,
-    setEdges,
     setShowMiniMap,
     setSettingsOpen,
     setActiveTab,
     setPortConfigNodeId,
     showDialogConfirm,
     showToast,
+    hints: shortcutHints,
+    hasInMemoryClipboard: graphCommands.hasInMemoryClipboard,
     actions: {
       closeEditor,
       openEditor,
@@ -842,6 +1170,11 @@ function App() {
       clearCanvasToBlank,
       savePreset,
       savePresetAs,
+      cutNode: (id) => { void graphCommands.actions.cutNodes([id]); },
+      copyNode: (id) => { void graphCommands.actions.copyNodes([id]); },
+      duplicateNode: (id) => { void graphCommands.actions.duplicateNodes([id]); },
+      deleteEdge: (id) => { void graphCommands.actions.deleteEdge(id); },
+      pasteAt: (position) => { void graphCommands.actions.pasteAt(position); },
     },
   });
   const statusRunning = deviceState.status === "Running";
@@ -927,6 +1260,10 @@ function App() {
           showMiniMap={showMiniMap}
           onToggleMiniMap={() => { setShowMiniMap((visible) => !visible); }}
           onUserCameraChange={() => { userMovedCamera.current = true; }}
+          onNodeDragStart={() => {
+            userMovedCamera.current = true;
+            commitGraphHistory();
+          }}
         />
       </div>
 
@@ -1041,6 +1378,11 @@ function App() {
             installUpdate();
           }}
           onReplayGuide={() => { setSettingsOpen(false); tutorial.replayGuide(); }}
+          graphShortcutBindings={graphShortcutBindings}
+          graphShortcutDefaults={graphShortcutDefaults}
+          graphShortcutPlatform={shortcutPlatform}
+          onGraphShortcutsChange={handleGraphShortcutsChange}
+          onGraphShortcutsResetAll={handleGraphShortcutsResetAll}
         />
       )}
 

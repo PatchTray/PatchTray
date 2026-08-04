@@ -8,11 +8,16 @@ use crate::license_manager;
 use crate::preset_policy;
 use crate::presets;
 use crate::settings::{self, AppSettings};
-use crate::state::{self, cmd_kind, AppLicenseState, AppSettingsState, EngineState, PendingSave};
+use crate::state::{
+    self, cmd_kind, AppLicenseState, AppSettingsState, EngineState, PendingGraphRequest,
+    PendingSave, GRAPH_REQUEST_BUSY_MESSAGE,
+};
 use crate::state::{ApplyAudioSessionRequest, DeviceCatalogCache};
 use crate::utils;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 use tauri_plugin_autostart::ManagerExt;
 
 /// The launch argument the autostart plugin appends to the HKCU Run entry.
@@ -283,7 +288,11 @@ pub fn get_settings(settings: tauri::State<'_, AppSettingsState>) -> Result<AppS
 /// held document rather than accepted from the caller. `audio_device` follows
 /// patch semantics: a submitted config replaces the selection (validated at
 /// save time against the V2 structural rules), while `None` carries the
-/// currently held selection over unchanged.
+/// currently held selection over unchanged. `keybindings` follows the same
+/// patch semantics: `None` preserves the persisted map, `Some(empty map)`
+/// resets all overrides, and `Some(map)` replaces the map (each command maps
+/// to 0–2 bindings — an empty vector explicitly unbinds it — and every entry
+/// is validated at save time).
 #[tauri::command]
 pub fn update_settings(
     next: settings::SettingsUpdate,
@@ -310,6 +319,7 @@ pub fn update_settings(
     let mut normalized = next.into_settings(
         prior_settings.active_preset.clone(),
         prior_settings.audio_device.clone(),
+        prior_settings.keybindings.clone(),
     );
     settings::normalize_settings(&mut normalized);
     settings::validate_settings(&normalized)?;
@@ -876,6 +886,11 @@ fn record_active_preset(settings_state: &AppSettingsState, new_active: &str) {
 /// Starts an async preset save. Returns immediately after enqueueing GET_GRAPH.
 /// Completion is delivered via the `preset-saved` Tauri event:
 /// `{ "ok": true, "name": "..." }` or `{ "ok": false, "name": "...", "error": "..." }`.
+///
+/// GET_GRAPH has a single in-flight slot shared with `capture_plugin_states`.
+/// A second save/capture while one is pending is rejected with a busy error —
+/// the previous behavior (silently replacing the pending request) could lose
+/// a save.
 #[tauri::command]
 pub fn save_preset(
     name: String,
@@ -885,7 +900,7 @@ pub fn save_preset(
     settings: tauri::State<'_, AppSettingsState>,
 ) -> Result<(), String> {
     // Reject early if the engine is shutting down or in recovery mode, before
-    // mutating `pending_save` or persisting `active_preset`. Otherwise a
+    // mutating the pending slot or persisting `active_preset`. Otherwise a
     // shutdown race would leave dangling pending state and a settings write
     // that the subsequently-rejected `enqueue_engine_command` cannot undo.
     state.lifecycle.ensure_engine_work_allowed()?;
@@ -903,16 +918,25 @@ pub fn save_preset(
         }
     }
 
-    // Hold the pending-save mutex through the non-blocking enqueue so a
-    // concurrent save cannot make rollback ambiguous if the bounded native
-    // queue rejects this request.
-    let mut pending = state.pending_save.lock().map_err(|e| e.to_string())?;
-    let previous_pending = pending.replace(PendingSave {
+    // Hold the pending-graph-request mutex through the non-blocking enqueue so
+    // a concurrent save/capture cannot make rollback ambiguous if the bounded
+    // native queue rejects this request. The slot is never overwritten: a
+    // request already pending gets a clear busy error instead.
+    let mut pending = state
+        .pending_graph_request
+        .lock()
+        .map_err(|e| e.to_string())?;
+    if pending.is_some() {
+        return Err(GRAPH_REQUEST_BUSY_MESSAGE.to_owned());
+    }
+    *pending = Some(PendingGraphRequest::Save(PendingSave {
         name: trimmed_name.clone(),
         ui_graph: current_ui_graph,
-    });
+    }));
     if let Err(error) = state::enqueue_engine_command(&state, cmd_kind::GET_GRAPH, String::new()) {
-        *pending = previous_pending;
+        // The slot was empty when we claimed it and we still hold the lock,
+        // so restoring it to None is exact.
+        *pending = None;
         return Err(error);
     }
     drop(pending);
@@ -920,6 +944,179 @@ pub fn save_preset(
     // Track the free slot only after the capture command was accepted.
     record_active_preset(&settings, &trimmed_name);
     Ok(())
+}
+
+/// Result-bearing live plugin-state capture (FIXER 2 lane).
+///
+/// Frontend contract:
+/// `invoke<Record<string, string>>("capture_plugin_states", { nodeIds: string[] })`
+///
+/// Returns `{ nodeId: state }` for every requested node the engine reports as
+/// `type == "plugin"` with a string `state` (empty allowed). Requested IDs the
+/// engine does not report (missing node, IO node, or plugin without a live
+/// instance) are simply absent from the map. Malformed graph JSON is an
+/// error. The command never fabricates state, and the GET_GRAPH slot is
+/// registered before enqueueing and rolled back if the enqueue is rejected.
+#[tauri::command]
+pub async fn capture_plugin_states(
+    node_ids: Vec<String>,
+    state: tauri::State<'_, EngineState>,
+) -> Result<HashMap<String, String>, String> {
+    let ids = validate_capture_ids(node_ids)?;
+    if ids.is_empty() {
+        // Nothing requested: no engine interaction at all.
+        return Ok(HashMap::new());
+    }
+    capture_plugin_states_impl(state.inner(), ids).await
+}
+
+/// Bounded wait for the engine graph capture.
+const CAPTURE_GRAPH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Validate a `capture_plugin_states` ID list (IPC contract): at most
+/// [`state::MAX_CAPTURE_NODE_IDS`] IDs, each unique, non-empty, at most 128
+/// chars, and free of control characters. The empty list is valid — the
+/// command short-circuits before touching the engine. All rejection happens
+/// before any pending state is mutated.
+fn validate_capture_ids(ids: Vec<String>) -> Result<Vec<String>, String> {
+    if ids.len() > state::MAX_CAPTURE_NODE_IDS {
+        return Err(format!(
+            "capture_plugin_states accepts at most {} node ids",
+            state::MAX_CAPTURE_NODE_IDS
+        ));
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in &ids {
+        if id.is_empty() {
+            return Err("capture_plugin_states: node id must not be empty".to_string());
+        }
+        if id.len() > 128 {
+            return Err("capture_plugin_states: node id exceeds 128 characters".to_string());
+        }
+        if id.chars().any(char::is_control) {
+            return Err("capture_plugin_states: node id contains control characters".to_string());
+        }
+        if !seen.insert(id.clone()) {
+            return Err(format!("capture_plugin_states: duplicate node id {id:?}"));
+        }
+    }
+    Ok(ids)
+}
+
+/// Engine-touching half of `capture_plugin_states`, separated from the Tauri
+/// wrapper so unit tests can drive the full register/enqueue/wait/cleanup
+/// flow with a real `EngineState`.
+async fn capture_plugin_states_impl(
+    state: &EngineState,
+    ids: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    state.lifecycle.ensure_engine_work_allowed()?;
+
+    let token = state::allocate_capture_token(state);
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+    let requested: HashSet<String> = ids.into_iter().collect();
+
+    // Register BEFORE enqueue so a very fast native completion cannot outrun
+    // the waiter. The capacity-1 channel makes the pump's send non-blocking
+    // even if the IPC future was already dropped. The mutex is held across
+    // the non-blocking enqueue so rollback stays unambiguous.
+    {
+        let mut slot = state
+            .pending_graph_request
+            .lock()
+            .map_err(|e| e.to_string())?;
+        if slot.is_some() {
+            return Err(GRAPH_REQUEST_BUSY_MESSAGE.to_owned());
+        }
+        *slot = Some(PendingGraphRequest::Capture(crate::state::PendingCapture {
+            token,
+            sender,
+        }));
+        if let Err(error) = state::enqueue_engine_command(state, cmd_kind::GET_GRAPH, String::new())
+        {
+            // Never accepted: the slot was empty when we claimed it and we
+            // still hold the lock, so removing our own registration is exact.
+            *slot = None;
+            return Err(error);
+        }
+    } // The mutex is released before the wait.
+
+    // No engine or pending-slot lock is held across the wait. The engine
+    // captures the whole graph on its message thread; 3 s is generous, and a
+    // timeout must never leave a stale registration behind.
+    let received =
+        tauri::async_runtime::spawn_blocking(move || receiver.recv_timeout(CAPTURE_GRAPH_TIMEOUT))
+            .await
+            .map_err(|e| format!("graph capture wait failed: {e}"))?;
+
+    match received {
+        // The pump delivered the raw engine graph: parse and filter it.
+        Ok(Ok(graph_json)) => filter_plugin_states(&graph_json, &requested),
+        // Pump-shutdown orphan guard delivered the failure; the slot was
+        // already drained by the same guard.
+        Ok(Err(message)) => Err(message),
+        // Timeout, or the sender vanished without a result: clear only the
+        // matching waiter so a newer request is never removed.
+        Err(_) => {
+            clear_capture_token(state, token);
+            Err("timed out waiting for the engine graph capture".to_string())
+        }
+    }
+}
+
+/// Remove a pending capture from the GET_GRAPH slot ONLY if it carries the
+/// given token. A stale waiter must never remove a newer request.
+fn clear_capture_token(state: &EngineState, token: u64) {
+    if let Ok(mut slot) = state.pending_graph_request.lock() {
+        if let Some(PendingGraphRequest::Capture(capture)) = slot.as_ref() {
+            if capture.token == token {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Filter a raw GET_GRAPH result down to the requested plugin states.
+///
+/// Returns `{ node_id: state }` for every requested node whose `type` is
+/// `"plugin"` and whose `state` is a string (empty string allowed). The
+/// engine only emits `state` when the plugin instance is live, so a requested
+/// plugin without an instance has no entry — missing requested IDs may simply
+/// be absent from the map. Paths, parameters, connections, and unrequested
+/// node data are never returned. Malformed graph JSON is an error.
+fn filter_plugin_states(
+    graph_json: &str,
+    requested: &HashSet<String>,
+) -> Result<HashMap<String, String>, String> {
+    let graph: serde_json::Value =
+        serde_json::from_str(graph_json).map_err(|e| format!("malformed engine graph: {e}"))?;
+    let nodes = graph
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .ok_or("malformed engine graph: missing \"nodes\" array")?;
+    let mut states = HashMap::new();
+    for node in nodes {
+        // Nodes without a string id cannot match a requested id; skip them.
+        let Some(id) = node.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !requested.contains(id) {
+            continue;
+        }
+        if node.get("type").and_then(|v| v.as_str()) != Some("plugin") {
+            continue;
+        }
+        // A plugin node without a live instance has no `state` key; it is
+        // simply absent from the result.
+        let Some(state) = node.get("state") else {
+            continue;
+        };
+        let state = state.as_str().ok_or_else(|| {
+            format!("malformed engine graph: plugin {id:?} state is not a string")
+        })?;
+        states.insert(id.to_string(), state.to_string());
+    }
+    Ok(states)
 }
 
 #[tauri::command]
@@ -1175,6 +1372,8 @@ pub fn pick_folder() -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, RwLock};
 
     fn two_chain_preset_graph() -> serde_json::Value {
         serde_json::json!({
@@ -1245,7 +1444,7 @@ mod tests {
         .to_string();
 
         let update: settings::SettingsUpdate = serde_json::from_str(&submitted).unwrap();
-        let merged = update.into_settings("mine".to_string(), None);
+        let merged = update.into_settings("mine".to_string(), None, HashMap::new());
 
         assert_eq!(merged.active_preset, "mine");
         assert_eq!(merged.selected_device, "Some Driver");
@@ -1825,7 +2024,7 @@ mod tests {
             audio_device: Some(device.clone()),
             ..Default::default()
         };
-        let merged = update.into_settings(String::new(), None);
+        let merged = update.into_settings(String::new(), None, HashMap::new());
         assert_eq!(merged.audio_device, Some(device));
     }
 
@@ -1834,7 +2033,7 @@ mod tests {
         let prior = config_from(&asio_descriptor(TEST_DRIVER));
         let update = settings::SettingsUpdate::default();
         assert_eq!(update.audio_device, None);
-        let merged = update.into_settings(String::new(), Some(prior.clone()));
+        let merged = update.into_settings(String::new(), Some(prior.clone()), HashMap::new());
         assert_eq!(
             merged.audio_device,
             Some(prior.clone()),
@@ -1847,7 +2046,7 @@ mod tests {
             audio_device: Some(replacement.clone()),
             ..Default::default()
         };
-        let merged = update.into_settings(String::new(), Some(prior));
+        let merged = update.into_settings(String::new(), Some(prior), HashMap::new());
         assert_eq!(merged.audio_device, Some(replacement));
     }
 
@@ -2026,5 +2225,205 @@ mod tests {
             !opened.is_empty(),
             "no device from any available backend could be opened"
         );
+    }
+
+    /* ─── capture_plugin_states ──────────────────────────────────────── */
+
+    fn detached_engine_state() -> EngineState {
+        EngineState {
+            engine: Mutex::new(cxx::UniquePtr::null()),
+            presets_dir: PathBuf::new(),
+            pending_graph_request: Mutex::new(None),
+            event_pump: Mutex::new(None),
+            open_editors: Mutex::new(std::collections::HashSet::new()),
+            lifecycle: std::sync::Arc::new(state::ApplicationLifecycle::new(false)),
+            device_catalog: RwLock::new(DeviceCatalogCache::default()),
+            device_capabilities: RwLock::new(None),
+            voicemeeter_observation: RwLock::new(None),
+            session_request: RwLock::new(None),
+            next_command_id: std::sync::atomic::AtomicU64::new(1),
+            next_capture_token: std::sync::atomic::AtomicU64::new(1),
+            pending_applies: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn sample_engine_graph() -> serde_json::Value {
+        serde_json::json!({
+            "nodes": [
+                { "id": "in", "type": "input", "num_inputs": 0, "num_outputs": 2,
+                  "device_binding": { "mode": "stereo", "channels": [0, 1] } },
+                { "id": "plugin-a", "type": "plugin", "path": "C:/x/A.vst3",
+                  "state": "AQID", "bypassed": false },
+                { "id": "plugin-b", "type": "plugin", "path": "C:/x/B.vst3",
+                  "state": "" },
+                { "id": "plugin-c", "type": "plugin", "path": "C:/x/C.vst3" },
+                { "id": "out", "type": "output", "num_inputs": 2, "num_outputs": 0,
+                  "device_binding": { "mode": "stereo", "channels": [0, 1] } }
+            ],
+            "connections": [
+                { "source": "in", "source_channel": 0, "target": "plugin-a", "target_channel": 0 }
+            ],
+            "latency_samples": 0
+        })
+    }
+
+    fn request_ids(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn capture_ids_empty_list_is_valid() {
+        assert!(validate_capture_ids(vec![]).expect("empty list").is_empty());
+    }
+
+    #[test]
+    fn capture_ids_reject_duplicates() {
+        let error = validate_capture_ids(vec![
+            "plugin-a".to_string(),
+            "plugin-b".to_string(),
+            "plugin-a".to_string(),
+        ])
+        .expect_err("duplicates rejected");
+        assert!(error.contains("duplicate node id"));
+    }
+
+    #[test]
+    fn capture_ids_reject_empty_oversized_and_control_ids() {
+        let empty = validate_capture_ids(vec![String::new()]).expect_err("empty id");
+        assert!(empty.contains("must not be empty"));
+
+        let oversized =
+            validate_capture_ids(vec!["x".repeat(129)]).expect_err("129-char id rejected");
+        assert!(oversized.contains("exceeds 128 characters"));
+        let boundary = validate_capture_ids(vec!["x".repeat(128)]).expect("128-char id accepted");
+        assert_eq!(boundary.len(), 1);
+
+        let control = validate_capture_ids(vec!["plugin\n-1".to_string()])
+            .expect_err("control character rejected");
+        assert!(control.contains("control characters"));
+    }
+
+    #[test]
+    fn capture_ids_reject_more_than_256_entries() {
+        let many = (0..=256).map(|i| format!("plugin-{i}")).collect::<Vec<_>>();
+        let error = validate_capture_ids(many).expect_err("257 ids rejected");
+        assert!(error.contains("at most 256"));
+        let boundary = (0..256).map(|i| format!("plugin-{i}")).collect::<Vec<_>>();
+        assert_eq!(
+            validate_capture_ids(boundary)
+                .expect("256 ids accepted")
+                .len(),
+            256
+        );
+    }
+
+    #[test]
+    fn filter_returns_only_requested_plugin_states() {
+        let requested = request_ids(&["plugin-a", "plugin-b", "plugin-c", "missing"]);
+        let states = filter_plugin_states(&sample_engine_graph().to_string(), &requested)
+            .expect("valid graph");
+        assert_eq!(
+            states.len(),
+            2,
+            "plugin-c has no live instance and must be absent"
+        );
+        assert_eq!(states.get("plugin-a").map(String::as_str), Some("AQID"));
+        // An empty captured state is legitimate and must be returned verbatim.
+        assert_eq!(states.get("plugin-b").map(String::as_str), Some(""));
+        assert!(!states.contains_key("missing"));
+        assert!(!states.contains_key("in"));
+        assert!(!states.contains_key("out"));
+        // No engine-internal or UI fields may leak into the result.
+        for value in states.values() {
+            assert!(!value.contains("path"));
+        }
+    }
+
+    #[test]
+    fn filter_unrequested_graph_is_dropped_entirely() {
+        let requested = request_ids(&[]);
+        let states =
+            filter_plugin_states(&sample_engine_graph().to_string(), &requested).expect("valid");
+        assert!(states.is_empty());
+    }
+
+    #[test]
+    fn filter_rejects_malformed_graphs() {
+        let requested = request_ids(&["plugin-a"]);
+        for (label, graph) in [
+            ("not json", "not json"),
+            ("empty", ""),
+            ("object without nodes", r#"{"connections":[]}"#),
+            ("nodes not an array", r#"{"nodes":42}"#),
+            (
+                "non-string state on a requested plugin",
+                r#"{"nodes":[{"id":"plugin-a","type":"plugin","state":7}]}"#,
+            ),
+        ] {
+            let error =
+                filter_plugin_states(graph, &requested).expect_err("malformed graph rejected");
+            assert!(
+                error.contains("malformed engine graph"),
+                "{label}: unexpected error {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_impl_rejects_when_a_request_is_already_pending() {
+        let state = detached_engine_state();
+        state
+            .pending_graph_request
+            .lock()
+            .expect("lock")
+            .get_or_insert(PendingGraphRequest::Save(PendingSave {
+                name: "in-flight".to_string(),
+                ui_graph: "{}".to_string(),
+            }));
+
+        let error = tauri::async_runtime::block_on(capture_plugin_states_impl(
+            &state,
+            vec!["plugin-a".to_string()],
+        ))
+        .expect_err("busy");
+
+        assert_eq!(error, GRAPH_REQUEST_BUSY_MESSAGE);
+        assert!(
+            matches!(
+                state.pending_graph_request.lock().expect("lock").as_ref(),
+                Some(PendingGraphRequest::Save(_))
+            ),
+            "the existing save must survive an attempted overwrite"
+        );
+    }
+
+    #[test]
+    fn capture_impl_rolls_back_registration_when_enqueue_fails() {
+        // The detached state has no engine, so enqueue fails after the waiter
+        // was registered — the registration must be rolled back.
+        let state = detached_engine_state();
+        let error = tauri::async_runtime::block_on(capture_plugin_states_impl(
+            &state,
+            vec!["plugin-a".to_string()],
+        ))
+        .expect_err("engine not initialized");
+        assert!(error.contains("engine not initialized"));
+        assert!(
+            state.pending_graph_request.lock().expect("lock").is_none(),
+            "a rejected enqueue must not leave a pending registration"
+        );
+    }
+
+    #[test]
+    fn capture_impl_rejects_before_touching_the_engine_when_shutting_down() {
+        let state = detached_engine_state();
+        state.lifecycle.begin_shutdown();
+        let error = tauri::async_runtime::block_on(capture_plugin_states_impl(
+            &state,
+            vec!["plugin-a".to_string()],
+        ))
+        .expect_err("shutdown rejected");
+        assert!(error.contains("shutting down"));
+        assert!(state.pending_graph_request.lock().expect("lock").is_none());
     }
 }

@@ -1,4 +1,4 @@
-import { useMemo, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useMemo, type MutableRefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Edge, Node, ReactFlowInstance } from "@xyflow/react";
 import type { DialogOptions } from "../../components/AppDialog";
@@ -7,6 +7,7 @@ import type { ContextMenuItem } from "../../components/ContextMenu";
 import type { SettingsTab } from "../../components/SettingsDialog";
 import { FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION } from "../../constants";
 import type { PatchNodeData, PluginLibraryItem } from "../../types";
+import type { GraphCommandId } from "../graphCommands";
 import type { FlowPosition, GraphContextMenuState } from "../types";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
@@ -25,6 +26,13 @@ type ContextMenuActions = {
   clearCanvasToBlank: () => void;
   savePreset: () => void;
   savePresetAs: () => void;
+  /** Shared graph commands: the context node is targeted even if the
+      right-click did not select it (explicit ID, not select-then-run). */
+  cutNode: (id: string) => void;
+  copyNode: (id: string) => void;
+  duplicateNode: (id: string) => void;
+  deleteEdge: (id: string) => void;
+  pasteAt: (position: FlowPosition) => void;
 };
 
 type UseContextMenuItemsOptions = {
@@ -36,14 +44,17 @@ type UseContextMenuItemsOptions = {
   showMiniMap: boolean;
   reactFlowInstance: ReactFlowInstance<Node<PatchNodeData>, Edge> | null;
   userMovedCamera: MutableRefObject<boolean>;
-  setEdges: Dispatch<SetStateAction<Edge[]>>;
-  setShowMiniMap: Dispatch<SetStateAction<boolean>>;
-  setSettingsOpen: Dispatch<SetStateAction<boolean>>;
-  setActiveTab: Dispatch<SetStateAction<SettingsTab>>;
-  setPortConfigNodeId: Dispatch<SetStateAction<string | null>>;
+  setShowMiniMap: (visible: boolean | ((current: boolean) => boolean)) => void;
+  setSettingsOpen: (open: boolean) => void;
+  setActiveTab: (tab: SettingsTab) => void;
+  setPortConfigNodeId: (id: string | null) => void;
   showDialogConfirm: ShowConfirm;
   showToast: ShowToast;
   actions: ContextMenuActions;
+  /** Platform-formatted shortcut hints (from `formatGraphShortcut`). */
+  hints: Record<GraphCommandId, string[]>;
+  /** Whether an in-memory graph payload is available (pane paste item). */
+  hasInMemoryClipboard: boolean;
 };
 
 export function useContextMenuItems({
@@ -55,7 +66,6 @@ export function useContextMenuItems({
   showMiniMap,
   reactFlowInstance,
   userMovedCamera,
-  setEdges,
   setShowMiniMap,
   setSettingsOpen,
   setActiveTab,
@@ -63,9 +73,13 @@ export function useContextMenuItems({
   showDialogConfirm,
   showToast,
   actions,
+  hints,
+  hasInMemoryClipboard,
 }: UseContextMenuItemsOptions): ContextMenuItem[] {
   return useMemo(() => {
     if (!contextMenu) return [];
+
+    const deleteHint = hints["delete-selection"][0];
 
     switch (contextMenu.type) {
       case "preset-save":
@@ -83,9 +97,9 @@ export function useContextMenuItems({
           { label: "connections / routing", isHeader: true },
           {
             label: "disconnect",
-            shortcut: "del",
+            shortcut: deleteHint,
             onClick: () => {
-              setEdges((edges) => edges.filter((edge) => edge.id !== contextMenu.targetId));
+              actions.deleteEdge(contextMenu.targetId);
             },
           },
         ];
@@ -129,8 +143,24 @@ export function useContextMenuItems({
           },
           { isDivider: true },
           {
+            label: "cut",
+            shortcut: hints.cut[0],
+            onClick: () => { actions.cutNode(node.id); },
+          },
+          {
+            label: "copy",
+            shortcut: hints.copy[0],
+            onClick: () => { actions.copyNode(node.id); },
+          },
+          {
+            label: "duplicate",
+            shortcut: hints.duplicate[0],
+            onClick: () => { actions.duplicateNode(node.id); },
+          },
+          { isDivider: true },
+          {
             label: "delete node",
-            shortcut: "del",
+            shortcut: deleteHint,
             danger: true,
             onClick: () => { actions.deletePlugin(node.id); },
           },
@@ -165,6 +195,12 @@ export function useContextMenuItems({
       case "pane":
         return [
           { label: "canvas controls", isHeader: true },
+          {
+            label: "paste",
+            shortcut: hints.paste[0],
+            disabled: !hasInMemoryClipboard,
+            onClick: () => { actions.pasteAt(contextMenu.flowPosition); },
+          },
           {
             label: "add plugin",
             disabled: filteredPlugins.length === 0,
@@ -279,12 +315,13 @@ export function useContextMenuItems({
     actions,
     contextMenu,
     filteredPlugins,
+    hasInMemoryClipboard,
+    hints,
     isProActive,
     nodes,
     reactFlowInstance,
     selectedPreset,
     setActiveTab,
-    setEdges,
     setPortConfigNodeId,
     setSettingsOpen,
     setShowMiniMap,

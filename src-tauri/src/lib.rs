@@ -1,26 +1,26 @@
 mod audio_config;
 mod bridge;
-mod license_manager;
-mod state;
-mod graph_policy;
-mod presets;
-mod preset_policy;
-mod settings;
-mod utils;
 mod commands;
 mod event_pump;
-mod voicemeeter_remote;
+mod graph_policy;
+mod license_manager;
+mod preset_policy;
+mod presets;
+mod settings;
 mod shutdown;
-mod updater;
+mod state;
 #[cfg(windows)]
 mod tray_dismiss;
+mod updater;
+mod utils;
+mod voicemeeter_remote;
 
 use std::fs;
 use std::sync::{Mutex, RwLock};
 use std::thread;
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
-use tauri::Manager;
 use tauri::Emitter;
+use tauri::Manager;
 use tauri_plugin_autostart::ManagerExt;
 
 #[derive(Default)]
@@ -59,6 +59,9 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        // Official clipboard plugin: only read_text/write_text are granted in
+        // the main-window capability; image/html/clear stay unpermitted.
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         // Per-user auto-start (HKCU Run entry). Registered after single-instance
         // so a second launch still exits before any autostart logic runs. The
@@ -160,10 +163,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            let app_local_data_dir = app
-                .path()
-                .app_local_data_dir()
-                .map_err(|e| e.to_string())?;
+            let app_local_data_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
             fs::create_dir_all(&app_local_data_dir).map_err(|e| e.to_string())?;
             let crash_dir = app_local_data_dir.join("crashes");
             utils::install_panic_hook(crash_dir);
@@ -183,10 +183,7 @@ pub fn run() {
             };
             let lifecycle = updater::lifecycle_for_status(&startup_status);
 
-            let app_data_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| e.to_string())?;
+            let app_data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
             fs::create_dir_all(&app_data_dir).map_err(|e| e.to_string())?;
             let presets_dir = app_data_dir.join("presets");
             fs::create_dir_all(&presets_dir).map_err(|e| e.to_string())?;
@@ -200,7 +197,7 @@ pub fn run() {
             app.manage(state::EngineState {
                 engine: Mutex::new(bridge::ffi::new_audio_engine()),
                 presets_dir,
-                pending_save: Mutex::new(None),
+                pending_graph_request: Mutex::new(None),
                 event_pump: Mutex::new(None),
                 open_editors: Mutex::new(std::collections::HashSet::new()),
                 lifecycle: lifecycle.clone(),
@@ -211,6 +208,8 @@ pub fn run() {
                 // WIN-11: apply correlation IDs start at one; zero is reserved
                 // for legacy/non-correlated commands.
                 next_command_id: std::sync::atomic::AtomicU64::new(1),
+                // GET_GRAPH capture tokens start at one; zero is reserved.
+                next_capture_token: std::sync::atomic::AtomicU64::new(1),
                 pending_applies: Mutex::new(std::collections::HashMap::new()),
             });
             app.manage(updater::UpdateRuntimeState::new(
@@ -277,7 +276,10 @@ pub fn run() {
                         match validation {
                             Ok(updated) => {
                                 let info = license_manager::LicenseInfo::from_state(&updated);
-                                let _ = license_manager::save_local_license(&license_path_clone, &updated);
+                                let _ = license_manager::save_local_license(
+                                    &license_path_clone,
+                                    &updated,
+                                );
                                 if let Ok(mut guard) = license_state.state.write() {
                                     *guard = Some(updated);
                                 }
@@ -294,7 +296,8 @@ pub fn run() {
                                         license_manager::LicenseInfo::from_state(&local),
                                     );
                                 } else if error.is_terminal() {
-                                    let _ = license_manager::delete_local_license(&license_path_clone);
+                                    let _ =
+                                        license_manager::delete_local_license(&license_path_clone);
                                     if let Ok(mut guard) = license_state.state.write() {
                                         *guard = None;
                                     }
@@ -332,7 +335,10 @@ pub fn run() {
                                     }
                                 }
                             }
-                            (tauri::tray::MouseButton::Right, tauri::tray::MouseButtonState::Up) => {
+                            (
+                                tauri::tray::MouseButton::Right,
+                                tauri::tray::MouseButtonState::Up,
+                            ) => {
                                 let _ = spawn_tray_menu(app.clone(), rect, position);
                             }
                             _ => {}
@@ -349,15 +355,12 @@ pub fn run() {
             }
             updater::spawn_health_check(app.handle().clone());
 
-            if let (Ok(Some(monitor)), Some(window)) = (
-                app.primary_monitor(),
-                app.get_webview_window("main"),
-            ) {
+            if let (Ok(Some(monitor)), Some(window)) =
+                (app.primary_monitor(), app.get_webview_window("main"))
+            {
                 let work_area = monitor.work_area();
-                let width = ((u64::from(work_area.size.width) * 7 + 5) / 10)
-                    .max(1) as u32;
-                let height = ((u64::from(work_area.size.height) * 7 + 5) / 10)
-                    .max(1) as u32;
+                let width = ((u64::from(work_area.size.width) * 7 + 5) / 10).max(1) as u32;
+                let height = ((u64::from(work_area.size.height) * 7 + 5) / 10).max(1) as u32;
                 let x = work_area.position.x
                     + ((i64::from(work_area.size.width) - i64::from(width)) / 2) as i32;
                 let y = work_area.position.y
@@ -398,6 +401,7 @@ pub fn run() {
             commands::close_plugin_editor,
             commands::reload_plugin,
             commands::save_preset,
+            commands::capture_plugin_states,
             commands::load_preset,
             commands::list_presets,
             commands::delete_preset,
@@ -479,7 +483,8 @@ fn spawn_tray_menu(
 fn set_square_corners(hwnd: usize) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DWM_WINDOW_CORNER_PREFERENCE,
     };
     let hwnd = HWND(hwnd as *mut core::ffi::c_void);
     let preference = DWMWCP_DONOTROUND;
@@ -494,11 +499,21 @@ fn set_square_corners(hwnd: usize) {
 }
 
 #[tauri::command]
-fn finalize_tray_menu(width: f64, height: f64, app: tauri::AppHandle, state: tauri::State<TrayMenuAnchor>) {
+fn finalize_tray_menu(
+    width: f64,
+    height: f64,
+    app: tauri::AppHandle,
+    state: tauri::State<TrayMenuAnchor>,
+) {
     use tauri::Manager;
-    let Some(win) = app.get_webview_window("tray-menu") else { return; };
+    let Some(win) = app.get_webview_window("tray-menu") else {
+        return;
+    };
     let anchor = *state.0.lock().unwrap();
-    let (_rect, cursor) = match anchor { Some(a) => a, None => return };
+    let (_rect, cursor) = match anchor {
+        Some(a) => a,
+        None => return,
+    };
     let scale = win.scale_factor().unwrap_or(1.0);
 
     // Cursor position in physical pixels — the actual click point. This is
@@ -514,12 +529,22 @@ fn finalize_tray_menu(width: f64, height: f64, app: tauri::AppHandle, state: tau
     let (wx, wy, ww, wh) = match app.monitor_from_point(cx, cy) {
         Ok(Some(mon)) => {
             let wa = mon.work_area();
-            (wa.position.x as f64, wa.position.y as f64, wa.size.width as f64, wa.size.height as f64)
+            (
+                wa.position.x as f64,
+                wa.position.y as f64,
+                wa.size.width as f64,
+                wa.size.height as f64,
+            )
         }
         _ => match app.primary_monitor() {
             Ok(Some(mon)) => {
                 let wa = mon.work_area();
-                (wa.position.x as f64, wa.position.y as f64, wa.size.width as f64, wa.size.height as f64)
+                (
+                    wa.position.x as f64,
+                    wa.position.y as f64,
+                    wa.size.width as f64,
+                    wa.size.height as f64,
+                )
             }
             _ => (cx, cy, 10000.0, 10000.0),
         },
@@ -557,10 +582,27 @@ fn finalize_tray_menu(width: f64, height: f64, app: tauri::AppHandle, state: tau
 fn tray_action(action: String, app: tauri::AppHandle) {
     use tauri::Manager;
     match action.as_str() {
-        "show" => { if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.set_focus(); } }
-        "hide" => { if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); } }
-        "settings" => { if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.set_focus(); let _ = w.emit("open-settings", ()); } }
-        "exit" => { app.exit(0); }
+        "show" => {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }
+        "hide" => {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.hide();
+            }
+        }
+        "settings" => {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.set_focus();
+                let _ = w.emit("open-settings", ());
+            }
+        }
+        "exit" => {
+            app.exit(0);
+        }
         _ => {}
     }
 }
@@ -572,10 +614,14 @@ mod tests {
     #[test]
     #[ignore = "requires a machine-specific VST3 installation under Program Files"]
     fn test_scan_vst3_plugins() {
-        let plugins = commands::scan_vst3_plugins(vec!["C:\\Program Files\\Common Files\\VST3".to_string()]);
+        let plugins =
+            commands::scan_vst3_plugins(vec!["C:\\Program Files\\Common Files\\VST3".to_string()]);
         println!("Found {} plugins", plugins.len());
         for p in &plugins {
-            println!("Plugin: {} by {} ({}) - {}", p.name, p.developer, p.category, p.path);
+            println!(
+                "Plugin: {} by {} ({}) - {}",
+                p.name, p.developer, p.category, p.path
+            );
             assert!(!p.name.is_empty());
             assert!(!p.developer.is_empty());
             assert!(!p.category.is_empty());

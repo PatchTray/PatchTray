@@ -95,6 +95,35 @@ export interface TutorialState {
   current_step: number;
 }
 
+/** Modifier bitmask bits for {@link KeyBinding.mod} (mirrors Rust KEYBINDING_MOD_*). */
+export const KEYBINDING_MOD = {
+  CTRL: 1,
+  ALT: 2,
+  SHIFT: 4,
+  META: 8,
+} as const;
+
+/**
+ * One keybinding entry in a command's array under settings.json `keybindings`
+ * (additive v2 field; the Rust backend validates on save).
+ *
+ * - Exactly one of `code` (physical `KeyboardEvent.code`, e.g. `"KeyA"`) or
+ *   `key` (logical `KeyboardEvent.key`, e.g. `"a"`) must be present.
+ * - `mod` is a bitmask over Ctrl=1, Alt=2, Shift=4, Meta=8 (0 = none).
+ * - `shift` is an explicit shift flag; when both are present it must agree
+ *   with the Shift bit of `mod`.
+ */
+export interface KeyBinding {
+  /** Physical key code (`KeyboardEvent.code`), e.g. `"KeyA"` / `"Digit1"`. */
+  code?: string;
+  /** Logical key (`KeyboardEvent.key`), e.g. `"a"` / `"Enter"`. */
+  key?: string;
+  /** Modifier bitmask (Ctrl=1, Alt=2, Shift=4, Meta=8); 0..=15. */
+  mod?: number;
+  /** Explicit shift flag; must agree with `mod`'s Shift bit when both present. */
+  shift?: boolean;
+}
+
 /**
  * Backend settings document (`%APPDATA%/<identifier>/settings.json`).
  * Validated on the Rust side before save.
@@ -123,6 +152,18 @@ export interface AppSettings {
   plugin_directories: string[];
   setup: SetupState;
   tutorial: TutorialState;
+  /**
+   * Editable per-command keybinding overrides: command id → array of 0–2
+   * {@link KeyBinding}s, mirroring the `GraphShortcutMap` the settings UI
+   * edits. An empty array explicitly unbinds the command. Missing on older
+   * documents / empty map = no overrides (app defaults); documents written
+   * by the pre-array implementation (one binding object per command) are
+   * migrated to one-element arrays by the backend on load.
+   * On update, an omitted/null value preserves the persisted map, an empty
+   * object resets all overrides, and a map replaces it (see
+   * {@link SettingsUpdate}).
+   */
+  keybindings?: Record<string, KeyBinding[]>;
   /**
    * Last selected/saved preset name. Free tier may only use this single preset.
    *
@@ -169,6 +210,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   // Cold-install default; backend migrates existing files without setup → completed.
   setup: { ...DEFAULT_SETUP_STATE },
   tutorial: { ...DEFAULT_TUTORIAL_STATE },
+  keybindings: {},
   active_preset: "",
 };
 

@@ -24,13 +24,20 @@ import {
   FREE_TIER_VST3_NODE_LIMIT,
 } from "../constants";
 import { isHeldMutedSession } from "../audio/deviceSessionPresentation";
+import {
+  detectGraphPlatform,
+  type GraphCommandId,
+  type GraphPlatform,
+  type GraphShortcutMap,
+} from "../app/graphCommands";
 import { DevicePicker } from "./DevicePicker";
+import { KeybindSettings } from "./KeybindSettings";
 import { PanelSection, SwitchField } from "./controls/SettingsFields";
 import type { UpdateUiState } from "./UpdateUi";
 import { LicensesDialog } from "./LicensesDialog";
 import appIcon from "../../src-tauri/icons/32x32.png";
 
-export type SettingsTab = "audio" | "preferences" | "plugins" | "license" | "about";
+export type SettingsTab = "audio" | "preferences" | "keyboard" | "plugins" | "license" | "about";
 
 type SettingsDialogProps = {
   activeTab: SettingsTab;
@@ -73,11 +80,25 @@ type SettingsDialogProps = {
   onCheckForUpdates: () => void;
   onInstallUpdate: () => void;
   onReplayGuide?: () => void;
+  /**
+   * Graph keyboard-shortcut settings (the "keyboard" tab). All five must be
+   * provided for the tab to become editable; until then it shows a note.
+   * `graphShortcutBindings` is the effective table — the integration lane
+   * resolves it via `resolveGraphShortcutBindings(overrides, platform)` — and
+   * `onGraphShortcutsChange` receives the edited command plus the full
+   * effective map after the edit (emitted entries never carry `platforms`).
+   */
+  graphShortcutBindings?: GraphShortcutMap;
+  graphShortcutDefaults?: GraphShortcutMap;
+  graphShortcutPlatform?: GraphPlatform;
+  onGraphShortcutsChange?: (commandId: GraphCommandId, nextBindings: GraphShortcutMap) => void;
+  onGraphShortcutsResetAll?: () => void;
 };
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: "audio", label: "audio device" },
   { id: "preferences", label: "preferences" },
+  { id: "keyboard", label: "keyboard" },
   { id: "plugins", label: "plugins" },
   { id: "license", label: "license & pro tiers" },
   { id: "about", label: "about" },
@@ -124,10 +145,18 @@ export function SettingsDialog({
   deviceCapabilities,
   onDeviceApplied,
   onBindingsRemapped,
+  graphShortcutBindings,
+  graphShortcutDefaults,
+  graphShortcutPlatform,
+  onGraphShortcutsChange,
+  onGraphShortcutsResetAll,
 }: SettingsDialogProps) {
+  // Only used when the caller does not inject an explicit platform.
+  const detectedGraphPlatform = useMemo(() => detectGraphPlatform(), []);
   const tabRefs = useRef<Record<SettingsTab, HTMLButtonElement | null>>({
     audio: null,
     preferences: null,
+    keyboard: null,
     plugins: null,
     license: null,
     about: null,
@@ -300,6 +329,29 @@ export function SettingsDialog({
                   onUiScaleChange={onUiScaleChange}
                   onReplayGuide={onReplayGuide}
                 />
+              </div>
+            )}
+
+            {activeTab === "keyboard" && (
+              <div
+                role="tabpanel"
+                id="settings-panel-keyboard"
+                aria-labelledby="settings-tab-keyboard"
+                className="max-w-3xl"
+              >
+                {graphShortcutBindings && graphShortcutDefaults && onGraphShortcutsChange && onGraphShortcutsResetAll ? (
+                  <KeybindSettings
+                    bindings={graphShortcutBindings}
+                    defaults={graphShortcutDefaults}
+                    platform={graphShortcutPlatform ?? detectedGraphPlatform}
+                    onChange={onGraphShortcutsChange}
+                    onResetAll={onGraphShortcutsResetAll}
+                  />
+                ) : (
+                  <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+                    // keyboard shortcut editing is not available in this build.
+                  </p>
+                )}
               </div>
             )}
 

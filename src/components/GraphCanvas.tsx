@@ -42,6 +42,8 @@ type GraphCanvasProps = {
   showMiniMap: boolean;
   onToggleMiniMap: () => void;
   onUserCameraChange: () => void;
+  /** Fired once per node-drag gesture, before the first position change. */
+  onNodeDragStart: () => void;
 };
 
 export function GraphCanvas({
@@ -65,6 +67,7 @@ export function GraphCanvas({
   showMiniMap,
   onToggleMiniMap,
   onUserCameraChange,
+  onNodeDragStart,
 }: GraphCanvasProps) {
   return (
     <section
@@ -94,7 +97,7 @@ export function GraphCanvas({
         onMoveStart={(event) => {
           if (event) onUserCameraChange();
         }}
-        onNodeDragStart={onUserCameraChange}
+        onNodeDragStart={onNodeDragStart}
         onMove={(_, viewport) => {
           flowContainerRef.current?.classList.toggle("rf-zoomed-out", viewport.zoom <= 0.6);
         }}

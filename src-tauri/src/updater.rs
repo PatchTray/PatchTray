@@ -731,8 +731,14 @@ mod tests {
             let status = store
                 .evaluate_startup("1.1.0", 100 + attempt as u64)
                 .expect("evaluate target");
-            assert!(status.recovery_mode, "attempt {attempt} should be in recovery mode");
-            assert!(!status.recovery_required, "attempt {attempt} should not yet require explicit recovery");
+            assert!(
+                status.recovery_mode,
+                "attempt {attempt} should be in recovery mode"
+            );
+            assert!(
+                !status.recovery_required,
+                "attempt {attempt} should not yet require explicit recovery"
+            );
             assert_eq!(status.attempt_count, attempt);
         }
     }
@@ -908,9 +914,7 @@ mod tests {
         // Clearing again must not error on a missing sentinel.
         store.clear().expect("clear again");
         assert_eq!(
-            store
-                .evaluate_startup("1.1.0", 110)
-                .expect("normal boot"),
+            store.evaluate_startup("1.1.0", 110).expect("normal boot"),
             StartupStatus::normal("1.1.0")
         );
     }
@@ -934,7 +938,8 @@ mod tests {
 
     #[test]
     fn update_status_payload_phase_omits_optional_fields() {
-        let payload = UpdateStatusPayload::phase(UpdateStatusPhase::Available, Some("1.2.3".into()));
+        let payload =
+            UpdateStatusPayload::phase(UpdateStatusPhase::Available, Some("1.2.3".into()));
         assert_eq!(payload.phase, UpdateStatusPhase::Available);
         assert_eq!(payload.version.as_deref(), Some("1.2.3"));
         assert!(payload.downloaded_bytes.is_none());
