@@ -1,5 +1,5 @@
 /**
- * Keyboard-shortcut settings panel for the seven graph commands.
+ * Keyboard-shortcut settings panel for every graph command.
  *
  * Pure UI: this component never persists anything. Every edit is reported
  * through `onChange(commandId, nextBindings)` — where `nextBindings` is the
@@ -7,6 +7,10 @@
  * `onResetAll()` after an inline confirmation step, so the parent can treat
  * that callback as an explicit user-intent boundary (and add its own
  * confirmation on top if it wants to).
+ *
+ * The commands are rendered in grouped sections (editing, nodes, view,
+ * application & device) with a compact local filter above the list; the
+ * filter only narrows what is rendered and never touches bindings.
  *
  * Keymap API dependency (src/app/graphCommands): `GraphCommandId`,
  * `GraphPlatform`, `GraphShortcutBinding`, `GRAPH_COMMAND_IDS`,
@@ -25,6 +29,9 @@
  * Recording captures keydown at window capture phase so Escape cancels the
  * recording instead of closing the settings dialog, Tab cancels without
  * blocking focus movement, and browser defaults are suppressed while armed.
+ * Letters, digits and Comma are captured as `event.code` (Comma as a code so
+ * Ctrl/Cmd+, can be recorded); every other key is captured as its named
+ * `event.key` value (arrows, F2, PageUp/PageDown, Delete, Backspace).
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -54,7 +61,9 @@ export type KeybindSettingsProps = {
 
 const MAX_BINDINGS_PER_COMMAND = 2;
 
+/** Lowercase label + description for every command, used for row rendering and filter matching. */
 const COMMAND_META: Record<GraphCommandId, { label: string; description: string }> = {
+  // editing
   undo: { label: "undo", description: "undo the last graph edit." },
   redo: { label: "redo", description: "redo the last undone graph edit." },
   copy: { label: "copy", description: "copy the selected nodes to the clipboard." },
@@ -62,7 +71,112 @@ const COMMAND_META: Record<GraphCommandId, { label: string; description: string 
   paste: { label: "paste", description: "paste nodes from the clipboard into the graph." },
   duplicate: { label: "duplicate", description: "duplicate the selected nodes in place." },
   "delete-selection": { label: "delete selection", description: "delete the selected nodes and cables." },
+  "select-all": { label: "select all", description: "select every node and cable in the graph." },
+  "clear-graph": { label: "clear graph", description: "remove every node and cable from the graph." },
+  // nodes
+  "toggle-bypass": { label: "toggle bypass", description: "bypass or re-enable the selected plugin nodes." },
+  "rename-selection": { label: "rename selection", description: "rename the selected plugin node inline." },
+  "nudge-left": { label: "nudge left", description: "move the selected nodes one step to the left." },
+  "nudge-right": { label: "nudge right", description: "move the selected nodes one step to the right." },
+  "nudge-up": { label: "nudge up", description: "move the selected nodes one step upward." },
+  "nudge-down": { label: "nudge down", description: "move the selected nodes one step downward." },
+  "toggle-param-config": { label: "toggle param config", description: "toggle configure mode for the selected node's parameter grid." },
+  "previous-param-page": { label: "previous param page", description: "show the previous parameter page on the selected node." },
+  "next-param-page": { label: "next param page", description: "show the next parameter page on the selected node." },
+  "toggle-plugin-editor": { label: "toggle plugin editor", description: "open or close the editor window of the selected plugin." },
+  // view
+  "fit-view": { label: "fit view", description: "zoom and pan the canvas so every node fits." },
+  "reset-zoom": { label: "reset zoom", description: "return the canvas zoom to 100%." },
+  "toggle-minimap": { label: "toggle minimap", description: "show or hide the canvas minimap." },
+  // application & device
+  "add-device-input": { label: "add device input", description: "add an audio device input node to the graph." },
+  "add-device-output": { label: "add device output", description: "add an audio device output node to the graph." },
+  "focus-plugin-search": { label: "focus plugin search", description: "move focus to the plugin search field in the sidebar." },
+  "save-preset": { label: "save preset", description: "save the current graph as a preset." },
+  "toggle-theme": { label: "toggle theme", description: "switch between the dark and light theme." },
+  "open-settings": { label: "open settings", description: "open the settings dialog." },
 };
+
+/**
+ * Section grouping for the command list, in display order. The original
+ * seven clipboard/history commands lead the editing section so the
+ * long-standing row order is preserved at the top of the list.
+ */
+type CommandGroup = {
+  /** Stable id used for the section heading element id. */
+  id: string;
+  /** Lowercase section title. */
+  label: string;
+  /** Commands claimed by this section, in display order. */
+  commands: readonly GraphCommandId[];
+};
+
+const COMMAND_GROUPS: readonly CommandGroup[] = [
+  {
+    id: "editing",
+    label: "editing",
+    commands: [
+      "undo",
+      "redo",
+      "copy",
+      "cut",
+      "paste",
+      "duplicate",
+      "delete-selection",
+      "select-all",
+      "clear-graph",
+    ],
+  },
+  {
+    id: "nodes",
+    label: "nodes",
+    commands: [
+      "toggle-bypass",
+      "rename-selection",
+      "nudge-left",
+      "nudge-right",
+      "nudge-up",
+      "nudge-down",
+      "toggle-param-config",
+      "previous-param-page",
+      "next-param-page",
+      "toggle-plugin-editor",
+    ],
+  },
+  {
+    id: "view",
+    label: "view",
+    commands: ["fit-view", "reset-zoom", "toggle-minimap"],
+  },
+  {
+    id: "application-device",
+    label: "application & device",
+    commands: [
+      "add-device-input",
+      "add-device-output",
+      "focus-plugin-search",
+      "save-preset",
+      "toggle-theme",
+      "open-settings",
+    ],
+  },
+];
+
+/**
+ * Safety net for parallel growth: if `GRAPH_COMMAND_IDS` ever contains a
+ * command no section claims, it is rendered in a trailing "other" section
+ * instead of silently disappearing from the settings UI.
+ */
+const CLAIMED_COMMAND_IDS = new Set<string>(
+  COMMAND_GROUPS.flatMap((group) => [...group.commands]),
+);
+const UNGROUPED_COMMAND_IDS: readonly GraphCommandId[] = GRAPH_COMMAND_IDS.filter(
+  (commandId) => !CLAIMED_COMMAND_IDS.has(commandId),
+);
+const ALL_COMMAND_GROUPS: readonly CommandGroup[] =
+  UNGROUPED_COMMAND_IDS.length === 0
+    ? COMMAND_GROUPS
+    : [...COMMAND_GROUPS, { id: "other", label: "other", commands: UNGROUPED_COMMAND_IDS }];
 
 /** Keys that update the staged display instead of committing a recording. */
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph"]);
@@ -108,12 +222,13 @@ function sameBindingList(
 /**
  * Candidate binding for a captured keydown. Mirrors the keymap convention:
  * letter/digit keys match on `event.code`, named keys on `event.key`, and
- * `mod` is the platform's primary modifier. Alt and the non-primary modifier
- * cannot be expressed in a binding and are rejected by the caller first.
+ * `mod` is the platform's primary modifier. Comma is captured as a code too
+ * so Ctrl/Cmd+, can be recorded. Alt and the non-primary modifier cannot be
+ * expressed in a binding and are rejected by the caller first.
  */
 function candidateFromEvent(event: KeyboardEvent, platform: GraphPlatform): GraphShortcutBinding {
   const candidate: GraphShortcutBinding = {};
-  if (/^Key[A-Z]$/.test(event.code) || /^Digit\d$/.test(event.code)) {
+  if (/^Key[A-Z]$/.test(event.code) || /^Digit\d$/.test(event.code) || event.code === "Comma") {
     candidate.code = event.code;
   } else {
     candidate.key = event.key;
@@ -134,6 +249,36 @@ function stagedModifierParts(event: KeyboardEvent, platform: GraphPlatform): str
   return parts;
 }
 
+/**
+ * Plain lowercase binding text for aria-labels and live-region
+ * announcements, where words read better than glyphs ("ctrl+arrowleft").
+ */
+function plainBindingText(binding: GraphShortcutBinding, platform: GraphPlatform): string {
+  return formatGraphShortcutBinding(binding, platform).toLowerCase();
+}
+
+/**
+ * Visual-only compaction of named-key tokens for keycap rendering: arrows
+ * become glyphs, page keys shorten. Applied per token after lowercasing and
+ * idempotent when the shared formatter already emits a compact form.
+ */
+const NAMED_KEY_DISPLAY: Record<string, string> = {
+  arrowleft: "←",
+  arrowright: "→",
+  arrowup: "↑",
+  arrowdown: "↓",
+  pageup: "pgup",
+  pagedown: "pgdn",
+  comma: ",",
+};
+
+function keycapText(binding: GraphShortcutBinding, platform: GraphPlatform): string {
+  return plainBindingText(binding, platform)
+    .split("+")
+    .map((part) => NAMED_KEY_DISPLAY[part] ?? part)
+    .join("+");
+}
+
 const ROW_BUTTON_BASE =
   "border px-2 py-1 font-mono text-[10px] tracking-normal lowercase transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1";
 const ROW_BUTTON_DIM = `${ROW_BUTTON_BASE} border-[#e5e5e5]/15 text-[#b2b2b2] hover:border-[#e5e5e5]/35 hover:text-[#f5f5f5]`;
@@ -151,6 +296,7 @@ export function KeybindSettings({
   const [rowError, setRowError] = useState<{ commandId: GraphCommandId; text: string } | null>(null);
   const [announcement, setAnnouncement] = useState("");
   const [confirmResetAll, setConfirmResetAll] = useState(false);
+  const [filterQuery, setFilterQuery] = useState("");
 
   const recordingRef = useRef<RecordingTarget | null>(null);
   recordingRef.current = recording;
@@ -158,7 +304,7 @@ export function KeybindSettings({
   latestRef.current = { bindings, platform, onChange };
   const confirmResetAllButtonRef = useRef<HTMLButtonElement | null>(null);
   const resetAllButtonRef = useRef<HTMLButtonElement | null>(null);
-  const shortcutListRef = useRef<HTMLUListElement | null>(null);
+  const shortcutListRef = useRef<HTMLDivElement | null>(null);
   // Where focus lands after the reset-all confirmation strip closes: back on
   // the trigger when cancelled, on the (updated) list when confirmed.
   const [resetFocusTarget, setResetFocusTarget] = useState<"trigger" | "list" | null>(null);
@@ -190,6 +336,38 @@ export function KeybindSettings({
   }, [bindings, platformDefaults]);
 
   const modifiedCount = GRAPH_COMMAND_IDS.filter((commandId) => modified[commandId]).length;
+
+  const normalizedQuery = filterQuery.trim().toLowerCase();
+
+  /**
+   * Commands matching the local filter; `null` when the filter is empty
+   * (everything is shown). Matches labels, descriptions, command ids and the
+   * formatted bindings, so both "nudge" and "ctrl+z" find their rows.
+   */
+  const visibleCommands = useMemo(() => {
+    if (normalizedQuery === "") return null;
+    const matches = new Set<GraphCommandId>();
+    for (const commandId of GRAPH_COMMAND_IDS) {
+      const meta = COMMAND_META[commandId];
+      const haystacks = [commandId, meta.label, meta.description];
+      for (const binding of bindings[commandId] ?? []) {
+        haystacks.push(plainBindingText(binding, platform), keycapText(binding, platform));
+      }
+      if (haystacks.some((text) => text.includes(normalizedQuery))) matches.add(commandId);
+    }
+    return matches;
+  }, [normalizedQuery, bindings, platform]);
+
+  /** Sections with their visible rows; empty sections are hidden entirely. */
+  const visibleGroups = ALL_COMMAND_GROUPS.map((group) => ({
+    group,
+    commands:
+      visibleCommands === null
+        ? [...group.commands]
+        : group.commands.filter((commandId) => visibleCommands.has(commandId)),
+  })).filter((entry) => entry.commands.length > 0);
+
+  const visibleTotal = visibleGroups.reduce((total, entry) => total + entry.commands.length, 0);
 
   const cancelRecording = useCallback((message?: string) => {
     const target = recordingRef.current;
@@ -248,7 +426,7 @@ export function KeybindSettings({
       return;
     }
 
-    const formatted = formatGraphShortcutBinding(candidate, currentPlatform).toLowerCase();
+    const formatted = plainBindingText(candidate, currentPlatform);
     const existing = commandBindings[target.slot];
     setRecording(null);
     setStaged([]);
@@ -426,9 +604,8 @@ export function KeybindSettings({
           {Array.from({ length: keycapCount }, (_, index) => {
             const binding: GraphShortcutBinding | undefined = commandBindings[index];
             const isArmed = armedSlot === index;
-            const formatted = binding
-              ? formatGraphShortcutBinding(binding, platform).toLowerCase()
-              : "";
+            const formatted = binding ? plainBindingText(binding, platform) : "";
+            const keycap = binding ? keycapText(binding, platform) : "";
             return (
               <button
                 key={index}
@@ -452,7 +629,7 @@ export function KeybindSettings({
                       : "border-[#e5e5e5]/15 bg-[#0f0e12] text-[#b2b2b2] hover:border-[#ff6600]/50 hover:text-[#ff6600]"
                 }`}
               >
-                {isArmed ? stagedText : formatted || "[ unbound ]"}
+                {isArmed ? stagedText : keycap || "[ unbound ]"}
               </button>
             );
           })}
@@ -505,7 +682,7 @@ export function KeybindSettings({
             <h3 className="text-sm font-semibold text-[#f5f5f5] lowercase tracking-tight">keyboard shortcuts</h3>
           </div>
           <p className="pl-4 text-[11px] text-[#b2b2b2] lowercase">
-            rebind the seven graph commands. click a shortcut — or focus it and press enter — then press the new combination.
+            rebind the {GRAPH_COMMAND_IDS.length} graph commands. click a shortcut — or focus it and press enter — then press the new combination.
           </p>
         </div>
         {!confirmResetAll && (
@@ -552,22 +729,91 @@ export function KeybindSettings({
       )}
 
       <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between">
-          <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">graph commands</span>
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+            <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">graph commands</span>
+            <div className="flex items-center gap-1.5">
+              <input
+                id="keybind-filter"
+                type="text"
+                value={filterQuery}
+                onChange={(event) => { setFilterQuery(event.target.value); }}
+                onKeyDown={(event) => {
+                  // Escape clears an active filter first; only with nothing to
+                  // clear does it bubble up to the dialog's Escape-to-close.
+                  // Typing here never triggers graph shortcuts: the settings
+                  // dialog suppresses them while open.
+                  if (event.key === "Escape" && filterQuery !== "") {
+                    event.stopPropagation();
+                    setFilterQuery("");
+                  }
+                }}
+                placeholder="filter shortcuts…"
+                aria-label="filter keyboard shortcuts"
+                autoComplete="off"
+                spellCheck={false}
+                className="h-6 w-44 min-w-0 border border-[#e5e5e5]/15 bg-[#0f0e12] px-2 font-mono text-[10px] tracking-normal lowercase text-[#f5f5f5] placeholder:text-[#5a5a60] outline-none rounded-none transition-colors duration-150 focus:border-[#ff6600]"
+              />
+              {filterQuery !== "" && (
+                <button
+                  type="button"
+                  onClick={() => { setFilterQuery(""); }}
+                  aria-label="clear the shortcut filter"
+                  className={ROW_BUTTON_DIM}
+                >
+                  [ clear ]
+                </button>
+              )}
+            </div>
+            <span role="status" className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+              {normalizedQuery !== ""
+                ? visibleTotal === 0
+                  ? "no matches"
+                  : `${visibleTotal} of ${GRAPH_COMMAND_IDS.length} shown`
+                : ""}
+            </span>
+          </div>
           {modifiedCount > 0 && (
             <span className="font-mono text-[10px] tracking-normal text-[#ff6600] lowercase">
               {modifiedCount} modified
             </span>
           )}
         </div>
-        <ul
+        <div
           ref={shortcutListRef}
           tabIndex={-1}
           aria-label="graph command shortcuts"
           className="divide-y divide-[#e5e5e5]/10 border border-[#e5e5e5]/10 bg-[#0a090d] outline-none"
         >
-          {GRAPH_COMMAND_IDS.map((commandId) => renderRow(commandId))}
-        </ul>
+          {visibleGroups.map(({ group, commands }) => (
+            <section key={group.id} aria-labelledby={`keybind-group-${group.id}`}>
+              <h4
+                id={`keybind-group-${group.id}`}
+                className="flex items-center justify-between gap-2 border-b border-[#e5e5e5]/10 bg-[#0f0e12]/70 px-3.5 py-1.5 select-none"
+              >
+                <span className="flex items-center gap-1.5 font-mono text-[9px] tracking-[0.14em] text-[#ff6600] lowercase">
+                  <span aria-hidden="true">▸</span>
+                  {group.label}
+                </span>
+                <span aria-hidden="true" className="font-mono text-[9px] tracking-normal text-[#5a5a60] lowercase">
+                  {visibleCommands === null
+                    ? group.commands.length
+                    : `${commands.length} / ${group.commands.length}`}
+                </span>
+              </h4>
+              <ul className="divide-y divide-[#e5e5e5]/10">
+                {commands.map((commandId) => renderRow(commandId))}
+              </ul>
+            </section>
+          ))}
+          {visibleTotal === 0 && (
+            <p className="px-3.5 py-3 font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+              {"// no shortcuts match "}
+              <span className="text-[#f5f5f5]">{`"${normalizedQuery}"`}</span>
+              {" — try a command name or a key."}
+            </p>
+          )}
+        </div>
       </div>
 
       <p role="status" aria-live="polite" className="min-h-4 font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">

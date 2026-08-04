@@ -1,4 +1,4 @@
-import { useMemo, type MutableRefObject } from "react";
+import { useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Edge, Node, ReactFlowInstance } from "@xyflow/react";
 import type { DialogOptions } from "../../components/AppDialog";
@@ -23,7 +23,10 @@ type ContextMenuActions = {
   addIoNode: (kind: "input" | "output", position: FlowPosition) => void | Promise<void>;
   addPluginByPath: (name: string, path: string, position?: FlowPosition) => void | Promise<unknown>;
   togglePluginDisabled: (path: string) => void;
-  clearCanvasToBlank: () => void;
+  fitView: () => void;
+  resetZoom: () => void;
+  toggleMiniMap: () => void;
+  clearGraph: () => void;
   savePreset: () => void;
   savePresetAs: () => void;
   /** Shared graph commands: the context node is targeted even if the
@@ -43,8 +46,6 @@ type UseContextMenuItemsOptions = {
   selectedPreset: string;
   showMiniMap: boolean;
   reactFlowInstance: ReactFlowInstance<Node<PatchNodeData>, Edge> | null;
-  userMovedCamera: MutableRefObject<boolean>;
-  setShowMiniMap: (visible: boolean | ((current: boolean) => boolean)) => void;
   setSettingsOpen: (open: boolean) => void;
   setActiveTab: (tab: SettingsTab) => void;
   setPortConfigNodeId: (id: string | null) => void;
@@ -65,8 +66,6 @@ export function useContextMenuItems({
   selectedPreset,
   showMiniMap,
   reactFlowInstance,
-  userMovedCamera,
-  setShowMiniMap,
   setSettingsOpen,
   setActiveTab,
   setPortConfigNodeId,
@@ -87,6 +86,7 @@ export function useContextMenuItems({
           { label: "preset", isHeader: true },
           {
             label: selectedPreset ? `save to ${selectedPreset.toLowerCase()}` : "save…",
+            shortcut: hints["save-preset"][0],
             onClick: actions.savePreset,
           },
           { label: "save as…", onClick: actions.savePresetAs },
@@ -111,6 +111,7 @@ export function useContextMenuItems({
           { label: node.data.label.toLowerCase(), isHeader: true },
           {
             label: node.data.editorOpen ? "close editor" : "open editor",
+            shortcut: hints["toggle-plugin-editor"][0],
             onClick: () => {
               if (node.data.editorOpen) actions.closeEditor(node.id);
               else actions.openEditor(node.id, node.data.label);
@@ -118,10 +119,12 @@ export function useContextMenuItems({
           },
           {
             label: node.data.configureMode ? "exit param config" : "configure params",
+            shortcut: hints["toggle-param-config"][0],
             onClick: () => { actions.toggleConfigure(node.id); },
           },
           {
             label: node.data.bypassed ? "enable plugin" : "bypass plugin",
+            shortcut: hints["toggle-bypass"][0],
             onClick: () => { actions.toggleBypass(node.id); },
           },
           {
@@ -222,6 +225,7 @@ export function useContextMenuItems({
                 ? " [pro]"
                 : ""
             }`,
+            shortcut: hints["add-device-input"][0],
             onClick: () => {
               void actions.addIoNode("input", {
                 x: contextMenu.flowPosition.x - 96,
@@ -235,6 +239,7 @@ export function useContextMenuItems({
                 ? " [pro]"
                 : ""
             }`,
+            shortcut: hints["add-device-output"][0],
             onClick: () => {
               void actions.addIoNode("output", {
                 x: contextMenu.flowPosition.x - 96,
@@ -245,41 +250,25 @@ export function useContextMenuItems({
           { isDivider: true },
           {
             label: "fit view",
-            onClick: () => {
-              userMovedCamera.current = true;
-              void reactFlowInstance?.fitView({ duration: 200 });
-            },
+            shortcut: hints["fit-view"][0],
+            onClick: actions.fitView,
           },
           {
             label: "reset zoom",
-            onClick: () => {
-              userMovedCamera.current = true;
-              void reactFlowInstance?.zoomTo(1);
-            },
+            shortcut: hints["reset-zoom"][0],
+            onClick: actions.resetZoom,
           },
           {
             label: showMiniMap ? "hide minimap" : "show minimap",
-            onClick: () => { setShowMiniMap((visible) => !visible); },
+            shortcut: hints["toggle-minimap"][0],
+            onClick: actions.toggleMiniMap,
           },
           { isDivider: true },
           {
             label: "clear routing graph",
+            shortcut: hints["clear-graph"][0],
             danger: true,
-            onClick: async () => {
-              const extraIoNodes =
-                Math.max(0, nodes.filter((node) => node.data.type === "input").length - 1) +
-                Math.max(0, nodes.filter((node) => node.data.type === "output").length - 1);
-              const confirmed = await showDialogConfirm({
-                title: "system // warning",
-                message: extraIoNodes > 0
-                  ? `are you sure you want to clear the routing graph? this will delete all plugin instances and connections, and remove ${extraIoNodes} extra device i/o node${extraIoNodes === 1 ? "" : "s"} — one input and one output are kept.`
-                  : "are you sure you want to clear the routing graph? this will delete all plugin instances and connections.",
-                confirmLabel: "clear graph",
-                cancelLabel: "cancel",
-                danger: true,
-              });
-              if (confirmed) actions.clearCanvasToBlank();
-            },
+            onClick: actions.clearGraph,
           },
         ];
 
@@ -324,10 +313,8 @@ export function useContextMenuItems({
     setActiveTab,
     setPortConfigNodeId,
     setSettingsOpen,
-    setShowMiniMap,
     showDialogConfirm,
     showMiniMap,
     showToast,
-    userMovedCamera,
   ]);
 }

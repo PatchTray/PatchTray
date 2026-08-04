@@ -946,7 +946,7 @@ pub fn save_preset(
     Ok(())
 }
 
-/// Result-bearing live plugin-state capture (FIXER 2 lane).
+/// Result-bearing live plugin-state capture.
 ///
 /// Frontend contract:
 /// `invoke<Record<string, string>>("capture_plugin_states", { nodeIds: string[] })`

@@ -107,12 +107,26 @@ function persistedBindingToGraph(
  *
  * Only known graph command IDs are considered (the backend deliberately keeps
  * unknown ids for forward compatibility, but the runtime cannot use them).
- * Each command's array is converted entry by entry: `[]` survives as an
- * explicit unbound override, and individual entries that fail conversion or
- * `validateGraphShortcutBinding` — including conflicts with the built-in
- * defaults or already-accepted rows — are dropped defensively without
- * discarding valid sibling entries, so no invalid runtime binding ever
- * reaches the matcher.
+ * Hydration is order-independent across the persisted map, in two phases:
+ *
+ * 1. Every known command with an explicit persisted array — including `[]`
+ *    — is provisionally seeded with `[]`. This frees the built-in defaults
+ *    the map intends to replace or unbind before any nonempty row is
+ *    validated, so a row may take a key that another explicitly persisted
+ *    row frees no matter where each command falls in `GRAPH_COMMAND_IDS`.
+ * 2. Nonempty rows are then processed in `GRAPH_COMMAND_IDS` order against a
+ *    view of untouched-command defaults plus already accepted rows; rows not
+ *    yet processed remain provisionally unbound until their turn. Genuine
+ *    conflicts with untouched defaults are rejected, while conflicts between
+ *    two persisted rows resolve deterministically to the earlier command.
+ *
+ * Each row's array is converted entry by entry: `[]` survives as an explicit
+ * unbound override, and individual entries that fail conversion or
+ * `validateGraphShortcutBinding` — including conflicts with the view — are
+ * dropped defensively without discarding valid sibling entries. A nonempty
+ * row whose entries are all dropped keeps its provisional `[]` rather than
+ * falling back to its default, so the freed defaults never leak back into
+ * the view and no invalid runtime binding ever reaches the matcher.
  */
 function hydrateGraphShortcutOverrides(
   persisted: Record<string, KeyBinding[]> | undefined,
@@ -120,32 +134,33 @@ function hydrateGraphShortcutOverrides(
 ): GraphShortcutOverrides {
   const overrides: GraphShortcutOverrides = {};
   if (!persisted) return overrides;
-  // Accept rows in GRAPH_COMMAND_IDS order against an accumulating view so
-  // the conflict check sees previously accepted rows (first valid row wins).
-  let resolved = resolveGraphShortcutBindings({}, platform);
+  // Phase 1: free every explicitly persisted command's defaults up front
+  // (an explicit array means the map intends to replace or unbind it), so
+  // the order of the persisted rows cannot strand a later command's freed
+  // keys behind an earlier command's untouched default.
+  for (const commandId of GRAPH_COMMAND_IDS) {
+    if (Array.isArray(persisted[commandId])) {
+      overrides[commandId] = [];
+    }
+  }
+  // Phase 2: validate nonempty rows in GRAPH_COMMAND_IDS order against an
+  // accumulating view of untouched defaults plus already accepted rows;
+  // later explicit rows stay provisionally unbound (first valid row wins).
+  let resolved = resolveGraphShortcutBindings(overrides, platform);
   for (const commandId of GRAPH_COMMAND_IDS) {
     const entries = persisted[commandId];
-    if (!Array.isArray(entries)) continue;
-    if (entries.length === 0) {
-      // An empty persisted array is an explicit unbind: keep it, don't fall
-      // back to the built-in default binding. Resolve it into the view too,
-      // so later rows are not rejected against this command's now-removed
-      // built-in defaults (mirroring runtime resolution).
-      overrides[commandId] = [];
-      resolved = resolveGraphShortcutBindings(overrides, platform);
-      continue;
-    }
+    if (!Array.isArray(entries) || entries.length === 0) continue;
     const row: GraphShortcutBinding[] = [];
     for (const entry of entries) {
       const binding = persistedBindingToGraph(entry, platform);
       if (binding === null) continue;
       // Drop same-chord duplicates inside one row and conflicts with the
-      // defaults / previously accepted rows.
+      // view (untouched defaults / previously accepted rows).
       if (row.some((existing) => bindingIdentity(existing) === bindingIdentity(binding))) continue;
       if (validateGraphShortcutBinding(binding, commandId, resolved, platform) !== null) continue;
       row.push(binding);
     }
-    if (row.length === 0) continue;
+    if (row.length === 0) continue; // fully invalid row stays provisionally unbound
     overrides[commandId] = row;
     resolved = resolveGraphShortcutBindings(overrides, platform);
   }
@@ -293,6 +308,9 @@ function App() {
   const [showMiniMap, setShowMiniMap] = useState(false);
   const [reactFlowInstance, setReactFlowInstance] = useState<ReactFlowInstance<Node<PatchNodeData>, Edge> | null>(null);
   const flowContainerRef = useRef<HTMLElement>(null);
+  // Attached to the sidebar plugin search input; focusPluginSearch drives it
+  // (never direct DOM queries).
+  const pluginSearchInputRef = useRef<HTMLInputElement>(null);
 
   const [pluginDirs, setPluginDirs] = useState<string[]>(() => [
     ...DEFAULT_APP_SETTINGS.plugin_directories,
@@ -1054,6 +1072,48 @@ function App() {
     }
   }, [clearGraphHistory, presetLoadedEpoch]);
 
+  // App capabilities shared by keyboard commands and context-menu actions.
+  const focusPluginSearch = useCallback(() => {
+    pluginSearchInputRef.current?.focus();
+    pluginSearchInputRef.current?.select();
+  }, []);
+
+  const openSettings = useCallback(() => {
+    setActiveTab("preferences");
+    setSettingsOpen(true);
+  }, []);
+
+  const fitView = useCallback(() => {
+    userMovedCamera.current = true;
+    reactFlowInstance?.fitView({ duration: 200 });
+  }, [reactFlowInstance]);
+
+  const resetZoom = useCallback(() => {
+    userMovedCamera.current = true;
+    // zoomTo keeps the current viewport center while restoring zoom 1.
+    void reactFlowInstance?.zoomTo(1);
+  }, [reactFlowInstance]);
+
+  const toggleMiniMap = useCallback(() => {
+    setShowMiniMap((visible) => !visible);
+  }, []);
+
+  const clearGraph = useCallback(async () => {
+    const extraIoNodes =
+      Math.max(0, nodes.filter((node) => node.data.type === "input").length - 1) +
+      Math.max(0, nodes.filter((node) => node.data.type === "output").length - 1);
+    const confirmed = await showDialogConfirm({
+      title: "system // warning",
+      message: extraIoNodes > 0
+        ? `are you sure you want to clear the routing graph? this will delete all plugin instances and connections, and remove ${extraIoNodes} extra device i/o node${extraIoNodes === 1 ? "" : "s"} — one input and one output are kept.`
+        : "are you sure you want to clear the routing graph? this will delete all plugin instances and connections.",
+      confirmLabel: "clear graph",
+      cancelLabel: "cancel",
+      danger: true,
+    });
+    if (confirmed) clearCanvasToBlank();
+  }, [nodes, showDialogConfirm, clearCanvasToBlank]);
+
   const graphCommands = useGraphCommands({
     nodesRef,
     edgesRef,
@@ -1073,6 +1133,18 @@ function App() {
     openLicenseSettings,
     showToast,
     reactFlowInstance,
+    savePreset,
+    fitView,
+    resetZoom,
+    toggleMiniMap,
+    focusPluginSearch,
+    openSettings,
+    addIoNode,
+    toggleTheme,
+    clearGraph,
+    openEditor,
+    closeEditor,
+    pageChange,
   });
 
   // Platform-formatted shortcut hints shared by context menus and the keymap.
@@ -1140,6 +1212,17 @@ function App() {
     bindings: graphShortcutBindings,
   });
 
+  /**
+   * Context-menu copy/cut/duplicate target resolution: when the right-clicked
+   * node is part of the current multi-selection, run the command on the whole
+   * selection (no explicit IDs, so the existing selection path applies); a
+   * right-click on an unselected node keeps targeting just that node.
+   */
+  const contextNodeIsSelected = useCallback(
+    (id: string) => nodes.some((node) => node.id === id && node.selected === true),
+    [nodes],
+  );
+
   const contextMenuItems = useContextMenuItems({
     contextMenu,
     nodes,
@@ -1148,8 +1231,6 @@ function App() {
     selectedPreset,
     showMiniMap,
     reactFlowInstance,
-    userMovedCamera,
-    setShowMiniMap,
     setSettingsOpen,
     setActiveTab,
     setPortConfigNodeId,
@@ -1167,12 +1248,15 @@ function App() {
       addIoNode,
       addPluginByPath,
       togglePluginDisabled: handleTogglePluginDisabled,
-      clearCanvasToBlank,
+      fitView: graphCommands.commands["fit-view"],
+      resetZoom: graphCommands.commands["reset-zoom"],
+      toggleMiniMap: graphCommands.commands["toggle-minimap"],
+      clearGraph: graphCommands.commands["clear-graph"],
       savePreset,
       savePresetAs,
-      cutNode: (id) => { void graphCommands.actions.cutNodes([id]); },
-      copyNode: (id) => { void graphCommands.actions.copyNodes([id]); },
-      duplicateNode: (id) => { void graphCommands.actions.duplicateNodes([id]); },
+      cutNode: (id) => { void graphCommands.actions.cutNodes(contextNodeIsSelected(id) ? undefined : [id]); },
+      copyNode: (id) => { void graphCommands.actions.copyNodes(contextNodeIsSelected(id) ? undefined : [id]); },
+      duplicateNode: (id) => { void graphCommands.actions.duplicateNodes(contextNodeIsSelected(id) ? undefined : [id]); },
       deleteEdge: (id) => { void graphCommands.actions.deleteEdge(id); },
       pasteAt: (position) => { void graphCommands.actions.pasteAt(position); },
     },
@@ -1227,6 +1311,7 @@ function App() {
           totalLatencyMs={totalLatencyMs}
           searchQuery={searchQuery}
           onSearchQueryChange={setSearchQuery}
+          searchInputRef={pluginSearchInputRef}
           filteredPlugins={filteredPlugins}
           onAddPluginByPath={addPluginByPath}
           onToggleEngine={handleToggleEngine}

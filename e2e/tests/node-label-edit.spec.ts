@@ -3,15 +3,18 @@
  *
  * The device-node header label doubles as the node's drag surface: the
  * display-state button is deliberately NOT `nodrag`, so press-and-move over
- * it must drag the node, while a double-click (or Enter/Space/F2 on the
- * focused button) swaps in a `nodrag` input for inline renaming. A global F2
- * handler opens editing only for the uniquely selected node (file-explorer
- * convention). Long labels must never widen the node; the display button
- * truncates and exposes the full value via title/accessible name instead.
+ * it must drag the node, while a double-click (or Enter/Space on the
+ * focused button) swaps in a `nodrag` input for inline renaming. The keymap's
+ * rename-selection command (F2 by default) opens editing only for the
+ * uniquely selected PLUGIN node through GRAPH_RENAME_SELECTED_EVENT
+ * (file-explorer convention; the plugin-only gate lives in
+ * useGraphCommands.renameSelectionCore). Long labels must never widen the
+ * node; the display button truncates and exposes the full value via
+ * title/accessible name instead.
  */
 
 import { expect, test } from "../fixtures/browser.fixture";
-import type { Locator } from "@playwright/test";
+import type { Page, Locator } from "@playwright/test";
 
 const LONG_LABEL = "Extremely Long Renamed Device Input Label That Must Overflow The Header";
 
@@ -21,11 +24,81 @@ const renameButton = (page: import("@playwright/test").Page) =>
   page.getByRole("button", { name: "rename Device Input", exact: true });
 const labelInput = (page: import("@playwright/test").Page) => page.getByLabel("node label");
 
+/** Boot with a single-plugin preset so the plugin-only F2 rename has a target. */
+async function bootWithPlugin(page: Page) {
+  const preset = JSON.stringify({
+    schema_version: 2,
+    nodes: [
+      {
+        id: "preset-input",
+        type: "input",
+        num_inputs: 0,
+        num_outputs: 2,
+        device_binding: { mode: "stereo", channels: [0, 1] },
+        path: "",
+        x: 40,
+        y: 200,
+      },
+      {
+        id: "preset-plugin-a",
+        type: "plugin",
+        num_inputs: 2,
+        num_outputs: 2,
+        path: "C:\\VST3\\ReaEQ.vst3",
+        pluginLabel: "ReaEQ",
+        x: 300,
+        y: 200,
+      },
+      {
+        id: "preset-output",
+        type: "output",
+        num_inputs: 2,
+        num_outputs: 0,
+        device_binding: { mode: "stereo", channels: [0, 1] },
+        path: "",
+        x: 1100,
+        y: 200,
+      },
+    ],
+    connections: [],
+  });
+  await page.addInitScript(({ preset }) => {
+    const overrides = ((window as any).__TAURI_MOCK_OVERRIDE__ ||= {});
+    overrides.get_settings = () => ({
+      $schema: "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
+      schema_version: 2,
+      audio_device: null,
+      preferences: {
+        ui_scale: 100,
+        start_with_windows: false,
+        minimize_to_system_tray: true,
+        hardware_acceleration: true,
+        match_device_sample_rate_on_startup: true,
+      },
+      plugin_directories: ["C:\\Program Files\\Common Files\\VST3"],
+      setup: { completed: true, completed_at: "2026-01-01T00:00:00Z", skipped: false },
+      tutorial: { completed: true, completed_at: "2026-01-01T00:00:00Z", skipped: false, current_step: 0 },
+      keybindings: {},
+      active_preset: "Test",
+    });
+    overrides.list_presets = () => ["Test"];
+    overrides.load_preset = () => preset;
+  }, { preset });
+  await page.reload();
+  await page.locator("header").waitFor({ state: "visible" });
+}
+
+const pluginNode = (page: import("@playwright/test").Page) =>
+  page.locator('.react-flow__node[data-id="preset-plugin-a"]');
+
 /** Waits out the load-time fitView so bounding-box comparisons start settled. */
 async function stableBox(locator: Locator) {
-  let previous = await locator.boundingBox();
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    await locator.page().waitForTimeout(50);
+  const page = locator.page();
+  await page.waitForTimeout(350);
+  let previous: Awaited<ReturnType<Locator["boundingBox"]>> = null;
+  let stableSamples = 0;
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    await page.waitForTimeout(50);
     const current = await locator.boundingBox();
     if (
       previous &&
@@ -35,12 +108,14 @@ async function stableBox(locator: Locator) {
       Math.abs(current.width - previous.width) < 0.5 &&
       Math.abs(current.height - previous.height) < 0.5
     ) {
-      return current;
+      stableSamples += 1;
+      if (stableSamples >= 3) return current;
+    } else {
+      stableSamples = 0;
     }
     previous = current;
   }
-  if (!previous) throw new Error("bounding box never appeared");
-  return previous;
+  throw new Error("bounding box did not settle");
 }
 
 test("pressing and moving over the displayed label drags the node", async ({ page }) => {
@@ -88,13 +163,15 @@ test("double-click opens the rename input and Escape restores the label", async 
   await expect(button).toHaveAccessibleName("rename Device Input");
 });
 
-test("F2 on a uniquely selected node commits a long label without widening the node", async ({ page }) => {
-  const node = inputNode(page);
+test("F2 on a uniquely selected plugin commits a long label without widening the node", async ({ page }) => {
+  await bootWithPlugin(page);
+  const node = pluginNode(page);
   await node.waitFor({ state: "visible" });
   const header = node.locator(".node-header");
 
-  // Select exactly one node via its body, not the label button, so focus
-  // stays off the button and F2 must come through the global handler.
+  // Select exactly one plugin via its body, not the label button, so focus
+  // stays off the button and F2 must come through the keymap's
+  // rename-selection command.
   await node.click({ position: { x: 40, y: 80 } });
   await expect(page.locator(".react-flow__node.selected")).toHaveCount(1);
 
@@ -104,6 +181,7 @@ test("F2 on a uniquely selected node commits a long label without widening the n
   await page.keyboard.press("F2");
   const input = labelInput(page);
   await expect(input).toBeVisible();
+  await expect(input).toHaveValue("ReaEQ");
   await input.fill(LONG_LABEL);
   await input.press("Enter");
   await expect(input).toHaveCount(0);

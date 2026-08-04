@@ -56,6 +56,38 @@ function isInteractiveFocus(): boolean {
 }
 
 /**
+ * Bare-key commands that must never fire while an interactive control holds
+ * focus: Delete/Backspace, the arrow keys, PageUp/PageDown and F2 are also
+ * native interactions for focused knobs/tabs/inputs, so the listener returns
+ * before `preventDefault` and lets the focused control handle them.
+ */
+const FOCUS_GUARDED_COMMANDS: ReadonlySet<GraphCommandId> = new Set([
+  "delete-selection",
+  "nudge-left",
+  "nudge-right",
+  "nudge-up",
+  "nudge-down",
+  "rename-selection",
+  "previous-param-page",
+  "next-param-page",
+]);
+
+/**
+ * Key-repeat policy: undo/redo, the four nudges and page navigation repeat
+ * while a key is held; every other command fires once per press.
+ */
+const REPEATABLE_COMMANDS: ReadonlySet<GraphCommandId> = new Set([
+  "undo",
+  "redo",
+  "nudge-left",
+  "nudge-right",
+  "nudge-up",
+  "nudge-down",
+  "previous-param-page",
+  "next-param-page",
+]);
+
+/**
  * Single bubble-phase `window` keydown listener owning shortcut matching,
  * suppression, repeat policy and `preventDefault` for the main app webview.
  * Mounted only inside App; capture-phase modal handlers (dialog Escape etc.)
@@ -89,12 +121,15 @@ export function useGraphShortcuts({
       // keep their browser-level clipboard/undo behavior.
       if (isEditableContextTarget(event.target)) return;
 
-      // Delete/Backspace additionally require canvas/pane/body focus — never
-      // a focused button, link, slider, select, or other interactive control.
-      if (command === "delete-selection" && isInteractiveFocus()) return;
+      // Bare-key commands (delete, nudges, page keys, rename) require
+      // canvas/pane/body focus — never a focused button, link, slider, tab,
+      // input, or other interactive control (which keeps arrows/Page keys
+      // working on focused knobs, tabs and inputs).
+      if (FOCUS_GUARDED_COMMANDS.has(command) && isInteractiveFocus()) return;
 
-      // Copy/cut/paste/duplicate/delete ignore key-repeat; undo/redo repeat.
-      const repeatable = command === "undo" || command === "redo";
+      // Undo/redo, nudges and page navigation repeat while held; every other
+      // command fires once per press.
+      const repeatable = REPEATABLE_COMMANDS.has(command);
       if (!repeatable && event.repeat) return;
 
       // Recognized shortcut in an unsuppressed main-app context: always

@@ -26,7 +26,9 @@ test("Free gates a second input and output node and opens the Pro license panel"
   await expect(outputNodes).toHaveCount(1);
 
   await openPaneMenu(page, 40, 40);
-  await page.getByRole("button", { name: "add device input [pro]", exact: true }).click();
+  // Anchored on the exact label prefix: the menu item's accessible name now
+  // appends a platform-formatted shortcut hint after the [pro] suffix.
+  await page.getByRole("button", { name: /^add device input \[pro\]/ }).click();
   let upsell = page.getByRole("dialog").filter({ hasText: "system // pro feature" });
   await expect(upsell).toContainText(
     "free tier includes 1 device input node and 1 device output node. unlock pro to add additional i/o nodes",
@@ -39,7 +41,7 @@ test("Free gates a second input and output node and opens the Pro license panel"
   await settings.getByRole("button", { name: "close settings" }).click();
 
   await openPaneMenu(page, 500, 500);
-  await page.getByRole("button", { name: "add device output [pro]", exact: true }).click();
+  await page.getByRole("button", { name: /^add device output \[pro\]/ }).click();
   upsell = page.getByRole("dialog").filter({ hasText: "system // pro feature" });
   await expect(upsell).toBeVisible();
   await upsell.getByRole("button", { name: /ok/i }).click();

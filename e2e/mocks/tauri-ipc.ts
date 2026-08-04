@@ -6,6 +6,9 @@ import type { Page } from '@playwright/test';
  */
 export const setupTauriMocks = `(function setupTauriMocks() {
   const MOCK_RESPONSES = {
+    "plugin:window|show": () => null,
+    "plugin:window|is_visible": () => true,
+    "plugin:webview|set_webview_zoom": () => null,
     start_engine: () => true,
     stop_engine: () => null,
     engine_running: () => false,
@@ -143,7 +146,19 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     set_param: () => null,
     open_plugin_editor: () => null,
     close_plugin_editor: () => null,
-    save_preset: () => null,
+    // The backend persists the submitted graph and then emits the
+    // "preset-saved" event the app awaits before completing the save flow
+    // (mirrors the backend contract; the app times out after 10s without it).
+    // Tests that need a custom store still override this command.
+    save_preset: (args) => {
+      const name = args && typeof args.name === "string" ? args.name : "";
+      setTimeout(() => {
+        if (typeof window.__TAURI_MOCK_EMIT__ === "function") {
+          window.__TAURI_MOCK_EMIT__("preset-saved", { ok: true, name });
+        }
+      }, 0);
+      return null;
+    },
     load_preset: () => '{"nodes":[],"connections":[]}',
     list_presets: () => ["Default", "Vocal Chain", "Guitar Rig"],
     delete_preset: () => null,
@@ -224,6 +239,11 @@ export const setupTauriMocks = `(function setupTauriMocks() {
   // Raw update_settings payloads, in call order, for deterministic assertions.
   window.__TAURI_MOCK_UPDATE_LOG__ = window.__TAURI_MOCK_UPDATE_LOG__ || [];
   window.__TAURI_MOCK_LAST_UPDATE__ = window.__TAURI_MOCK_LAST_UPDATE__ || null;
+  // Every raw invoke, in call order: { cmd, args } pairs for deterministic
+  // assertions on commands the stateful settings helpers cannot observe
+  // (save_preset, open/close_plugin_editor, …). Tests snapshot the log length
+  // to assert "no new invocation happened".
+  window.__TAURI_MOCK_INVOKE_LOG__ = window.__TAURI_MOCK_INVOKE_LOG__ || [];
 
   const cloneSettings = (value) => JSON.parse(JSON.stringify(value));
 
@@ -339,6 +359,9 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     if (REMOVED_COMMANDS.includes(cmd)) {
       throw new Error("Command " + cmd + " not found");
     }
+    // Record every raw invocation (before overrides) so tests can assert on
+    // commands the stateful helpers do not cover.
+    window.__TAURI_MOCK_INVOKE_LOG__.push({ cmd, args });
     if (cmd === "plugin:event|listen") {
       return handleListen(args.event, args.handler);
     }
@@ -496,4 +519,26 @@ export async function getMockUpdateLog(page: Page): Promise<any[]> {
     const log = (window as any).__TAURI_MOCK_UPDATE_LOG__ ?? [];
     return JSON.parse(JSON.stringify(log));
   });
+}
+
+/**
+ * Read every raw invoke recorded by the mock, in call order:
+ * `Array<{ cmd: string; args: any }>`.
+ */
+export async function getMockInvokeLog(page: Page): Promise<Array<{ cmd: string; args: any }>> {
+  return page.evaluate(() => {
+    const log = (window as any).__TAURI_MOCK_INVOKE_LOG__ ?? [];
+    return JSON.parse(JSON.stringify(log));
+  });
+}
+
+/**
+ * Count invocations of one command since the page booted (or since a test
+ * replaced the log via `page.evaluate`).
+ */
+export async function countMockInvokes(page: Page, cmd: string): Promise<number> {
+  return page.evaluate((target) => {
+    const log = (window as any).__TAURI_MOCK_INVOKE_LOG__ ?? [];
+    return log.filter((entry: { cmd: string }) => entry.cmd === target).length;
+  }, cmd);
 }

@@ -64,6 +64,27 @@ export const SHORTCUT_BINDINGS: GraphShortcutMap = {
   paste: [{ code: "KeyV", mod: true }],
   duplicate: [{ code: "KeyD", mod: true }],
   "delete-selection": [{ key: "Delete" }, { key: "Backspace" }],
+  "select-all": [{ code: "KeyA", mod: true }],
+  "save-preset": [{ code: "KeyS", mod: true }],
+  "fit-view": [{ code: "Digit0", mod: true }],
+  "reset-zoom": [{ code: "Digit0", mod: true, shift: true }],
+  "toggle-bypass": [{ code: "KeyB", mod: true }],
+  "focus-plugin-search": [{ code: "KeyF", mod: true }],
+  "toggle-minimap": [{ code: "KeyM", mod: true }],
+  "toggle-param-config": [{ code: "KeyE", mod: true }],
+  "toggle-plugin-editor": [{ code: "KeyE", mod: true, shift: true }],
+  "open-settings": [{ code: "Comma", mod: true }],
+  "add-device-input": [{ code: "KeyI", mod: true, shift: true }],
+  "add-device-output": [{ code: "KeyO", mod: true, shift: true }],
+  "toggle-theme": [{ code: "KeyD", mod: true, shift: true }],
+  "clear-graph": [{ code: "KeyN", mod: true, shift: true }],
+  "nudge-left": [{ key: "ArrowLeft" }],
+  "nudge-right": [{ key: "ArrowRight" }],
+  "nudge-up": [{ key: "ArrowUp" }],
+  "nudge-down": [{ key: "ArrowDown" }],
+  "rename-selection": [{ key: "F2" }],
+  "previous-param-page": [{ key: "PageUp" }],
+  "next-param-page": [{ key: "PageDown" }],
 };
 
 /**
@@ -187,31 +208,45 @@ const RESERVED_KEY_VALUES: ReadonlySet<string> = new Set([
   "ContextMenu",
 ]);
 
-/** Named keys the recorder may bind; only the existing defaults are accepted. */
-const ALLOWED_NAMED_KEYS: ReadonlySet<string> = new Set(["Delete", "Backspace"]);
+/**
+ * Named keys the recorder may bind, matching the defaults: Delete/Backspace,
+ * the four arrow keys, F2, and PageUp/PageDown. All of these are bare — they
+ * never take the primary modifier or Shift.
+ */
+const ALLOWED_NAMED_KEYS: ReadonlySet<string> = new Set([
+  "Delete",
+  "Backspace",
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "F2",
+  "PageUp",
+  "PageDown",
+]);
 
 /**
- * Accepted `event.code` surface: letters (`KeyA`..`KeyZ`) and digits
- * (`Digit0`..`Digit9`). Everything else — function keys, arrows, Space,
- * Escape, punctuation, etc. — is excluded.
+ * Accepted `event.code` surface: letters (`KeyA`..`KeyZ`), digits
+ * (`Digit0`..`Digit9`), and `Comma`. Everything else — function keys,
+ * arrows, Space, Escape, other punctuation, etc. — is excluded.
  */
-const CODE_PATTERN = /^(?:Key[A-Z]|Digit[0-9])$/;
+const CODE_PATTERN = /^(?:Key[A-Z]|Digit[0-9]|Comma)$/;
 
 /**
  * Pure validation for recorder UI input. Returns an error message, or `null`
  * when the binding is accepted for `commandId` on `platform`.
  *
  * Accepted surface (conservative, documented):
- * - `code`-based: `Key[A-Z]` / `Digit[0-9]` with `mod: true` (the primary
- *   modifier: Ctrl on Windows/Linux, Cmd on macOS) and optional `shift` —
- *   i.e. Ctrl/Cmd+letter/digit, optionally with Shift;
- * - `key`-based: exactly `Delete` or `Backspace` with no modifiers, matching
- *   the existing defaults.
+ * - `code`-based: `Key[A-Z]` / `Digit[0-9]` / `Comma` with `mod: true` (the
+ *   primary modifier: Ctrl on Windows/Linux, Cmd on macOS) and optional
+ *   `shift` — i.e. Ctrl/Cmd+letter/digit/comma, optionally with Shift;
+ * - `key`-based: `Delete`, `Backspace`, the four arrows, `F2`, `PageUp` or
+ *   `PageDown`, all bare (no modifiers), matching the defaults.
  *
  * Rejected: malformed shapes (no or dual code/key, non-string values,
  * non-boolean flags), Alt/secondary modifiers (the binding type has no Alt),
- * bare letters/digits without the primary modifier, reserved
- * Escape/Tab/Enter/Space, browser-sensitive keys (F-keys, PrintScreen,
+ * printable codes without the primary modifier, reserved Escape/Tab/Enter/
+ * Space, browser-sensitive keys (F-keys other than F2, PrintScreen,
  * ScrollLock, ContextMenu, modifier/lock toggles), a `platforms` field
  * (persisted overrides never carry it), and any exact-modifier match with
  * another command's binding on `platform`.
@@ -254,7 +289,7 @@ export function validateGraphShortcutBinding(
       return `code "${code}" is not supported`;
     }
     if (!binding.mod) {
-      return "letter/digit codes require the primary modifier (Ctrl on Windows/Linux, Cmd on macOS)";
+      return "printable codes require the primary modifier (Ctrl on Windows/Linux, Cmd on macOS)";
     }
   } else if (key !== undefined) {
     if (typeof key !== "string" || key.length === 0) {
@@ -313,5 +348,6 @@ function formatBinding(binding: GraphShortcutBinding, platform: GraphPlatform): 
 function displayCode(code: string): string {
   if (code.startsWith("Key")) return code.slice(3);
   if (code.startsWith("Digit")) return code.slice(5);
+  if (code === "Comma") return ",";
   return code;
 }

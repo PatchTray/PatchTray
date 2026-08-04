@@ -215,6 +215,72 @@ test("copy/paste of two connected plugins preserves the internal edge, remaps id
   await expect(page.locator(".react-flow__edge")).toHaveCount(2);
 });
 
+test("context-menu copy on a selected node copies the whole selection; paste keeps relative layout and a shared offset", async ({ page }) => {
+  await bootWithPreset(
+    page,
+    [
+      { id: "preset-input", type: "input", x: 40, y: 200 },
+      { id: "preset-plugin-a", type: "plugin", x: 300, y: 200, path: REAEQ_PATH, pluginLabel: "ReaEQ" },
+      { id: "preset-plugin-b", type: "plugin", x: 700, y: 500, path: REACOMP_PATH, pluginLabel: "ReaComp" },
+      { id: "preset-output", type: "output", x: 1100, y: 200 },
+    ],
+    [],
+  );
+  await node(page, "preset-plugin-a").waitFor({ state: "visible" });
+
+  // Two selected plugin nodes at distinct positions.
+  await selectNode(page, "preset-plugin-a");
+  await node(page, "preset-plugin-b").click({ position: { x: 60, y: 90 }, modifiers: ["Control"] });
+  await expect(page.locator(".react-flow__node.selected")).toHaveCount(2);
+
+  // Copy from the context menu on one of the selected nodes.
+  await node(page, "preset-plugin-a").click({ button: "right", position: { x: 60, y: 90 } });
+  await page.getByRole("button", { name: /^copy\b/ }).click();
+
+  // The async copy command has completed once the mock system clipboard holds
+  // the graph payload; then paste.
+  await expect.poll(() =>
+    page.evaluate(() => (window as any).__TAURI_MOCK_CLIPBOARD__ ?? ""),
+  ).not.toBe("");
+  await page.keyboard.press("Control+V");
+
+  // Both plugins were pasted (not one).
+  await expect.poll(() => pluginCount(page)).toBe(4);
+
+  // Fresh ids for both pasted nodes.
+  const pluginIds = await page.locator(".react-flow__node").evaluateAll((els) =>
+    els.map((el) => el.getAttribute("data-id")).filter((id) => id?.startsWith("plugin-")));
+  expect(pluginIds).toHaveLength(2);
+  expect(pluginIds).not.toContain("preset-plugin-a");
+  expect(pluginIds).not.toContain("preset-plugin-b");
+
+  const sourceA = await flowPosition(page, "preset-plugin-a");
+  const sourceB = await flowPosition(page, "preset-plugin-b");
+  const pastedA = await flowPosition(page, pluginIds[0]!);
+  const pastedB = await flowPosition(page, pluginIds[1]!);
+  expect(sourceA).not.toBeNull();
+  expect(sourceB).not.toBeNull();
+  expect(pastedA).not.toBeNull();
+  expect(pastedB).not.toBeNull();
+
+  // Tiny tolerance for rendering, in flow units.
+  const close = (a: number, b: number) => Math.abs(a - b) <= 2;
+
+  // The pasted pair keeps the source pair's relative x/y displacement.
+  expect(close(pastedA!.x - pastedB!.x, sourceA!.x - sourceB!.x)).toBe(true);
+  expect(close(pastedA!.y - pastedB!.y, sourceA!.y - sourceB!.y)).toBe(true);
+
+  // Every pasted node moved by the same group translation: one of the two
+  // source↔copy matchings must yield identical offset vectors.
+  const sameOffset = (copyOfA: { x: number; y: number }, copyOfB: { x: number; y: number }) =>
+    close(copyOfA.x - sourceA!.x, copyOfB.x - sourceB!.x) &&
+    close(copyOfA.y - sourceA!.y, copyOfB.y - sourceB!.y);
+  expect(
+    sameOffset(pastedA!, pastedB!) || sameOffset(pastedB!, pastedA!),
+    "both pasted nodes share one group translation",
+  ).toBe(true);
+});
+
 test("cut removes selected plugins and undo restores them", async ({ page }) => {
   const graph = singlePluginGraph();
   await bootWithPreset(page, graph.nodes, graph.connections);

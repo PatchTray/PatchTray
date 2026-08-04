@@ -12,12 +12,16 @@ import {
   materializeGraphClipboardPayload,
   type GraphClipboardPayload,
   type GraphCommandId,
+  GRAPH_RENAME_SELECTED_EVENT,
+  type GraphRenameSelectedEventDetail,
 } from "../graphCommands";
 import {
   getNodeBounds,
   getSelectedEdgeIds,
   getSelectedNodeIds,
   getSelectedPluginNodes,
+  offsetNodePositions,
+  patchPluginNodeData,
   selectOnly,
 } from "../graphCommands";
 import type { FlowPosition } from "../types";
@@ -32,6 +36,15 @@ type ShowAlert = (options: DialogOptions | string) => Promise<void>;
 
 /** Horizontal/vertical cascade step for repeated pastes of the same content. */
 const PASTE_CASCADE_STEP = 24;
+
+/** Flow-pixel step of the nudge commands (one history entry per keydown). */
+const NUDGE_STEP = 10;
+
+/**
+ * Horizontal anchor offset for add-device-input/output from the viewport
+ * center, so both fresh I/O nodes are fully visible side by side.
+ */
+const IO_ANCHOR_HORIZONTAL_OFFSET = 200;
 
 /** In-memory fallback clipboard: survives native clipboard write failures. */
 type GraphClipboardMemory = {
@@ -61,6 +74,31 @@ export type UseGraphCommandsOptions = {
   openLicenseSettings: () => void;
   showToast: ShowToast;
   reactFlowInstance: ReactFlowInstance<Node<PatchNodeData>, Edge> | null;
+  // App-owned UI callbacks.
+  /** Persist the current graph as the selected preset. */
+  savePreset: () => void | Promise<void>;
+  /** Fit the current graph bounds into the viewport. */
+  fitView: () => void | Promise<void>;
+  /** Reset the viewport zoom to 100%. */
+  resetZoom: () => void | Promise<void>;
+  /** Toggle the minimap overlay. */
+  toggleMiniMap: () => void | Promise<void>;
+  /** Focus the sidebar plugin search input. */
+  focusPluginSearch: () => void | Promise<void>;
+  /** Open the settings dialog. */
+  openSettings: () => void | Promise<void>;
+  /** Add a device I/O node of the given kind at a flow position. */
+  addIoNode: (kind: "input" | "output", position: FlowPosition) => void | Promise<void>;
+  /** Toggle the app theme (dark/light). */
+  toggleTheme: () => void | Promise<void>;
+  /** Clear the routing graph (destructive; caller owns confirmation). */
+  clearGraph: () => void | Promise<void>;
+  /** Open a plugin's native editor window. */
+  openEditor: (id: string, name?: string) => void | Promise<void>;
+  /** Close a plugin's native editor window. */
+  closeEditor: (id: string) => void | Promise<void>;
+  /** Navigate a plugin node to a (clamped) parameter page. */
+  pageChange: (id: string, page: number) => void | Promise<void>;
 };
 
 /**
@@ -90,6 +128,18 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     openLicenseSettings,
     showToast,
     reactFlowInstance,
+    savePreset,
+    fitView,
+    resetZoom,
+    toggleMiniMap,
+    focusPluginSearch,
+    openSettings,
+    addIoNode,
+    toggleTheme,
+    clearGraph,
+    openEditor,
+    closeEditor,
+    pageChange,
   } = options;
 
   const clipboardRef = useRef<GraphClipboardMemory | null>(null);
@@ -98,7 +148,7 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
   const [hasInMemoryClipboard, setHasInMemoryClipboard] = useState(false);
 
   /** Serialize async command bodies: never run overlapping transactions. */
-  const runGuarded = useCallback(async (command: () => Promise<unknown>) => {
+  const runGuarded = useCallback(async (command: () => void | Promise<unknown>) => {
     if (busyRef.current) return;
     busyRef.current = true;
     try {
@@ -343,6 +393,102 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     await redoGraph();
   }, [canRedoGraph, redoGraph]);
 
+  // ─── Selection-based command cores (unguarded; serialized below) ─────────
+
+  const selectAllCore = useCallback(() => {
+    const currentNodes = nodesRef.current;
+    const currentEdges = edgesRef.current;
+    const { nodes: nextNodes, edges: nextEdges } = selectOnly(
+      currentNodes,
+      currentEdges,
+      currentNodes.map((node) => node.id),
+      currentEdges.map((edge) => edge.id),
+    );
+    nodesRef.current = nextNodes;
+    edgesRef.current = nextEdges;
+    setNodes(nextNodes);
+    setEdges(nextEdges);
+  }, [edgesRef, nodesRef, setEdges, setNodes]);
+
+  const toggleBypassCore = useCallback(() => {
+    const currentNodes = nodesRef.current;
+    const plugins = getSelectedPluginNodes(currentNodes);
+    if (plugins.length === 0) return; // silent no-op
+    // Uniform: when every selected plugin is bypassed, enable all; otherwise
+    // bypass all. One history entry covers the whole selection.
+    const bypassed = !plugins.every((node) => node.data.bypassed === true);
+    commitGraphHistory();
+    const nextNodes = patchPluginNodeData(
+      currentNodes,
+      plugins.map((node) => node.id),
+      { bypassed },
+    );
+    nodesRef.current = nextNodes;
+    setNodes(nextNodes);
+  }, [commitGraphHistory, nodesRef, setNodes]);
+
+  const toggleParamConfigCore = useCallback(() => {
+    const currentNodes = nodesRef.current;
+    const plugins = getSelectedPluginNodes(currentNodes);
+    if (plugins.length === 0) return; // silent no-op
+    // Uniform toggle; deliberately no graph history (matches the single-node
+    // configure behavior).
+    const configureMode = !plugins.every((node) => node.data.configureMode === true);
+    const nextNodes = patchPluginNodeData(
+      currentNodes,
+      plugins.map((node) => node.id),
+      { configureMode },
+    );
+    nodesRef.current = nextNodes;
+    setNodes(nextNodes);
+  }, [nodesRef, setNodes]);
+
+  const togglePluginEditorCore = useCallback(async () => {
+    const plugins = getSelectedPluginNodes(nodesRef.current);
+    if (plugins.length !== 1) return; // silent no-op
+    const target = plugins[0];
+    if (target.data.editorOpen) await closeEditor(target.id);
+    else await openEditor(target.id, target.data.label);
+  }, [closeEditor, nodesRef, openEditor]);
+
+  const nudgeCore = useCallback((dx: number, dy: number) => {
+    const currentNodes = nodesRef.current;
+    const selectedIds = getSelectedNodeIds(currentNodes);
+    if (selectedIds.length === 0) return; // silent no-op
+    commitGraphHistory();
+    const nextNodes = offsetNodePositions(currentNodes, selectedIds, dx, dy);
+    nodesRef.current = nextNodes;
+    setNodes(nextNodes);
+  }, [commitGraphHistory, nodesRef, setNodes]);
+
+  const previousParamPageCore = useCallback(() => {
+    const plugins = getSelectedPluginNodes(nodesRef.current);
+    if (plugins.length !== 1) return; // silent no-op
+    pageChange(plugins[0].id, (plugins[0].data.currentPage ?? 0) - 1);
+  }, [nodesRef, pageChange]);
+
+  const nextParamPageCore = useCallback(() => {
+    const plugins = getSelectedPluginNodes(nodesRef.current);
+    if (plugins.length !== 1) return; // silent no-op
+    pageChange(plugins[0].id, (plugins[0].data.currentPage ?? 0) + 1);
+  }, [nodesRef, pageChange]);
+
+  const renameSelectionCore = useCallback(() => {
+    const plugins = getSelectedPluginNodes(nodesRef.current);
+    if (plugins.length !== 1) return; // silent no-op
+    window.dispatchEvent(
+      new CustomEvent<GraphRenameSelectedEventDetail>(GRAPH_RENAME_SELECTED_EVENT, {
+        detail: { nodeId: plugins[0].id },
+      }),
+    );
+  }, [nodesRef]);
+
+  const addIoNodeAtAnchorCore = useCallback(async (kind: "input" | "output") => {
+    const anchor = viewportCenterAnchor();
+    const offset = kind === "input" ? -IO_ANCHOR_HORIZONTAL_OFFSET : IO_ANCHOR_HORIZONTAL_OFFSET;
+    await addIoNode(kind, { x: anchor.x + offset, y: anchor.y });
+  }, [addIoNode, viewportCenterAnchor]);
+
   // ─── Public guarded entry points ──────────────────────────────────────────
   // Every exposed command (shortcut record AND context-menu actions) is
   // serialized through `runGuarded`: a second invocation while one is pending
@@ -393,13 +539,52 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     paste: () => void pasteAt(),
     duplicate: () => void duplicateNodes(),
     "delete-selection": () => void deleteSelection(),
+    "select-all": () => void runGuarded(selectAllCore),
+    "save-preset": () => void runGuarded(() => savePreset()),
+    "fit-view": () => void runGuarded(() => fitView()),
+    "reset-zoom": () => void runGuarded(() => resetZoom()),
+    "toggle-bypass": () => void runGuarded(toggleBypassCore),
+    "focus-plugin-search": () => void runGuarded(() => focusPluginSearch()),
+    "toggle-minimap": () => void runGuarded(() => toggleMiniMap()),
+    "toggle-param-config": () => void runGuarded(toggleParamConfigCore),
+    "toggle-plugin-editor": () => void runGuarded(togglePluginEditorCore),
+    "open-settings": () => void runGuarded(() => openSettings()),
+    "add-device-input": () => void runGuarded(() => addIoNodeAtAnchorCore("input")),
+    "add-device-output": () => void runGuarded(() => addIoNodeAtAnchorCore("output")),
+    "toggle-theme": () => void runGuarded(() => toggleTheme()),
+    "clear-graph": () => void runGuarded(() => clearGraph()),
+    "nudge-left": () => void runGuarded(() => nudgeCore(-NUDGE_STEP, 0)),
+    "nudge-right": () => void runGuarded(() => nudgeCore(NUDGE_STEP, 0)),
+    "nudge-up": () => void runGuarded(() => nudgeCore(0, -NUDGE_STEP)),
+    "nudge-down": () => void runGuarded(() => nudgeCore(0, NUDGE_STEP)),
+    "rename-selection": () => void runGuarded(renameSelectionCore),
+    "previous-param-page": () => void runGuarded(previousParamPageCore),
+    "next-param-page": () => void runGuarded(nextParamPageCore),
   }), [
+    addIoNodeAtAnchorCore,
+    clearGraph,
     copyNodes,
     cutNodes,
     deleteSelection,
     duplicateNodes,
+    fitView,
+    focusPluginSearch,
+    nextParamPageCore,
+    nudgeCore,
+    openSettings,
     pasteAt,
+    previousParamPageCore,
     redo,
+    renameSelectionCore,
+    resetZoom,
+    runGuarded,
+    savePreset,
+    selectAllCore,
+    toggleBypassCore,
+    toggleMiniMap,
+    toggleParamConfigCore,
+    togglePluginEditorCore,
+    toggleTheme,
     undo,
   ]);
 

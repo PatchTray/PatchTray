@@ -10,3 +10,4 @@ export * from "./keymap";
 export * from "./history";
 export * from "./operations";
 export * from "./clipboard";
+export * from "./events";

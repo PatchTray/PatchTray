@@ -106,6 +106,9 @@ export function GraphCanvas({
         selectionMode={SelectionMode.Partial}
         multiSelectionKeyCode={["Shift", "Meta", "Control"]}
         deleteKeyCode={null}
+        // PatchTray owns configurable keyboard commands (arrows/F2/Page keys), so disable
+        // React Flow's native keyboard selection/movement to avoid double-handling.
+        disableKeyboardA11y={true}
         zoomOnScroll={flowInteraction.zoomOnScroll}
         zoomOnPinch={flowInteraction.zoomOnPinch}
         zoomOnDoubleClick={flowInteraction.zoomOnDoubleClick}

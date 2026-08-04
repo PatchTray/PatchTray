@@ -1,4 +1,4 @@
-import { useState, type MouseEvent } from "react";
+import { useState, type MouseEvent, type Ref } from "react";
 
 import type { PluginLibraryItem, Telemetry } from "../types";
 import { IOPanel } from "./IOPanel";
@@ -11,6 +11,7 @@ type SidebarProps = {
   totalLatencyMs: number;
   searchQuery: string;
   onSearchQueryChange: (query: string) => void;
+  searchInputRef?: Ref<HTMLInputElement>;
   filteredPlugins: PluginLibraryItem[];
   onAddPluginByPath: (name: string, path: string) => void;
   onToggleEngine: () => void;
@@ -31,6 +32,7 @@ export function Sidebar({
   totalLatencyMs,
   searchQuery,
   onSearchQueryChange,
+  searchInputRef,
   filteredPlugins,
   onAddPluginByPath,
   onToggleEngine,
@@ -320,6 +322,7 @@ export function Sidebar({
           <div className={`accordion-content bg-transparent overflow-hidden ${pluginsExpanded ? "flex-1 flex flex-col min-h-0 px-4 pb-4" : "accordion-collapsed"}`}>
             <div className="relative shrink-0 mb-3 mt-1 font-mono">
               <input
+                ref={searchInputRef}
                 type="text"
                 value={searchQuery}
                 onChange={(e) => { onSearchQueryChange(e.target.value); }}

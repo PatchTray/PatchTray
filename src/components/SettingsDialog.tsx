@@ -83,8 +83,8 @@ type SettingsDialogProps = {
   /**
    * Graph keyboard-shortcut settings (the "keyboard" tab). All five must be
    * provided for the tab to become editable; until then it shows a note.
-   * `graphShortcutBindings` is the effective table — the integration lane
-   * resolves it via `resolveGraphShortcutBindings(overrides, platform)` — and
+   * `graphShortcutBindings` is the effective table from
+   * `resolveGraphShortcutBindings(overrides, platform)`, and
    * `onGraphShortcutsChange` receives the edited command plus the full
    * effective map after the edit (emitted entries never carry `platforms`).
    */

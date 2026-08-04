@@ -170,6 +170,51 @@ export function getRelativeNodePositions(
 }
 
 // ---------------------------------------------------------------------------
+// Command transforms
+// ---------------------------------------------------------------------------
+
+/**
+ * Offset the positions of the supplied nodes by `dx`/`dy` flow pixels; every
+ * other node is returned untouched. Used by the nudge commands (history
+ * ownership and ref/state writes stay with the caller).
+ */
+export function offsetNodePositions(
+  nodes: Node<PatchNodeData>[],
+  nodeIds: ReadonlySet<string> | readonly string[],
+  dx: number,
+  dy: number,
+): Node<PatchNodeData>[] {
+  const ids = toIdSet(nodeIds);
+  return nodes.map((node) =>
+    ids.has(node.id)
+      ? { ...node, position: { x: node.position.x + dx, y: node.position.y + dy } }
+      : node,
+  );
+}
+
+/** Node-data fields the selection-based toggle commands write. */
+export type PluginTogglePatch = Pick<PatchNodeData, "bypassed" | "configureMode">;
+
+/**
+ * Patch the supplied plugin-node IDs with the given data fields; every other
+ * node is returned untouched, and non-plugin nodes are never touched even when
+ * listed. Used by toggle-bypass / toggle-param-config (history ownership and
+ * ref/state writes stay with the caller).
+ */
+export function patchPluginNodeData(
+  nodes: Node<PatchNodeData>[],
+  nodeIds: ReadonlySet<string> | readonly string[],
+  patch: Partial<PluginTogglePatch>,
+): Node<PatchNodeData>[] {
+  const ids = toIdSet(nodeIds);
+  return nodes.map((node) =>
+    ids.has(node.id) && node.data.type === "plugin"
+      ? { ...node, data: { ...node.data, ...patch } }
+      : node,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Collision-safe IDs
 // ---------------------------------------------------------------------------
 
