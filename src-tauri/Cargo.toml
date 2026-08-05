@@ -1,6 +1,6 @@
 [package]
 name = "patchtray"
-version = "0.5.2"
+version = "0.5.3"
 description = "A low-latency, system-tray VST3 host for Voicemeeter ASIO inserts."
 authors = ["CyR1en"]
 edition = "2021"
