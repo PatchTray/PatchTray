@@ -76,6 +76,16 @@ jobs:
         with:
           toolchain: stable
 
+      # Cache Cargo dependencies and their compiled release artifacts. Saving
+      # after a downstream signing failure keeps a signing-only retry from
+      # paying the full cold Rust/C++ compilation cost again.
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+        with:
+          workspaces: "./src-tauri -> target"
+          shared-key: release
+          cache-on-failure: true
+
       # The frontend prebuild runs scripts/licenses/generate-licenses.mjs, which
       # needs cargo-about for the Rust crate notices (and fails hard in CI
       # without it). Prebuilt binary via the install-action — no compile time.
@@ -87,8 +97,8 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run release utility tests
-        run: node --test scripts/release/*.test.mjs
+      - name: Run release utility and license cache tests
+        run: node --test scripts/release/*.test.mjs scripts/licenses/*.test.mjs
 
       - name: Validate tag and prepare release config
         shell: pwsh

@@ -7,7 +7,7 @@
  *   Rust crate tree             -> RUST_NOTICES_TEXT (cargo-about)
  *   both + curated entries      -> THIRD_PARTY_NOTICES.txt (repo root)
  *
- * Usage: node scripts/licenses/generate-licenses.mjs [--require-tools]
+ * Usage: node scripts/licenses/generate-licenses.mjs [--require-tools] [--force]
  *
  * If cargo-about is not on PATH the existing RUST_NOTICES_TEXT is preserved
  * and the run still succeeds, unless --require-tools is passed or CI is set.
@@ -21,6 +21,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as checkerModule from "license-checker-rseidelsohn";
+import {
+  isLicenseStateCurrent,
+  LICENSE_STATE_PATH,
+  writeLicenseState,
+} from "./cache.mjs";
 
 const checker = checkerModule.default ?? checkerModule;
 if (typeof checker.init !== "function") {
@@ -35,6 +40,12 @@ const curatedJsonPath = path.join(repoRoot, "src", "data", "licenses.curated.jso
 const noticesPath = path.join(repoRoot, "THIRD_PARTY_NOTICES.txt");
 
 const requireTools = process.argv.includes("--require-tools") || Boolean(process.env.CI);
+const force = process.argv.includes("--force");
+
+if (!force && isLicenseStateCurrent(repoRoot)) {
+  console.log("license inputs and generated outputs are unchanged; skipping regeneration");
+  process.exit(0);
+}
 
 // ---------------------------------------------------------------- npm section
 
@@ -257,5 +268,7 @@ console.log(`collected rust crate notices (${rustNotices.length} characters)`);
 
 writeGeneratedTs(npmGroups, rustNotices);
 writeNotices(curatedEntries, npmGroups, rustNotices);
+writeLicenseState(repoRoot);
 console.log(`wrote ${path.relative(repoRoot, generatedTsPath)}`);
 console.log(`wrote ${path.relative(repoRoot, noticesPath)}`);
+console.log(`wrote ${LICENSE_STATE_PATH}`);
