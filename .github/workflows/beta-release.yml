@@ -170,8 +170,8 @@ jobs:
         shell: pwsh
         run: |
           wix burn detach `
-            -engine installer/PatchTraySetup.exe.engine.exe `
-            -input installer/PatchTraySetup.exe
+            installer/PatchTraySetup.exe `
+            -engine installer/PatchTraySetup.exe.engine.exe
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "installer/PatchTraySetup.exe.engine.exe")) {
             throw "Failed to detach the Burn engine."
           }
@@ -191,9 +191,9 @@ jobs:
         shell: pwsh
         run: |
           wix burn reattach `
+            installer/PatchTraySetup.exe `
             -engine installer/PatchTraySetup.exe.engine.exe `
-            -input installer/PatchTraySetup.exe `
-            -output installer/PatchTraySetup.signed.exe
+            -o installer/PatchTraySetup.signed.exe
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "installer/PatchTraySetup.signed.exe")) {
             throw "Failed to reattach the signed Burn engine."
           }
