@@ -221,15 +221,24 @@ jobs:
       - name: Verify Azure Artifact Signing client
         shell: pwsh
         run: |
-          $probe = Join-Path $env:RUNNER_TEMP "patchtray-signing-probe.exe"
+          $probeDirectory = Join-Path $env:RUNNER_TEMP "patchtray-signing-probe"
+          New-Item -ItemType Directory -Path $probeDirectory -Force | Out-Null
+          $probe = Join-Path $probeDirectory "patchtray.exe"
           Copy-Item -LiteralPath "src-tauri/target/release/patchtray.exe" -Destination $probe
-          ./scripts/release/sign-artifact.ps1 -FilePath $probe
-          Remove-Item -LiteralPath $probe -Force
+          try {
+            ./scripts/release/sign-artifact.ps1 -FilePath $probe
+          }
+          finally {
+            Remove-Item -LiteralPath $probeDirectory -Recurse -Force
+          }
 
       - name: Bundle and sign Tauri application and MSI
         run: npm run tauri -- bundle --bundles msi --config "$env:TAURI_CONFIG_OVERLAY" --ci
 
-      - name: Verify signed Tauri application and MSI
+      # Tauri restores the original build executable after it creates the MSI.
+      # Verify the signed application from the MSI payload, not that restored
+      # unsigned build input.
+      - name: Verify signed MSI and installed Tauri application
         shell: pwsh
         run: |
           $msiFiles = @(Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/msi" -Filter "*.msi" -File -Recurse)
@@ -237,16 +246,13 @@ jobs:
             throw "Expected exactly one MSI, found $($msiFiles.Count)."
           }
 
-          $signedFiles = @(
-            (Resolve-Path "src-tauri/target/release/patchtray.exe").Path,
-            $msiFiles[0].FullName
-          )
-          foreach ($file in $signedFiles) {
-            $signature = Get-AuthenticodeSignature -LiteralPath $file
-            if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
-              throw "Authenticode verification failed for '$file': $($signature.StatusMessage)"
-            }
+          $darkFiles = @(Get-ChildItem -LiteralPath "src-tauri/target/release/wix" -Filter "dark.exe" -File -Recurse)
+          if ($darkFiles.Count -ne 1) {
+            throw "Expected exactly one WiX dark.exe, found $($darkFiles.Count)."
           }
+          ./scripts/release/verify-signed-msi.ps1 `
+            -MsiPath $msiFiles[0].FullName `
+            -DarkPath $darkFiles[0].FullName
 
       - name: Install WiX toolset
         shell: pwsh

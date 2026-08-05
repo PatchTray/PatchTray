@@ -156,6 +156,21 @@ Write-Host "Signing probe accepted $resolvedPath"
         }
     }
 
+    $darkPath = Get-ChildItem `
+        -LiteralPath (Join-Path $repoRoot "src-tauri\target\release\wix") `
+        -Filter "dark.exe" `
+        -File `
+        -Recurse |
+        Select-Object -First 1
+    if (-not $darkPath) {
+        throw "Tauri bundled the MSI without leaving a local WiX dark.exe for payload verification."
+    }
+    & $realSignerPath -FilePath $darkPath.FullName
+    & (Join-Path $PSScriptRoot "verify-signed-msi.ps1") `
+        -MsiPath $msiInvocations[-1] `
+        -DarkPath $darkPath.FullName `
+        -AllowUnsignedForLocalRehearsal
+
     Write-Host "Local Tauri signing rehearsal passed in $([math]::Round($stopwatch.Elapsed.TotalSeconds, 1)) seconds."
     Write-Host "Signing hook invocations:"
     $signedPaths | ForEach-Object { Write-Host "  $_" }

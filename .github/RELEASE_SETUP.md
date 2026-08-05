@@ -143,8 +143,9 @@ generates the real release overlay, replaces only the Azure signer with a local
 probe, and asks Tauri to build an MSI. The command fails unless Tauri
 successfully invokes the object-form signing hook for both the post-patch
 application executable and the MSI. This catches config merging, command
-parsing, absolute-path, `%1` substitution, and WiX packaging failures locally;
-Azure OIDC and the remote signing service remain CI-only integration points.
+parsing, absolute-path, `%1` substitution, WiX packaging, and MSI payload
+extraction failures locally; Azure OIDC and the remote signing service remain
+CI-only integration points.
 
 Do not sign `patchtray.exe` between `tauri build --no-bundle` and `tauri
 bundle`. Tauri writes bundle metadata into the executable immediately before
@@ -156,7 +157,11 @@ spaces and cannot safely preserve quoted argument boundaries.
 `scripts/release/sign-artifact.ps1` is the SignTool wrapper used by Tauri. CI
 first signs a disposable copy of the application so OIDC, DLIB, or metadata
 failures retain their full diagnostic outside Tauri's generic custom command
-error.
+error. Tauri restores the original build executable after bundling, so CI uses
+`scripts/release/verify-signed-msi.ps1` to extract the MSI and verify the signed
+`patchtray.exe` that will actually be installed rather than checking the
+restored unsigned build input. Tauri also offers its WiX build-tool DLLs to the
+custom hook; the wrapper deliberately skips those non-release files.
 
 `installer/build.ps1 -PrepareOnly` creates the BA payload without building the
 bundle. After signing, `-SkipPublish` reuses that payload so `dotnet publish`

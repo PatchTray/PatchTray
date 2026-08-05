@@ -16,6 +16,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$artifact = (Resolve-Path -LiteralPath $FilePath).Path
+$artifactName = [System.IO.Path]::GetFileName($artifact)
+$artifactExtension = [System.IO.Path]::GetExtension($artifact)
+
+# Tauri passes every PE it touches to the custom signer, including the WiX
+# extension DLLs used only to build the MSI. Sign only PatchTray's installed
+# application and the MSI users receive.
+if ($artifactName -ine "patchtray.exe" -and $artifactExtension -ine ".msi") {
+    Write-Host "Skipping non-release Tauri signing target: $artifact"
+    return
+}
 
 $requiredEnvironment = @(
     "ARTIFACT_SIGNTOOL_PATH",
@@ -32,8 +43,6 @@ foreach ($name in $requiredEnvironment) {
         throw "$name points to a missing file: $value"
     }
 }
-
-$artifact = (Resolve-Path -LiteralPath $FilePath).Path
 
 & $env:ARTIFACT_SIGNTOOL_PATH sign `
     /v `
