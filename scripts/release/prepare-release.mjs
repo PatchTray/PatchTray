@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   assertCommittedVersionsAligned,
   normalizeVersion,
@@ -38,9 +39,13 @@ async function main() {
     // Tauri patches the application executable with its bundle type immediately
     // before packaging. Its signing hook runs after that mutation, which keeps
     // the embedded executable signature valid and also signs the resulting MSI.
+    const signScript = path.join(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "sign-artifact.ps1",
+    );
     overlay.bundle.windows = {
       signCommand:
-        'pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/release/sign-artifact.ps1 -FilePath "%1"',
+        `pwsh -NoProfile -ExecutionPolicy Bypass -File "${signScript}" -FilePath "%1"`,
     };
   }
 

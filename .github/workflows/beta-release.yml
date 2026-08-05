@@ -204,6 +204,17 @@ jobs:
           "ARTIFACT_SIGNING_DLIB_PATH=$($dlib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "ARTIFACT_SIGNING_METADATA_PATH=$metadataPath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      # Exercise the exact SignTool/DLIB/OIDC path outside Tauri first. Tauri
+      # reports custom-command failures generically, while this disposable copy
+      # preserves the complete Azure diagnostic if authentication ever breaks.
+      - name: Verify Azure Artifact Signing client
+        shell: pwsh
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP "patchtray-signing-probe.exe"
+          Copy-Item -LiteralPath "src-tauri/target/release/patchtray.exe" -Destination $probe
+          ./scripts/release/sign-artifact.ps1 -FilePath $probe
+          Remove-Item -LiteralPath $probe -Force
+
       - name: Bundle and sign Tauri application and MSI
         run: npm run tauri -- bundle --bundles msi --config "$env:TAURI_CONFIG_OVERLAY" --ci
 

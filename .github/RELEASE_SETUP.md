@@ -128,8 +128,12 @@ Do not sign `patchtray.exe` between `tauri build --no-bundle` and `tauri
 bundle`. Tauri writes bundle metadata into the executable immediately before
 packaging, which would invalidate that earlier signature. The `signCommand`
 added to the release overlay by `scripts/release/prepare-release.mjs` runs at
-the correct post-patch point. `scripts/release/sign-artifact.ps1` is the
-SignTool wrapper used by Tauri.
+the correct post-patch point. The overlay contains the wrapper's absolute path
+because Tauri does not promise a stable working directory for custom signing
+commands. `scripts/release/sign-artifact.ps1` is the SignTool wrapper used by
+Tauri. CI first signs a disposable copy of the application so OIDC, DLIB, or
+metadata failures retain their full diagnostic outside Tauri's generic custom
+command error.
 
 `installer/build.ps1 -PrepareOnly` creates the BA payload without building the
 bundle. After signing, `-SkipPublish` reuses that payload so `dotnet publish`
