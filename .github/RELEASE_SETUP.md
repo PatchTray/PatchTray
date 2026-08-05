@@ -27,10 +27,12 @@ The public release contains `PatchTraySetup.exe`, the MSI,
 `PatchTraySetup.exe.sig`, `latest.json`, and `SHA256SUMS.txt`.
 `PatchTraySetup.exe` is the recommended interactive installer and the updater
 target; the MSI remains available for enterprise `msiexec /qn` deployment.
-Both installer binaries are currently Authenticode-unsigned, so Windows may
-display an Unknown Publisher warning. The `.sig` is the separate Tauri updater
-signature used to verify the downloaded bootstrapper; it is not an
-Authenticode signature.
+Azure Artifact Signing Authenticode-signs the installed Tauri executable and
+library, the custom managed bootstrapper assembly, the MSI, the detached Burn
+engine, and the final bootstrapper. CI also verifies that every other PE in the
+self-contained bootstrapper payload already has a valid Microsoft or WiX
+signature. The `.sig` is the separate Tauri updater signature used to verify
+the downloaded bootstrapper; it is not an Authenticode signature.
 
 ## Public repository requirements
 
@@ -92,6 +94,48 @@ Reissue it:
 The "Validate public release repository" step fails fast on a stale token, so a
 missed rotation costs a failed tag rather than a partial release.
 
+## Azure Artifact Signing configuration
+
+The `production-signing` environment must expose these repository/environment
+variables:
+
+| Name | Value |
+| --- | --- |
+| `AZURE_CLIENT_ID` | Client ID of the GitHub OIDC application registration. |
+| `AZURE_TENANT_ID` | Microsoft Entra tenant containing the signing account. |
+| `AZURE_SUBSCRIPTION_ID` | Subscription containing the signing account. |
+| `AZURE_ARTIFACT_SIGNING_ENDPOINT` | Regional Artifact Signing endpoint. |
+| `AZURE_ARTIFACT_SIGNING_ACCOUNT` | Artifact Signing account name. |
+| `AZURE_CERTIFICATE_PROFILE` | Public Trust certificate profile name. |
+
+The application registration needs a federated credential for this repository
+and environment, plus the **Artifact Signing Certificate Profile Signer** role
+on the certificate profile. No client secret or exportable certificate is used.
+
+The workflow deliberately separates compilation from packaging so signing
+happens from the inside out:
+
+1. Build the unsigned Tauri binaries, then sign `patchtray_lib.dll`.
+2. Let Tauri patch `patchtray.exe` for the MSI bundle and invoke its configured
+   custom signing hook. The hook uses Microsoft's Artifact Signing Client Tools
+   to sign the patched executable and the resulting MSI with the existing OIDC
+   Azure session.
+3. Publish the custom Burn BA, sign `PatchTrayInstaller.dll`, and verify every
+   EXE/DLL in the self-contained BA payload.
+4. Build Burn, sign its detached engine, reattach it, and sign the final bundle.
+
+Do not sign `patchtray.exe` between `tauri build --no-bundle` and `tauri
+bundle`. Tauri writes bundle metadata into the executable immediately before
+packaging, which would invalidate that earlier signature. The `signCommand`
+added to the release overlay by `scripts/release/prepare-release.mjs` runs at
+the correct post-patch point. `scripts/release/sign-artifact.ps1` is the shared
+SignTool wrapper used by Tauri and the explicit library-signing step.
+
+`installer/build.ps1 -PrepareOnly` creates the BA payload without building the
+bundle. After signing, `-SkipPublish` reuses that payload so `dotnet publish`
+cannot overwrite the signed assembly. Calling `installer/build.ps1` without
+either switch preserves the normal local one-shot build.
+
 ## Publishing
 
 Commit matching application versions, then push the stable tag to the private
@@ -116,6 +160,21 @@ node -e "import('./scripts/release/release-utils.mjs').then(m => m.assertCommitt
 
 The workflow does not run `cargo test`, the native C++ suite, or the Playwright
 tests. Run them locally before tagging.
+
+## Microsoft Store packaging
+
+`src-tauri/tauri.microsoftstore.conf.json` contains the Store-only publisher
+and offline WebView2 installer settings. Merge it only when producing the
+installer submitted through Partner Center. The normal GitHub release does not
+use it because embedding the offline WebView2 installer substantially increases
+the download size.
+
+The Store build must use the same split sequence as CI: `tauri build
+--no-bundle --no-sign`, sign `patchtray_lib.dll`, then run `tauri bundle
+--bundles msi` with both the release signing overlay and the Store configuration
+merged in. Do not pass `--no-sign` to the bundle command; Tauri must run the
+custom signing hook after patching `patchtray.exe`. Submit an immutable,
+versioned HTTPS URL and configure `/quiet` as the Burn silent-install argument.
 
 ## Existing-install migration warning
 

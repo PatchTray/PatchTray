@@ -31,6 +31,16 @@
     Output path for the bootstrapper exe. Defaults to
     installer/PatchTraySetup.exe.
 
+.PARAMETER PrepareOnly
+    Publishes the managed bootstrapper payloads and stops before building the
+    Burn bundle. CI uses this pause to Authenticode-sign the project-owned
+    bootstrapper assembly before it is embedded.
+
+.PARAMETER SkipPublish
+    Reuses an existing installer/publish directory instead of publishing it
+    again. CI uses this after PrepareOnly and signing so the signed assembly is
+    preserved while the Burn bundle is built.
+
 .EXAMPLE
     .\installer\build.ps1 -Version 1.0.0 -MsiPath .\src-tauri\target\release\bundle\msi\PatchTray_1.0.0_x64_en-US.msi
 #>
@@ -44,10 +54,20 @@ param(
     [string]$MsiPath,
 
     [Parameter(Mandatory = $false)]
-    [string]$OutputPath = (Join-Path $PSScriptRoot "PatchTraySetup.exe")
+    [string]$OutputPath = (Join-Path $PSScriptRoot "PatchTraySetup.exe"),
+
+    [Parameter(Mandatory = $false)]
+    [switch]$PrepareOnly,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipPublish
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($PrepareOnly -and $SkipPublish) {
+    throw "PrepareOnly and SkipPublish cannot be used together."
+}
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $csproj   = Join-Path $PSScriptRoot "src\PatchTrayInstaller.csproj"
@@ -77,20 +97,24 @@ if (-not (Test-Path -LiteralPath $MsiPath)) {
     throw "MSI not found at '$MsiPath'."
 }
 
-# Clean the publish directory. dotnet publish does not remove stale output,
-# and every leftover file would be harvested into the generated payload group.
-if (Test-Path -LiteralPath $publish) {
-    Remove-Item -LiteralPath $publish -Recurse -Force
-}
+if (-not $SkipPublish) {
+    # Clean the publish directory. dotnet publish does not remove stale output,
+    # and every leftover file would be harvested into the generated payload group.
+    if (Test-Path -LiteralPath $publish) {
+        Remove-Item -LiteralPath $publish -Recurse -Force
+    }
 
-& dotnet publish $csproj `
-    -c Release `
-    -r win-x64 `
-    --self-contained true `
-    -o $publish
+    & dotnet publish $csproj `
+        -c Release `
+        -r win-x64 `
+        --self-contained true `
+        -o $publish
 
-if ($LASTEXITCODE -ne 0) {
-    throw "dotnet publish failed with exit code $LASTEXITCODE."
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet publish failed with exit code $LASTEXITCODE."
+    }
+} else {
+    Write-Host "    Reusing prepared payloads in $publish" -ForegroundColor DarkGray
 }
 
 if (-not (Test-Path -LiteralPath (Join-Path $publish "PatchTrayInstaller.dll"))) {
@@ -192,6 +216,11 @@ $lines.Add('</Wix>')
 Set-Content -LiteralPath $payloadsWxs -Value $lines -Encoding UTF8
 Write-Host "    Generated payloads.wxs ($payloadCount payloads)" -ForegroundColor DarkGray
 Write-Host ""
+
+if ($PrepareOnly) {
+    Write-Host "=== Bootstrapper payload preparation complete ===" -ForegroundColor Cyan
+    return
+}
 
 # ---------------------------------------------------------------------------
 # Step 2 — Build the Burn bundle.
