@@ -132,7 +132,7 @@ jobs:
       # Tauri normally compiles and bundles in one command. Split those phases
       # so Azure authentication and signing tools can be prepared before Tauri
       # patches and packages the executable.
-      - name: Build frontend and unsigned Tauri binaries
+      - name: Build frontend and unsigned Tauri application
         run: npm run tauri -- build --no-bundle --config "$env:TAURI_CONFIG_OVERLAY" --ci --no-sign
 
       - name: Sign in to Azure with GitHub OIDC
@@ -204,13 +204,6 @@ jobs:
           "ARTIFACT_SIGNING_DLIB_PATH=$($dlib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "ARTIFACT_SIGNING_METADATA_PATH=$metadataPath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      # patchtray_lib.dll is a packaged resource rather than Tauri's main
-      # executable, so sign it explicitly before bundling. Tauri does not
-      # mutate it during MSI generation.
-      - name: Sign Tauri library with Azure Artifact Signing
-        shell: pwsh
-        run: ./scripts/release/sign-artifact.ps1 -FilePath "src-tauri/target/release/patchtray_lib.dll"
-
       - name: Bundle and sign Tauri application and MSI
         run: npm run tauri -- bundle --bundles msi --config "$env:TAURI_CONFIG_OVERLAY" --ci
 
@@ -224,7 +217,6 @@ jobs:
 
           $signedFiles = @(
             (Resolve-Path "src-tauri/target/release/patchtray.exe").Path,
-            (Resolve-Path "src-tauri/target/release/patchtray_lib.dll").Path,
             $msiFiles[0].FullName
           )
           foreach ($file in $signedFiles) {

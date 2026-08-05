@@ -27,9 +27,9 @@ The public release contains `PatchTraySetup.exe`, the MSI,
 `PatchTraySetup.exe.sig`, `latest.json`, and `SHA256SUMS.txt`.
 `PatchTraySetup.exe` is the recommended interactive installer and the updater
 target; the MSI remains available for enterprise `msiexec /qn` deployment.
-Azure Artifact Signing Authenticode-signs the installed Tauri executable and
-library, the custom managed bootstrapper assembly, the MSI, the detached Burn
-engine, and the final bootstrapper. CI also verifies that every other PE in the
+Azure Artifact Signing Authenticode-signs the installed Tauri executable, the
+custom managed bootstrapper assembly, the MSI, the detached Burn engine, and
+the final bootstrapper. CI also verifies that every other PE in the
 self-contained bootstrapper payload already has a valid Microsoft or WiX
 signature. The `.sig` is the separate Tauri updater signature used to verify
 the downloaded bootstrapper; it is not an Authenticode signature.
@@ -115,7 +115,7 @@ on the certificate profile. No client secret or exportable certificate is used.
 The workflow deliberately separates compilation from packaging so signing
 happens from the inside out:
 
-1. Build the unsigned Tauri binaries, then sign `patchtray_lib.dll`.
+1. Build the unsigned Tauri application.
 2. Let Tauri patch `patchtray.exe` for the MSI bundle and invoke its configured
    custom signing hook. The hook uses Microsoft's Artifact Signing Client Tools
    to sign the patched executable and the resulting MSI with the existing OIDC
@@ -128,8 +128,8 @@ Do not sign `patchtray.exe` between `tauri build --no-bundle` and `tauri
 bundle`. Tauri writes bundle metadata into the executable immediately before
 packaging, which would invalidate that earlier signature. The `signCommand`
 added to the release overlay by `scripts/release/prepare-release.mjs` runs at
-the correct post-patch point. `scripts/release/sign-artifact.ps1` is the shared
-SignTool wrapper used by Tauri and the explicit library-signing step.
+the correct post-patch point. `scripts/release/sign-artifact.ps1` is the
+SignTool wrapper used by Tauri.
 
 `installer/build.ps1 -PrepareOnly` creates the BA payload without building the
 bundle. After signing, `-SkipPublish` reuses that payload so `dotnet publish`
@@ -170,11 +170,11 @@ use it because embedding the offline WebView2 installer substantially increases
 the download size.
 
 The Store build must use the same split sequence as CI: `tauri build
---no-bundle --no-sign`, sign `patchtray_lib.dll`, then run `tauri bundle
---bundles msi` with both the release signing overlay and the Store configuration
-merged in. Do not pass `--no-sign` to the bundle command; Tauri must run the
-custom signing hook after patching `patchtray.exe`. Submit an immutable,
-versioned HTTPS URL and configure `/quiet` as the Burn silent-install argument.
+--no-bundle --no-sign`, then run `tauri bundle --bundles msi` with both the
+release signing overlay and the Store configuration merged in. Do not pass
+`--no-sign` to the bundle command; Tauri must run the custom signing hook after
+patching `patchtray.exe`. Submit an immutable, versioned HTTPS URL and configure
+`/quiet` as the Burn silent-install argument.
 
 ## Existing-install migration warning
 
