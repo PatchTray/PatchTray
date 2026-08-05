@@ -111,6 +111,10 @@ variables:
 The application registration needs a federated credential for this repository
 and environment, plus the **Artifact Signing Certificate Profile Signer** role
 on the certificate profile. No client secret or exportable certificate is used.
+The generated Artifact Signing metadata excludes credential sources that occur
+before `AzureCliCredential`; otherwise the client DLIB can stop on the hosted
+runner's unusable DPAPI-backed shared token cache instead of using the OIDC
+Azure CLI session established by `azure/login`.
 
 The workflow deliberately separates compilation from packaging so signing
 happens from the inside out:

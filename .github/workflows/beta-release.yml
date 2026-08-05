@@ -198,7 +198,18 @@ jobs:
             CodeSigningAccountName = "${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}"
             CertificateProfileName = "${{ vars.AZURE_CERTIFICATE_PROFILE }}"
             CorrelationId = "PatchTray-${{ github.run_id }}-${{ github.run_attempt }}"
-          } | ConvertTo-Json | Set-Content -LiteralPath $metadataPath -Encoding utf8
+            # azure/login established an Azure CLI OIDC session. Skip the
+            # earlier DefaultAzureCredential sources, especially the shared
+            # token cache whose DPAPI persistence is unavailable on the runner.
+            ExcludeCredentials = @(
+              "EnvironmentCredential"
+              "WorkloadIdentityCredential"
+              "ManagedIdentityCredential"
+              "SharedTokenCacheCredential"
+              "VisualStudioCredential"
+              "VisualStudioCodeCredential"
+            )
+          } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $metadataPath -Encoding utf8
 
           "ARTIFACT_SIGNTOOL_PATH=$($signtool.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "ARTIFACT_SIGNING_DLIB_PATH=$($dlib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
