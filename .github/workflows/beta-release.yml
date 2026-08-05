@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: beta-release-${{ github.ref_name }}
@@ -27,9 +28,10 @@ concurrency:
 
 jobs:
   build-and-release:
-    name: Build unsigned Windows beta
+    name: Build signed Windows beta
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 100
+    environment: production-signing
     env:
       CARGO_TERM_COLOR: always
       RELEASE_REPOSITORY: PatchTray/PatchTray
@@ -120,6 +122,26 @@ jobs:
       - name: Build frontend and unsigned MSI
         run: npm run tauri -- build --bundles msi --config "$env:TAURI_CONFIG_OVERLAY" --ci --no-sign
 
+      - name: Sign in to Azure with GitHub OIDC
+        uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign MSI with Azure Artifact Signing
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files-folder: ${{ github.workspace }}\src-tauri\target\release\bundle\msi
+          files-folder-filter: msi
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
       - name: Install WiX toolset
         shell: pwsh
         run: |
@@ -141,17 +163,78 @@ jobs:
           }
 
       # The bootstrapper is the updater target, not the MSI: installing a bare
-      # MSI over a bundle install strands Burn's ARP registration. See
-      # docs/burn-bootstrapper-installer-plan.md, Phase 4. The MSI is still
-      # published for enterprise msiexec /qn deployment, just not auto-updated to.
-      #
-      # Code signing is not wired up yet. When it is, the Burn engine must be
-      # detached, signed, reattached and the bundle signed again BEFORE the
-      # updater signature below, because signing changes the bytes:
-      #   wix burn detach  -engine installer/PatchTraySetup.exe.engine.exe -input installer/PatchTraySetup.exe
-      #   <sign the engine>
-      #   wix burn reattach -engine installer/PatchTraySetup.exe.engine.exe -input installer/PatchTraySetup.exe -output installer/PatchTraySetup.signed.exe
-      #   <sign the bundle, then replace PatchTraySetup.exe with it>
+      # MSI over a bundle install strands Burn's ARP registration. The MSI is
+      # signed before it is embedded. Burn then requires its engine to be
+      # detached, signed, reattached, and the final bundle signed again.
+      - name: Detach Burn engine
+        shell: pwsh
+        run: |
+          wix burn detach `
+            -engine installer/PatchTraySetup.exe.engine.exe `
+            -input installer/PatchTraySetup.exe
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "installer/PatchTraySetup.exe.engine.exe")) {
+            throw "Failed to detach the Burn engine."
+          }
+
+      - name: Sign detached Burn engine
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\installer\PatchTraySetup.exe.engine.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Reattach signed Burn engine
+        shell: pwsh
+        run: |
+          wix burn reattach `
+            -engine installer/PatchTraySetup.exe.engine.exe `
+            -input installer/PatchTraySetup.exe `
+            -output installer/PatchTraySetup.signed.exe
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "installer/PatchTraySetup.signed.exe")) {
+            throw "Failed to reattach the signed Burn engine."
+          }
+
+      - name: Sign final Burn bootstrapper
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\installer\PatchTraySetup.signed.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Promote signed bootstrapper and verify signatures
+        shell: pwsh
+        run: |
+          Move-Item `
+            -LiteralPath "installer/PatchTraySetup.signed.exe" `
+            -Destination "installer/PatchTraySetup.exe" `
+            -Force
+
+          $signtool = Get-ChildItem `
+            -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" `
+            -Filter "signtool.exe" `
+            -File `
+            -Recurse |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) { throw "SignTool was not found on the runner." }
+
+          $msiFiles = @(Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/msi" -Filter "*.msi" -File -Recurse)
+          if ($msiFiles.Count -ne 1) { throw "Expected exactly one signed MSI, found $($msiFiles.Count)." }
+          $signedArtifacts = @($msiFiles[0].FullName, (Resolve-Path "installer/PatchTraySetup.exe").Path)
+          foreach ($artifact in $signedArtifacts) {
+            & $signtool.FullName verify /pa /v $artifact
+            if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed: $artifact" }
+          }
+
       - name: Sign bootstrapper for Tauri updates
         shell: pwsh
         env:
@@ -200,7 +283,7 @@ jobs:
           # character, so an interpolating @"..."@ silently strips the markdown
           # code formatting instead of emitting it.
           $notes = @'
-          Unsigned beta build. Windows may show an Unknown Publisher warning.
+          Digitally signed Windows beta build.
 
           **Download `PatchTraySetup.exe`** — the recommended installer.
           The `.msi` is published for enterprise deployment (`msiexec /qn`).
