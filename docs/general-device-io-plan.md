@@ -831,7 +831,7 @@ copy.
     behind the graph's back.
 24. **DirectSound limitations.** It is a compatibility backend with two channels
     per selected endpoint and substantial buffering. Do not advertise it as a
-    low-latency substitute for ASIO.
+    performance equivalent to ASIO.
 25. **Same-container clock drift.** A container ID establishes physical-device
     membership, not a Microsoft clock guarantee. The one-device duplex model
     delegates input/output synchronization to JUCE's combined device; PatchTray

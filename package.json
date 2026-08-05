@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.5.3",
   "type": "module",
-  "description": "A low-latency, system-tray VST3 host for Voicemeeter ASIO inserts with visual nodal audio routing.",
+  "description": "A visual VST3 host for live audio.",
   "scripts": {
     "dev": "vite",
     "generate:licenses": "node scripts/licenses/generate-licenses.mjs",

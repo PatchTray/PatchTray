@@ -99,7 +99,7 @@
                                    Style="{StaticResource WordmarkStyle}" />
                     </StackPanel>
 
-                    <TextBlock Text="low-latency asio vst3 host"
+                    <TextBlock Text="a visual vst3 host for live audio"
                                Style="{StaticResource TaglineStyle}" />
                 </StackPanel>
 

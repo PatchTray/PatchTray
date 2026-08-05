@@ -21,6 +21,17 @@ test.describe('Visual Capture', () => {
     });
   });
 
+  baseTest('Visual Capture - repository banner', async ({ page }) => {
+    const htmlPath = path.resolve(__dirname, '../../assets/repository-banner.html');
+    await page.goto(`file://${htmlPath}`);
+    await page.setViewportSize({ width: 3200, height: 1120 });
+    await page.waitForLoadState('networkidle');
+    await page.screenshot({
+      path: path.resolve(__dirname, '../../assets/repository-banner-3200x1120.png'),
+      fullPage: false,
+    });
+  });
+
   test('capture full application screenshot', async ({ page }) => {
     // Wait for React to finish rendering
     await page.waitForTimeout(1000);

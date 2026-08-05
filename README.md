@@ -1,6 +1,6 @@
 # PatchTray
 
-PatchTray is a lightweight, system-tray VST3 host designed for low-latency audio processing via ASIO, featuring a modern web-based nodal routing interface.
+PatchTray is a visual VST3 host for live audio. It lives in the system tray and provides a node-based routing interface for VST3 processing through compatible ASIO, Windows Audio, and DirectSound devices. VoiceMeeter Patch Inserts provide an expanded multichannel workflow but are not required.
 
 ## Tech Stack
 

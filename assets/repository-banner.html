@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>PatchTray repository banner (3200×1120)</title>
+  <style>
+    @font-face {
+      font-family: "Geist";
+      src: url("../installer/src/Resources/Geist-Regular.ttf") format("truetype");
+      font-weight: 400;
+    }
+
+    @font-face {
+      font-family: "Geist Mono";
+      src: url("../installer/src/Resources/GeistMono-Regular.ttf") format("truetype");
+      font-weight: 400;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      border-radius: 0;
+    }
+
+    html,
+    body {
+      width: 3200px;
+      height: 1120px;
+      overflow: hidden;
+      background: #0f0e12;
+      color: #f5f5f5;
+    }
+
+    body {
+      padding: 48px;
+      font-family: "Geist Mono", ui-monospace, monospace;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .frame {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      border: 1px solid #2e2e34;
+      background: #0f0e12;
+    }
+
+    .frame::before {
+      position: absolute;
+      inset: 0;
+      content: "";
+      background-image: radial-gradient(circle, rgba(178, 178, 178, 0.11) 3px, transparent 4px);
+      background-position: 14px 14px;
+      background-size: 64px 64px;
+      pointer-events: none;
+    }
+
+    .meta {
+      position: absolute;
+      z-index: 2;
+      color: #55555f;
+      font-size: 29px;
+      letter-spacing: 0.08em;
+      line-height: 1;
+      text-transform: lowercase;
+    }
+
+    .meta strong {
+      color: #00ff88;
+      font-weight: 400;
+    }
+
+    .meta-tl { left: 42px; top: 40px; }
+    .meta-tr { right: 42px; top: 40px; }
+    .meta-bl { left: 42px; bottom: 38px; }
+    .meta-br { right: 42px; bottom: 38px; }
+
+    .center {
+      position: absolute;
+      inset: 0;
+      z-index: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 120px;
+    }
+
+    .mark {
+      width: 270px;
+      height: 270px;
+      flex: 0 0 auto;
+    }
+
+    .copy {
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+      transform: translateY(-4px);
+    }
+
+    h1 {
+      font-family: "Geist", system-ui, sans-serif;
+      font-size: 202px;
+      font-weight: 400;
+      letter-spacing: 0.015em;
+      line-height: 0.88;
+      text-transform: lowercase;
+    }
+
+    .tagline {
+      color: #777781;
+      font-size: 49px;
+      letter-spacing: 0.075em;
+      line-height: 1;
+      text-transform: lowercase;
+    }
+  </style>
+</head>
+<body>
+  <main class="frame">
+    <p class="meta meta-tl">audio path: [ ready ]</p>
+    <p class="meta meta-tr">status: <strong>[ running ]</strong></p>
+    <p class="meta meta-bl">patchtray // live.audio.vst3</p>
+    <p class="meta meta-br">device input → vst3 → device output</p>
+
+    <section class="center" aria-label="PatchTray — a visual VST3 host for live audio">
+      <svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" aria-label="PatchTray icon">
+        <circle cx="35" cy="30" r="10" fill="none" stroke="#f5f5f5" stroke-width="4" />
+        <circle cx="35" cy="30" r="3" fill="#f5f5f5" />
+        <circle cx="65" cy="30" r="10" fill="none" stroke="#f5f5f5" stroke-width="4" />
+        <circle cx="65" cy="30" r="3" fill="#f5f5f5" />
+        <circle cx="35" cy="60" r="10" fill="none" stroke="#f5f5f5" stroke-width="4" />
+        <circle cx="35" cy="60" r="3" fill="#f5f5f5" />
+        <circle cx="65" cy="60" r="14" fill="#ff6600" />
+        <circle cx="65" cy="60" r="4" fill="#0f0e12" />
+        <path d="M 65 60 L 65 95" fill="none" stroke="#ff6600" stroke-width="6" stroke-linecap="round" />
+      </svg>
+
+      <div class="copy">
+        <h1>patchtray</h1>
+        <p class="tagline">a visual vst3 host for live audio</p>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

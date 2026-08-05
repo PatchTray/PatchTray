@@ -486,7 +486,7 @@
             <div>
               <div class="eyebrow">PatchTray design system</div>
               <h1>one signal language.<br>every surface.</h1>
-              <p class="lede">The single visual reference for PatchTray’s low-latency audio host and the website that introduces it. Built as a practical field manual: tokens first, proof in live components, and rules clear enough to ship without interpretation.</p>
+              <p class="lede">The single visual reference for PatchTray’s visual VST3 host for live audio and the website that introduces it. Built as a practical field manual: tokens first, proof in live components, and rules clear enough to ship without interpretation.</p>
               <div class="hero-meta">
                 <span class="flag primary">[ field kit ]</span>
                 <span class="flag"><i class="led green"></i> [ system running ]</span>
@@ -529,7 +529,7 @@
               <div class="type-cards">
                 <article class="type-card">
                   <div class="type-card-head"><span class="type-card-badge">display</span><div class="type-card-meta"><span class="type-card-font">geist mono</span><span>·</span><span>13px</span><span>·</span><span>weight 400</span><span>·</span><span>ls .02em</span></div></div>
-                  <div class="type-card-preview display">engine status: [ running ] / latency: 2.7 ms / input gain: +6.0 dB / output bus: ch 1+2</div>
+                  <div class="type-card-preview display">engine status: [ running ] / sample rate: 48 khz / input gain: +6.0 dB / output bus: ch 1+2</div>
                 </article>
                 <article class="type-card">
                   <div class="type-card-head"><span class="type-card-badge">body</span><div class="type-card-meta"><span class="type-card-font">geist sans</span><span>·</span><span>13px</span><span>·</span><span>weight 400</span><span>·</span><span>lh 1.4</span></div></div>
@@ -541,11 +541,11 @@
                 </article>
                 <article class="type-card">
                   <div class="type-card-head"><span class="type-card-badge">hardware plate</span><div class="type-card-meta"><span class="type-card-font">geist mono</span><span>·</span><span>9px</span><span>·</span><span>weight 500</span><span>·</span><span>ls .08em</span><span>·</span><span>uppercase</span></div></div>
-                  <div class="type-card-preview tiny">SYSTEM TELEMETRY / PATCHTRAY / ASIO DRIVER / 48 000 HZ / SAMPLE RATE</div>
+                  <div class="type-card-preview tiny">SYSTEM TELEMETRY / PATCHTRAY / AUDIO DEVICE / 48 000 HZ / SAMPLE RATE</div>
                 </article>
                 <article class="type-card">
                   <div class="type-card-head"><span class="type-card-badge">code</span><div class="type-card-meta"><span class="type-card-font">geist mono</span><span>·</span><span>12px</span><span>·</span><span>weight 400</span></div></div>
-                  <div class="type-card-preview code">C:\VST3\PatchTray.vst3 · 48 000 Hz · 2.7 ms · 128 smp · 0x7fff</div>
+                  <div class="type-card-preview code">C:\VST3\PatchTray.vst3 · 48 000 Hz · stereo · 128 smp · 0x7fff</div>
                 </article>
               </div>
 
@@ -692,30 +692,30 @@
                   </div>
                 </div>
               </div></article>
-              <article class="demo full"><div class="demo-head"><span class="demo-title">asio driver nodes</span><span class="demo-note">header · body · footer · states: active / idle / error</span></div><div class="node-stage" style="padding:24px 32px;overflow:hidden;display:flex;align-items:center;justify-content:center"><div class="node-row" style="justify-content:center;align-items:center;flex-wrap:wrap;gap:24px;min-width:0">
-                <!-- Active Input ASIO -->
+              <article class="demo full"><div class="demo-head"><span class="demo-title">audio device nodes</span><span class="demo-note">header · body · footer · states: active / idle / error</span></div><div class="node-stage" style="padding:24px 32px;overflow:hidden;display:flex;align-items:center;justify-content:center"><div class="node-row" style="justify-content:center;align-items:center;flex-wrap:wrap;gap:24px;min-width:0">
+                <!-- Active Audio Input -->
                 <div class="node io node-card">
-                  <div class="node-header"><div class="node-header-title"><div class="node-led green"></div><span class="node-label">asio input</span></div></div>
+                  <div class="node-header"><div class="node-header-title"><div class="node-led green"></div><span class="node-label">audio input</span></div></div>
                   <div class="node-body io-body">
-                    <div><div class="io-meta">source</div><div class="io-value">Voicemeeter ASIO</div></div>
+                    <div><div class="io-meta">source</div><div class="io-value">USB Audio Device</div></div>
                     <div><div class="io-meta">status</div><div class="io-status active">[ active ]</div></div>
                   </div>
                   <div class="io-footer"><span class="io-footer-label">stereo <span>· ch 1+2</span></span><div class="jack io-footer-source"></div></div>
                 </div>
 
-                <!-- Active Output ASIO -->
+                <!-- Active Audio Output -->
                 <div class="node io node-card">
-                  <div class="node-header"><div class="node-header-title"><div class="node-led green"></div><span class="node-label">asio output</span></div></div>
+                  <div class="node-header"><div class="node-header-title"><div class="node-led green"></div><span class="node-label">audio output</span></div></div>
                   <div class="node-body io-body">
-                    <div><div class="io-meta">destination</div><div class="io-value">Voicemeeter ASIO</div></div>
+                    <div><div class="io-meta">destination</div><div class="io-value">USB Audio Device</div></div>
                     <div><div class="io-meta">status</div><div class="io-status active">[ active ]</div></div>
                   </div>
                   <div class="io-footer"><span class="io-footer-label">stereo <span>· ch 1+2</span></span><div class="jack io-footer-target"></div></div>
                 </div>
 
-                <!-- Idle Input ASIO (state variant) -->
+                <!-- Idle Audio Input (state variant) -->
                 <div class="node io node-card" style="opacity:.7">
-                  <div class="node-header"><div class="node-header-title"><div class="node-led" style="background:var(--led-off)"></div><span class="node-label">asio input</span></div></div>
+                  <div class="node-header"><div class="node-header-title"><div class="node-led" style="background:var(--led-off)"></div><span class="node-label">audio input</span></div></div>
                   <div class="node-body io-body">
                     <div><div class="io-meta">source</div><div class="io-value">No device open</div></div>
                     <div><div class="io-meta">status</div><div class="io-status idle">[ idle ]</div></div>
@@ -723,11 +723,11 @@
                   <div class="io-footer"><span class="io-footer-label">stereo <span>· ch 1+2</span></span><div class="jack io-footer-source"></div></div>
                 </div>
 
-                <!-- Error Input ASIO (state variant) -->
+                <!-- Error Audio Input (state variant) -->
                 <div class="node io node-card" style="opacity:.85">
-                  <div class="node-header"><div class="node-header-title"><div class="node-led" style="background:var(--red)"></div><span class="node-label">asio input</span></div></div>
+                  <div class="node-header"><div class="node-header-title"><div class="node-led" style="background:var(--red)"></div><span class="node-label">audio input</span></div></div>
                   <div class="node-body io-body">
-                    <div><div class="io-meta">source</div><div class="io-value">Voicemeeter ASIO</div></div>
+                    <div><div class="io-meta">source</div><div class="io-value">USB Audio Device</div></div>
                     <div><div class="io-meta">status</div><div class="io-status error">[ error ]</div></div>
                   </div>
                   <div class="io-footer"><span class="io-footer-label">stereo <span>· ch 1+2</span></span><div class="jack io-footer-source"></div></div>
@@ -759,7 +759,7 @@
                   <div class="node-footer">
                     <div style="display:flex;align-items:center;gap:6px;font:9px var(--mono);color:var(--graphite);letter-spacing:.08em"><button class="node-btn" disabled style="opacity:.3">◀</button><span><span style="color:#ff6600;font-weight:600">1</span>/2</span><button class="node-btn">▶</button></div>
                     <button class="node-btn">[ cfg ]</button>
-                    <span style="font:8px var(--mono);color:var(--graphite);letter-spacing:.08em">0 smp</span>
+                    <span style="font:8px var(--mono);color:var(--graphite);letter-spacing:.08em">[ vst3 ]</span>
                     <div class="jack plugin-footer-in"><span class="jack-label plugin-footer-in">in</span></div>
                     <div class="jack plugin-footer-out"><span class="jack-label plugin-footer-out">out</span></div>
                   </div>
@@ -788,13 +788,13 @@
                   <div class="node-footer">
                     <div style="display:flex;align-items:center;gap:6px;font:9px var(--mono);color:var(--graphite);letter-spacing:.08em"><button class="node-btn" disabled style="opacity:.3">◀</button><span><span style="color:#ff6600;font-weight:600">1</span>/2</span><button class="node-btn">▶</button></div>
                     <button class="node-btn">[ cfg ]</button>
-                    <span style="font:8px var(--mono);color:var(--graphite);letter-spacing:.08em">0 smp</span>
+                    <span style="font:8px var(--mono);color:var(--graphite);letter-spacing:.08em">[ vst3 ]</span>
                     <div class="jack plugin-footer-in"><span class="jack-label plugin-footer-in">in</span></div>
                     <div class="jack plugin-footer-out"><span class="jack-label plugin-footer-out">out</span></div>
                   </div>
                 </div>
 
-                <!-- Plugin Node (minimal: no pagination, no latency) -->
+                <!-- Plugin Node (minimal: no pagination or auxiliary metadata) -->
                 <div class="node plugin node-card">
                   <div class="node-header">
                     <div class="node-header-title"><div class="node-led plugin green"></div><span class="node-label">valhalla room</span></div>
@@ -862,7 +862,7 @@
               <div class="state-patterns"><article class="state-pattern"><span class="flag">[ empty ]</span><p>Tell the user what belongs here, then give one obvious next action.</p><button class="button-flag" style="margin-top:12px">[ scan plugins ]</button></article><article class="state-pattern"><span class="flag"><i class="led orange"></i> [ scanning ]</span><div class="loader" aria-label="Scanning"><i></i><i></i><i></i></div><p>Activity is visible but never blocks the surrounding shell.</p></article><article class="state-pattern"><span class="flag danger"><i class="led red"></i> [ error ]</span><p>Explain what failed and name the recovery path in the action label.</p><button class="button-flag" style="margin-top:12px">[ retry scan ]</button></article></div>
             </div>
             <div class="subsection"><div class="sub-head"><span class="eyebrow">03.3</span><h3>website translation</h3></div>
-              <div class="web-layout"><div class="web-copy"><div class="eyebrow">low-latency VST3 routing</div><h3>the clean path between your plugins and your voice.</h3><p>Website copy may breathe more than the app, but it uses the same quiet surfaces, operational labels, and restrained signal colours. Evidence, not decoration, carries the page.</p><div class="site-rules"><span class="flag primary">get PatchTray</span><span class="flag">[ 2.7 ms route ]</span></div></div><div class="web-signal"><span class="mini-label">signal path / 48 khz</span><div class="signal-grid" aria-hidden="true"><i style="height:18%"></i><i style="height:31%"></i><i style="height:49%"></i><i style="height:76%"></i><i style="height:60%"></i><i style="height:94%"></i><i style="height:67%"></i><i style="height:41%"></i><i style="height:83%"></i><i style="height:56%"></i><i style="height:29%"></i><i style="height:47%"></i></div></div></div>
+              <div class="web-layout"><div class="web-copy"><div class="eyebrow">a visual VST3 host for live audio</div><h3>the clear path between your plugins and live audio.</h3><p>Website copy may breathe more than the app, but it uses the same quiet surfaces, operational labels, and restrained signal colours. Evidence, not decoration, carries the page.</p><div class="site-rules"><span class="flag primary">get PatchTray</span><span class="flag">[ route active ]</span></div></div><div class="web-signal"><span class="mini-label">signal path / 48 khz</span><div class="signal-grid" aria-hidden="true"><i style="height:18%"></i><i style="height:31%"></i><i style="height:49%"></i><i style="height:76%"></i><i style="height:60%"></i><i style="height:94%"></i><i style="height:67%"></i><i style="height:41%"></i><i style="height:83%"></i><i style="height:56%"></i><i style="height:29%"></i><i style="height:47%"></i></div></div></div>
             </div>
           </div>
         </div>

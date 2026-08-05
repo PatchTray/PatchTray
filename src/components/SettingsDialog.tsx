@@ -540,7 +540,7 @@ function AboutSettings({
     <div className="flex flex-col gap-6">
       <SectionHeader
         title="about patchtray"
-        description="low-latency vst3 host for asio, windows audio, and directsound devices."
+        description="a visual vst3 host for live audio."
       />
 
       <SectionCard>

@@ -6,11 +6,11 @@ product
 
 ## Users
 
-Live streamers and podcasters who route their mic chain, plugins, and outputs through Voicemeeter and ASIO on Windows. They open PatchTray for one of three reasons: setting up a new chain before going live, fixing a routing problem mid-stream, or iterating on their sound in a recording session. They think in inputs and outputs, not in rack units. They do not want to learn a tool — they want their chain to work. They have varying levels of audio literacy: hobbyists who just want their mic to sound good, and ex-broadcaster engineers who expect the canvas to behave like a hardware patch bay.
+Windows creators and audio users who want to apply VST3 processing to live inputs. They may connect PatchTray directly to a compatible duplex ASIO, Windows Audio, or DirectSound device, or use VoiceMeeter Patch Inserts for a larger multichannel routing surface. They open PatchTray for one of three reasons: setting up a new chain before going live, fixing a routing problem mid-stream, or iterating on their sound in a recording session. They think in inputs and outputs, not in rack units. They do not want to learn a tool — they want their chain to work. They have varying levels of audio literacy: hobbyists who just want their mic to sound good, and ex-broadcaster engineers who expect the canvas to behave like a hardware patch bay.
 
 ## Product Purpose
 
-PatchTray is a low-latency VST3 host that lives in the system tray and exposes its routing as a visual node graph. It replaces the manual cable-and-bus configuration of Voicemeeter with a drag-and-drop canvas where ASIO inputs, VST3 plugin instances, and ASIO outputs connect by cable. Success means: a streamer can rebuild a five-plugin chain in under two minutes, fix a single broken cable without restarting anything, and trust the tool enough to leave it running across a four-hour stream.
+PatchTray is a visual VST3 host for live audio that lives in the system tray and exposes its processing chain as a visual node graph. It routes audio from a compatible duplex device through VST3 plugin instances and back to selected device channels. VoiceMeeter Patch Inserts expand that model across a multichannel insert surface without making VoiceMeeter a requirement. Success means: a streamer can rebuild a five-plugin chain in under two minutes, fix a single broken cable without restarting anything, and trust the tool enough to leave it running across a four-hour stream.
 
 ## Brand Personality
 
