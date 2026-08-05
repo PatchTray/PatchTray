@@ -193,3 +193,48 @@ test("keeps the recovery form open after an invalid or expired code", async ({ p
   await expect(page.getByLabel("recovery code")).toBeVisible();
   await expect(page.getByLabel("free edition")).toBeVisible();
 });
+
+test("offers free-tier users a purchase link that opens the pricing page in a browser", async ({ page }) => {
+  await page.addInitScript(({ freeLicense }) => {
+    const overrides = ((window as any).__TAURI_MOCK_OVERRIDE__ ||= {});
+    overrides.get_license_info = () => freeLicense;
+  }, { freeLicense: FREE_LICENSE });
+
+  await openLicenseSettings(page);
+
+  const buyButton = page.getByRole("button", { name: /buy patchtray pro/ });
+  await expect(buyButton).toBeVisible();
+  await buyButton.click();
+
+  await expect
+    .poll(() => page.evaluate(() =>
+      ((window as any).__TAURI_MOCK_INVOKE_LOG__ as { cmd: string; args: any }[])
+        .filter((entry) => entry.cmd === "plugin:opener|open_url")
+        .map((entry) => entry.args?.url)))
+    .toEqual(["https://patchtray.io/pricing"]);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("hides the purchase link once pro is active", async ({ page }) => {
+  await page.addInitScript(({ proLicense }) => {
+    const overrides = ((window as any).__TAURI_MOCK_OVERRIDE__ ||= {});
+    overrides.get_license_info = () => proLicense;
+  }, { proLicense: PRO_LICENSE });
+
+  await openLicenseSettings(page);
+
+  await expect(page.getByLabel("pro edition active")).toBeVisible();
+  await expect(page.getByRole("button", { name: /buy patchtray pro/ })).toHaveCount(0);
+});
+
+test("hides the purchase link for admin-managed licenses", async ({ page }) => {
+  await page.addInitScript(({ expiredAdminLicense }) => {
+    const overrides = ((window as any).__TAURI_MOCK_OVERRIDE__ ||= {});
+    overrides.get_license_info = () => expiredAdminLicense;
+  }, { expiredAdminLicense: EXPIRED_ADMIN_LICENSE });
+
+  await openLicenseSettings(page);
+
+  await expect(page.getByRole("button", { name: "check license renewal" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /patchtray pro/ })).toHaveCount(0);
+});

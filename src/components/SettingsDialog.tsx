@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
 import type {
   AudioDeviceConfig,
@@ -23,7 +24,9 @@ import type {
 } from "../types";
 import {
   FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION,
+  FREE_TIER_PRESET_LIMIT,
   FREE_TIER_VST3_NODE_LIMIT,
+  PATCHTRAY_PRICING_URL,
 } from "../constants";
 import { isHeldMutedSession } from "../audio/deviceSessionPresentation";
 import {
@@ -904,6 +907,21 @@ function LicenseSettings({
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [recoveryMessage, setRecoveryMessage] = useState("");
   const [recoveryError, setRecoveryError] = useState("");
+  const [purchaseOpening, setPurchaseOpening] = useState(false);
+  const [purchaseOpenFailed, setPurchaseOpenFailed] = useState(false);
+
+  const handleOpenPurchasePage = async () => {
+    if (purchaseOpening) return;
+    setPurchaseOpening(true);
+    setPurchaseOpenFailed(false);
+    try {
+      await openUrl(PATCHTRAY_PRICING_URL);
+    } catch {
+      setPurchaseOpenFailed(true);
+    } finally {
+      setPurchaseOpening(false);
+    }
+  };
 
   const handleActivate = async () => {
     if (activating) return;
@@ -1001,6 +1019,64 @@ function LicenseSettings({
           {isProActive ? "pro active" : "free tier"}
         </span>
       </div>
+
+      {!isProActive && !isAdminManaged && (
+        <div className="flex flex-col gap-3.5 border border-[#ff6600]/25 bg-[#0a090d] p-4">
+          <h4 className="text-sm font-semibold lowercase tracking-tight text-[#f5f5f5]">
+            patchtray pro
+          </h4>
+          <Hairline />
+          <div className="grid grid-cols-[auto_7rem_7rem] justify-start items-baseline gap-x-8 gap-y-1.5">
+            <span aria-hidden="true" />
+            <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+              free
+            </span>
+            <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+              pro
+            </span>
+            <TierLimitRow
+              label="vst3 nodes"
+              free={String(FREE_TIER_VST3_NODE_LIMIT)}
+              pro="unlimited"
+            />
+            <TierLimitRow
+              label="device i/o nodes"
+              free={`${FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION} per direction`}
+              pro="unlimited"
+            />
+            <TierLimitRow
+              label="presets"
+              free={String(FREE_TIER_PRESET_LIMIT)}
+              pro="unlimited"
+            />
+          </div>
+          <button
+            type="button"
+            disabled={purchaseOpening}
+            onClick={() => { void handleOpenPurchasePage(); }}
+            aria-label="buy patchtray pro, opens patchtray.io in your browser"
+            className="w-full border border-[#ff6600]/40 bg-[#ff6600]/10 px-3 py-2 font-mono text-xs tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/60 hover:bg-[#ff6600]/15 hover:text-[#ff8833] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px]"
+          >
+            {purchaseOpening
+              ? "[ opening browser… ]"
+              : licenseInfo.status
+                ? "[ renew patchtray pro ↗ ]"
+                : "[ buy patchtray pro ↗ ]"}
+          </button>
+          {purchaseOpenFailed ? (
+            <p role="alert" className="font-mono text-[10px] tracking-normal text-[#ef4444] lowercase">
+              // could not open your browser. visit{" "}
+              <span className="select-text normal-case text-[#f5f5f5]">{PATCHTRAY_PRICING_URL}</span>{" "}
+              manually.
+            </p>
+          ) : (
+            <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+              // opens patchtray.io in your browser. your key arrives by email — paste it below to
+              activate this device.
+            </p>
+          )}
+        </div>
+      )}
 
       <SectionCard>
         {isProActive ? (
@@ -1282,6 +1358,26 @@ type LicenseFieldProps = {
 function formatLicenseDate(unixSeconds?: number | null): string {
   if (!unixSeconds) return "—";
   return new Date(unixSeconds * 1000).toLocaleDateString();
+}
+
+/**
+ * One row of the free-vs-pro limit table. Renders as a fragment so its three
+ * cells land in the parent grid's columns.
+ */
+function TierLimitRow({ label, free, pro }: { label: string; free: string; pro: string }) {
+  return (
+    <>
+      <span className="font-mono text-[11px] tracking-normal text-[#f5f5f5] lowercase">
+        {label}
+      </span>
+      <span className="font-mono text-[11px] tracking-normal text-[#b2b2b2] lowercase">
+        {free}
+      </span>
+      <span className="font-mono text-[11px] tracking-normal text-[#f5f5f5] lowercase">
+        {pro}
+      </span>
+    </>
+  );
 }
 
 function LicenseField({ label, value }: LicenseFieldProps) {

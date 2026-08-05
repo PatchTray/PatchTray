@@ -399,6 +399,12 @@ export const setupTauriMocks = `(function setupTauriMocks() {
       return window.__TAURI_MOCK_CLIPBOARD__ ?? "";
     }
 
+    // Opener plugin: no browser is launched under test. The raw invocation is
+    // already in __TAURI_MOCK_INVOKE_LOG__, so tests assert on the url there.
+    if (cmd === "plugin:opener|open_url") {
+      return null;
+    }
+
     const handler = MOCK_RESPONSES[cmd];
     if (handler) {
       return handler(args);
