@@ -40,7 +40,7 @@ async function main() {
     // the embedded executable signature valid and also signs the resulting MSI.
     overlay.bundle.windows = {
       signCommand:
-        'pwsh -NoProfile -ExecutionPolicy Bypass -File ../scripts/release/sign-artifact.ps1 -FilePath "%1"',
+        'pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/release/sign-artifact.ps1 -FilePath "%1"',
     };
   }
 
