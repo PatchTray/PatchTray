@@ -11,6 +11,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "test:workflow": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/release/test-workflow-local.ps1",
     "e2e": "playwright test --project=browser",
     "e2e:headed": "playwright test --project=browser --headed",
     "e2e:ui": "playwright test --ui",

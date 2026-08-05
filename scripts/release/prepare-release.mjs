@@ -44,8 +44,18 @@ async function main() {
       "sign-artifact.ps1",
     );
     overlay.bundle.windows = {
-      signCommand:
-        `pwsh -NoProfile -ExecutionPolicy Bypass -File "${signScript}" -FilePath "%1"`,
+      signCommand: {
+        cmd: "pwsh",
+        args: [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          signScript,
+          "-FilePath",
+          "%1",
+        ],
+      },
     };
   }
 

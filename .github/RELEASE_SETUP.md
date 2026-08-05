@@ -128,16 +128,35 @@ happens from the inside out:
    EXE/DLL in the self-contained BA payload.
 4. Build Burn, sign its detached engine, reattach it, and sign the final bundle.
 
+Before dispatching the workflow, run the fast local gate after at least one
+release build:
+
+```powershell
+npm run test:workflow
+```
+
+The gate downloads a pinned, SHA-256-verified `actionlint` binary into
+`node_modules/.cache`, lints the workflow YAML and expressions, runs the release
+utility tests, and executes the signing-hook rehearsal. The rehearsal reuses
+`src-tauri/target/release/patchtray.exe`, so it does not compile Rust. It
+generates the real release overlay, replaces only the Azure signer with a local
+probe, and asks Tauri to build an MSI. The command fails unless Tauri
+successfully invokes the object-form signing hook for both the post-patch
+application executable and the MSI. This catches config merging, command
+parsing, absolute-path, `%1` substitution, and WiX packaging failures locally;
+Azure OIDC and the remote signing service remain CI-only integration points.
+
 Do not sign `patchtray.exe` between `tauri build --no-bundle` and `tauri
 bundle`. Tauri writes bundle metadata into the executable immediately before
 packaging, which would invalidate that earlier signature. The `signCommand`
 added to the release overlay by `scripts/release/prepare-release.mjs` runs at
-the correct post-patch point. The overlay contains the wrapper's absolute path
-because Tauri does not promise a stable working directory for custom signing
-commands. `scripts/release/sign-artifact.ps1` is the SignTool wrapper used by
-Tauri. CI first signs a disposable copy of the application so OIDC, DLIB, or
-metadata failures retain their full diagnostic outside Tauri's generic custom
-command error.
+the correct post-patch point. The overlay uses Tauri's object-form custom
+command with the wrapper's absolute path; string-form commands are split on
+spaces and cannot safely preserve quoted argument boundaries.
+`scripts/release/sign-artifact.ps1` is the SignTool wrapper used by Tauri. CI
+first signs a disposable copy of the application so OIDC, DLIB, or metadata
+failures retain their full diagnostic outside Tauri's generic custom command
+error.
 
 `installer/build.ps1 -PrepareOnly` creates the BA payload without building the
 bundle. After signing, `-SkipPublish` reuses that payload so `dotnet publish`
