@@ -133,6 +133,26 @@ fn get_main_window_backgrounded(state: tauri::State<'_, state::MainWindowActivit
     state.is_backgrounded()
 }
 
+/// Launch size for the main window, in physical pixels, from the primary
+/// monitor's work area.
+///
+/// The window takes 70% of the work area's height and derives its width from a
+/// fixed 16:9 ratio. Scaling both axes by 70% turned ultrawide monitors into a
+/// full-width strip, and it is the height that governs how much of the routing
+/// canvas is actually visible. When 16:9 is wider than the work area allows
+/// (portrait or unusually narrow desktops), the width is capped and the height
+/// follows from the ratio so the window still fits on screen.
+fn launch_window_size(work_area_width: u32, work_area_height: u32) -> (u32, u32) {
+    let available_width = u64::from(work_area_width).max(1);
+    let mut height = ((u64::from(work_area_height) * 7 + 5) / 10).max(1);
+    let mut width = (height * 16 + 4) / 9;
+    if width > available_width {
+        width = available_width;
+        height = ((width * 9 + 8) / 16).max(1);
+    }
+    (width as u32, height as u32)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -482,8 +502,8 @@ pub fn run() {
                 (app.primary_monitor(), app.get_webview_window("main"))
             {
                 let work_area = monitor.work_area();
-                let width = ((u64::from(work_area.size.width) * 7 + 5) / 10).max(1) as u32;
-                let height = ((u64::from(work_area.size.height) * 7 + 5) / 10).max(1) as u32;
+                let (width, height) =
+                    launch_window_size(work_area.size.width, work_area.size.height);
                 let x = work_area.position.x
                     + ((i64::from(work_area.size.width) - i64::from(width)) / 2) as i32;
                 let y = work_area.position.y
@@ -734,6 +754,58 @@ fn tray_action(action: String, app: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window is 16:9 to within the rounding of a whole pixel.
+    fn assert_16_by_9(width: u32, height: u32) {
+        let expected = (u64::from(height) * 16).div_ceil(9) as i64;
+        assert!(
+            (i64::from(width) - expected).abs() <= 1,
+            "{width}x{height} is not 16:9"
+        );
+    }
+
+    #[test]
+    fn launch_size_keeps_the_height_percentage_and_narrows_ultrawides_to_16_by_9() {
+        // 3440x1440 ultrawide, minus a 40px taskbar.
+        let (width, height) = launch_window_size(3440, 1400);
+        assert_eq!(height, 980, "height stays at 70% of the work area");
+        assert_16_by_9(width, height);
+        assert!(width < 3440 * 7 / 10, "narrower than the old 70% width");
+    }
+
+    #[test]
+    fn launch_size_is_16_by_9_on_common_desktop_work_areas() {
+        for (work_width, work_height) in
+            [(1920u32, 1040u32), (2560, 1400), (1920, 1160), (3840, 2120)]
+        {
+            let (width, height) = launch_window_size(work_width, work_height);
+            assert_eq!(u64::from(height), (u64::from(work_height) * 7 + 5) / 10);
+            assert_16_by_9(width, height);
+            assert!(
+                width <= work_width && height <= work_height,
+                "{width}x{height} does not fit in {work_width}x{work_height}"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_size_fits_the_width_on_portrait_work_areas() {
+        let (width, height) = launch_window_size(1080, 1880);
+        assert_eq!(width, 1080, "capped to the available width");
+        assert_16_by_9(width, height);
+        assert!(height < 1880 * 7 / 10);
+    }
+
+    #[test]
+    fn launch_size_never_returns_a_zero_dimension() {
+        for (work_width, work_height) in [(0u32, 0u32), (1, 1), (16, 9)] {
+            let (width, height) = launch_window_size(work_width, work_height);
+            assert!(
+                width >= 1 && height >= 1,
+                "{width}x{height} has a zero side"
+            );
+        }
+    }
 
     #[test]
     #[ignore = "requires a machine-specific VST3 installation under Program Files"]
