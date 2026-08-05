@@ -149,7 +149,12 @@ jobs:
       - name: Install Azure Artifact Signing client tools
         shell: pwsh
         run: |
-          $installerPath = Join-Path $env:RUNNER_TEMP "ArtifactSigningClientTools.msi"
+          # The MSI's payload uses TARGETDIR rather than a Program Files
+          # directory. Put it in a known runner-temp folder so the DLIB path is
+          # deterministic and we do not spend minutes scanning Program Files.
+          $toolsDirectory = Join-Path $env:RUNNER_TEMP "ArtifactSigningClientTools"
+          New-Item -ItemType Directory -Path $toolsDirectory -Force | Out-Null
+          $installerPath = Join-Path $toolsDirectory "ArtifactSigningClientTools.msi"
           Invoke-WebRequest `
             -Uri "https://download.microsoft.com/download/70ad2c3b-761f-4aa9-a9de-e7405aa2b4c1/ArtifactSigningClientTools.msi" `
             -OutFile $installerPath
@@ -164,27 +169,26 @@ jobs:
 
           $installation = Start-Process `
             -FilePath "msiexec.exe" `
-            -ArgumentList @("/i", "`"$installerPath`"", "/quiet", "/norestart") `
+            -ArgumentList @(
+              "/i",
+              "`"$installerPath`"",
+              "TARGETDIR=`"$toolsDirectory`"",
+              "/quiet",
+              "/norestart"
+            ) `
             -Wait `
             -PassThru
           if ($installation.ExitCode -notin 0, 3010) {
             throw "Artifact Signing Client Tools installation failed with exit code $($installation.ExitCode)."
           }
 
-          $searchRoots = @(
-            $env:ProgramFiles,
-            ${env:ProgramFiles(x86)}
-          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
-
-          $dlib = Get-ChildItem -Path $searchRoots -Filter "Azure.CodeSigning.Dlib.dll" -File -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\x64\\' } |
-            Sort-Object LastWriteTime -Descending |
+          $dlib = Get-ChildItem -LiteralPath $toolsDirectory -Filter "Azure.CodeSigning.Dlib.dll" -File -Recurse |
             Select-Object -First 1
           if (-not $dlib) { throw "The x64 Azure.CodeSigning.Dlib.dll was not installed." }
 
-          $signtool = Get-ChildItem -Path $searchRoots -Filter "signtool.exe" -File -Recurse -ErrorAction SilentlyContinue |
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter "signtool.exe" -File -Recurse |
             Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
-            Sort-Object LastWriteTime -Descending |
+            Sort-Object { [version]$_.VersionInfo.FileVersion } -Descending |
             Select-Object -First 1
           if (-not $signtool) { throw "The x64 SignTool was not installed." }
 
