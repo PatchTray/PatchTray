@@ -193,7 +193,7 @@ export function offsetNodePositions(
 }
 
 /** Node-data fields the selection-based toggle commands write. */
-export type PluginTogglePatch = Pick<PatchNodeData, "bypassed" | "configureMode">;
+export type PluginTogglePatch = Pick<PatchNodeData, "bypassed" | "muted" | "configureMode">;
 
 /**
  * Patch the supplied plugin-node IDs with the given data fields; every other

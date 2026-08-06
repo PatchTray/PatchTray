@@ -695,6 +695,11 @@ pub fn set_param(
     state::enqueue_engine_command(&state, cmd_kind::SET_PARAM, payload)
 }
 
+/// Grace period for a plugin editor to confirm it opened (the engine's
+/// "plugin editor opened:" event). A window that never confirms is destroyed
+/// to avoid leaking a hidden editor window + strip webview for the session.
+const EDITOR_OPEN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Opens the plugin's native editor in a dedicated frameless Tauri window with a React titlebar.
 /// Must be async to run on the worker pool and avoid deadlocking the main thread during window creation.
 #[tauri::command]
@@ -779,6 +784,42 @@ pub async fn open_plugin_editor(
             tauri::LogicalSize::new(win_width, strip_height),
         )
         .map_err(|e| e.to_string())?;
+
+    // Orphan guard: if C++ never confirms the editor opened (no
+    // "plugin editor opened:" event — e.g. a plugin without an editor or a
+    // load failure), the hidden window would otherwise persist for the whole
+    // session. Destroy it after a grace period. Every later engine event for
+    // a destroyed window is a no-op (all handlers guard with get_window), and
+    // the next open recreates the window; the visibility check spares a
+    // window the engine did show (slow confirmation).
+    {
+        let orphan_window = window.clone();
+        let orphan_label = label.clone();
+        let orphan_node_id = node_id.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            // Give a slow-but-live editor open its full grace period.
+            std::thread::sleep(EDITOR_OPEN_CONFIRM_TIMEOUT);
+            // No state or lock failure: keep the window (safe default).
+            let confirmed = orphan_window
+                .app_handle()
+                .try_state::<EngineState>()
+                .map(|state| {
+                    state
+                        .open_editors
+                        .lock()
+                        .map(|guard| guard.contains(&orphan_node_id))
+                        .unwrap_or(true)
+                })
+                .unwrap_or(true);
+            if !confirmed {
+                if let Some(editor_win) = orphan_window.get_window(&orphan_label) {
+                    if !editor_win.is_visible().unwrap_or(true) {
+                        let _ = editor_win.destroy();
+                    }
+                }
+            }
+        });
+    }
 
     let payload = serde_json::json!({
         "node_id": node_id,

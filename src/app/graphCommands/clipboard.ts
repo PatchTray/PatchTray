@@ -33,6 +33,7 @@ export interface GraphClipboardNode {
   label: string;
   pluginLabel?: string;
   bypassed: boolean;
+  muted: boolean;
   /** Positive integer channel count. */
   channels: number;
   /** Position relative to the selection's min-x/min-y origin. */
@@ -89,6 +90,7 @@ export function createGraphClipboardPayload(
       label: node.data.label,
       pluginLabel: node.data.pluginLabel,
       bypassed: node.data.bypassed ?? false,
+      muted: node.data.muted ?? false,
       channels:
         typeof node.data.channels === "number" &&
         Number.isInteger(node.data.channels) &&
@@ -183,6 +185,7 @@ export function materializeGraphClipboardPayload(
       path: node.path,
       pluginLabel: node.pluginLabel,
       bypassed: node.bypassed,
+      muted: node.muted,
       state: node.state,
       channels: node.channels,
       paramPages: node.paramPages?.map((page) => (page ? [...page] : page)),
@@ -277,11 +280,13 @@ function isNonNegativeInteger(value: unknown): value is number {
 
 function decodeNode(raw: unknown, seenKeys: Set<string>): GraphClipboardNode | null {
   if (!isRecord(raw)) return null;
-  const { key, path, state, label, pluginLabel, bypassed, channels, x, y } = raw;
+  const { key, path, state, label, pluginLabel, bypassed, muted: rawMuted, channels, x, y } = raw;
   if (!isNonEmptyString(key) || seenKeys.has(key)) return null;
   if (typeof path !== "string" || typeof state !== "string") return null;
   if (!isNonEmptyString(label)) return null;
   if (typeof bypassed !== "boolean") return null;
+  // `muted` is optional for backward compatibility with older clipboards.
+  const muted = typeof rawMuted === "boolean" ? rawMuted : false;
   if (!isPositiveInteger(channels)) return null;
   if (!isFiniteNumber(x) || !isFiniteNumber(y)) return null;
   if (pluginLabel !== undefined && typeof pluginLabel !== "string") return null;
@@ -322,6 +327,7 @@ function decodeNode(raw: unknown, seenKeys: Set<string>): GraphClipboardNode | n
     label,
     pluginLabel,
     bypassed,
+    muted,
     channels,
     x,
     y,

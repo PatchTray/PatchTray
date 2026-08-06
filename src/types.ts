@@ -400,6 +400,7 @@ export interface PresetGraphNodeV2 {
   label?: string;
   state?: string;
   bypassed?: boolean;
+  muted?: boolean;
   /** @deprecated v1 read compatibility; mapped to `device_binding` on load. */
   portType?: "mono" | "stereo";
   /** @deprecated v1 read compatibility; mapped to `device_binding` on load. */
@@ -507,6 +508,7 @@ export type PatchNodeData = {
    */
   pluginLabel?: string;
   bypassed?: boolean;
+  muted?: boolean;
   isRouted?: boolean;
   state?: string;
   editorOpen?: boolean;
@@ -533,6 +535,7 @@ export type PatchNodeData = {
   /** Commits a user-defined node display name. */
   onRename?: (id: string, label: string) => void;
   onToggleBypass?: (id: string) => void;
+  onToggleMute?: (id: string) => void;
   onDelete?: (id: string) => void;
   onOpenEditor?: (id: string, name?: string) => void;
   onCloseEditor?: (id: string) => void;

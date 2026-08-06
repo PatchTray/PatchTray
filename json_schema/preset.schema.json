@@ -282,6 +282,11 @@
           "default": false,
           "description": "Whether the node is bypassed in the audio graph."
         },
+        "muted": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether the node is muted (outputs silence) in the audio graph."
+        },
         "num_inputs": {
           "type": "integer",
           "minimum": 0,
@@ -415,6 +420,7 @@
           "path": "",
           "state": "",
           "bypassed": false,
+          "muted": false,
           "num_inputs": 0,
           "num_outputs": 2,
           "x": 50,
@@ -429,6 +435,7 @@
           "path": "C:\\Program Files\\Common Files\\VST3\\MyPlugin.vst3",
           "state": "",
           "bypassed": false,
+          "muted": false,
           "num_inputs": 2,
           "num_outputs": 2,
           "x": 380,
@@ -447,6 +454,7 @@
           "path": "",
           "state": "",
           "bypassed": false,
+          "muted": false,
           "num_inputs": 2,
           "num_outputs": 0,
           "x": 820,

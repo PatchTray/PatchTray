@@ -7,7 +7,7 @@ use crate::state::{
 };
 use std::fs;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
 /// Engine event kinds consumed by the pump beyond the generic pass-through.
@@ -18,6 +18,13 @@ const EVENT_DEVICE_CATALOG: u32 = 16;
 const EVENT_DEVICE_CAPABILITIES: u32 = 17;
 const EVENT_PLUGIN_METERS: u32 = 15;
 const EVENT_IO_METERS: u32 = 18;
+
+/// Presentation-only frames (telemetry, plugin meters, IO meters) are
+/// forwarded to the frontend at most once per interval. Intermediate frames
+/// are dropped — the same "latest wins" semantics as the engine's own
+/// replaceable-event coalescing — which bounds IPC churn from the ~100 Hz
+/// meter cadence and prevents the in-process event queue from backing up.
+const FRONTEND_FORWARD_INTERVAL: Duration = Duration::from_millis(30);
 
 /// Events with a typed frontend channel (or a native-only consumer) must not
 /// also cross the WebView2 bridge as `engine-event`. The old double delivery
@@ -36,6 +43,17 @@ fn should_forward_to_frontend(kind: u32, backgrounded: bool) -> bool {
             kind,
             EVENT_TELEMETRY | EVENT_PLUGIN_METERS | EVENT_IO_METERS
         )
+}
+
+/// Coalescing gate for presentation-only frames: allows a forward only when
+/// `last` is at least `interval` old, and refreshes `last` when it passes.
+fn throttle_forward(last: &mut Instant, interval: Duration) -> bool {
+    let now = Instant::now();
+    if now.duration_since(*last) < interval {
+        return false;
+    }
+    *last = now;
+    true
 }
 
 /// Forwards a VoiceMeeter observability transition to the native session gate
@@ -249,6 +267,10 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
         // means. Seeding it avoids a redundant startup command on the common
         // path where no VoiceMeeter session is ever opened.
         let mut pushed_vm_observability = Some(VmObservability::Unavailable);
+        // Presentation-only forward gates (see FRONTEND_FORWARD_INTERVAL).
+        let mut last_telemetry_forward = Instant::now();
+        let mut last_meter_forward = Instant::now();
+        let mut last_io_meter_forward = Instant::now();
         loop {
             if shutdown_clone.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -400,6 +422,7 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                 }
                 if payload.kind == EVENT_PLUGIN_METERS
                     && should_forward_to_frontend(payload.kind, main_window_backgrounded)
+                    && throttle_forward(&mut last_meter_forward, FRONTEND_FORWARD_INTERVAL)
                 {
                     let _ = app.emit_to("main", "meter-update", payload.clone());
                 }
@@ -553,11 +576,14 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                 }
                 if payload.kind == EVENT_IO_METERS
                     && should_forward_to_frontend(payload.kind, main_window_backgrounded)
+                    && throttle_forward(&mut last_io_meter_forward, FRONTEND_FORWARD_INTERVAL)
                 {
                     let _ = app.emit_to("main", "io-meter-update", payload.clone());
                 }
                 if needs_generic_frontend_event(payload.kind)
                     && should_forward_to_frontend(payload.kind, main_window_backgrounded)
+                    && (payload.kind != EVENT_TELEMETRY
+                        || throttle_forward(&mut last_telemetry_forward, FRONTEND_FORWARD_INTERVAL))
                 {
                     let _ = app.emit_to("main", "engine-event", payload);
                 }

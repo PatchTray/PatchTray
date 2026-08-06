@@ -1,5 +1,5 @@
 PatchTray — Third-Party Notices
-Generated on 2026-08-05 by scripts/licenses/generate-licenses.mjs.
+Generated on 2026-08-06 by scripts/licenses/generate-licenses.mjs.
 PatchTray incorporates the third-party software components listed below,
 each used under the terms of its respective license.
 

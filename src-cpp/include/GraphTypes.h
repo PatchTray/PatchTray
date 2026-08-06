@@ -75,6 +75,7 @@ struct NodeState {
     double x{};
     double y{};
     bool bypassed{};
+    bool muted{};
     DeviceBinding device_binding;
     int num_inputs{};
     int num_outputs{};
@@ -91,6 +92,7 @@ struct NodeState {
         x = other.x;
         y = other.y;
         bypassed = other.bypassed;
+        muted = other.muted;
         device_binding = other.device_binding;
         num_inputs = other.num_inputs;
         num_outputs = other.num_outputs;
@@ -107,6 +109,7 @@ struct NodeState {
             x = other.x;
             y = other.y;
             bypassed = other.bypassed;
+            muted = other.muted;
             device_binding = other.device_binding;
             num_inputs = other.num_inputs;
             num_outputs = other.num_outputs;
@@ -124,6 +127,7 @@ struct NodeState {
         x = other.x;
         y = other.y;
         bypassed = other.bypassed;
+        muted = other.muted;
         device_binding = std::move(other.device_binding);
         num_inputs = other.num_inputs;
         num_outputs = other.num_outputs;
@@ -140,6 +144,7 @@ struct NodeState {
             x = other.x;
             y = other.y;
             bypassed = other.bypassed;
+            muted = other.muted;
             device_binding = std::move(other.device_binding);
             num_inputs = other.num_inputs;
             num_outputs = other.num_outputs;

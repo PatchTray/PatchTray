@@ -385,13 +385,19 @@ export function PatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>>
 
   // Redesigned Plugin type node
   const isBypassed = data.bypassed ?? false;
+  const isMuted = data.muted ?? false;
   const isRouted = data.isRouted ?? false;
 
   let ledStyle: CSSProperties = {
     backgroundColor: "#1a1a1a",
   };
 
-  if (isBypassed) {
+  if (isMuted) {
+    // Muted (Dim gray) — wins over bypassed/routed
+    ledStyle = {
+      backgroundColor: "#9ca3af",
+    };
+  } else if (isBypassed) {
     // Bypassed (Orange)
     ledStyle = {
       backgroundColor: "#ff6600",
@@ -402,7 +408,7 @@ export function PatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>>
       backgroundColor: "#00ff66",
     };
   }
-  // Otherwise it stays gray (unrouted, not bypassed)
+  // Otherwise it stays gray (unrouted, not bypassed, not muted)
 
   // Eligible params via shared helper (must match App addParamPage counts).
   const eligibleParams = filterEligibleNodeParams(data.params);
@@ -575,19 +581,19 @@ export function PatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>>
         <div className="fixed inset-0 z-40 nodrag" onClick={() => { setAddingAtIndex(null); setSearchQuery(""); }} />
       )}
 
-      {/* Header (36px) — Left: non-clickable LED + plugin name. Right: flat bypass icon, settings (GUI), delete. */}
+      {/* Header (36px) — Left: non-clickable LED + plugin name. Right: flat bypass + mute icons, settings (GUI), delete. */}
       <div className="node-header h-[36px] flex items-center justify-between gap-2 px-3 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing">
         {/* Left: status LED + plugin name (truncates; controls never shrink) */}
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <div
             className="te-led w-3 h-3 rounded-none flex-shrink-0"
             style={ledStyle}
-            aria-label={isBypassed ? "Bypassed" : isRouted ? "Active" : "Disconnected"}
+            aria-label={isMuted ? "Muted" : isBypassed ? "Bypassed" : isRouted ? "Active" : "Disconnected"}
           />
           <EditableNodeLabel label={data.label} nodeId={id} selected={!!selected} commandRename onRename={(label) => data.onRename?.(id, label)} />
         </div>
 
-        {/* Right: flat bypass + settings (GUI) + delete */}
+        {/* Right: flat bypass + mute + settings (GUI) + delete */}
         <div className="flex items-center gap-2.5 nodrag flex-shrink-0">
           {/* Flat bypass icon — no background chrome, just hover color */}
           <button
@@ -595,12 +601,26 @@ export function PatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>>
             className={`font-mono text-[9px] tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
               isBypassed
                 ? "text-[#ff6600]"
-                : "text-[#b2b2b2] hover:text-[#f5f5f5]"
+                : "text-[#f5f5f5] hover:text-[#ff6600]"
             }`}
-            title={isBypassed ? "Activate Plugin (Unbypass)" : "Bypass Plugin"}
+            title="bypass"
             aria-label={isBypassed ? "Unbypass" : "Bypass"}
           >
-            {isBypassed ? "[ byp ]" : "[ on ]"}
+            [ b ]
+          </button>
+
+          {/* Flat mute icon — mirrors the bypass button */}
+          <button
+            onClick={() => data.onToggleMute?.(id)}
+            className={`font-mono text-[9px] tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
+              isMuted
+                ? "text-[#9ca3af]"
+                : "text-[#f5f5f5] hover:text-[#ff6600]"
+            }`}
+            title="mute"
+            aria-label={isMuted ? "Unmute" : "Mute"}
+          >
+            [ m ]
           </button>
 
           {/* Settings icon — replaces the old GUI/Sliders button */}

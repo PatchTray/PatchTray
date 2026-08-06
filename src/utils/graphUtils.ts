@@ -10,6 +10,7 @@ type SerializedGraph = {
     type: "input" | "output" | "plugin";
     path?: string;
     bypassed?: boolean;
+    muted?: boolean;
     num_inputs?: number;
     num_outputs?: number;
     x?: number;
@@ -346,6 +347,7 @@ export function serializeGraph(
         x: node.position.x,
         y: node.position.y,
         bypassed: !!node.data.bypassed,
+        muted: !!node.data.muted,
         num_inputs: node.data.type === "input" ? 0 : channelCount(node),
         num_outputs: node.data.type === "output" ? 0 : channelCount(node),
         device_binding: canonicalBinding(node),
@@ -374,6 +376,7 @@ export function graphSignature(
     path: node.data.path ?? "",
     state: node.data.state ?? "",
     bypassed: !!node.data.bypassed,
+    muted: !!node.data.muted,
     num_inputs: node.data.type === "input" ? 0 : channelCount(node),
     num_outputs: node.data.type === "output" ? 0 : channelCount(node),
     device_binding: canonicalBinding(node),
@@ -436,6 +439,7 @@ export function presetFingerprint(
     path: node.data.path ?? "",
     state: node.data.state ?? "",
     bypassed: !!node.data.bypassed,
+    muted: !!node.data.muted,
     num_inputs: node.data.type === "input" ? 0 : channelCount(node),
     num_outputs: node.data.type === "output" ? 0 : channelCount(node),
     device_binding: canonicalBinding(node),
@@ -516,15 +520,16 @@ export function graphToFlow(
     const key = `${conn.source}->${conn.target}`;
     if (!edgeMap.has(key)) {
       const sourceNode = graphNodes.find((n) => n.id === conn.source);
+      const isSourceMuted = sourceNode?.muted === true;
       const isSourceInput = sourceNode?.type === "input";
-      const stroke = isSourceInput ? "#ff6600" : "#00ff66";
+      const stroke = isSourceMuted ? "#9ca3af" : isSourceInput ? "#ff6600" : "#00ff66";
       edgeMap.set(key, {
         id: `preset-edge-${i}`,
         source: conn.source,
         sourceHandle: "out-stereo",
         target: conn.target,
         targetHandle: "in-stereo",
-        animated: true,
+        animated: !isSourceMuted,
         style: { stroke, strokeWidth: 3, strokeDasharray: "6, 4" },
       });
     }
@@ -558,6 +563,7 @@ export function graphToFlow(
           // Keep the canonical persisted name when present (re-save stable).
           ...(pluginLabel ? { pluginLabel } : {}),
           bypassed: node.bypassed,
+          muted: node.muted,
           state: node.state,
           channels: Math.max(1, node.device_binding?.channels.length ?? node.selectedChannels?.length ?? (node.type === "output" ? node.num_inputs : node.num_outputs) ?? 2),
           portType: node.device_binding?.mode ?? node.portType ?? "stereo",

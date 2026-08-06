@@ -16,6 +16,9 @@ document or automated test.
   — current authority for WASAPI Exclusive buffer and instability behavior.
 - [`voicemeeter-audio-pipeline.html`](voicemeeter-audio-pipeline.html) — visual
   VoiceMeeter/PatchTray signal-flow guide.
+- [`midi-support-architecture-spec.html`](midi-support-architecture-spec.html) —
+  proposed MIDI input routing, real-time event pipeline, graph schema, mapping
+  boundary, failure contracts, rollout, and visual architecture diagrams.
 - [`fixtures/general-device-io-out-of-range-preset.json`](fixtures/general-device-io-out-of-range-preset.json)
   — manual stale-binding acceptance fixture.
 

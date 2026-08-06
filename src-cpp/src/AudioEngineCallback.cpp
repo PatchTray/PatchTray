@@ -266,6 +266,12 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
                 juce::FloatVectorOperations::clear(out, numSamples);
             }
         }
+        // While muted the callback uses no graph; advance the completed
+        // generation so retired graphs published during a muted window can
+        // drain instead of accumulating toward the kRetiredGraphs cap.
+        if (const auto* graph = graph_snapshot_.load(std::memory_order_acquire)) {
+            completed_graph_generation_.store(graph->generation, std::memory_order_release);
+        }
         completed_callback_count_.store(n, std::memory_order_release);
         return;
     }
@@ -556,22 +562,24 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
         }
 
         if (node.kind == NodeKind::Plugin) {
-            const int copy_channels = std::min(in_buf.getNumChannels(), out_buf.getNumChannels());
-            for (int ch = 0; ch < copy_channels; ++ch) {
-                out_buf.copyFrom(ch, 0, in_buf, ch, 0, workSamples);
-            }
-            if (!node.bypassed && !node.failed.load(std::memory_order_acquire) &&
-                node.plugin != nullptr && !node.plugin->isSuspended()) {
-                try {
-                    node.plugin->processBlock(out_buf, midi);
-                } catch (...) {
-                    node.failed.store(true, std::memory_order_release);
-                    out_buf.clear();
-                    midi.clear();
-                    RT_DBG_LOGF("process_graph: plugin node %zu threw exception - marking failed, bypassing",
-                                i);
+            if (!node.muted) {
+                const int copy_channels = std::min(in_buf.getNumChannels(), out_buf.getNumChannels());
+                for (int ch = 0; ch < copy_channels; ++ch) {
+                    out_buf.copyFrom(ch, 0, in_buf, ch, 0, workSamples);
                 }
-                midi.clear();
+                if (!node.bypassed && !node.failed.load(std::memory_order_acquire) &&
+                    node.plugin != nullptr && !node.plugin->isSuspended()) {
+                    try {
+                        node.plugin->processBlock(out_buf, midi);
+                    } catch (...) {
+                        node.failed.store(true, std::memory_order_release);
+                        out_buf.clear();
+                        midi.clear();
+                        RT_DBG_LOGF("process_graph: plugin node %zu threw exception - marking failed, bypassing",
+                                    i);
+                    }
+                    midi.clear();
+                }
             }
         } else if (node.kind == NodeKind::Output) {
             const int copy_channels = std::min(in_buf.getNumChannels(), out_buf.getNumChannels());

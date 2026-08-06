@@ -388,6 +388,7 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
             node.x = double_property(node_value, "x", 0.0);
             node.y = double_property(node_value, "y", 0.0);
             node.bypassed = bool_property(node_value, "bypassed", false);
+            node.muted = bool_property(node_value, "muted", false);
 
             // Preserve the long-standing structural validation order: an
             // unnamed node is invalid before any type-specific binding fields
@@ -946,6 +947,7 @@ void AudioEngine::Impl::get_graph() {
                 node_object->setProperty("type", node.type);
                 node_object->setProperty("path", node.path);
                 node_object->setProperty("bypassed", node.bypassed);
+                node_object->setProperty("muted", node.muted);
                 node_object->setProperty("num_inputs", node.num_inputs);
                 node_object->setProperty("num_outputs", node.num_outputs);
                 node_object->setProperty("x", node.x);

@@ -831,6 +831,7 @@ function App() {
         path,
         channels: 2,
         bypassed: false,
+        muted: false,
         onToggleBypass: toggleBypass,
         onDelete: deletePlugin,
         onOpenEditor: openEditor,

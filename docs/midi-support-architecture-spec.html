@@ -1,0 +1,1332 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="PatchTray MIDI input routing and host-control mapping architecture specification.">
+  <title>PatchTray MIDI Support — Architecture Specification</title>
+  <style>
+    :root {
+      --carbon: #0f0e12;
+      --canvas: #0c0b0e;
+      --card: #131217;
+      --card-2: #17161c;
+      --popover: #0a090d;
+      --orange: #ff6600;
+      --orange-dim: rgba(255, 102, 0, 0.11);
+      --green: #00ff66;
+      --green-dim: rgba(0, 255, 102, 0.08);
+      --red: #ef4444;
+      --yellow: #f5b942;
+      --graphite: #b2b2b2;
+      --steel: #e5e5e5;
+      --muted: #7f7f88;
+      --faint: #5e5e66;
+      --border: #2e2e34;
+      --border-strong: #42424a;
+      --sans: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --mono: "Cascadia Mono", "Geist Mono", Consolas, "Courier New", monospace;
+      --rail: 244px;
+      --measure: 1120px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; background: var(--carbon); }
+    body {
+      margin: 0;
+      background: var(--carbon);
+      color: var(--graphite);
+      font: 14px/1.62 var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; text-decoration-color: var(--faint); text-underline-offset: 3px; }
+    a:hover { color: var(--steel); text-decoration-color: var(--orange); }
+    a:focus-visible, summary:focus-visible { outline: 1px solid var(--orange); outline-offset: 3px; }
+    ::selection { color: #000; background: var(--orange); }
+    code, pre, .mono { font-family: var(--mono); }
+    code {
+      color: var(--steel);
+      background: var(--popover);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      font-size: .88em;
+      overflow-wrap: anywhere;
+    }
+    pre {
+      margin: 14px 0 0;
+      padding: 16px;
+      overflow: auto;
+      color: #d7d7db;
+      background: var(--popover);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      line-height: 1.55;
+      tab-size: 2;
+    }
+    pre code { padding: 0; border: 0; background: transparent; font-size: inherit; }
+    h1, h2, h3, h4, p { margin-top: 0; }
+    h1, h2, h3, h4 { color: var(--steel); font-family: var(--mono); font-weight: 400; }
+    h1 { margin-bottom: 16px; font-size: clamp(34px, 5vw, 58px); line-height: 1.04; letter-spacing: -.05em; }
+    h2 { margin-bottom: 22px; font-size: clamp(24px, 3vw, 34px); line-height: 1.14; letter-spacing: -.035em; }
+    h3 { margin: 30px 0 12px; font-size: 16px; line-height: 1.35; }
+    h4 { margin: 22px 0 8px; font-size: 13px; }
+    p { margin-bottom: 14px; }
+    ul, ol { margin: 10px 0 18px; padding-left: 22px; }
+    li + li { margin-top: 6px; }
+    strong { color: var(--steel); font-weight: 600; }
+
+    .skip-link {
+      position: fixed;
+      top: -70px;
+      left: 12px;
+      z-index: 100;
+      padding: 8px 11px;
+      color: #000;
+      background: var(--orange);
+      font: 600 12px/1.3 var(--mono);
+    }
+    .skip-link:focus { top: 12px; }
+    .shell {
+      display: grid;
+      grid-template-columns: var(--rail) minmax(0, 1fr);
+      max-width: calc(var(--rail) + var(--measure));
+      margin: 0 auto;
+    }
+    .rail {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      padding: 26px 20px;
+      overflow-y: auto;
+      border-right: 1px solid var(--border);
+      background: var(--carbon);
+    }
+    .wordmark { color: var(--steel); font: 600 13px/1.25 var(--mono); letter-spacing: .08em; }
+    .wordmark span { color: var(--orange); }
+    .rail-meta { margin-top: 5px; color: var(--muted); font: 10px/1.5 var(--mono); }
+    .nav-title {
+      margin: 36px 0 9px;
+      color: var(--muted);
+      font: 600 9px/1.3 var(--mono);
+      letter-spacing: .11em;
+      text-transform: uppercase;
+    }
+    .nav { display: grid; }
+    .nav a {
+      display: grid;
+      grid-template-columns: 24px 1fr;
+      gap: 6px;
+      padding: 6px 0;
+      color: var(--muted);
+      border-left: 1px solid transparent;
+      font: 11px/1.35 var(--mono);
+      text-decoration: none;
+    }
+    .nav a:hover { padding-left: 7px; color: var(--steel); border-left-color: var(--orange); }
+    .nav-index { color: var(--faint); }
+    .rail-foot {
+      margin-top: 34px;
+      padding-top: 14px;
+      color: var(--faint);
+      border-top: 1px solid var(--border);
+      font: 10px/1.55 var(--mono);
+    }
+    main { min-width: 0; }
+    .hero, .section { padding: clamp(42px, 6vw, 80px) clamp(22px, 6vw, 72px); }
+    .hero { min-height: 560px; display: grid; align-content: center; border-bottom: 1px solid var(--border); }
+    .inner { max-width: var(--measure); margin: 0 auto; }
+    .kicker, .section-label, .mini-label {
+      color: var(--muted);
+      font: 600 10px/1.4 var(--mono);
+      letter-spacing: .11em;
+      text-transform: uppercase;
+    }
+    .kicker { margin-bottom: 14px; color: var(--orange); }
+    .lede { max-width: 820px; color: var(--graphite); font-size: 17px; }
+    .meta-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 25px; }
+    .flag {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-height: 27px;
+      padding: 4px 8px;
+      color: var(--graphite);
+      border: 1px solid var(--border);
+      font: 10px/1.3 var(--mono);
+    }
+    .flag.primary { color: #000; border-color: var(--orange); background: var(--orange); }
+    .led { width: 7px; height: 7px; background: var(--faint); }
+    .led.green { background: var(--green); }
+    .led.orange { background: var(--orange); }
+    .section { border-bottom: 1px solid var(--border); scroll-margin-top: 12px; }
+    .section-head { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 18px; }
+    .section-no { padding-top: 7px; color: var(--orange); font: 500 11px/1.3 var(--mono); }
+    .section-body { padding-left: 90px; }
+    .section-intro { max-width: 820px; color: var(--graphite); font-size: 16px; }
+
+    .decision {
+      display: grid;
+      grid-template-columns: 170px minmax(0, 1fr);
+      gap: 0;
+      margin: 28px 0;
+      border: 1px solid var(--border-strong);
+      background: var(--card);
+    }
+    .decision-key, .decision-value { padding: 14px 16px; border-bottom: 1px solid var(--border); }
+    .decision-key { color: var(--muted); border-right: 1px solid var(--border); font: 10px/1.45 var(--mono); text-transform: uppercase; letter-spacing: .08em; }
+    .decision-value { color: var(--steel); }
+    .decision > :nth-last-child(-n + 2) { border-bottom: 0; }
+    .callout {
+      margin: 22px 0;
+      padding: 17px 19px;
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--orange);
+      background: var(--card);
+    }
+    .callout.success { border-left-color: var(--green); background: var(--green-dim); }
+    .callout.warn { border-left-color: var(--yellow); }
+    .callout.danger { border-left-color: var(--red); }
+    .callout-title { margin-bottom: 7px; color: var(--steel); font: 600 11px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .07em; }
+    .callout > :last-child { margin-bottom: 0; }
+    .grid-2, .grid-3 { display: grid; gap: 14px; margin: 18px 0 26px; }
+    .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .card { padding: 17px; border: 1px solid var(--border); background: var(--card); }
+    .card h3 { margin-top: 0; }
+    .card p:last-child, .card ul:last-child { margin-bottom: 0; }
+    .card-index { margin-bottom: 14px; color: var(--orange); font: 11px/1 var(--mono); }
+
+    .table-wrap { margin: 18px 0 28px; overflow-x: auto; border: 1px solid var(--border); }
+    table { width: 100%; min-width: 720px; border-collapse: collapse; background: var(--card); }
+    th, td { padding: 11px 13px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); background: var(--popover); font: 600 9px/1.4 var(--mono); letter-spacing: .09em; text-transform: uppercase; }
+    td { font-size: 13px; }
+    tr:last-child td { border-bottom: 0; }
+    td:first-child { color: var(--steel); }
+    .status-text { white-space: nowrap; font: 10px/1.4 var(--mono); }
+    .status-text.yes { color: var(--green); }
+    .status-text.later { color: var(--yellow); }
+    .status-text.no { color: var(--red); }
+
+    .diagram {
+      margin: 25px 0 30px;
+      border: 1px solid var(--border);
+      background-color: var(--canvas);
+      background-image: radial-gradient(circle, rgba(255,255,255,.08) 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .diagram-head { padding: 13px 15px; border-bottom: 1px solid var(--border); background: var(--card); }
+    .diagram-title { color: var(--steel); font: 500 11px/1.4 var(--mono); }
+    .diagram-note { margin-top: 3px; color: var(--muted); font-size: 12px; }
+    .diagram-scroll { overflow-x: auto; }
+    .diagram svg { display: block; width: 100%; min-width: 760px; height: auto; }
+    .diagram .node { fill: #131217; stroke: #42424a; stroke-width: 1.5; }
+    .diagram .node-data { fill: #101b15; stroke: #00b94b; }
+    .diagram .node-control { fill: #20150f; stroke: #ff6600; }
+    .diagram .node-muted { fill: #111116; stroke: #2e2e34; }
+    .diagram .divider { stroke: #42424a; stroke-width: 1; stroke-dasharray: 5 7; }
+    .diagram .path-data { fill: none; stroke: #00d957; stroke-width: 2; }
+    .diagram .path-control { fill: none; stroke: #ff6600; stroke-width: 2; }
+    .diagram .path-muted { fill: none; stroke: #6b6b74; stroke-width: 1.5; stroke-dasharray: 5 6; }
+    .diagram .label { fill: #e5e5e5; font: 500 13px var(--mono); }
+    .diagram .sub { fill: #94949d; font: 11px var(--sans); }
+    .diagram .lane { fill: #7f7f88; font: 600 10px var(--mono); letter-spacing: 1.4px; }
+    .diagram .edge-label { fill: #9c9ca5; font: 10px var(--mono); }
+    .diagram-caption { padding: 10px 15px 13px; color: var(--muted); border-top: 1px solid var(--border); background: var(--card); font-size: 12px; }
+    details.diagram-source { border-top: 1px solid var(--border); background: var(--card); }
+    details.diagram-source summary { padding: 10px 15px; color: var(--muted); cursor: pointer; font: 10px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .07em; }
+    details.diagram-source pre { margin: 0; border-width: 1px 0 0; }
+    .legend { display: flex; flex-wrap: wrap; gap: 15px; margin-top: 8px; color: var(--muted); font-size: 11px; }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .legend-line { width: 24px; height: 2px; background: var(--faint); }
+    .legend-line.data { background: var(--green); }
+    .legend-line.control { background: var(--orange); }
+
+    .state-strip { display: flex; align-items: stretch; gap: 0; margin: 20px 0; overflow-x: auto; }
+    .state { min-width: 142px; flex: 1; padding: 13px; border: 1px solid var(--border); background: var(--card); }
+    .state-name { color: var(--steel); font: 500 11px/1.35 var(--mono); }
+    .state-copy { margin-top: 6px; color: var(--muted); font-size: 11px; }
+    .state-arrow { display: grid; place-items: center; min-width: 31px; color: var(--orange); font: 16px var(--mono); }
+    .rule-list { margin: 20px 0; counter-reset: rule; list-style: none; padding: 0; }
+    .rule-list li { position: relative; padding: 12px 14px 12px 58px; border: 1px solid var(--border); background: var(--card); }
+    .rule-list li + li { margin-top: 7px; }
+    .rule-list li::before { counter-increment: rule; content: "R" counter(rule); position: absolute; left: 14px; top: 13px; color: var(--orange); font: 600 10px/1.4 var(--mono); }
+    .criteria { counter-reset: criterion; padding: 0; list-style: none; }
+    .criteria li { position: relative; padding: 12px 14px 12px 50px; border-top: 1px solid var(--border); }
+    .criteria li::before { counter-increment: criterion; content: counter(criterion, decimal-leading-zero); position: absolute; left: 10px; color: var(--orange); font: 500 10px/1.5 var(--mono); }
+    .criteria li:last-child { border-bottom: 1px solid var(--border); }
+    .source-list { padding-left: 0; list-style: none; }
+    .source-list li { padding: 10px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+    .source-list li:last-child { border-bottom: 0; }
+    .source-kind { display: inline-block; min-width: 74px; color: var(--orange); font: 600 9px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .08em; }
+    .footer { padding: 28px clamp(22px, 6vw, 72px) 48px; color: var(--faint); font: 10px/1.6 var(--mono); }
+
+    @media (max-width: 900px) {
+      .shell { display: block; }
+      .rail { position: relative; width: auto; height: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+      .nav { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; }
+      .rail-foot { display: none; }
+      .hero { min-height: 0; }
+    }
+    @media (max-width: 720px) {
+      .section-head { grid-template-columns: 42px minmax(0, 1fr); gap: 8px; }
+      .section-body { padding-left: 50px; }
+      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+      .decision { grid-template-columns: 1fr; }
+      .decision-key { padding-bottom: 5px; border-right: 0; border-bottom: 0; }
+      .decision-value { padding-top: 4px; }
+      .decision > :nth-last-child(-n + 2) { border-bottom: 1px solid var(--border); }
+      .decision > :last-child { border-bottom: 0; }
+      .nav { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 520px) {
+      .hero, .section { padding-left: 16px; padding-right: 16px; }
+      .section-head { display: block; }
+      .section-no { margin-bottom: 8px; }
+      .section-body { padding-left: 0; }
+      .meta-row { align-items: stretch; flex-direction: column; }
+      .flag { width: fit-content; }
+    }
+    @media print {
+      :root { --carbon: #fff; --canvas: #fff; --card: #fff; --card-2: #fff; --popover: #f4f4f4; --steel: #111; --graphite: #222; --muted: #555; --faint: #777; --border: #bbb; --border-strong: #888; }
+      body { font-size: 11px; }
+      .shell { display: block; max-width: none; }
+      .rail { display: none; }
+      .hero { min-height: 0; padding-top: 20px; }
+      .hero, .section { padding: 24px 20px; break-inside: auto; }
+      .diagram, .card, .callout, .table-wrap, pre { break-inside: avoid; }
+      details.diagram-source { display: none; }
+      a { text-decoration: none; }
+      .diagram .node, .diagram .node-data, .diagram .node-control, .diagram .node-muted { fill: #fff; }
+      .diagram .label { fill: #111; }
+      .diagram .sub, .diagram .lane, .diagram .edge-label { fill: #444; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to specification</a>
+  <div class="shell">
+    <aside class="rail" aria-label="Specification navigation">
+      <div class="wordmark">PATCH<span>TRAY</span></div>
+      <div class="rail-meta">MIDI architecture / proposal 1.0</div>
+      <div class="nav-title">Contents</div>
+      <nav class="nav">
+        <a href="#decision"><span class="nav-index">00</span><span>Decision</span></a>
+        <a href="#context"><span class="nav-index">01</span><span>Context</span></a>
+        <a href="#scope"><span class="nav-index">02</span><span>Scope</span></a>
+        <a href="#architecture"><span class="nav-index">03</span><span>Architecture</span></a>
+        <a href="#graph"><span class="nav-index">04</span><span>Graph &amp; persistence</span></a>
+        <a href="#runtime"><span class="nav-index">05</span><span>Runtime processing</span></a>
+        <a href="#lifecycle"><span class="nav-index">06</span><span>Device lifecycle</span></a>
+        <a href="#plugins"><span class="nav-index">07</span><span>Plugin behavior</span></a>
+        <a href="#mapping"><span class="nav-index">08</span><span>Mapping boundary</span></a>
+        <a href="#ux"><span class="nav-index">09</span><span>Product &amp; UX</span></a>
+        <a href="#interfaces"><span class="nav-index">10</span><span>Interfaces</span></a>
+        <a href="#failure"><span class="nav-index">11</span><span>Failure semantics</span></a>
+        <a href="#realtime"><span class="nav-index">12</span><span>Real-time safety</span></a>
+        <a href="#testing"><span class="nav-index">13</span><span>Verification</span></a>
+        <a href="#rollout"><span class="nav-index">14</span><span>Rollout</span></a>
+        <a href="#open"><span class="nav-index">15</span><span>Open decisions</span></a>
+        <a href="#references"><span class="nav-index">16</span><span>References</span></a>
+      </nav>
+      <div class="rail-foot">
+        Status: proposal<br>
+        Date: 2026-08-05<br>
+        Target: post-0.5.4<br>
+        Format: self-contained HTML
+      </div>
+    </aside>
+
+    <main id="main">
+      <header class="hero">
+        <div class="inner">
+          <div class="kicker">Architecture specification / MIDI input</div>
+          <h1>MIDI support for PatchTray</h1>
+          <p class="lede">A first-class, typed MIDI routing layer for live VST3 processing, with a deliberately separate control-binding path for future PatchTray actions and universal parameter mapping.</p>
+          <div class="meta-row" aria-label="Specification metadata">
+            <span class="flag primary">proposal 1.0</span>
+            <span class="flag"><span class="led green" aria-hidden="true"></span>native data path</span>
+            <span class="flag"><span class="led orange" aria-hidden="true"></span>schema v3 candidate</span>
+            <span class="flag">Windows / JUCE 8.0.14 / VST3</span>
+          </div>
+        </div>
+      </header>
+
+      <section class="section" id="decision">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">00</div>
+            <div>
+              <div class="section-label">Decision</div>
+              <h2>Route MIDI now; map host controls separately</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <p class="section-intro">PatchTray will model MIDI as a second signal type inside its existing immutable native graph. A physical controller is represented by a MIDI input node, and an explicit MIDI edge connects that source to a plugin that accepts MIDI.</p>
+
+            <div class="decision" role="list" aria-label="Architecture decisions">
+              <div class="decision-key" role="listitem">Live ownership</div><div class="decision-value">C++ owns device handles, timestamped event queues, graph routing, and calls into VST3. Raw MIDI never travels through Tauri or React.</div>
+              <div class="decision-key" role="listitem">Graph model</div><div class="decision-value">Add <code>midi_input</code> nodes and discriminated <code>audio</code>/<code>midi</code> connections. Existing untyped connections migrate as audio.</div>
+              <div class="decision-key" role="listitem">Mapping v1</div><div class="decision-value">Let plugins and JUCE/VST3 own controller-to-parameter mapping where supported. PatchTray does not ship a general parameter mapper in the routing milestone.</div>
+              <div class="decision-key" role="listitem">Mapping later</div><div class="decision-value">Add a separate binding service for PatchTray-owned actions first, then optional universal parameter mapping if product demand justifies the interaction complexity.</div>
+              <div class="decision-key" role="listitem">Missing device</div><div class="decision-value">Preserve the exact binding and publish a disconnected MIDI source. Audio continues; PatchTray never substitutes a default or similarly named device.</div>
+              <div class="decision-key" role="listitem">Initial boundary</div><div class="decision-value">MIDI input controls existing audio-effect graphs. Instrument hosting, MIDI output, feedback, unrestricted SysEx, and MIDI 2.0 are separate milestones.</div>
+            </div>
+
+            <div class="callout success">
+              <div class="callout-title">Core outcome</div>
+              <p>A user can connect one or more physical MIDI inputs to one or more MIDI-aware VST3 nodes, save the routing in a preset, unplug and reconnect a controller without losing the binding, and keep the audio callback allocation-free and lock-free.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="context">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">01</div>
+            <div>
+              <div class="section-label">Current state</div>
+              <h2>The plugin boundary is ready; the graph is not</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <p class="section-intro">PatchTray already links JUCE audio-device and audio-processor modules and invokes each hosted VST3 with a <code>juce::MidiBuffer</code>. Today that buffer is always empty and is cleared after every plugin.</p>
+
+            <div class="grid-2">
+              <article class="card">
+                <div class="card-index">READY</div>
+                <h3>Native plugin call boundary</h3>
+                <p><a href="../src-cpp/src/AudioEngineCallback.cpp">AudioEngineCallback.cpp</a> creates a MIDI buffer and passes it to <code>processBlock</code>. No new plugin API or third-party MIDI library is required.</p>
+              </article>
+              <article class="card">
+                <div class="card-index">GAP</div>
+                <h3>Audio-only graph snapshot</h3>
+                <p><a href="../src-cpp/include/GraphTypes.h">GraphTypes.h</a> describes only input, plugin, and output nodes; per-channel audio routes; and audio scratch buffers. It has no event source, typed edge, or per-node MIDI storage.</p>
+              </article>
+              <article class="card">
+                <div class="card-index">CONSTRAINT</div>
+                <h3>Effect-oriented bus setup</h3>
+                <p><a href="../src-cpp/src/engine/AudioEngineGraph.cpp">AudioEngineGraph.cpp</a> currently forces at least one audio input and output when preparing a plugin. This is sufficient for MIDI-controlled effects but not zero-input instruments.</p>
+              </article>
+              <article class="card">
+                <div class="card-index">CONSTRAINT</div>
+                <h3>Runnable graphs require audio I/O</h3>
+                <p><a href="../src-tauri/src/graph_policy.rs">graph_policy.rs</a> requires at least one physical audio input and output. Synth/generator graphs therefore remain explicitly out of the first MIDI milestone.</p>
+              </article>
+            </div>
+
+            <div class="callout">
+              <div class="callout-title">Architecture consequence</div>
+              <p>Do not replace the custom snapshot engine with <code>juce::AudioProcessorGraph</code> merely to obtain MIDI routing. PatchTray’s graph publication, session generations, entitlement validation, latency reporting, plugin reuse, and retired-snapshot lifetime rules are already product-critical. MIDI should extend those invariants.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="scope">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">02</div>
+            <div>
+              <div class="section-label">Scope</div>
+              <h2>What the first release does—and does not do</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <div class="grid-2">
+              <article class="card">
+                <h3>Goals</h3>
+                <ul>
+                  <li>Enumerate and bind physical MIDI inputs by exact identifier.</li>
+                  <li>Represent devices as source nodes on the PatchTray canvas.</li>
+                  <li>Route timestamped MIDI to selected VST3 instances with sample offsets.</li>
+                  <li>Support fan-out, channel filters, hotplug recovery, and preset persistence.</li>
+                  <li>Expose plugin MIDI capability and source status without raw-event IPC.</li>
+                  <li>Prevent stuck notes during disconnects, overflow, graph replacement, and bypass.</li>
+                  <li>Preserve PatchTray’s allocation-free and lock-free callback contract.</li>
+                </ul>
+              </article>
+              <article class="card">
+                <h3>Non-goals</h3>
+                <ul>
+                  <li>A sequencer, MIDI-file player, piano roll, or DAW transport.</li>
+                  <li>MIDI output devices, controller LED feedback, or motorized-fader feedback.</li>
+                  <li>Plugin-to-plugin MIDI edges in the first release.</li>
+                  <li>A universal PatchTray CC-to-parameter mapping editor in the first release.</li>
+                  <li>Zero-audio-input instruments or generator-only runnable graphs.</li>
+                  <li>Unbounded SysEx, MIDI-CI, or guaranteed MIDI 2.0/UMP support.</li>
+                  <li>Automatic rebinding by friendly name after an identifier changes.</li>
+                </ul>
+              </article>
+            </div>
+
+            <h3>Supported initial message classes</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Message class</th><th>Initial support</th><th>Notes</th></tr></thead>
+                <tbody>
+                  <tr><td>Note on/off and velocity</td><td><span class="status-text yes">[ required ]</span></td><td>Includes per-channel note routing and panic recovery.</td></tr>
+                  <tr><td>Control change</td><td><span class="status-text yes">[ required ]</span></td><td>JUCE’s VST3 wrapper performs compliant controller-to-parameter translation.</td></tr>
+                  <tr><td>Pitch bend and channel/poly pressure</td><td><span class="status-text yes">[ required ]</span></td><td>Required for common keyboards and MPE-style MIDI 1 streams.</td></tr>
+                  <tr><td>Program change</td><td><span class="status-text yes">[ required ]</span></td><td>Passed through; plugin behavior remains plugin-defined.</td></tr>
+                  <tr><td>System real-time / MIDI clock</td><td><span class="status-text later">[ pass-through ]</span></td><td>May be routed, but PatchTray does not become a transport or clock master.</td></tr>
+                  <tr><td>SysEx</td><td><span class="status-text later">[ bounded / decision ]</span></td><td>Requires an explicit preallocated storage and overflow policy before enablement.</td></tr>
+                  <tr><td>MIDI 2.0 / UMP</td><td><span class="status-text later">[ later ]</span></td><td>The persisted graph remains protocol-neutral so this can be added without another graph redesign.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="architecture">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">03</div>
+            <div>
+              <div class="section-label">Architecture</div>
+              <h2>One native ingress, two deliberately separate paths</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <p class="section-intro">MIDI routing is real-time signal data. Host mapping is control intent. They share device ingress but have different timing, threading, persistence, and failure requirements.</p>
+
+            <figure class="diagram" aria-labelledby="runtime-diagram-title runtime-diagram-caption">
+              <div class="diagram-head">
+                <div class="diagram-title" id="runtime-diagram-title">Runtime ownership and signal flow</div>
+                <div class="diagram-note">Green is the bounded real-time data path. Orange is configuration/control. Gray is low-rate status.</div>
+              </div>
+              <div class="diagram-scroll">
+                <svg viewBox="0 0 1180 520" role="img" aria-labelledby="runtime-svg-title runtime-svg-desc">
+                  <title id="runtime-svg-title">PatchTray MIDI runtime architecture</title>
+                  <desc id="runtime-svg-desc">A physical MIDI device feeds a native device registry, a timestamped lock-free FIFO, and the audio callback. The audio callback drains each source once and fans messages to plugin node MIDI buffers. React and Rust configure and observe the graph without carrying raw MIDI events.</desc>
+                  <defs>
+                    <marker id="arrow-data" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#00d957"/></marker>
+                    <marker id="arrow-control" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#ff6600"/></marker>
+                    <marker id="arrow-muted" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#6b6b74"/></marker>
+                  </defs>
+
+                  <text class="lane" x="30" y="35">REAL-TIME DATA</text>
+                  <text class="lane" x="30" y="330">CONTROL / PERSISTENCE</text>
+                  <line class="divider" x1="30" y1="294" x2="1150" y2="294"/>
+
+                  <rect class="node node-data" x="30" y="105" width="155" height="76"/>
+                  <text class="label" x="107" y="135" text-anchor="middle">MIDI hardware</text>
+                  <text class="sub" x="107" y="157" text-anchor="middle">USB / DIN / virtual</text>
+
+                  <rect class="node node-data" x="230" y="90" width="190" height="106"/>
+                  <text class="label" x="325" y="124" text-anchor="middle">MidiSourceHandle</text>
+                  <text class="sub" x="325" y="147" text-anchor="middle">exact device identifier</text>
+                  <text class="sub" x="325" y="166" text-anchor="middle">connected + drop state</text>
+
+                  <rect class="node node-data" x="465" y="105" width="170" height="76"/>
+                  <text class="label" x="550" y="135" text-anchor="middle">bounded SPSC FIFO</text>
+                  <text class="sub" x="550" y="157" text-anchor="middle">timestamped packets</text>
+
+                  <rect class="node node-data" x="680" y="90" width="190" height="106"/>
+                  <text class="label" x="775" y="124" text-anchor="middle">audio callback</text>
+                  <text class="sub" x="775" y="147" text-anchor="middle">drain once per source</text>
+                  <text class="sub" x="775" y="166" text-anchor="middle">filter + fan-out</text>
+
+                  <rect class="node node-data" x="930" y="45" width="200" height="76"/>
+                  <text class="label" x="1030" y="75" text-anchor="middle">VST3 node A</text>
+                  <text class="sub" x="1030" y="97" text-anchor="middle">AudioBuffer + MidiBuffer</text>
+
+                  <rect class="node node-data" x="930" y="165" width="200" height="76"/>
+                  <text class="label" x="1030" y="195" text-anchor="middle">VST3 node B</text>
+                  <text class="sub" x="1030" y="217" text-anchor="middle">independent MIDI buffer</text>
+
+                  <path class="path-data" marker-end="url(#arrow-data)" d="M185 143 H222"/>
+                  <path class="path-data" marker-end="url(#arrow-data)" d="M420 143 H457"/>
+                  <path class="path-data" marker-end="url(#arrow-data)" d="M635 143 H672"/>
+                  <path class="path-data" marker-end="url(#arrow-data)" d="M870 126 C900 126 900 83 922 83"/>
+                  <path class="path-data" marker-end="url(#arrow-data)" d="M870 160 C900 160 900 203 922 203"/>
+                  <text class="edge-label" x="885" y="115">typed MIDI edge</text>
+                  <text class="edge-label" x="885" y="193">fan-out</text>
+
+                  <rect class="node node-control" x="90" y="375" width="180" height="76"/>
+                  <text class="label" x="180" y="405" text-anchor="middle">React canvas</text>
+                  <text class="sub" x="180" y="427" text-anchor="middle">nodes, edges, status</text>
+
+                  <rect class="node node-control" x="335" y="375" width="180" height="76"/>
+                  <text class="label" x="425" y="405" text-anchor="middle">Rust policy</text>
+                  <text class="sub" x="425" y="427" text-anchor="middle">validate + persist</text>
+
+                  <rect class="node node-control" x="580" y="360" width="205" height="106"/>
+                  <text class="label" x="682" y="394" text-anchor="middle">native graph compiler</text>
+                  <text class="sub" x="682" y="417" text-anchor="middle">resolve source handles</text>
+                  <text class="sub" x="682" y="436" text-anchor="middle">preallocate route buffers</text>
+
+                  <rect class="node node-control" x="850" y="375" width="210" height="76"/>
+                  <text class="label" x="955" y="405" text-anchor="middle">GraphSnapshot</text>
+                  <text class="sub" x="955" y="427" text-anchor="middle">immutable publication</text>
+
+                  <path class="path-control" marker-end="url(#arrow-control)" d="M270 413 H327"/>
+                  <path class="path-control" marker-end="url(#arrow-control)" d="M515 413 H572"/>
+                  <path class="path-control" marker-end="url(#arrow-control)" d="M785 413 H842"/>
+                  <path class="path-control" marker-end="url(#arrow-control)" d="M955 375 V275 C955 265 775 265 775 204"/>
+                  <path class="path-muted" marker-end="url(#arrow-muted)" d="M325 196 V260 C325 276 180 276 180 367"/>
+                  <text class="edge-label" x="334" y="250">coalesced status only</text>
+                </svg>
+              </div>
+              <figcaption class="diagram-caption" id="runtime-diagram-caption">Device callbacks enqueue only. The audio callback owns sample-position conversion and plugin delivery. The frontend can disappear without interrupting MIDI processing.</figcaption>
+              <details class="diagram-source">
+                <summary>Editable Mermaid source</summary>
+                <pre><code>flowchart LR
+  HW["MIDI hardware"] -- timestamped messages --> SRC["MidiSourceHandle"]
+  SRC --> FIFO["bounded SPSC FIFO"]
+  FIFO --> AUDIO["audio callback: drain once, filter, fan-out"]
+  AUDIO -->|typed MIDI edge| A["VST3 node A"]
+  AUDIO -->|typed MIDI edge| B["VST3 node B"]
+
+  UI["React canvas"] --> RUST["Rust policy + persistence"]
+  RUST --> COMPILER["native graph compiler"]
+  COMPILER --> SNAPSHOT["immutable GraphSnapshot"]
+  SNAPSHOT --> AUDIO
+  SRC -. coalesced status .-> UI</code></pre>
+              </details>
+            </figure>
+
+            <h3>Component responsibilities</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Component</th><th>Owner / thread</th><th>Responsibilities</th><th>Forbidden work</th></tr></thead>
+                <tbody>
+                  <tr><td><code>MidiDeviceRegistry</code></td><td>JUCE message/control thread</td><td>Enumerate devices, own open handles, observe hotplug, reconcile requested identifiers, publish source status.</td><td>No plugin processing; no callback-time graph mutation.</td></tr>
+                  <tr><td><code>MidiSourceHandle</code></td><td>Shared native lifetime</td><td>Stable identity, bounded FIFO, connection generation, activity atomics, overflow/panic flag.</td><td>No UI ownership or unbounded message storage.</td></tr>
+                  <tr><td>MIDI input callback</td><td>OS/JUCE MIDI thread</td><td>Normalize timestamp, copy bounded packet, enqueue, update activity counter.</td><td>No locks shared with audio, no graph traversal, no IPC, no plugin calls.</td></tr>
+                  <tr><td>Graph compiler</td><td>Native control thread</td><td>Validate typed routes, retain source handles, compile per-plugin inputs, preallocate all MIDI working storage.</td><td>No publication before the candidate is complete.</td></tr>
+                  <tr><td>Audio callback</td><td>High-priority device thread</td><td>Drain each source once, derive sample offsets, apply filters, merge/fan-out, call <code>processBlock</code>, consume panic flags.</td><td>No allocation, blocking lock, filesystem, device enumeration, event serialization, or frontend calls.</td></tr>
+                  <tr><td>Rust policy/presets</td><td>Tauri command threads</td><td>Schema migration, structural validation, safety limits, preset merge, user-facing error shape.</td><td>No raw MIDI event transport.</td></tr>
+                  <tr><td>React UI</td><td>WebView thread</td><td>Render nodes/typed edges, choose bindings and filters, present source/plugin state, issue panic command.</td><td>No timing authority or per-message processing.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="graph">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">04</div>
+            <div>
+              <div class="section-label">Graph &amp; persistence</div>
+              <h2>Schema v3 uses discriminated signal types</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <p class="section-intro">Audio channel numbers must not be overloaded to represent an event bus. The persisted connection type becomes an explicit union, keeping validation total and leaving room for MIDI output or control-voltage-style signals later.</p>
+
+            <h3>Canonical persisted shape</h3>
+            <pre><code>{
+  "$schema": "../json_schema/preset.schema.json",
+  "schema_version": 3,
+  "device_affinity": { "...": "existing audio affinity" },
+  "nodes": [
+    {
+      "id": "midi-input-1",
+      "type": "midi_input",
+      "x": 80,
+      "y": 420,
+      "midi_binding": {
+        "identifier": "os-stable-device-id",
+        "name": "Launch Control XL",
+        "protocol": "midi1"
+      }
+    },
+    {
+      "id": "plugin-1",
+      "type": "plugin",
+      "path": "C:\\Program Files\\Common Files\\VST3\\Example.vst3",
+      "num_inputs": 2,
+      "num_outputs": 2,
+      "state": "..."
+    }
+  ],
+  "connections": [
+    {
+      "kind": "audio",
+      "source": "audio-input-1",
+      "source_channel": 0,
+      "target": "plugin-1",
+      "target_channel": 0
+    },
+    {
+      "kind": "midi",
+      "source": "midi-input-1",
+      "target": "plugin-1",
+      "filter": {
+        "channels": [1]
+      }
+    }
+  ]
+}</code></pre>
+
+            <h3>Type model</h3>
+            <pre><code>type GraphNode =
+  | AudioInputNode
+  | AudioOutputNode
+  | PluginNode
+  | MidiInputNode;
+
+type GraphConnection =
+  | {
+      kind: "audio";
+      source: string;
+      source_channel: number;
+      target: string;
+      target_channel: number;
+    }
+  | {
+      kind: "midi";
+      source: string;
+      target: string;
+      filter?: {
+        channels?: number[]; // persisted/displayed as 1..16
+      };
+    };</code></pre>
+
+            <h3>Migration rules</h3>
+            <ol class="rule-list">
+              <li>Every schema-v1 or schema-v2 connection without <code>kind</code> migrates in memory to <code>kind: "audio"</code>.</li>
+              <li>Loading an old preset does not rewrite the user’s file. The next explicit save writes schema v3.</li>
+              <li><code>source_channel</code> and <code>target_channel</code> are required for audio connections and forbidden for MIDI connections.</li>
+              <li><code>midi_binding.identifier</code> is selection authority. <code>name</code> is presentation and recovery guidance only.</li>
+              <li>Plugin capability flags such as <code>accepts_midi</code> are runtime facts and are not persisted as authority.</li>
+              <li>MIDI routing fields must be preserved by engine-state capture, Rust preset merge, clipboard, undo/redo, fingerprinting, and save-as flows.</li>
+            </ol>
+
+            <div class="callout warn">
+              <div class="callout-title">No implicit global MIDI target</div>
+              <p>PatchTray must not send every enabled device to every plugin. Explicit edges make multi-controller setups deterministic, avoid accidental program changes, and keep presets inspectable on the canvas.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="runtime">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">05</div>
+            <div>
+              <div class="section-label">Runtime processing</div>
+              <h2>Drain once, fan out deterministically</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <h3>Snapshot additions</h3>
+            <pre><code>enum class NodeKind { Input, MidiInput, Plugin, Output };
+enum class ConnectionKind { Audio, Midi };
+
+struct CompiledMidiRoute {
+    std::size_t source_node;
+    MidiFilter filter;
+};
+
+struct GraphSnapshot {
+    // Existing audio fields remain.
+    std::vector&lt;std::shared_ptr&lt;MidiSourceHandle&gt;&gt; midi_sources;
+    std::vector&lt;std::vector&lt;CompiledMidiRoute&gt;&gt; incoming_midi_routes;
+    std::vector&lt;std::unique_ptr&lt;juce::MidiBuffer&gt;&gt; midi_output_buffers;
+    std::vector&lt;std::unique_ptr&lt;juce::MidiBuffer&gt;&gt; midi_work_buffers;
+};</code></pre>
+
+            <p>The concrete names are illustrative. The normative requirements are stable source lifetime, one source drain per block, preallocated per-node storage, and compiled routes that require no ID lookup on the callback.</p>
+
+            <h3>Per-block algorithm</h3>
+            <ol class="criteria">
+              <li>Acquire-load the published graph snapshot exactly as the audio path does today.</li>
+              <li>Reject an invalid block length by producing silence and retaining queued MIDI for the next valid block or resetting it according to the transition policy.</li>
+              <li>Clear all preallocated MIDI source/output/work buffers without releasing capacity.</li>
+              <li>For each distinct <code>MidiSourceHandle</code>, drain the bounded queue once and convert monotonic event timestamps into sample positions in <code>[0, numSamples - 1]</code>.</li>
+              <li>If a source’s overflow/panic flag is set, discard unsafe queued state and inject all-notes-off, all-sound-off, and sustain-off messages for all channels routed from that source.</li>
+              <li>Process nodes in the compiled topological order. A MIDI input node exposes its drained source buffer. A plugin merges each incoming MIDI route into its work buffer while applying the route’s channel filter.</li>
+              <li>Call the plugin once with its existing audio buffer and the populated MIDI work buffer. JUCE translates the buffer into the VST3 event and controller model.</li>
+              <li>After <code>processBlock</code>, retain the returned MIDI buffer as that plugin’s output only for observability/future routing. No plugin MIDI output edge is legal in phase one.</li>
+              <li>Publish only bounded activity/drop counters outside the callback. Never serialize individual messages on the real-time thread.</li>
+            </ol>
+
+            <h3>Timing model</h3>
+            <ul>
+              <li>The MIDI callback normalizes each incoming timestamp against a monotonic clock before enqueue.</li>
+              <li>The audio callback maintains an audio-clock anchor. When JUCE supplies <code>AudioIODeviceCallbackContext::hostTimeNs</code>, it is preferred; otherwise PatchTray uses the same high-resolution monotonic clock as ingress.</li>
+              <li>Late events are clamped to sample zero. Events timestamped beyond the current block remain queued for a later block when possible; otherwise they are clamped only under a documented recovery condition.</li>
+              <li>The clock anchor and queued events reset on audio-device start, sample-rate residency change, and callback discontinuity. Reset schedules a panic for every affected target.</li>
+              <li>The implementation must preserve event order for equal sample positions.</li>
+            </ul>
+
+            <div class="callout">
+              <div class="callout-title">Why not stock MidiMessageCollector?</div>
+              <p>JUCE’s collector provides useful timestamp-to-block behavior, but the pinned 8.0.14 implementation takes a <code>ScopedLock</code> in both producer and audio-consumer paths. PatchTray should reproduce the timing semantics over a preallocated SPSC queue rather than adding a blocking primitive to the callback.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="lifecycle">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">06</div>
+            <div>
+              <div class="section-label">Device lifecycle</div>
+              <h2>MIDI availability does not own audio availability</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <p class="section-intro">A missing controller is recoverable configuration state, not a reason to tear down a healthy audio session. The graph remains published with a silent source handle.</p>
+
+            <div class="state-strip" aria-label="MIDI source lifecycle">
+              <div class="state"><div class="state-name">[ unresolved ]</div><div class="state-copy">Binding exists; identifier is absent from the current catalog.</div></div>
+              <div class="state-arrow" aria-hidden="true">→</div>
+              <div class="state"><div class="state-name">[ opening ]</div><div class="state-copy">Exact identifier resolved; native open occurs off the audio thread.</div></div>
+              <div class="state-arrow" aria-hidden="true">→</div>
+              <div class="state"><div class="state-name">[ connected ]</div><div class="state-copy">Device callback is active and the source FIFO may receive events.</div></div>
+              <div class="state-arrow" aria-hidden="true">→</div>
+              <div class="state"><div class="state-name">[ disconnected ]</div><div class="state-copy">Callback stopped; panic scheduled; binding and graph remain.</div></div>
+              <div class="state-arrow" aria-hidden="true">↺</div>
+              <div class="state"><div class="state-name">[ reconnecting ]</div><div class="state-copy">Registry retries only after catalog evidence for the same identifier.</div></div>
+            </div>
+
+            <h3>Lifecycle rules</h3>
+            <ol class="rule-list">
+              <li>The registry opens the union of exact MIDI identifiers referenced by the active graph and, later, active host bindings.</li>
+              <li>Multiple nodes referencing the same identifier share one native input and one ingress queue unless per-node isolation is proven necessary.</li>
+              <li>A source handle is reference-counted by active and retired graph snapshots. Its queue and callback target cannot be destroyed until the device callback is detached and every snapshot reference is retired.</li>
+              <li>Hotplug notifications trigger a catalog refresh on the JUCE message/control thread. They never mutate the active graph directly.</li>
+              <li>Disconnect marks the handle unavailable, sets <code>panic_required</code>, and emits one coalesced state event. It does not fail or reopen the audio device.</li>
+              <li>Reconnect opens only the same identifier. A driver reinstall that changes the identifier requires explicit user rebinding.</li>
+              <li>When the audio session is stopped, source handles may remain open for activity indication or future host bindings only if this is an explicit settings policy. The default should close unused devices.</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="plugins">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">07</div>
+            <div>
+              <div class="section-label">Plugin behavior</div>
+              <h2>Capability comes from the instantiated processor</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <p class="section-intro">The current Rust library scanner walks the filesystem and labels every discovered package as an effect. MIDI capability must therefore be queried from the native plugin instance, not inferred from the filename, category, or whether a plugin is an instrument.</p>
+
+            <h3>Required capability metadata</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Capability</th><th>Source</th><th>Use</th><th>Persist?</th></tr></thead>
+                <tbody>
+                  <tr><td><code>accepts_midi</code></td><td><code>AudioProcessor::acceptsMidi()</code></td><td>Expose/validate a plugin MIDI input port.</td><td>No</td></tr>
+                  <tr><td><code>produces_midi</code></td><td><code>AudioProcessor::producesMidi()</code></td><td>Record future MIDI-output eligibility; output edges remain disabled in phase one.</td><td>No</td></tr>
+                  <tr><td><code>is_midi_effect</code></td><td><code>AudioProcessor::isMidiEffect()</code></td><td>Future zero-audio-bus and MIDI-effect routing.</td><td>No</td></tr>
+                  <tr><td><code>supports_mpe</code></td><td><code>AudioProcessor::supportsMPE()</code></td><td>Optional UI information; ordinary routed messages remain authoritative.</td><td>No</td></tr>
+                  <tr><td>Audio buses/layout</td><td>JUCE bus APIs</td><td>Current effect preparation; future instrument/generator support.</td><td>Counts remain in the graph; capability cache is runtime.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3>VST3 controller semantics</h3>
+            <p>VST3 does not simply deliver every hardware controller as an opaque controller event. A compliant plugin can expose controller assignments through <code>IMidiMapping</code>; the host converts matching MIDI controller values into regular parameter changes. JUCE’s VST3 wrapper already maintains that mapping and translates the <code>MidiBuffer</code> supplied by PatchTray.</p>
+            <p>Therefore, phase one should not reimplement Steinberg’s mapping interface. PatchTray’s responsibility is to deliver correctly timed input to JUCE. The plugin/JUCE combination owns the plugin-defined mapping, and PatchTray’s existing parameter polling can reflect changed values back into the node UI.</p>
+
+            <h3>Bypass, reload, and state</h3>
+            <ul>
+              <li>A hard-bypassed plugin does not receive normal MIDI.</li>
+              <li>Before a routed plugin becomes hard bypassed, loses its last MIDI route, is reloaded, or is removed, PatchTray must deliver or otherwise enforce a panic/reset so held notes cannot remain active.</li>
+              <li>Plugin-defined MIDI learn state is preserved when the plugin includes it in its normal processor/controller state blob. PatchTray makes no guarantee for plugin-global settings stored outside instance state.</li>
+              <li>Manual plugin reload keeps MIDI edges in the graph. Capability is re-queried; if the replacement no longer accepts MIDI, the candidate fails with a precise route error and the current graph remains active.</li>
+            </ul>
+
+            <div class="callout warn">
+              <div class="callout-title">Instrument support is a separate architecture step</div>
+              <p>Supplying MIDI does not make PatchTray a complete instrument host. Instruments require correct zero-input bus negotiation, generator reachability, relaxed “physical input required” validation, and potentially playhead/tempo policy. Those changes must not be smuggled into the controller-routing milestone.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="mapping">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">08</div>
+            <div>
+              <div class="section-label">Mapping boundary</div>
+              <h2>A cable carries events; a binding causes an action</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <p class="section-intro">Routing and mapping may observe the same controller, but they are not the same graph operation. Keeping them separate prevents sample-accurate event traffic from being coupled to UI actions, preset switches, or message-thread parameter edits.</p>
+
+            <figure class="diagram" aria-labelledby="mapping-diagram-title mapping-diagram-caption">
+              <div class="diagram-head">
+                <div class="diagram-title" id="mapping-diagram-title">Routing path versus future binding path</div>
+                <div class="diagram-note">The ingress callback may duplicate a bounded event into two queues when host bindings are enabled.</div>
+              </div>
+              <div class="diagram-scroll">
+                <svg viewBox="0 0 1120 430" role="img" aria-labelledby="mapping-svg-title mapping-svg-desc">
+                  <title id="mapping-svg-title">MIDI routing and PatchTray mapping separation</title>
+                  <desc id="mapping-svg-desc">A shared MIDI device ingress branches to a green real-time routing path ending at a MIDI-aware VST3 plugin and an orange non-real-time binding path ending at PatchTray actions or optional arbitrary plugin parameters.</desc>
+                  <defs>
+                    <marker id="map-arrow-data" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#00d957"/></marker>
+                    <marker id="map-arrow-control" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#ff6600"/></marker>
+                  </defs>
+
+                  <rect class="node" x="35" y="171" width="175" height="84"/>
+                  <text class="label" x="122" y="204" text-anchor="middle">MIDI device ingress</text>
+                  <text class="sub" x="122" y="226" text-anchor="middle">one physical open</text>
+
+                  <text class="lane" x="285" y="48">ROUTING — PHASE 1</text>
+                  <rect class="node node-data" x="285" y="76" width="195" height="84"/>
+                  <text class="label" x="382" y="109" text-anchor="middle">real-time event queue</text>
+                  <text class="sub" x="382" y="131" text-anchor="middle">timestamp + sample offset</text>
+                  <rect class="node node-data" x="555" y="76" width="195" height="84"/>
+                  <text class="label" x="652" y="109" text-anchor="middle">typed MIDI edge</text>
+                  <text class="sub" x="652" y="131" text-anchor="middle">channel filter + fan-out</text>
+                  <rect class="node node-data" x="825" y="76" width="240" height="84"/>
+                  <text class="label" x="945" y="109" text-anchor="middle">MIDI-aware VST3</text>
+                  <text class="sub" x="945" y="131" text-anchor="middle">plugin/JUCE mapping</text>
+
+                  <text class="lane" x="285" y="262">HOST BINDINGS — LATER</text>
+                  <rect class="node node-control" x="285" y="290" width="195" height="84"/>
+                  <text class="label" x="382" y="323" text-anchor="middle">control event queue</text>
+                  <text class="sub" x="382" y="345" text-anchor="middle">bounded + coalesced</text>
+                  <rect class="node node-control" x="555" y="290" width="195" height="84"/>
+                  <text class="label" x="652" y="323" text-anchor="middle">binding worker</text>
+                  <text class="sub" x="652" y="345" text-anchor="middle">match + transform</text>
+                  <rect class="node node-control" x="825" y="258" width="240" height="116"/>
+                  <text class="label" x="945" y="292" text-anchor="middle">PatchTray targets</text>
+                  <text class="sub" x="945" y="316" text-anchor="middle">bypass / preset / mute</text>
+                  <text class="sub" x="945" y="338" text-anchor="middle">optional plugin parameter</text>
+
+                  <path class="path-data" marker-end="url(#map-arrow-data)" d="M210 195 C245 195 245 118 277 118"/>
+                  <path class="path-data" marker-end="url(#map-arrow-data)" d="M480 118 H547"/>
+                  <path class="path-data" marker-end="url(#map-arrow-data)" d="M750 118 H817"/>
+                  <path class="path-control" marker-end="url(#map-arrow-control)" d="M210 231 C245 231 245 332 277 332"/>
+                  <path class="path-control" marker-end="url(#map-arrow-control)" d="M480 332 H547"/>
+                  <path class="path-control" marker-end="url(#map-arrow-control)" d="M750 332 H817"/>
+                </svg>
+              </div>
+              <figcaption class="diagram-caption" id="mapping-diagram-caption">A MIDI connection is persisted with graph routing. A host binding is persisted as a separate match/transform/target record and executes away from the audio callback.</figcaption>
+              <details class="diagram-source">
+                <summary>Editable Mermaid source</summary>
+                <pre><code>flowchart LR
+  IN["MIDI device ingress"]
+
+  IN --> RTQ["real-time event queue"]
+  RTQ --> EDGE["typed MIDI edge"]
+  EDGE --> VST["MIDI-aware VST3: plugin/JUCE mapping"]
+
+  IN -. optional bounded tap .-> CQ["control event queue"]
+  CQ --> WORKER["binding worker: match + transform"]
+  WORKER --> ACTIONS["PatchTray actions: bypass / preset / mute"]
+  WORKER --> PARAM["optional plugin parameter"]</code></pre>
+              </details>
+            </figure>
+
+            <h3>Product ownership by use case</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>User intent</th><th>Owner</th><th>Milestone</th><th>Reason</th></tr></thead>
+                <tbody>
+                  <tr><td>Send notes/CC into a plugin that accepts MIDI</td><td>MIDI graph + JUCE/plugin</td><td><span class="status-text yes">[ phase 1 ]</span></td><td>Sample-positioned signal routing is the foundational capability.</td></tr>
+                  <tr><td>Use the plugin’s own MIDI learn</td><td>Plugin/JUCE VST3 mapping</td><td><span class="status-text yes">[ phase 1 ]</span></td><td>Avoids duplicate mappings and normally travels with plugin state.</td></tr>
+                  <tr><td>Toggle node bypass, mute, panic, or load a preset</td><td>PatchTray binding service</td><td><span class="status-text later">[ phase 2 ]</span></td><td>Plugins cannot own PatchTray graph/application actions.</td></tr>
+                  <tr><td>Control any automatable parameter, even on a plugin with no MIDI input</td><td>Optional PatchTray parameter binding</td><td><span class="status-text later">[ phase 3 ]</span></td><td>High value, but requires a complete controller interaction model.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3>Future binding record</h3>
+            <pre><code>{
+  "id": "binding-1",
+  "source": {
+    "midi_identifier": "os-stable-device-id"
+  },
+  "match": {
+    "channel": 1,
+    "message": "cc",
+    "number": 21
+  },
+  "transform": {
+    "mode": "absolute",
+    "minimum": 0.0,
+    "maximum": 1.0,
+    "pickup": true,
+    "invert": false
+  },
+  "target": {
+    "kind": "host_action",
+    "action": "toggle_bypass",
+    "node_id": "plugin-1"
+  }
+}</code></pre>
+
+            <p>A complete universal mapper eventually needs relative encoder dialects, soft takeover/pickup, hysteresis for toggle thresholds, 14-bit CC and NRPN handling, ranges/curves, conflict detection, rate limiting, state dirtiness, and optional output feedback. This is why it is a separate feature rather than part of a MIDI edge.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="ux">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">09</div>
+            <div>
+              <div class="section-label">Product &amp; UX</div>
+              <h2>The canvas shows the real routing</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <h3>MIDI input node</h3>
+            <ul>
+              <li>Added from the same canvas/sidebar interaction family as device audio I/O.</li>
+              <li>Displays user-editable label, bound device name, and bracket state: <code>[ connected ]</code>, <code>[ missing ]</code>, <code>[ opening ]</code>, or <code>[ error ]</code>.</li>
+              <li>Shows a bounded activity indicator plus accessible text, never a color-only flash.</li>
+              <li>Exposes one typed MIDI output port. Device selection belongs to the node inspector/configuration surface.</li>
+              <li>May be duplicated in the UI while sharing one underlying device source.</li>
+            </ul>
+
+            <h3>Plugin node</h3>
+            <ul>
+              <li>Exposes a labeled MIDI input port only after capability is known and <code>acceptsMidi()</code> is true.</li>
+              <li>Capability pending/error is textual. PatchTray must not imply a route is active while the plugin candidate is still being prepared.</li>
+              <li>MIDI and audio ports must differ by label and shape/line treatment, not color alone.</li>
+              <li>The plugin context menu includes <code>send MIDI panic</code> when the node has or recently had a MIDI route.</li>
+              <li>Help text directs users to the plugin’s own MIDI learn first; PatchTray mapping is described separately.</li>
+            </ul>
+
+            <h3>MIDI edge</h3>
+            <ul>
+              <li>One UI edge represents one event route; it is not expanded into sixteen channel connections.</li>
+              <li>The edge inspector defaults to all channels and can select a 1–16 allow-list.</li>
+              <li>The visual treatment should use a distinct path pattern and <code>MIDI</code> label. Orange and green remain state colors, not the sole signal-type encoding.</li>
+              <li>Edge creation is rejected immediately for known non-MIDI plugins and revalidated by Rust and C++.</li>
+              <li>Undo/redo, copy/paste, deletion, preset dirtiness, and keyboard graph commands treat MIDI edges exactly like other graph elements.</li>
+            </ul>
+
+            <div class="callout">
+              <div class="callout-title">Telemetry restraint</div>
+              <p>The UI receives source state, a recent-activity bit/count, and overflow counters at a bounded cadence. A MIDI monitor or raw event log is a separate diagnostic tool and must not be built by forwarding every message through Tauri.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="interfaces">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">10</div>
+            <div>
+              <div class="section-label">Interfaces</div>
+              <h2>Configuration crosses FFI; events do not</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <p>Names below are contractual intent, not pinned numeric discriminants. Any native command/event constants must append to the existing wire contract.</p>
+
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Surface</th><th>Candidate name</th><th>Payload / behavior</th><th>Delivery</th></tr></thead>
+                <tbody>
+                  <tr><td>Tauri command</td><td><code>list_midi_inputs</code></td><td>Returns identifier, display name, protocol/capability summary, and availability.</td><td>On demand / settings open</td></tr>
+                  <tr><td>Tauri command</td><td><code>midi_panic</code></td><td>Targets one plugin node, one source, or all active MIDI routes.</td><td>User initiated</td></tr>
+                  <tr><td>Session graph</td><td><code>APPLY_AUDIO_SESSION</code></td><td>Includes schema-v3 MIDI nodes and routes. Missing MIDI hardware is nonfatal; invalid route shape is blocking.</td><td>Existing transaction</td></tr>
+                  <tr><td>Native event</td><td><code>EVENT_MIDI_DEVICE_CATALOG</code></td><td>Complete coalescible catalog snapshot with revision.</td><td>Scan/hotplug</td></tr>
+                  <tr><td>Native event</td><td><code>EVENT_MIDI_SOURCE_STATE</code></td><td>Identifier, binding/node references, state, stable error code.</td><td>Authoritative transition</td></tr>
+                  <tr><td>Native event</td><td><code>EVENT_MIDI_ACTIVITY</code></td><td>Per-source recent message count, last-event age, overflow delta.</td><td>Replaceable/coalesced</td></tr>
+                  <tr><td>Plugin event</td><td><code>EVENT_PLUGIN_CAPABILITIES</code></td><td>Node ID, accepts/produces MIDI, MIDI-effect/MPE flags, actual audio buses.</td><td>After instantiation/reload</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3>Authorization and apply semantics</h3>
+            <ul>
+              <li>Rust validates the complete graph before it crosses FFI, including typed node/edge shapes and safety counts.</li>
+              <li>C++ repeats every structural and safety validation on the far side of FFI.</li>
+              <li>Graph compilation resolves source handles before publication. An unavailable exact device produces a disconnected handle rather than a failed audio transaction.</li>
+              <li>A MIDI edge targeting a plugin that does not accept MIDI is a blocking candidate error. The current graph/session remains active.</li>
+              <li>MIDI device open/close is never performed inside the audio callback or from React.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="failure">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">11</div>
+            <div>
+              <div class="section-label">Failure semantics</div>
+              <h2>Preserve audio, preserve intent, prevent stuck notes</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Code</th><th>Condition</th><th>Severity</th><th>Required behavior</th><th>User message</th></tr></thead>
+                <tbody>
+                  <tr><td><code>MIDI-01</code></td><td>Saved identifier absent from current catalog</td><td>Warning</td><td>Keep node and edges; source emits no events; audio continues; exact-ID reconnect remains armed.</td><td>Saved MIDI input “{name}” is not connected. Reconnect it or choose a replacement.</td></tr>
+                  <tr><td><code>MIDI-02</code></td><td>Identifier resolves but open/start fails</td><td>Warning</td><td>Keep disconnected handle; do not roll back audio graph solely for this failure; retry after catalog/state evidence.</td><td>PatchTray could not open MIDI input “{name}”. It may be in use or unavailable.</td></tr>
+                  <tr><td><code>MIDI-03</code></td><td>MIDI edge targets non-plugin or plugin rejects MIDI</td><td>Block candidate</td><td>Reject new candidate, preserve current graph/session.</td><td>“{plugin}” does not accept MIDI input.</td></tr>
+                  <tr><td><code>MIDI-04</code></td><td>Invalid channel filter, endpoint, duplicate route, or forbidden MIDI direction</td><td>Block candidate</td><td>Reject consistently in frontend, Rust, and C++.</td><td>The MIDI route is invalid: {reason}.</td></tr>
+                  <tr><td><code>MIDI-05</code></td><td>Source FIFO or per-block capacity exceeded</td><td>Operational warning</td><td>Increment counter, set panic flag, clear unsafe queued state on next block, resume without allocation.</td><td>MIDI input overflowed; PatchTray reset held notes. Reduce controller traffic or increase the configured safety limit.</td></tr>
+                  <tr><td><code>MIDI-06</code></td><td>Unsupported/oversized SysEx</td><td>Warning / counter</td><td>Drop complete message, never truncate into a different valid message, and expose a bounded diagnostic.</td><td>A SysEx message exceeded PatchTray’s supported size and was ignored.</td></tr>
+                  <tr><td><code>MIDI-07</code></td><td>Timestamp anchor reset or callback discontinuity</td><td>Recovery</td><td>Clear queued timing state, schedule panic, resume on the new audio-clock residency.</td><td>MIDI timing reset after the audio session changed.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3>Panic policy</h3>
+            <p>A dropped note-off is more dangerous than ordinary telemetry loss. Any condition that makes held-note state unknowable sets an atomic panic flag. On the next valid callback, each affected target receives sustain-off, all-notes-off, and all-sound-off for every routed channel before ordinary traffic resumes. If a plugin cannot be safely called, its native <code>reset()</code> path is used under the existing quiesce/message-thread rules.</p>
+
+            <div class="callout danger">
+              <div class="callout-title">Never fail open to a different controller</div>
+              <p>Friendly-name substitution can route a footswitch, program-change device, or keyboard into the wrong live plugin. Missing identity is visible and silent until the user explicitly rebinds.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="realtime">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">12</div>
+            <div>
+              <div class="section-label">Real-time safety</div>
+              <h2>Every bound is explicit</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <h3>Callback invariants</h3>
+            <ul>
+              <li>No heap allocation or deallocation, including hidden <code>MidiMessage</code>/SysEx ownership changes.</li>
+              <li>No mutex, critical section, condition variable, message-manager lock, filesystem call, device scan, JSON operation, or formatted event construction.</li>
+              <li>No unbounded loop. Source drains, route merges, and panic injection are capped by centralized safety limits.</li>
+              <li>No source ID hash lookup. The compiler resolves indices and source handles ahead of publication.</li>
+              <li>No plugin capability query. Flags are cached during construction/reload.</li>
+              <li>No raw event telemetry. Counters and timestamps are atomic or enter an existing bounded telemetry FIFO.</li>
+            </ul>
+
+            <h3>Proposed initial safety limits</h3>
+            <p class="mini-label">Values are starting points and must be tuned by native stress tests before becoming pinned contracts.</p>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Limit</th><th>Proposed value</th><th>Overflow behavior</th></tr></thead>
+                <tbody>
+                  <tr><td>MIDI input nodes per graph</td><td>32</td><td>Block graph candidate.</td></tr>
+                  <tr><td>MIDI connections per graph</td><td>256</td><td>Block graph candidate.</td></tr>
+                  <tr><td>Queued short packets per source</td><td>4096</td><td>Drop incoming packet, set panic, increment source overflow.</td></tr>
+                  <tr><td>Events drained per source per block</td><td>1024</td><td>Stop drain, retain safe future data only if bounded, set panic if note state is uncertain.</td></tr>
+                  <tr><td>Compiled fan-out copies per block</td><td>Derived from 256 route cap</td><td>No dynamic growth; block candidate if preallocation cannot be satisfied.</td></tr>
+                  <tr><td>SysEx bytes per message</td><td>Open decision; suggested 64 KiB maximum</td><td>Drop whole message and increment a separate counter.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3>Storage policy</h3>
+            <p>Phase one must at minimum support all MIDI 1 channel voice and common short messages in fixed-size queue slots. SysEx must remain disabled until one of these bounded designs is selected:</p>
+            <ul>
+              <li>A preallocated fixed-block slab with lock-free producer/consumer ownership transfer.</li>
+              <li>A UMP packet queue with a preallocated UMP-to-bytestream assembler for VST3 delivery.</li>
+            </ul>
+            <p>Partial or silently truncated SysEx is prohibited because it can become a different valid device command.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="testing">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">13</div>
+            <div>
+              <div class="section-label">Verification</div>
+              <h2>Prove timing, lifetime, and recovery—not only UI wiring</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <h3>Native automated tests</h3>
+            <ul>
+              <li>A fake MIDI source emits timestamped messages around block boundaries; the fake plugin observes stable order and sample positions in range.</li>
+              <li>One source fans out to two plugins without a second source drain or cross-plugin buffer contamination.</li>
+              <li>Two devices route independently to two plugins under simultaneous callbacks.</li>
+              <li>Channel filtering includes only selected 1–16 channels and never modifies message contents.</li>
+              <li>A plugin reporting <code>acceptsMidi() == false</code> causes candidate rejection with no active-graph mutation.</li>
+              <li>Disconnect, route deletion, bypass, graph swap, plugin reload, audio restart, and FIFO overflow each produce a bounded panic/reset.</li>
+              <li>Snapshot retirement keeps source handles alive until both audio and MIDI callbacks can no longer touch them.</li>
+              <li>Sample-rate and callback-size transitions reset timestamp anchors without replaying stale messages.</li>
+              <li>Allocation/lock instrumentation remains silent on the audio callback under maximum source, route, and event load.</li>
+              <li>Malformed/oversized MIDI graph JSON and safety-limit violations fail before allocation-heavy native construction.</li>
+            </ul>
+
+            <h3>Rust/schema tests</h3>
+            <ul>
+              <li>Schema v1/v2 audio connections migrate to <code>kind: "audio"</code> and round-trip as schema v3 on explicit save.</li>
+              <li>MIDI nodes require a nonempty identifier and presentation name; plugin/audio nodes reject <code>midi_binding</code>.</li>
+              <li>Audio connections require channel indices; MIDI connections forbid them and validate channel filters.</li>
+              <li>Unknown endpoints, duplicate tuples, source/target direction errors, and illegal node kinds return stable MIDI codes.</li>
+              <li>Missing MIDI hardware remains representable and does not invalidate an otherwise authorized audio session.</li>
+              <li>Preset merge preserves MIDI node layout, binding, label, filters, and edges while plugin state comes from native capture.</li>
+            </ul>
+
+            <h3>Frontend/browser tests</h3>
+            <ul>
+              <li>Add, configure, rename, duplicate, copy/paste, delete, undo, and redo a MIDI input node.</li>
+              <li>Create one MIDI edge without audio channel expansion; save/load preserves one edge.</li>
+              <li>Known non-MIDI plugins do not expose an active input affordance and reject crafted edge attempts.</li>
+              <li>Missing-device state remains visible after load and recovers on an exact catalog match.</li>
+              <li>Activity and overflow state is accessible as text and does not depend on color or animation.</li>
+              <li>Graph fingerprint becomes dirty for binding/filter/edge changes and ignores transient activity.</li>
+            </ul>
+
+            <h3>Manual matrix</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Setup</th><th>Scenarios</th><th>Expected evidence</th></tr></thead>
+                <tbody>
+                  <tr><td>USB keyboard</td><td>Notes, velocity, sustain, pitch bend, unplug/replug while notes are held</td><td>No stuck notes; exact reconnect; timing/activity visible.</td></tr>
+                  <tr><td>Knob/fader controller</td><td>High-rate CC sweeps, plugin MIDI learn, fan-out to two plugins</td><td>No xrun regression; both targets receive intended data; UI parameter polling follows changes.</td></tr>
+                  <tr><td>Virtual loopback input</td><td>Burst traffic, program change, malformed/large SysEx, repeated open/close</td><td>Bounded overflow; panic; no native lifetime fault.</td></tr>
+                  <tr><td>MPE controller or generator</td><td>Per-note channel traffic and pressure</td><td>Channel messages preserved; filters behave predictably.</td></tr>
+                  <tr><td>Multiple identically named devices</td><td>Disconnect one, reorder catalog, restart PatchTray</td><td>Identifier—not name—controls binding.</td></tr>
+                  <tr><td>Representative VST3 set</td><td>Plugin with mapping, plugin with event input, plugin with no MIDI, reload/state restore</td><td>Capabilities and error behavior match actual processors.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3>Release acceptance criteria</h3>
+            <ol class="criteria">
+              <li>At least two independent MIDI devices can route to different plugins in one active audio graph.</li>
+              <li>One MIDI device can fan out to at least two plugins with identical ordered event delivery.</li>
+              <li>All phase-one message classes reach a compliant VST3 with sample positions in the current block.</li>
+              <li>Unplug/replug of an exact device recovers without reopening or interrupting a healthy audio device.</li>
+              <li>A missing MIDI device never auto-selects another device and never deletes its node or edges.</li>
+              <li>Every uncertain note-state transition triggers a bounded panic/reset; no manual test leaves a held note.</li>
+              <li>Preset save/restart/load reproduces MIDI nodes, exact bindings, filters, and routes.</li>
+              <li>No native stress test observes allocation or blocking-lock use on the audio callback.</li>
+              <li>Raw MIDI messages never cross C++↔Rust FFI or Tauri event delivery in production.</li>
+              <li>Existing schema-v1/v2 presets and audio-only graphs remain behaviorally unchanged.</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="rollout">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">14</div>
+            <div>
+              <div class="section-label">Rollout</div>
+              <h2>Land the data plane before the control surface</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <div class="grid-3">
+              <article class="card">
+                <div class="card-index">PHASE 0</div>
+                <h3>Compatibility spike</h3>
+                <p>Build a fake source/plugin harness; verify timestamp conversion and JUCE VST3 <code>IMidiMapping</code> behavior with representative plugins; select SysEx policy.</p>
+              </article>
+              <article class="card">
+                <div class="card-index">PHASE 1A</div>
+                <h3>Native ingress</h3>
+                <p>Add registry, exact-ID catalog, source handles, bounded FIFOs, hotplug state, panic behavior, and native tests without exposing canvas nodes.</p>
+              </article>
+              <article class="card">
+                <div class="card-index">PHASE 1B</div>
+                <h3>Typed graph</h3>
+                <p>Add schema v3, Rust/native validation, snapshot MIDI routes, per-node buffers, capability events, and preset migration.</p>
+              </article>
+              <article class="card">
+                <div class="card-index">PHASE 1C</div>
+                <h3>Canvas UX</h3>
+                <p>Add MIDI input nodes, typed ports/edges, channel filters, source states, activity, panic, undo/redo, clipboard, and E2E coverage.</p>
+              </article>
+              <article class="card">
+                <div class="card-index">PHASE 2</div>
+                <h3>PatchTray actions</h3>
+                <p>Add a separate learn/binding service for bypass, mute, preset selection, panic, and other host-owned actions.</p>
+              </article>
+              <article class="card">
+                <div class="card-index">PHASE 3+</div>
+                <h3>Expansion</h3>
+                <p>Evaluate universal parameter mapping, instruments, plugin/hardware MIDI output, feedback, SysEx completion, and MIDI 2.0/UMP.</p>
+              </article>
+            </div>
+
+            <div class="callout success">
+              <div class="callout-title">Recommended shipping cut</div>
+              <p>Ship phase 1 when MIDI routing is boring: deterministic, preset-safe, hotplug-safe, and invisible to audio stability. Do not hold it for a universal mapper, instrument support, or feedback output.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="open">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">15</div>
+            <div>
+              <div class="section-label">Open decisions</div>
+              <h2>Questions that must be resolved before implementation freezes</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>ID</th><th>Decision</th><th>Default recommendation</th><th>Blocks</th></tr></thead>
+                <tbody>
+                  <tr><td>O1</td><td>Phase-one SysEx storage and maximum size</td><td>Disable SysEx in the first internal build; select a preallocated slab or UMP assembler during phase 0.</td><td>Public phase-one protocol claim</td></tr>
+                  <tr><td>O2</td><td>Timestamp conversion when <code>hostTimeNs</code> is absent</td><td>Mirror collector-style monotonic anchoring over the lock-free queue and verify jitter empirically on ASIO/WASAPI/DirectSound.</td><td>Native ingress finalization</td></tr>
+                  <tr><td>O3</td><td>One queue per physical device versus per graph node</td><td>One shared device queue/source buffer; drain once and fan out. Duplicate UI nodes share the source handle.</td><td>Source-handle shape</td></tr>
+                  <tr><td>O4</td><td>Keep MIDI devices open while audio is stopped</td><td>Close when unreferenced; keep open only when an enabled host binding needs the device.</td><td>Lifecycle/settings policy</td></tr>
+                  <tr><td>O5</td><td>Free/Pro entitlement for multiple MIDI inputs/routes</td><td>Do not overload audio-I/O entitlement. Decide from product packaging separately.</td><td>Rust policy/UI copy</td></tr>
+                  <tr><td>O6</td><td>Mapping persistence scope</td><td>Host-action bindings should be preset-scoped first, with an explicit future global layer rather than implicit cross-preset leakage.</td><td>Phase 2 only</td></tr>
+                  <tr><td>O7</td><td>When to adopt UMP internally</td><td>Keep schema and interfaces protocol-neutral; adopt UMP only after Windows/JUCE compatibility tests justify the extra conversion layer.</td><td>MIDI 2.0 / complete SysEx</td></tr>
+                  <tr><td>O8</td><td>Instrument/generator product scope</td><td>Separate proposal covering bus negotiation, generator graphs, playhead/tempo, and output layouts.</td><td>Phase 3+</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="references">
+        <div class="inner">
+          <div class="section-head">
+            <div class="section-no">16</div>
+            <div>
+              <div class="section-label">References</div>
+              <h2>Repository and primary technical sources</h2>
+            </div>
+          </div>
+          <div class="section-body">
+            <ul class="source-list">
+              <li><span class="source-kind">Repository</span><a href="../README.md">README.md</a> — PatchTray architecture and technology stack.</li>
+              <li><span class="source-kind">Repository</span><a href="general-device-io-plan.md">general-device-io-plan.md</a> — immutable session/graph transaction, exact device identity, callback safety, and validation precedent.</li>
+              <li><span class="source-kind">Repository</span><a href="../src-cpp/include/GraphTypes.h">src-cpp/include/GraphTypes.h</a> — current audio-only graph snapshot types.</li>
+              <li><span class="source-kind">Repository</span><a href="../src-cpp/src/AudioEngineCallback.cpp">src-cpp/src/AudioEngineCallback.cpp</a> — current callback and empty <code>MidiBuffer</code> plugin call.</li>
+              <li><span class="source-kind">Repository</span><a href="../src-cpp/src/engine/AudioEngineGraph.cpp">src-cpp/src/engine/AudioEngineGraph.cpp</a> — graph validation, compilation, plugin construction, and publication.</li>
+              <li><span class="source-kind">Repository</span><a href="../src-tauri/src/graph_policy.rs">src-tauri/src/graph_policy.rs</a> — Rust trust-boundary graph validation.</li>
+              <li><span class="source-kind">JUCE</span><a href="https://docs.juce.com/develop/classMidiInput.html">MidiInput class reference</a> — input enumeration, stable identifiers, open/start/stop.</li>
+              <li><span class="source-kind">JUCE</span><a href="https://docs.juce.com/master/classjuce_1_1MidiMessageCollector.html">MidiMessageCollector class reference</a> — timestamp-to-audio-block behavior.</li>
+              <li><span class="source-kind">JUCE</span><a href="https://docs.juce.com/master/classjuce_1_1AudioProcessor.html">AudioProcessor class reference</a> — <code>processBlock</code>, <code>acceptsMidi</code>, <code>producesMidi</code>, MIDI effect, and MPE capability.</li>
+              <li><span class="source-kind">JUCE</span><a href="https://docs.juce.com/master/classjuce_1_1AudioProcessorGraph.html">AudioProcessorGraph class reference</a> — reference semantics for typed MIDI graph channels; not selected as PatchTray’s runtime graph.</li>
+              <li><span class="source-kind">VST3</span><a href="https://steinbergmedia.github.io/vst3_doc/vstinterfaces/classSteinberg_1_1Vst_1_1IMidiMapping.html">IMidiMapping interface</a> — VST3 host/controller mapping contract.</li>
+              <li><span class="source-kind">VST3</span><a href="https://steinbergmedia.github.io/vst3_doc/vstinterfaces/classSteinberg_1_1Vst_1_1IMidiMapping2.html">IMidiMapping2 interface</a> — MIDI 2.0 controller-assignment direction for later evaluation.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <footer class="footer">
+        PatchTray MIDI Support — Architecture Specification / proposal 1.0 / 2026-08-05<br>
+        Normative terms “must”, “must not”, “should”, and “may” describe implementation requirements unless a section is explicitly marked proposed or open.
+      </footer>
+    </main>
+  </div>
+</body>
+</html>

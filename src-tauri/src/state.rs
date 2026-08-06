@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 /// Must not exceed the native per-command payload limit. Native validation is
 /// authoritative; this duplicate prevents oversized allocations crossing FFI.
@@ -164,6 +165,17 @@ pub struct PendingApply {
 /// Reported to every still-registered waiter when the event pump exits before
 /// the native transaction delivered a result (WIN-11 §B4 orphan guard).
 pub const ENGINE_STOPPED_APPLY_MESSAGE: &str = "audio engine stopped before apply completed";
+
+/// Reported when a native apply transaction does not complete within
+/// `APPLY_RESULT_TIMEOUT` (watchdog; explicit cancellation remains future work).
+pub const ENGINE_APPLY_TIMEOUT_MESSAGE: &str = "audio engine apply timed out";
+
+/// Generous deadline for one apply transaction. A WASAPI-exclusive cadence
+/// re-probe plus device open can take several seconds, so this only fires for
+/// genuinely stuck driver transactions — which never commit, so failing the
+/// waiter cannot produce a stale `session_request` (the unregistered waiter
+/// makes a late native result be discarded exactly like an unknown id).
+const APPLY_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Tauri state managing the C++ AudioEngine instance and background threads.
 pub struct EngineState {
@@ -519,20 +531,35 @@ pub async fn apply_authorized_session(
 
     // No engine, pending-map, settings, or session_request lock is held
     // across the wait: the transaction can take several seconds (a
-    // WASAPI-exclusive cadence re-probe). There is deliberately no finite
-    // timeout — a naive timeout could fail the IPC while native is still
-    // inside a driver call and later commits (plan timeout policy; UI-08
-    // adds cancellation).
-    let received = tauri::async_runtime::spawn_blocking(move || receiver.recv())
-        .await
-        .map_err(|e| format!("{ENGINE_STOPPED_APPLY_MESSAGE}: {e}"))?;
+    // WASAPI-exclusive cadence re-probe). A generous watchdog (far beyond
+    // any legitimate device open) still bounds the wait: a transaction that
+    // never completes must not pin its full-graph copy in `pending_applies`
+    // for the whole session. The waiter is unregistered on timeout, so a
+    // late native result is discarded exactly like any unknown request id —
+    // the same no-stale-commit guarantee the pump-shutdown orphan guard
+    // relies on (UI-08 adds explicit cancellation).
+    let received = tauri::async_runtime::spawn_blocking(move || {
+        receiver.recv_timeout(APPLY_RESULT_TIMEOUT)
+    })
+    .await
+    .map_err(|e| format!("{ENGINE_STOPPED_APPLY_MESSAGE}: {e}"))?;
 
     match received {
         Ok(Ok(result)) => apply_result_outcome(result),
         // Pump-shutdown orphan guard delivered the failure.
         Ok(Err(message)) => Err(message),
+        // Watchdog: the native transaction never completed in time.
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = state
+                .pending_applies
+                .lock()
+                .map(|mut pending| pending.remove(&request_id));
+            Err(ENGINE_APPLY_TIMEOUT_MESSAGE.to_owned())
+        }
         // Sender dropped without a result: still an orphan, never success.
-        Err(_) => Err(ENGINE_STOPPED_APPLY_MESSAGE.to_owned()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(ENGINE_STOPPED_APPLY_MESSAGE.to_owned())
+        }
     }
 }
 

@@ -157,6 +157,17 @@ export function useGraphEditor(showToast: ShowToast) {
     ));
   }, [commitGraphHistory, setNodes]);
 
+  const toggleMute = useCallback((id: string) => {
+    const target = nodesRef.current.find((node) => node.id === id);
+    if (!target) return;
+    commitGraphHistory();
+    setNodes((current) => current.map((node) =>
+      node.id === id
+        ? { ...node, data: { ...node.data, muted: !node.data.muted } }
+        : node,
+    ));
+  }, [commitGraphHistory, setNodes]);
+
   const renameNode = useCallback((id: string, label: string) => {
     const nextLabel = label.trim();
     if (!nextLabel) return;
@@ -498,9 +509,11 @@ export function useGraphEditor(showToast: ShowToast) {
     const nextEdges = edges.map((edge) => {
       const sourceNode = nodes.find((node) => node.id === edge.source);
       if (!sourceNode) return edge;
-      const stroke = sourceNode.data.type === "input" || sourceNode.data.bypassed ? "#ff6600" : "#00ff66";
+      const sourceMuted = !!sourceNode.data.muted;
+      const stroke = sourceMuted ? "#9ca3af" : sourceNode.data.type === "input" || sourceNode.data.bypassed ? "#ff6600" : "#00ff66";
+      const animated = !sourceMuted;
       if (
-        edge.animated === true &&
+        edge.animated === animated &&
         edge.style?.stroke === stroke &&
         edge.style?.strokeWidth === 2 &&
         edge.style?.strokeDasharray === "6, 4"
@@ -510,7 +523,7 @@ export function useGraphEditor(showToast: ShowToast) {
       edgesChanged = true;
       return {
         ...edge,
-        animated: true,
+        animated,
         style: { stroke, strokeWidth: 2, strokeDasharray: "6, 4" },
       };
     });
@@ -530,6 +543,7 @@ export function useGraphEditor(showToast: ShowToast) {
       const callbacksAttached =
         node.data.onRename === renameNode &&
         node.data.onToggleBypass === toggleBypass &&
+        node.data.onToggleMute === toggleMute &&
         node.data.onDelete === deletePlugin &&
         node.data.onOpenEditor === openEditor &&
         node.data.onCloseEditor === closeEditor &&
@@ -548,6 +562,7 @@ export function useGraphEditor(showToast: ShowToast) {
           ...node.data,
           onRename: renameNode,
           onToggleBypass: toggleBypass,
+          onToggleMute: toggleMute,
           onDelete: deletePlugin,
           onOpenEditor: openEditor,
           onCloseEditor: closeEditor,
@@ -573,6 +588,7 @@ export function useGraphEditor(showToast: ShowToast) {
     toggleBypass,
     toggleCollapse,
     toggleConfigure,
+    toggleMute,
     updateParamGrid,
   ]);
 
@@ -586,10 +602,11 @@ export function useGraphEditor(showToast: ShowToast) {
     // immediately before the edge is added.
     commitGraphHistory();
     const sourceNode = nodes.find((node) => node.id === connection.source);
-    const stroke = sourceNode?.data.type === "input" || sourceNode?.data.bypassed ? "#ff6600" : "#00ff66";
+    const sourceMuted = !!sourceNode?.data.muted;
+    const stroke = sourceMuted ? "#9ca3af" : sourceNode?.data.type === "input" || sourceNode?.data.bypassed ? "#ff6600" : "#00ff66";
     setEdges((current) => addEdge({
       ...connection,
-      animated: true,
+      animated: !sourceMuted,
       style: { stroke, strokeWidth: 2, strokeDasharray: "6, 4" },
     }, current));
   }, [nodes, setEdges, commitGraphHistory]);
@@ -630,6 +647,7 @@ export function useGraphEditor(showToast: ShowToast) {
     handleSetParam,
     renameNode,
     toggleBypass,
+    toggleMute,
     deletePlugin,
     deleteGraphElements,
     deleteGraphElementsWithHistory,
