@@ -3,10 +3,12 @@
 #include "JsonUtils.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -23,6 +25,81 @@
 namespace patchtray {
 
 using engine_detail::dbg_logf;
+
+namespace {
+
+// Appends a finite double as a JSON number with float32-exact precision:
+// "%.9g" never rounds a value like 0.99999994 up to "1", which the frontend
+// clip threshold relies on. Non-finite input is clamped to 0 (the frontend's
+// meter store applies the same clamp); the telemetry path rejects non-finite
+// values BEFORE formatting and throws instead (see publish_telemetry).
+void append_json_number(std::string& out, double value) {
+    if (!std::isfinite(value)) {
+        value = 0.0;
+    }
+    char buf[64];
+    const int n = std::snprintf(buf, sizeof(buf), "%.9g", value);
+    if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+        out.append(buf, static_cast<std::size_t>(n));
+    } else {
+        out += "0";  // unreachable for the bounded values we format
+    }
+}
+
+// True when the populated meter sections of two frames are bit-identical.
+// The producer bounds count by kDeviceChannelsPerDirection, so reading the
+// first count entries of each array is safe.
+bool io_meter_sections_equal(const IOMeterRecord& a, const IOMeterRecord& b) {
+    if (a.input_count != b.input_count || a.output_count != b.output_count) {
+        return false;
+    }
+    for (std::uint32_t i = 0; i < a.input_count; ++i) {
+        const auto& x = a.inputs[i];
+        const auto& y = b.inputs[i];
+        if (x.channel != y.channel || x.peak != y.peak || x.rms != y.rms ||
+            x.clipped != y.clipped) {
+            return false;
+        }
+    }
+    for (std::uint32_t i = 0; i < a.output_count; ++i) {
+        const auto& x = a.outputs[i];
+        const auto& y = b.outputs[i];
+        if (x.channel != y.channel || x.peak != y.peak || x.rms != y.rms ||
+            x.clipped != y.clipped) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Appends one {"channel":I,"peak":F,"rms":F,"clipped":B} object.
+void append_io_meter_value(std::string& out, const IOMeterValue& value) {
+    out += "{\"channel\":";
+    out += std::to_string(value.channel);
+    out += ",\"peak\":";
+    append_json_number(out, static_cast<double>(value.peak));
+    out += ",\"rms\":";
+    append_json_number(out, static_cast<double>(value.rms));
+    out += ",\"clipped\":";
+    out += value.clipped ? "true" : "false";
+    out += '}';
+}
+
+// Appends "[{...},{...},...]" for the first `count` entries of `values`.
+void append_io_meter_section(
+    std::string& out,
+    const std::array<IOMeterValue,
+                     safety_limits::kDeviceChannelsPerDirection>& values,
+    std::uint32_t count) {
+    out += '[';
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (i > 0) out += ',';
+        append_io_meter_value(out, values[i]);
+    }
+    out += ']';
+}
+
+}  // namespace
 
 bool AudioEngine::Impl::update_reconnect_schedule(
     bool session_healthy,
@@ -378,25 +455,31 @@ void AudioEngine::Impl::publish_telemetry() {
     bool have_io_record = false;
     while (io_meter_fifo.pop(io_record)) have_io_record = true;
     if (have_io_record) {
-        juce::var root(new juce::DynamicObject());
-        auto* root_object = root.getDynamicObject();
-        root_object->setProperty("generation", static_cast<juce::int64>(io_record.layout_generation));
-        auto encode = [](const auto& values, std::uint32_t count) {
-            juce::Array<juce::var> result;
-            for (std::uint32_t i = 0; i < count; ++i) {
-                juce::var item(new juce::DynamicObject());
-                auto* object = item.getDynamicObject();
-                object->setProperty("channel", values[i].channel);
-                object->setProperty("peak", values[i].peak);
-                object->setProperty("rms", values[i].rms);
-                object->setProperty("clipped", values[i].clipped);
-                result.add(std::move(item));
-            }
-            return juce::var(std::move(result));
-        };
-        root_object->setProperty("inputs", encode(io_record.inputs, io_record.input_count));
-        root_object->setProperty("outputs", encode(io_record.outputs, io_record.output_count));
-        push_event(Event{EVENT_IO_METERS, 0, json_to_string(root)});
+        // Skip-if-unchanged: the frontend holds the last frame between events
+        // (meter decay is animation-side), so a bit-identical frame needs no
+        // event. A layout_generation change ALWAYS emits — the TS store uses
+        // the generation to detect session restarts and reset its levels (the
+        // generation is monotonically bumped per layout rebuild/open).
+        const bool changed =
+            !have_last_io_record ||
+            io_record.layout_generation != last_io_record.layout_generation ||
+            !io_meter_sections_equal(io_record, last_io_record);
+        if (changed) {
+            io_meter_json_scratch.clear();
+            io_meter_json_scratch.reserve(2048);
+            auto& out = io_meter_json_scratch;
+            out += "{\"generation\":";
+            out += std::to_string(io_record.layout_generation);
+            out += ",\"inputs\":";
+            append_io_meter_section(out, io_record.inputs, io_record.input_count);
+            out += ",\"outputs\":";
+            append_io_meter_section(out, io_record.outputs,
+                                   io_record.output_count);
+            out += '}';
+            push_event(Event{EVENT_IO_METERS, 0, io_meter_json_scratch});
+            last_io_record = io_record;
+            have_last_io_record = true;
+        }
     }
 
     TelemetryRecord r;
@@ -502,36 +585,72 @@ void AudioEngine::Impl::publish_telemetry() {
     const auto aggregate_xruns = dsp_xruns + supported_device_xruns;
     const bool device_xrun_edge = cadence.device_xrun_delta > 0;
     const auto cb_count = audio_callback.callback_count();
-    juce::var telemetry(new juce::DynamicObject());
-    auto* object = telemetry.getDynamicObject();
-    object->setProperty("cpu_load", cpu_avg);
-    object->setProperty("headroom_us", headroom_avg);
-    object->setProperty("peak_load", peak_load);
-    object->setProperty("in_peak_l", last_record.in_peak_l);
-    object->setProperty("in_peak_r", last_record.in_peak_r);
-    object->setProperty("in_rms_l", last_record.in_rms_l);
-    object->setProperty("in_rms_r", last_record.in_rms_r);
-    object->setProperty("out_peak_l", last_record.out_peak_l);
-    object->setProperty("out_peak_r", last_record.out_peak_r);
-    object->setProperty("out_rms_l", last_record.out_rms_l);
-    object->setProperty("out_rms_r", last_record.out_rms_r);
-    // xrun_count stays as the backwards-compatible aggregate. New consumers
-    // can distinguish PatchTray callback deadline misses from native device
-    // discontinuities with the explicit fields below (-1 = unsupported).
-    object->setProperty("xrun_count",
-                        static_cast<juce::int64>(aggregate_xruns));
-    object->setProperty("dsp_xrun_count",
-                        static_cast<juce::int64>(dsp_xruns));
-    object->setProperty("device_xrun_count", device_xruns);
-    object->setProperty("callback_count", static_cast<juce::int64>(cb_count));
-    object->setProperty("xrun", saw_xrun || device_xrun_edge);
-    object->setProperty("dsp_xrun", saw_xrun);
-    object->setProperty("device_xrun", device_xrun_edge);
 
     try {
+        // Reject every non-finite numeric field up front — the same rejection
+        // json_to_string() applied to the DOM — so the scratch never receives
+        // NaN/Inf and the EVENT_ERROR suppression below behaves exactly as
+        // before. The Event copy into the queue is inherent (Event owns its
+        // message); this removes the DynamicObject DOM + JSON tree walk only.
+        if (!std::isfinite(cpu_avg) || !std::isfinite(headroom_avg) ||
+            !std::isfinite(peak_load) ||
+            !std::isfinite(last_record.in_peak_l) ||
+            !std::isfinite(last_record.in_peak_r) ||
+            !std::isfinite(last_record.in_rms_l) ||
+            !std::isfinite(last_record.in_rms_r) ||
+            !std::isfinite(last_record.out_peak_l) ||
+            !std::isfinite(last_record.out_peak_r) ||
+            !std::isfinite(last_record.out_rms_l) ||
+            !std::isfinite(last_record.out_rms_r)) {
+            throw std::invalid_argument("telemetry contains non-finite values");
+        }
+        telemetry_json_scratch.clear();
+        telemetry_json_scratch.reserve(512);
+        auto& out = telemetry_json_scratch;
+        out += "{\"cpu_load\":";
+        append_json_number(out, cpu_avg);
+        out += ",\"headroom_us\":";
+        append_json_number(out, headroom_avg);
+        out += ",\"peak_load\":";
+        append_json_number(out, peak_load);
+        out += ",\"in_peak_l\":";
+        append_json_number(out, last_record.in_peak_l);
+        out += ",\"in_peak_r\":";
+        append_json_number(out, last_record.in_peak_r);
+        out += ",\"in_rms_l\":";
+        append_json_number(out, last_record.in_rms_l);
+        out += ",\"in_rms_r\":";
+        append_json_number(out, last_record.in_rms_r);
+        out += ",\"out_peak_l\":";
+        append_json_number(out, last_record.out_peak_l);
+        out += ",\"out_peak_r\":";
+        append_json_number(out, last_record.out_peak_r);
+        out += ",\"out_rms_l\":";
+        append_json_number(out, last_record.out_rms_l);
+        out += ",\"out_rms_r\":";
+        append_json_number(out, last_record.out_rms_r);
+        // xrun_count stays as the backwards-compatible aggregate. New consumers
+        // can distinguish PatchTray callback deadline misses from native device
+        // discontinuities with the explicit fields below (-1 = unsupported).
+        out += ",\"xrun_count\":";
+        out += std::to_string(aggregate_xruns);
+        out += ",\"dsp_xrun_count\":";
+        out += std::to_string(dsp_xruns);
+        out += ",\"device_xrun_count\":";
+        out += std::to_string(device_xruns);
+        out += ",\"callback_count\":";
+        out += std::to_string(cb_count);
+        out += ",\"xrun\":";
+        out += (saw_xrun || device_xrun_edge) ? "true" : "false";
+        out += ",\"dsp_xrun\":";
+        out += saw_xrun ? "true" : "false";
+        out += ",\"device_xrun\":";
+        out += device_xrun_edge ? "true" : "false";
+        out += '}';
+
         push_event(Event{EVENT_TELEMETRY,
                          static_cast<std::int32_t>(aggregate_xruns),
-                         json_to_string(telemetry)});
+                         telemetry_json_scratch});
         reported_non_finite = false;
     } catch (const std::invalid_argument& error) {
         dbg_logf("publish_telemetry: suppressed invalid payload: %s", error.what());

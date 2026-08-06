@@ -24,11 +24,21 @@ struct IOMeterRecord {
     std::array<IOMeterValue, safety_limits::kDeviceChannelsPerDirection> outputs{};
 };
 
+/** Type-erased view of any IOMeterFIFO<Capacity> instantiation; see
+ *  TelemetryFIFOBase for why the audio callback references FIFOs through
+ *  this base instead of one pinned capacity. */
+class IOMeterFIFOBase {
+public:
+    virtual ~IOMeterFIFOBase() = default;
+    virtual bool push(const IOMeterRecord& record) noexcept = 0;
+    virtual bool pop(IOMeterRecord& record) noexcept = 0;
+};
+
 /** Separate, bounded SPSC path for per-channel meters. Full means drop-new. */
 template <std::size_t Capacity>
-class IOMeterFIFO {
+class IOMeterFIFO : public IOMeterFIFOBase {
 public:
-    bool push(const IOMeterRecord& record) noexcept {
+    bool push(const IOMeterRecord& record) noexcept override {
         const auto write = write_index_.load(std::memory_order_relaxed);
         const auto next = increment(write);
         if (next == read_index_.load(std::memory_order_acquire)) return false;
@@ -37,7 +47,7 @@ public:
         return true;
     }
 
-    bool pop(IOMeterRecord& record) noexcept {
+    bool pop(IOMeterRecord& record) noexcept override {
         const auto read = read_index_.load(std::memory_order_relaxed);
         if (read == write_index_.load(std::memory_order_acquire)) return false;
         record = buffer_[read];

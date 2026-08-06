@@ -1,12 +1,20 @@
-import React from "react";
+import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
-import App from "./App";
-import { EditorTitleBar } from "./components/EditorTitleBar";
-import { TrayMenu } from "./components/TrayMenu";
 import { AppDialogProvider } from "./components/AppDialog";
 import { AppToastProvider } from "./components/AppToast";
 import { TutorialProvider } from "./tutorial/TutorialProvider";
 import "./index.css";
+
+// The three windows (main App, plugin-editor titlebar strip, tray menu) all load
+// this entry; heavy view code is split into lazy chunks so the 32px titlebar and
+// tray windows never parse @xyflow/react or the graph UI.
+const App = lazy(() => import("./App"));
+const EditorTitleBar = lazy(() =>
+  import("./components/EditorTitleBar").then((module) => ({ default: module.EditorTitleBar })),
+);
+const TrayMenu = lazy(() =>
+  import("./components/TrayMenu").then((module) => ({ default: module.TrayMenu })),
+);
 
 // Suppress the native WebView context menu app-wide. Editable text fields
 // (input / textarea / contenteditable) keep the native menu so clipboard
@@ -45,11 +53,13 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <AppDialogProvider>
       <AppToastProvider>
-        {view === "editor-titlebar" ? <EditorTitleBar /> : view === "tray-menu" ? <TrayMenu /> : (
-          <TutorialProvider>
-            <App />
-          </TutorialProvider>
-        )}
+        <Suspense fallback={null}>
+          {view === "editor-titlebar" ? <EditorTitleBar /> : view === "tray-menu" ? <TrayMenu /> : (
+            <TutorialProvider>
+              <App />
+            </TutorialProvider>
+          )}
+        </Suspense>
       </AppToastProvider>
     </AppDialogProvider>
   </React.StrictMode>

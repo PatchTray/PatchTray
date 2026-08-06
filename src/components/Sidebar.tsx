@@ -1,11 +1,11 @@
 import { useState, type MouseEvent, type Ref } from "react";
 
-import type { PluginLibraryItem, Telemetry } from "../types";
+import type { PluginLibraryItem } from "../types";
 import { IOPanel } from "./IOPanel";
+import { useTelemetry } from "../stores/telemetryStore";
 
 type SidebarProps = {
   statusRunning: boolean;
-  telemetry: Telemetry;
   pluginLatencyMs: number;
   hardwareLatencyMs: number;
   totalLatencyMs: number;
@@ -27,7 +27,6 @@ type SidebarProps = {
 
 export function Sidebar({
   statusRunning,
-  telemetry,
   pluginLatencyMs,
   hardwareLatencyMs,
   totalLatencyMs,
@@ -50,6 +49,7 @@ export function Sidebar({
   const [telemetryExpanded, setTelemetryExpanded] = useState(false);
   const [ioExpanded, setIoExpanded] = useState(true);
   const [pluginsExpanded, setPluginsExpanded] = useState(true);
+  const telemetry = useTelemetry();
 
   // Helper to expand sidebar and focus a specific section
   const expandAndFocusSection = (section: "telemetry" | "io-panel" | "plugins") => {
@@ -108,7 +108,6 @@ export function Sidebar({
             </div>
 
             <IOPanel
-              telemetry={telemetry}
               inputGain={inputGain}
               outputGain={outputGain}
               onGainChange={onGainChange}
@@ -272,7 +271,6 @@ export function Sidebar({
 
           <div className={`accordion-content bg-transparent ${!ioExpanded ? "accordion-collapsed" : ""}`}>
             <IOPanel
-              telemetry={telemetry}
               inputGain={inputGain}
               outputGain={outputGain}
               onGainChange={onGainChange}
@@ -373,7 +371,7 @@ export function Sidebar({
                           onAddPluginByPath(plugin.name, plugin.path);
                         }
                       }}
-                      className="bg-[#0f0e12] hover:bg-[#e5e5e5]/5 py-2 px-1 cursor-grab active:cursor-grabbing flex items-center justify-between text-left transition duration-150 group shrink-0 select-none font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                      className="bg-[#0f0e12] hover:bg-[#e5e5e5]/5 py-2 px-1 cursor-grab active:cursor-grabbing flex items-center justify-between text-left transition duration-150 group shrink-0 select-none font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] plugin-row"
                     >
                       <div className="min-w-0 flex-1 pr-2">
                         <div className="text-[10px] text-[#f5f5f5] tracking-[0.08em] truncate lowercase">

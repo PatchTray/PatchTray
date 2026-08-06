@@ -212,7 +212,137 @@ std::string normalized_channel_name(const std::string& name) {
     return jstr(name).trim().toStdString();
 }
 
+// --- RFC 4648 base64 (standard alphabet, '=' padding) ------------------------
+// Both helpers below are UTF-8-native: no 16-bit intermediate String. The
+// encoder output is byte-identical to juce::Base64::toBase64.
+
+constexpr char kBase64Alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+int base64_value(char c) noexcept {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
 }  // namespace
+
+std::string base64_encode_utf8(const void* data, std::size_t size) {
+    std::string out;
+    out.reserve(((size + 2) / 3) * 4);
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    std::size_t i = 0;
+    for (; i + 3 <= size; i += 3) {
+        const std::uint32_t triple =
+            (static_cast<std::uint32_t>(bytes[i]) << 16) |
+            (static_cast<std::uint32_t>(bytes[i + 1]) << 8) |
+            static_cast<std::uint32_t>(bytes[i + 2]);
+        out.push_back(kBase64Alphabet[(triple >> 18) & 0x3f]);
+        out.push_back(kBase64Alphabet[(triple >> 12) & 0x3f]);
+        out.push_back(kBase64Alphabet[(triple >> 6) & 0x3f]);
+        out.push_back(kBase64Alphabet[triple & 0x3f]);
+    }
+    const std::size_t remaining = size - i;
+    if (remaining == 1) {
+        // Two sextets + "=="; the unused low 12 bits are zero (canonical).
+        const std::uint32_t triple = static_cast<std::uint32_t>(bytes[i]) << 16;
+        out.push_back(kBase64Alphabet[(triple >> 18) & 0x3f]);
+        out.push_back(kBase64Alphabet[(triple >> 12) & 0x3f]);
+        out += "==";
+    } else if (remaining == 2) {
+        // Three sextets + "="; the unused low 6 bits are zero (canonical).
+        const std::uint32_t triple =
+            (static_cast<std::uint32_t>(bytes[i]) << 16) |
+            (static_cast<std::uint32_t>(bytes[i + 1]) << 8);
+        out.push_back(kBase64Alphabet[(triple >> 18) & 0x3f]);
+        out.push_back(kBase64Alphabet[(triple >> 12) & 0x3f]);
+        out.push_back(kBase64Alphabet[(triple >> 6) & 0x3f]);
+        out += '=';
+    }
+    return out;
+}
+
+bool base64_decode_utf8(std::string_view encoded, void* out,
+                        std::size_t out_capacity, std::size_t& decoded_size) {
+    decoded_size = 0;
+    const std::size_t length = encoded.size();
+    if (length == 0) {
+        return out_capacity == 0;
+    }
+    if (length % 4 != 0) {
+        return false;
+    }
+    // '=' is canonical only as a trailing run of one or two characters.
+    std::size_t padding = 0;
+    while (padding < length && encoded[length - 1 - padding] == '=') {
+        ++padding;
+    }
+    if (padding > 2) {
+        return false;
+    }
+    const std::size_t data_chars = length - padding;
+    for (std::size_t i = 0; i < data_chars; ++i) {
+        if (encoded[i] == '=') {
+            return false;  // '=' appears before the end
+        }
+    }
+    const std::size_t computed =
+        (data_chars / 4) * 3 + (padding == 1 ? 2u : padding == 2 ? 1u : 0u);
+    if (computed != out_capacity) {
+        return false;
+    }
+
+    auto* out_bytes = static_cast<std::uint8_t*>(out);
+    std::size_t out_pos = 0;
+    const std::size_t full_groups = data_chars / 4;
+    for (std::size_t group = 0; group < full_groups; ++group) {
+        const std::size_t base = group * 4;
+        const int v0 = base64_value(encoded[base]);
+        const int v1 = base64_value(encoded[base + 1]);
+        const int v2 = base64_value(encoded[base + 2]);
+        const int v3 = base64_value(encoded[base + 3]);
+        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
+            return false;
+        }
+        const std::uint32_t quad =
+            (static_cast<std::uint32_t>(v0) << 18) |
+            (static_cast<std::uint32_t>(v1) << 12) |
+            (static_cast<std::uint32_t>(v2) << 6) |
+            static_cast<std::uint32_t>(v3);
+        out_bytes[out_pos++] = static_cast<std::uint8_t>(quad >> 16);
+        out_bytes[out_pos++] = static_cast<std::uint8_t>(quad >> 8);
+        out_bytes[out_pos++] = static_cast<std::uint8_t>(quad);
+    }
+    if (padding == 2) {
+        // Two data chars -> one byte; the final sextet's unused low 4 bits
+        // must be clear (canonical padding).
+        const int v0 = base64_value(encoded[data_chars - 2]);
+        const int v1 = base64_value(encoded[data_chars - 1]);
+        if (v0 < 0 || v1 < 0 || (v1 & 0x0f) != 0) {
+            return false;
+        }
+        out_bytes[out_pos++] =
+            static_cast<std::uint8_t>((v0 << 2) | (v1 >> 4));
+    } else if (padding == 1) {
+        // Three data chars -> two bytes; the final sextet's unused low 2
+        // bits must be clear (canonical padding).
+        const int v0 = base64_value(encoded[data_chars - 3]);
+        const int v1 = base64_value(encoded[data_chars - 2]);
+        const int v2 = base64_value(encoded[data_chars - 1]);
+        if (v0 < 0 || v1 < 0 || v2 < 0 || (v2 & 0x03) != 0) {
+            return false;
+        }
+        out_bytes[out_pos++] =
+            static_cast<std::uint8_t>((v0 << 2) | (v1 >> 4));
+        out_bytes[out_pos++] =
+            static_cast<std::uint8_t>((v1 << 4) | (v2 >> 2));
+    }
+    decoded_size = out_pos;
+    return true;
+}
 
 std::string json_to_string(const juce::var& value) {
     reject_non_finite_numbers(value);

@@ -14,7 +14,9 @@ use crate::state::{
 };
 use crate::state::{ApplyAudioSessionRequest, DeviceCatalogCache};
 use crate::utils;
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -1117,6 +1119,569 @@ fn clear_capture_token(state: &EngineState, token: u64) {
     }
 }
 
+/// First-pass result for the streaming graph-state filter. `nodes_occurrence`
+/// identifies the last `nodes` key, matching serde_json::Value's last-key-wins
+/// behavior, while each selected entry contains the final requested plugin id
+/// for that node (or `None` when its state can be skipped on pass two).
+struct GraphStateSelection {
+    nodes_occurrence: usize,
+    selected_nodes: Option<Vec<Option<String>>>,
+}
+
+struct GraphStateSelectionSeed<'a> {
+    requested: &'a HashSet<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for GraphStateSelectionSeed<'_> {
+    type Value = GraphStateSelection;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(GraphStateSelectionVisitor {
+            requested: self.requested,
+        })
+    }
+}
+
+struct GraphStateSelectionVisitor<'a> {
+    requested: &'a HashSet<String>,
+}
+
+impl GraphStateSelectionVisitor<'_> {
+    fn missing_nodes() -> GraphStateSelection {
+        GraphStateSelection {
+            nodes_occurrence: 0,
+            selected_nodes: None,
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for GraphStateSelectionVisitor<'_> {
+    type Value = GraphStateSelection;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an engine graph object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut selection = Self::missing_nodes();
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "nodes" {
+                selection.nodes_occurrence += 1;
+                selection.selected_nodes = map.next_value_seed(NodeSelectionListSeed {
+                    requested: self.requested,
+                })?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(selection)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Self::missing_nodes())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(Self::missing_nodes())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(Self::missing_nodes())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(Self::missing_nodes())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(Self::missing_nodes())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(Self::missing_nodes())
+    }
+
+    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+        Ok(Self::missing_nodes())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Self::missing_nodes())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Self::missing_nodes())
+    }
+}
+
+struct NodeSelectionListSeed<'a> {
+    requested: &'a HashSet<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for NodeSelectionListSeed<'_> {
+    type Value = Option<Vec<Option<String>>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(NodeSelectionListVisitor {
+            requested: self.requested,
+        })
+    }
+}
+
+struct NodeSelectionListVisitor<'a> {
+    requested: &'a HashSet<String>,
+}
+
+impl<'de> Visitor<'de> for NodeSelectionListVisitor<'_> {
+    type Value = Option<Vec<Option<String>>>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an array of graph nodes")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut selected = Vec::new();
+        while let Some(node) = seq.next_element_seed(NodeSelectionSeed {
+            requested: self.requested,
+        })? {
+            selected.push(node);
+        }
+        Ok(Some(selected))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+struct NodeSelectionSeed<'a> {
+    requested: &'a HashSet<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for NodeSelectionSeed<'_> {
+    type Value = Option<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(NodeSelectionVisitor {
+            requested: self.requested,
+        })
+    }
+}
+
+struct NodeSelectionVisitor<'a> {
+    requested: &'a HashSet<String>,
+}
+
+impl<'de> Visitor<'de> for NodeSelectionVisitor<'_> {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a graph node object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut id = None;
+        let mut node_type = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "id" => id = map.next_value_seed(StringOrIgnoredSeed)?,
+                "type" => node_type = map.next_value_seed(StringOrIgnoredSeed)?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        if node_type.as_deref() == Some("plugin")
+            && id
+                .as_deref()
+                .is_some_and(|node_id| self.requested.contains(node_id))
+        {
+            Ok(id)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+struct StringOrIgnoredSeed;
+
+impl<'de> DeserializeSeed<'de> for StringOrIgnoredSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(StringOrIgnoredVisitor)
+    }
+}
+
+struct StringOrIgnoredVisitor;
+
+impl<'de> Visitor<'de> for StringOrIgnoredVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Some(value))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+struct GraphStateValuesSeed<'a> {
+    nodes_occurrence: usize,
+    selected_nodes: &'a [Option<String>],
+}
+
+impl<'de> DeserializeSeed<'de> for GraphStateValuesSeed<'_> {
+    type Value = HashMap<String, String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(GraphStateValuesVisitor {
+            nodes_occurrence: self.nodes_occurrence,
+            selected_nodes: self.selected_nodes,
+        })
+    }
+}
+
+struct GraphStateValuesVisitor<'a> {
+    nodes_occurrence: usize,
+    selected_nodes: &'a [Option<String>],
+}
+
+impl<'de> Visitor<'de> for GraphStateValuesVisitor<'_> {
+    type Value = HashMap<String, String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an engine graph object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut occurrence = 0;
+        let mut states = HashMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "nodes" {
+                occurrence += 1;
+                if occurrence == self.nodes_occurrence {
+                    states = map.next_value_seed(NodeStateListSeed {
+                        selected_nodes: self.selected_nodes,
+                    })?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(states)
+    }
+}
+
+struct NodeStateListSeed<'a> {
+    selected_nodes: &'a [Option<String>],
+}
+
+impl<'de> DeserializeSeed<'de> for NodeStateListSeed<'_> {
+    type Value = HashMap<String, String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(NodeStateListVisitor {
+            selected_nodes: self.selected_nodes,
+        })
+    }
+}
+
+struct NodeStateListVisitor<'a> {
+    selected_nodes: &'a [Option<String>],
+}
+
+impl<'de> Visitor<'de> for NodeStateListVisitor<'_> {
+    type Value = HashMap<String, String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an array of graph nodes")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut states = HashMap::new();
+        let mut index = 0;
+        loop {
+            let selected_id = self.selected_nodes.get(index).and_then(Option::as_deref);
+            let has_element = if let Some(id) = selected_id {
+                match seq.next_element_seed(NodeStateSeed { id })? {
+                    Some(Some(state)) => {
+                        states.insert(id.to_owned(), state);
+                        true
+                    }
+                    Some(None) => true,
+                    None => false,
+                }
+            } else {
+                seq.next_element::<IgnoredAny>()?.is_some()
+            };
+            if !has_element {
+                break;
+            }
+            index += 1;
+        }
+        Ok(states)
+    }
+}
+
+struct NodeStateSeed<'a> {
+    id: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for NodeStateSeed<'_> {
+    type Value = Option<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(NodeStateVisitor { id: self.id })
+    }
+}
+
+enum NodeStateValue {
+    Missing,
+    String(String),
+    NonString,
+}
+
+struct NodeStateVisitor<'a> {
+    id: &'a str,
+}
+
+impl<'de> Visitor<'de> for NodeStateVisitor<'_> {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a graph node object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut state = NodeStateValue::Missing;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "state" {
+                state = match map.next_value_seed(StringOrIgnoredSeed)? {
+                    Some(value) => NodeStateValue::String(value),
+                    None => NodeStateValue::NonString,
+                };
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        match state {
+            NodeStateValue::Missing => Ok(None),
+            NodeStateValue::String(value) => Ok(Some(value)),
+            NodeStateValue::NonString => Err(de::Error::custom(format!(
+                "plugin {:?} state is not a string",
+                self.id
+            ))),
+        }
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
 /// Filter a raw GET_GRAPH result down to the requested plugin states.
 ///
 /// Returns `{ node_id: state }` for every requested node whose `type` is
@@ -1129,34 +1694,37 @@ fn filter_plugin_states(
     graph_json: &str,
     requested: &HashSet<String>,
 ) -> Result<HashMap<String, String>, String> {
-    let graph: serde_json::Value =
-        serde_json::from_str(graph_json).map_err(|e| format!("malformed engine graph: {e}"))?;
-    let nodes = graph
-        .get("nodes")
-        .and_then(|v| v.as_array())
+    // Pass one validates the complete JSON document and records only the final
+    // id/type of each node. State strings and all unrelated graph data are
+    // skipped, so a 16 MiB graph is never materialized as serde_json::Value.
+    let mut deserializer = serde_json::Deserializer::from_str(graph_json);
+    let selection = GraphStateSelectionSeed { requested }
+        .deserialize(&mut deserializer)
+        .map_err(|e| format!("malformed engine graph: {e}"))?;
+    deserializer
+        .end()
+        .map_err(|e| format!("malformed engine graph: {e}"))?;
+
+    let selected_nodes = selection
+        .selected_nodes
         .ok_or("malformed engine graph: missing \"nodes\" array")?;
-    let mut states = HashMap::new();
-    for node in nodes {
-        // Nodes without a string id cannot match a requested id; skip them.
-        let Some(id) = node.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !requested.contains(id) {
-            continue;
-        }
-        if node.get("type").and_then(|v| v.as_str()) != Some("plugin") {
-            continue;
-        }
-        // A plugin node without a live instance has no `state` key; it is
-        // simply absent from the result.
-        let Some(state) = node.get("state") else {
-            continue;
-        };
-        let state = state.as_str().ok_or_else(|| {
-            format!("malformed engine graph: plugin {id:?} state is not a string")
-        })?;
-        states.insert(id.to_string(), state.to_string());
+    if selected_nodes.iter().all(Option::is_none) {
+        return Ok(HashMap::new());
     }
+
+    // Pass two revisits only the last `nodes` array and allocates `state`
+    // strings for requested plugin nodes. Per-node duplicate keys retain the
+    // same last-key-wins behavior as serde_json::Value.
+    let mut deserializer = serde_json::Deserializer::from_str(graph_json);
+    let states = GraphStateValuesSeed {
+        nodes_occurrence: selection.nodes_occurrence,
+        selected_nodes: &selected_nodes,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|e| format!("malformed engine graph: {e}"))?;
+    deserializer
+        .end()
+        .map_err(|e| format!("malformed engine graph: {e}"))?;
     Ok(states)
 }
 
@@ -1197,7 +1765,8 @@ pub async fn load_preset(
         .session_request
         .read()
         .map_err(|e| e.to_string())?
-        .clone();
+        .as_ref()
+        .map(|request| (**request).clone());
     if let Some(request) = prepare_loaded_preset(graph, current_request, is_pro)? {
         let capabilities = state
             .device_capabilities

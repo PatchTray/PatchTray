@@ -191,15 +191,6 @@ circle.react-flow__edgeupdater[type="target"] {
   cursor: grabbing !important;
 }
 
-aside,
-footer,
-header {
-  transform: translateZ(0);
-  backface-visibility: hidden;
-  will-change: transform;
-}
-
-
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -342,7 +333,6 @@ header {
 /* ReactFlow node wrapper must not clip the protruding jack ports. */
 .react-flow__node {
   overflow: visible !important;
-  backface-visibility: hidden;
 }
 
 /* TE status indicators — flat colored squares with subtle glow */
@@ -728,4 +718,11 @@ header {
   html {
     scroll-behavior: auto !important;
   }
+}
+
+/* Offscreen plugin-library rows skip layout/paint — the sidebar can hold
+   hundreds of rows; only visible rows need render objects. */
+.plugin-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 32px;
 }

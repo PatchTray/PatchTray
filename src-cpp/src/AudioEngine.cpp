@@ -435,6 +435,10 @@ void AudioEngine::Impl::shutdown_owners_on_message_thread() {
 
     auto local_windows = std::move(editor_windows);
     local_windows.clear();
+    // The control thread has been joined by the caller, so the pending close
+    // queue can no longer be touched; drop the retained plugin handles so the
+    // editor-close retry machinery does not outlive the engine owners.
+    pending_editor_closes.clear();
 
     std::unique_ptr<GraphSnapshot> local_graph;
     std::vector<RetiredGraph> local_retired;
@@ -516,6 +520,9 @@ void AudioEngine::Impl::control_loop() {
             // polling fallback on the 30 Hz telemetry drain.
             poll_plugin_parameters();
             re_evaluate_latency();
+            // Retry editor closes that could not be posted while the message
+            // pump was down; cheap empty-vector early-out.
+            retry_pending_editor_closes();
             next_telemetry = now + std::chrono::milliseconds(33);
         }
     }

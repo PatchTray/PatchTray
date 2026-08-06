@@ -411,7 +411,6 @@ function App() {
     deviceCapabilities,
     deviceCatalog,
     voiceMeeterObservation,
-    telemetry,
     latencySamples,
     capabilityProbeTargetRef,
     setProbedDeviceCapabilities: setDeviceCapabilities,
@@ -1105,6 +1104,15 @@ function App() {
     setShowMiniMap((visible) => !visible);
   }, []);
 
+  const handleUserCameraChange = useCallback(() => {
+    userMovedCamera.current = true;
+  }, []);
+
+  const handleNodeDragStart = useCallback(() => {
+    userMovedCamera.current = true;
+    commitGraphHistory();
+  }, [commitGraphHistory]);
+
   const clearGraph = useCallback(async () => {
     const extraIoNodes =
       Math.max(0, nodes.filter((node) => node.data.type === "input").length - 1) +
@@ -1316,7 +1324,6 @@ function App() {
       <div className="flex min-h-0 flex-1">
         <Sidebar
           statusRunning={statusRunning}
-          telemetry={telemetry}
           pluginLatencyMs={pluginLatencyMs}
           hardwareLatencyMs={hardwareLatencyMs}
           totalLatencyMs={totalLatencyMs}
@@ -1356,12 +1363,9 @@ function App() {
           onPaneContextMenu={handlePaneContextMenu}
           flowInteraction={tutorial.flowInteraction}
           showMiniMap={showMiniMap}
-          onToggleMiniMap={() => { setShowMiniMap((visible) => !visible); }}
-          onUserCameraChange={() => { userMovedCamera.current = true; }}
-          onNodeDragStart={() => {
-            userMovedCamera.current = true;
-            commitGraphHistory();
-          }}
+          onToggleMiniMap={toggleMiniMap}
+          onUserCameraChange={handleUserCameraChange}
+          onNodeDragStart={handleNodeDragStart}
         />
       </div>
 

@@ -412,19 +412,24 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                     message: ev.message,
                 };
                 if payload.kind == 9 {
-                    let _ = app.emit_to("main", "latency-changed", payload.clone());
+                    let _ = app.emit_to("main", "latency-changed", payload);
+                    continue;
                 }
                 if payload.kind == 13 {
-                    let _ = app.emit_to("main", "plugin-params", payload.clone());
+                    let _ = app.emit_to("main", "plugin-params", payload);
+                    continue;
                 }
                 if payload.kind == 14 {
-                    let _ = app.emit_to("main", "parameter-changed", payload.clone());
+                    let _ = app.emit_to("main", "parameter-changed", payload);
+                    continue;
                 }
-                if payload.kind == EVENT_PLUGIN_METERS
-                    && should_forward_to_frontend(payload.kind, main_window_backgrounded)
-                    && throttle_forward(&mut last_meter_forward, FRONTEND_FORWARD_INTERVAL)
-                {
-                    let _ = app.emit_to("main", "meter-update", payload.clone());
+                if payload.kind == EVENT_PLUGIN_METERS {
+                    if should_forward_to_frontend(payload.kind, main_window_backgrounded)
+                        && throttle_forward(&mut last_meter_forward, FRONTEND_FORWARD_INTERVAL)
+                    {
+                        let _ = app.emit_to("main", "meter-update", payload);
+                    }
+                    continue;
                 }
                 if payload.kind == 11 {
                     // EVENT_GET_GRAPH result. The event carries no correlation
@@ -447,7 +452,7 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                                 // waiter. A send error only means the IPC
                                 // future was dropped (window closed) — the
                                 // slot is already taken, nothing to clean up.
-                                let _ = capture.sender.send(Ok(payload.message.clone()));
+                                let _ = capture.sender.send(Ok(payload.message));
                             }
                             None => {
                                 eprintln!(
@@ -456,6 +461,7 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                             }
                         }
                     }
+                    continue;
                 }
                 if payload.kind == 12 {
                     // EVENT_EDITOR_RESIZE: resize and lock the Tauri editor window to fit the plugin editor and title-bar strip.
@@ -574,11 +580,13 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                         }
                     }
                 }
-                if payload.kind == EVENT_IO_METERS
-                    && should_forward_to_frontend(payload.kind, main_window_backgrounded)
-                    && throttle_forward(&mut last_io_meter_forward, FRONTEND_FORWARD_INTERVAL)
-                {
-                    let _ = app.emit_to("main", "io-meter-update", payload.clone());
+                if payload.kind == EVENT_IO_METERS {
+                    if should_forward_to_frontend(payload.kind, main_window_backgrounded)
+                        && throttle_forward(&mut last_io_meter_forward, FRONTEND_FORWARD_INTERVAL)
+                    {
+                        let _ = app.emit_to("main", "io-meter-update", payload);
+                    }
+                    continue;
                 }
                 if needs_generic_frontend_event(payload.kind)
                     && should_forward_to_frontend(payload.kind, main_window_backgrounded)

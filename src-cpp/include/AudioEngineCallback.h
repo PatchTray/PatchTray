@@ -14,8 +14,8 @@ namespace patchtray {
 
 class AudioEngineCallback final : public juce::AudioIODeviceCallback {
 public:
-    AudioEngineCallback(TelemetryFIFO<4096>& telemetry_fifo,
-                        IOMeterFIFO<128>& io_meter_fifo,
+    AudioEngineCallback(TelemetryFIFOBase& telemetry_fifo,
+                        IOMeterFIFOBase& io_meter_fifo,
                         std::atomic<double>& input_gain,
                         std::atomic<double>& output_gain);
 
@@ -65,8 +65,8 @@ private:
                        int numSamples,
                        float input_gain) noexcept;
 
-    TelemetryFIFO<4096>& telemetry_fifo_;
-    IOMeterFIFO<128>& io_meter_fifo_;
+    TelemetryFIFOBase& telemetry_fifo_;
+    IOMeterFIFOBase& io_meter_fifo_;
     std::atomic<double>& input_gain_;
     std::atomic<double>& output_gain_;
     std::atomic<juce::AudioPluginInstance*> active_plugin_{nullptr};

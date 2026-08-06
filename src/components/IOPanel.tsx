@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import type { Telemetry } from "../types";
+import { useTelemetry } from "../stores/telemetryStore";
 import { ioMeterStore } from "../stores/ioMeterStore";
 
 interface IOPanelProps {
-  telemetry: Telemetry;
   inputGain: number;
   outputGain: number;
   onGainChange: (type: "input" | "output", value: number) => void;
@@ -15,7 +14,6 @@ interface IOPanelProps {
 const METER_FRAME_INTERVAL_MS = 1000 / 60;
 
 export function IOPanel({
-  telemetry,
   inputGain,
   outputGain,
   onGainChange,
@@ -25,6 +23,7 @@ export function IOPanel({
 }: IOPanelProps) {
   const [inClipped, setInClipped] = useState(false);
   const [outClipped, setOutClipped] = useState(false);
+  const telemetry = useTelemetry();
 
   // DOM refs for direct manipulation (high performance 60fps updates)
   const inPeakLRef = useRef<HTMLDivElement>(null);

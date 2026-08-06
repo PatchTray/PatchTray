@@ -12,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -346,15 +347,15 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
             throw std::runtime_error("graph JSON contains an embedded U+0000 value");
         }
 
-        const auto text = juce::String::fromUTF8(
+        auto text = juce::String::fromUTF8(
             graph_json.data(), static_cast<int>(graph_json.size()));
-        const auto parsed = juce::JSON::parse(text);
+        auto parsed = juce::JSON::parse(text);
         if (!parsed.isObject()) {
             throw std::runtime_error("graph root must be an object");
         }
 
-        const auto nodes_value = property(parsed, "nodes");
-        const auto connections_value = property(parsed, "connections");
+        auto nodes_value = property(parsed, "nodes");
+        auto connections_value = property(parsed, "connections");
         auto* nodes_array = nodes_value.getArray();
         auto* connections_array = connections_value.getArray();
         if (nodes_array == nullptr || connections_array == nullptr) {
@@ -475,7 +476,10 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
                     throw std::runtime_error("only plugin nodes may contain state");
                 }
                 if (validated.has_state) {
-                    const auto encoded_state = node.state.toStdString();
+                    // Zero-copy view into the refcounted encoded string; the
+                    // view stays valid while node.state is alive (released
+                    // below, after the decode).
+                    const std::string_view encoded_state(node.state.toRawUTF8());
                     std::size_t decoded_size = 0;
                     if (!safety_limits::canonical_base64_decoded_size(
                             encoded_state, decoded_size)) {
@@ -487,16 +491,24 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
                     if (total_state_bytes > safety_limits::kGraphStateBytes - decoded_size) {
                         throw std::runtime_error("decoded graph state exceeds 32 MiB");
                     }
-                    juce::MemoryOutputStream output(validated.decoded_state, false);
-                    if (!juce::Base64::convertFromBase64(output, node.state)) {
+                    validated.decoded_state.setSize(decoded_size);
+                    std::size_t written = 0;
+                    if (!base64_decode_utf8(
+                            encoded_state, validated.decoded_state.getData(),
+                            validated.decoded_state.getSize(), written)) {
                         throw std::runtime_error("invalid base64 state for node: " + key);
                     }
-                    output.flush();
                     const auto state_size = validated.decoded_state.getSize();
                     if (state_size != decoded_size) {
                         throw std::runtime_error("invalid base64 state for node: " + key);
                     }
                     total_state_bytes += state_size;
+                    // The decoded block now owns the state; drop the
+                    // refcounted encoded copy immediately so the per-node
+                    // base64 strings die with this loop instead of riding
+                    // through the instantiation phase (~89 MB at 8 MiB/node).
+                    // validated.has_state/decoded_state drive reuse/restore.
+                    node.state = {};
                 }
             }
 
@@ -605,6 +617,19 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
             ++indegree[target_it->second];
             validated_connections.push_back(std::move(connection));
         }
+
+        // Free the parsed request DOM before the instantiation phase. Both
+        // validation loops (nodes + connections) have consumed it, and the
+        // candidate graph — plugin instances, decoded state blocks, and
+        // 4096-frame buffers — must not stack on top of the multi-MB DOM and
+        // its encoded base64 strings (~100-150 MB peak). The raw array
+        // pointers are dead here by construction.
+        text = juce::String();
+        parsed = juce::var();
+        nodes_value = juce::var();
+        connections_value = juce::var();
+        nodes_array = nullptr;
+        connections_array = nullptr;
 
         std::vector<std::size_t> topo_queue;
         topo_queue.reserve(validated_nodes.size());
@@ -976,8 +1001,12 @@ void AudioEngine::Impl::get_graph() {
                         throw std::runtime_error("captured plugin state exceeds native limits");
                     }
                     total_state_bytes += state.getSize();
-                    node_object->setProperty("state",
-                        juce::Base64::toBase64(state.getData(), state.getSize()));
+                    // Direct UTF-8 base64 (no 16-bit intermediate String);
+                    // byte-identical output to juce::Base64::toBase64.
+                    node_object->setProperty(
+                        "state",
+                        juce::String(base64_encode_utf8(state.getData(),
+                                                        state.getSize())));
                 }
                 nodes.add(std::move(node_value));
             }
@@ -1038,7 +1067,9 @@ void AudioEngine::Impl::get_graph() {
         } else if (!signaled && !completed->load(std::memory_order_acquire)) {
             capture_error = "graph capture timed out";
         } else {
-            graph_json_out = *result;
+            // The shared_ptr's pointee is dead after the move; the capture
+            // result buffer's 16 MiB capacity is reclaimed immediately.
+            graph_json_out = std::move(*result);
             capture_error = *error;
         }
     }

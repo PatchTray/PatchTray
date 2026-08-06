@@ -158,7 +158,7 @@ fn apply_result_outcome(result: NativeApplyResult) -> Result<(), String> {
 /// reserved for the pump-shutdown orphan guard; native failed/superseded
 /// results travel as `Ok` and are mapped to IPC errors by the waiter.
 pub struct PendingApply {
-    pub request: ApplyAudioSessionRequest,
+    pub request: Arc<ApplyAudioSessionRequest>,
     pub sender: std::sync::mpsc::SyncSender<Result<NativeApplyResult, String>>,
 }
 
@@ -205,7 +205,7 @@ pub struct EngineState {
     /// never at enqueue time — so it always describes a session the native
     /// side actually committed. Consumed by preset loading as the base
     /// session request.
-    pub session_request: RwLock<Option<ApplyAudioSessionRequest>>,
+    pub session_request: RwLock<Option<Arc<ApplyAudioSessionRequest>>>,
     /// Monotonic source of nonzero correlation IDs for apply commands
     /// (WIN-11). Zero is reserved for legacy/non-correlated commands.
     pub next_command_id: AtomicU64,
@@ -509,7 +509,7 @@ pub async fn apply_authorized_session(
         .insert(
             request_id,
             PendingApply {
-                request: request.clone(),
+                request: Arc::new(request),
                 sender,
             },
         );
@@ -533,16 +533,15 @@ pub async fn apply_authorized_session(
     // across the wait: the transaction can take several seconds (a
     // WASAPI-exclusive cadence re-probe). A generous watchdog (far beyond
     // any legitimate device open) still bounds the wait: a transaction that
-    // never completes must not pin its full-graph copy in `pending_applies`
+    // never completes must not pin its full-graph request in `pending_applies`
     // for the whole session. The waiter is unregistered on timeout, so a
     // late native result is discarded exactly like any unknown request id —
     // the same no-stale-commit guarantee the pump-shutdown orphan guard
     // relies on (UI-08 adds explicit cancellation).
-    let received = tauri::async_runtime::spawn_blocking(move || {
-        receiver.recv_timeout(APPLY_RESULT_TIMEOUT)
-    })
-    .await
-    .map_err(|e| format!("{ENGINE_STOPPED_APPLY_MESSAGE}: {e}"))?;
+    let received =
+        tauri::async_runtime::spawn_blocking(move || receiver.recv_timeout(APPLY_RESULT_TIMEOUT))
+            .await
+            .map_err(|e| format!("{ENGINE_STOPPED_APPLY_MESSAGE}: {e}"))?;
 
     match received {
         Ok(Ok(result)) => apply_result_outcome(result),
@@ -590,7 +589,7 @@ pub fn resolve_pending_apply(state: &EngineState, raw: ffi::EngineApplyResult) {
     if let Ok(mut slot) = state.session_request.write() {
         match result.status {
             // Applied: the candidate is now the committed session.
-            NativeApplyStatus::Applied => *slot = Some(pending.request.clone()),
+            NativeApplyStatus::Applied => *slot = Some(pending.request),
             // Failed: retain the previous request while native still owns a
             // live session (rollback case); clear it when no session remains
             // (first-ever failure or failed rollback).
@@ -997,11 +996,13 @@ mod tests {
         request: ApplyAudioSessionRequest,
     ) -> std::sync::mpsc::Receiver<Result<NativeApplyResult, String>> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        state
-            .pending_applies
-            .lock()
-            .expect("lock")
-            .insert(id, PendingApply { request, sender });
+        state.pending_applies.lock().expect("lock").insert(
+            id,
+            PendingApply {
+                request: Arc::new(request),
+                sender,
+            },
+        );
         receiver
     }
 
@@ -1034,7 +1035,7 @@ mod tests {
     #[test]
     fn failed_with_rollback_retains_previous_request() {
         let state = detached_state();
-        *state.session_request.write().expect("write") = Some(sample_request("A"));
+        *state.session_request.write().expect("write") = Some(Arc::new(sample_request("A")));
         let receiver = register_pending(&state, 2, sample_request("B"));
 
         let mut raw = ffi_result(2, 1, true);
@@ -1070,7 +1071,7 @@ mod tests {
     #[test]
     fn rollback_failure_clears_stale_request() {
         let state = detached_state();
-        *state.session_request.write().expect("write") = Some(sample_request("A"));
+        *state.session_request.write().expect("write") = Some(Arc::new(sample_request("A")));
         let receiver = register_pending(&state, 4, sample_request("B"));
 
         let mut raw = ffi_result(4, 1, false);
@@ -1089,7 +1090,7 @@ mod tests {
     #[test]
     fn superseded_result_does_not_mutate_committed_request() {
         let state = detached_state();
-        *state.session_request.write().expect("write") = Some(sample_request("A"));
+        *state.session_request.write().expect("write") = Some(Arc::new(sample_request("A")));
         let receiver = register_pending(&state, 5, sample_request("B"));
 
         let mut raw = ffi_result(5, 2, false);
@@ -1161,7 +1162,7 @@ mod tests {
     #[test]
     fn event_pump_shutdown_fails_all_pending_waiters() {
         let state = detached_state();
-        *state.session_request.write().expect("write") = Some(sample_request("A"));
+        *state.session_request.write().expect("write") = Some(Arc::new(sample_request("A")));
         let r1 = register_pending(&state, 1, sample_request("B"));
         let r2 = register_pending(&state, 2, sample_request("C"));
         let r3 = register_pending(&state, 3, sample_request("D"));

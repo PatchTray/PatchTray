@@ -630,8 +630,28 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     std::mutex in_flight_applies_mutex;
     std::vector<std::shared_ptr<ApplyTransaction>> in_flight_applies;
 
-    TelemetryFIFO<4096> telemetry_fifo;
-    IOMeterFIFO<128> io_meter_fifo;
+    // Retained for the engine lifetime and drained at 30 Hz on the control
+    // tick (publish_telemetry pops until empty, keeping the last record; full
+    // is drop-new on the audio callback). Sized so even a ~1.4 s control-tick
+    // stall at 375 Hz pushes (~12 records/interval) is bridged by the
+    // telemetry FIFO and an ~185 ms stall by the IOMeter FIFO — far above
+    // steady-state need (see AudioEngineTelemetry.cpp publish_telemetry).
+    TelemetryFIFO<512> telemetry_fifo;
+    IOMeterFIFO<64> io_meter_fifo;
+    // Reused JSON scratch buffers for the 30 Hz control-tick serializers
+    // (control thread only — publish_telemetry runs only on the 33 ms control
+    // tick, no locking needed). Avoiding a fresh DynamicObject DOM + JSON tree
+    // walk per tick removes ~20+ allocations per telemetry tick and the
+    // per-frame 2x64-object meter DOM.
+    std::string telemetry_json_scratch;
+    std::string io_meter_json_scratch;
+    // Last emitted IO-meter frame (control thread only), used to skip
+    // unchanged frames on the control tick — the frontend holds the last
+    // frame between events and meter decay is animation-side. A
+    // layout_generation change always emits (the TS store uses it to detect
+    // session restarts and reset its levels).
+    IOMeterRecord last_io_record{};
+    bool have_last_io_record{false};
     std::atomic<double>& input_gain;
     std::atomic<double>& output_gain;
     AudioEngineCallback audio_callback;
@@ -718,6 +738,14 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     std::mutex exclusive_cadence_cache_mutex;
     std::unordered_map<std::string, ExclusiveCadenceDeviceCache>
         exclusive_cadence_cache;
+    // Reclaims outer-map nodes whose topology_generation predates the current
+    // endpoint topology. Called from audioDeviceListChanged() immediately
+    // after the generation bump, on the thread that bumped it (never the audio
+    // callback thread); the cache mutex protects against the message-thread
+    // probe writers, whose result_sink drops stale-topology results before
+    // touching the map. Mirrors the per-access clear-on-access semantics and
+    // additionally frees the map node itself.
+    void prune_stale_cadence_cache_entries();
     // Message-thread owner. The asynchronous capability probe; null unless a
     // qualification job is in flight. Its completion defers this reset to a
     // later message-thread task so the job is never deleted from inside its
@@ -750,6 +778,24 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     juce::String active_plugin_path;
     std::unordered_map<std::string, PluginCacheEntry> plugin_cache;
     std::unordered_map<std::string, EditorEntry> editor_windows;
+    // Bounded retry queue for editor closes that could not be posted to the
+    // message thread (MessageManager unavailable, or callAsync failed). A
+    // JUCE editor must never be destroyed off the message thread, so the
+    // EditorEntry is retained — but NOT forever: the 33 ms control tick
+    // retries the post once the pump recovers, and gives up after ~30 failed
+    // ticks (≈1 s).
+    //
+    // Threading: written ONLY from the control thread (close_plugin_editor's
+    // enqueue branches — mm == nullptr and a failed post — are unreachable
+    // from the message thread, where every other caller takes the inline
+    // close_now branch) and read ONLY by retry_pending_editor_closes() on the
+    // control tick, so no mutex is required.
+    struct PendingEditorClose {
+        std::string key;
+        PluginHandle plugin;
+        int failed_attempts{};
+    };
+    std::vector<PendingEditorClose> pending_editor_closes;
     std::unique_ptr<GraphSnapshot> active_graph;
     std::vector<RetiredGraph> retired_graphs;
     std::uint64_t next_graph_generation{1};
@@ -1012,6 +1058,17 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
 
     void close_plugin_editor(const juce::String& node_id = {}, bool emit = true,
                              PluginHandle expected = {});
+
+    // Control thread only (33 ms control tick). Retries posting pending editor
+    // closes once the message pump recovers; drops a request when its editor is
+    // already closed/replaced or after ~30 failed ticks (≈1 s). Never destroys
+    // a JUCE editor off the message thread.
+    void retry_pending_editor_closes();
+
+    // Control thread only. Enqueues one editor close for retry, capped at 32
+    // entries (full => log and give up); a duplicate {key, plugin} is a no-op.
+    void enqueue_pending_editor_close(const std::string& key,
+                                      const PluginHandle& plugin) noexcept;
 
     void close_editors_for_nodes(std::vector<EditorCloseRequest> requests);
 

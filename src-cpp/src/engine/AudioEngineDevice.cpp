@@ -319,25 +319,28 @@ static void inspect_probe_device_impl(juce::AudioIODevice* dev,
     result->success = true;
 }
 
-static void call_probe_device_impl(juce::AudioIODeviceType* type,
-                                   const juce::String* output_name,
-                                   const juce::String* input_name,
-                                   DeviceProbe* result) {
-    if (auto* dev = type->createDevice(*output_name, *input_name)) {
-        inspect_probe_device_impl(dev, result);
-        delete dev;
-    }
-}
-
+// Owns the created device across the SEH boundary: if
+// inspect_probe_device_impl throws (e.g. bad_alloc in copy_channel_names /
+// push_back), the __except handler must still free the AudioIODevice (buffers
+// + COM refs) instead of leaking it. The raw pointer is deliberately declared
+// BEFORE the __try — __try/__except forbids locals that require unwinding
+// (C2712), so no unique_ptr or other RAII local may cross the boundary here.
 static bool seh_probe_device(juce::AudioIODeviceType* type,
                              const juce::String* output_name,
                              const juce::String* input_name,
                              DeviceProbe* result) noexcept {
+    juce::AudioIODevice* dev = nullptr;
     __try {
-        call_probe_device_impl(type, output_name, input_name, result);
+        dev = type->createDevice(*output_name, *input_name);
+        if (dev != nullptr) {
+            inspect_probe_device_impl(dev, result);
+        }
+        delete dev;
+        dev = nullptr;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         const DWORD code = GetExceptionCode();
+        delete dev;  // free the partially-probed device on the fault path
         dbg_logf("seh_probe_device: CAUGHT SEH 0x%08lX inside type->createDevice()",
                  static_cast<unsigned long>(code));
         return false;
@@ -584,6 +587,28 @@ juce::AudioIODeviceType* AudioEngine::Impl::device_type_for_backend(
     return nullptr;
 }
 
+void AudioEngine::Impl::prune_stale_cadence_cache_entries() {
+    // Runs on the thread that bumped endpoint_topology_generation (JUCE's
+    // device-list listener thread — never the audio callback thread). The
+    // mutex arbitrates against the message-thread probe writers
+    // (start_exclusive_cadence_probe_or_publish / its result_sink), and
+    // result_sink drops stale-topology results BEFORE touching the map, so
+    // erase-while-writing is safe.
+    std::lock_guard<std::mutex> lock(exclusive_cadence_cache_mutex);
+    const std::uint64_t topology =
+        endpoint_topology_generation.load(std::memory_order_acquire);
+    for (auto it = exclusive_cadence_cache.begin();
+         it != exclusive_cadence_cache.end();) {
+        if (it->second.topology_generation != topology) {
+            // Same invalidation the clear-on-access paths apply, plus the
+            // node itself is reclaimed (2-15 KB of probe history per entry).
+            it = exclusive_cadence_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void AudioEngine::Impl::audioDeviceListChanged() {
     device_list_changed.store(true, std::memory_order_release);
     dbg_logf("audioDeviceListChanged: topology change observed");
@@ -593,6 +618,11 @@ void AudioEngine::Impl::audioDeviceListChanged() {
     // endpoint-list change, or likely driver reinstall requalifies formats;
     // a plain catalog rescan (catalog_revision) deliberately does not.
     endpoint_topology_generation.fetch_add(1, std::memory_order_acq_rel);
+    // Reclaim outer-map entries from older generations NOW, on this thread,
+    // instead of leaving them retained until their next access (entries never
+    // accessed again — e.g. after an unplug — would otherwise keep their
+    // probe history forever).
+    prune_stale_cadence_cache_entries();
     // Cancel any in-flight cadence probe. The temporary session's close must
     // run on the JUCE message thread (COM affinity), so marshal when this
     // listener fires from another thread.

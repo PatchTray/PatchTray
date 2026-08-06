@@ -17,6 +17,7 @@ import type { ToastOptions } from "../../components/AppToast";
 import { ioMeterStore, type IoMeterFrame } from "../../stores/ioMeterStore";
 import { meterStore } from "../../stores/meterStore";
 import { parameterStore } from "../../stores/parameterStore";
+import { telemetryStore } from "../../stores/telemetryStore";
 import type {
   AppSettings,
   DeviceCapabilities,
@@ -62,7 +63,6 @@ export function useEngineEvents({
   const [probedDeviceCapabilities, setProbedDeviceCapabilities] = useState<DeviceCapabilities | null>(null);
   const [deviceCatalog, setDeviceCatalog] = useState<DeviceCatalogSnapshot | null>(null);
   const [voiceMeeterObservation, setVoiceMeeterObservation] = useState<VoiceMeeterObservation | null>(null);
-  const [telemetry, setTelemetry] = useState<Telemetry>(INITIAL_TELEMETRY);
   const [latencySamples, setLatencySamples] = useState(0);
   const [pluginLatencies, setPluginLatencies] = useState<Record<string, number>>({});
   const capabilityProbeTargetRef = useRef<string | null>(null);
@@ -136,7 +136,7 @@ export function useEngineEvents({
         console.debug(`${new Date().toLocaleTimeString()} ${label}: ${message}`);
       }
       if (kind === 3 && !backgroundedRef.current) {
-        setTelemetry(parseJson<Telemetry>(message) ?? INITIAL_TELEMETRY);
+        telemetryStore.set(parseJson<Telemetry>(message) ?? INITIAL_TELEMETRY);
       }
       if (kind === 7) {
         const parsed = parseJson<DeviceState>(message);
@@ -318,7 +318,6 @@ export function useEngineEvents({
     deviceCapabilities,
     deviceCatalog,
     voiceMeeterObservation,
-    telemetry,
     latencySamples,
     capabilityProbeTargetRef,
     setProbedDeviceCapabilities,

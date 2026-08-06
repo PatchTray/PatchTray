@@ -370,9 +370,10 @@ void AudioEngine::Impl::get_plugin_state() {
                 return;
             }
 
-            const auto b64 = juce::Base64::toBase64(
-                state.getData(), state.getSize()).toStdString();
-            push_event(Event{EVENT_PLUGIN_STATE, 0, b64});
+            // Direct UTF-8 base64 (no 16-bit intermediate String);
+            // byte-identical output to juce::Base64::toBase64.
+            push_event(Event{EVENT_PLUGIN_STATE, 0,
+                             base64_encode_utf8(state.getData(), state.getSize())});
             push_event(Event{EVENT_ACK, 0, "plugin state exported"});
         } catch (const std::exception& e) {
             push_event(Event{EVENT_PLUGIN_STATE, 1,
@@ -441,14 +442,17 @@ void AudioEngine::Impl::set_plugin_state(const std::string& base64_state) {
 
     juce::MemoryBlock state;
     try {
-        const auto encoded = juce::String::fromUTF8(
-            base64_state.data(), static_cast<int>(base64_state.size()));
-        juce::MemoryOutputStream out(state, false);
-        if (!juce::Base64::convertFromBase64(out, encoded)) {
+        // Decode straight into a pre-sized block — no UTF-16 intermediate
+        // String and no streaming append. The strict decoder guarantees
+        // written == decoded_size == state.getSize() (canonical form and the
+        // decoded size were already validated above).
+        state.setSize(decoded_size);
+        std::size_t written = 0;
+        if (!base64_decode_utf8(base64_state, state.getData(),
+                                state.getSize(), written)) {
             reject("Invalid base64 plugin state");
             return;
         }
-        out.flush();
     } catch (const std::exception& e) {
         reject(juce::String("Plugin state decode failed: ") + e.what());
         return;

@@ -4,7 +4,7 @@ import type {
   PointerEventHandler,
   RefObject,
 } from "react";
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import {
   MiniMap,
   ReactFlow,
@@ -49,7 +49,7 @@ type GraphCanvasProps = {
   graphAnimationsEnabled: boolean;
 };
 
-export function GraphCanvas({
+export const GraphCanvas = memo(function GraphCanvas({
   flowContainerRef,
   nodes,
   edges,
@@ -134,7 +134,7 @@ export function GraphCanvas({
       </ReactFlow>
     </section>
   );
-}
+});
 function GraphMiniMap() {
   return (
     <div className="absolute bottom-4 right-4 z-50 flex w-[180px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] font-mono text-[9px] lowercase tracking-[0.08em] text-[#b2b2b2]">

@@ -116,8 +116,8 @@ void apply_gain_and_meter(float* data,
 
 }  // namespace
 
-AudioEngineCallback::AudioEngineCallback(TelemetryFIFO<4096>& telemetry_fifo,
-                                         IOMeterFIFO<128>& io_meter_fifo,
+AudioEngineCallback::AudioEngineCallback(TelemetryFIFOBase& telemetry_fifo,
+                                         IOMeterFIFOBase& io_meter_fifo,
                                          std::atomic<double>& input_gain,
                                          std::atomic<double>& output_gain)
     : telemetry_fifo_(telemetry_fifo),

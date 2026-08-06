@@ -20,13 +20,26 @@ struct TelemetryRecord {
     double out_rms_r{};
 };
 
+// Type-erased view of any TelemetryFIFO<Capacity> instantiation. The audio
+// callback holds a reference through this base so the engine can resize its
+// retained FIFOs without the callback's signature pinning one capacity (the
+// native tests construct AudioEngineCallback with their own capacities).
+// push/pop dispatch virtually — two indirect calls per audio callback, with
+// no allocation, no locking, and still noexcept.
+class TelemetryFIFOBase {
+public:
+    virtual ~TelemetryFIFOBase() = default;
+    virtual bool push(const TelemetryRecord& record) noexcept = 0;
+    virtual bool pop(TelemetryRecord& record) noexcept = 0;
+};
+
 // Lock-free single-producer/single-consumer ring buffer. The ASIO callback is
 // the only producer; the control thread is the only consumer. If full, newest
 // telemetry is dropped instead of blocking the real-time thread.
 template <std::size_t Capacity>
-class TelemetryFIFO {
+class TelemetryFIFO : public TelemetryFIFOBase {
 public:
-    bool push(const TelemetryRecord& record) noexcept {
+    bool push(const TelemetryRecord& record) noexcept override {
         const auto write = write_index_.load(std::memory_order_relaxed);
         const auto next = increment(write);
         if (next == read_index_.load(std::memory_order_acquire)) {
@@ -37,7 +50,7 @@ public:
         return true;
     }
 
-    bool pop(TelemetryRecord& record) noexcept {
+    bool pop(TelemetryRecord& record) noexcept override {
         const auto read = read_index_.load(std::memory_order_relaxed);
         if (read == write_index_.load(std::memory_order_acquire)) {
             return false;
