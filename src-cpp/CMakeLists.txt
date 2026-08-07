@@ -49,6 +49,9 @@ FetchContent_Declare(
   GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
   GIT_TAG 8.0.14
   GIT_SHALLOW ON
+  # Git for Windows otherwise rejects JUCE's deeply nested iOS asset paths
+  # when this project is built from a long workspace path.
+  GIT_CONFIG core.longpaths=true
 )
 FetchContent_MakeAvailable(JUCE)
 
