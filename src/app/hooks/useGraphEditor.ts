@@ -21,6 +21,8 @@ import {
   normalizeParamPages,
   resolveTotalParamPages,
   setParamPageGrid,
+  edgeSignalKind,
+  midiEdgePresentation,
 } from "../../utils/graphUtils";
 import {
   createGraphSnapshot,
@@ -149,6 +151,9 @@ export function useGraphEditor(showToast: ShowToast) {
   const toggleBypass = useCallback((id: string) => {
     const target = nodesRef.current.find((node) => node.id === id);
     if (!target) return;
+    if (!target.data.bypassed && edgesRef.current.some((edge) => edge.target === id && edgeSignalKind(edge) === "midi")) {
+      void invoke("midi_panic", { target: { kind: "plugin", node_id: id } }).catch(() => {});
+    }
     commitGraphHistory();
     setNodes((current) => current.map((node) =>
       node.id === id
@@ -160,6 +165,9 @@ export function useGraphEditor(showToast: ShowToast) {
   const toggleMute = useCallback((id: string) => {
     const target = nodesRef.current.find((node) => node.id === id);
     if (!target) return;
+    if (!target.data.muted && edgesRef.current.some((edge) => edge.target === id && edgeSignalKind(edge) === "midi")) {
+      void invoke("midi_panic", { target: { kind: "plugin", node_id: id } }).catch(() => {});
+    }
     commitGraphHistory();
     setNodes((current) => current.map((node) =>
       node.id === id
@@ -361,6 +369,19 @@ export function useGraphEditor(showToast: ShowToast) {
       return { removedNodeIds: [], removedEdgeIds: [], protectedNodeIds: [] };
     }
 
+    const panicTargets = new Set<string>();
+    for (const edge of currentEdges) {
+      if (
+        edgeSignalKind(edge) === "midi" &&
+        (requestedEdgeIds.has(edge.id) || requestedNodeIds.has(edge.source) || requestedNodeIds.has(edge.target))
+      ) {
+        panicTargets.add(edge.target);
+      }
+    }
+    await Promise.all(Array.from(panicTargets, (nodeId) =>
+      invoke("midi_panic", { target: { kind: "plugin", node_id: nodeId } }).catch(() => undefined),
+    ));
+
     // Only plugin instances that will actually disappear need live capture.
     const removablePluginIds = currentNodes
       .filter((node) =>
@@ -478,6 +499,7 @@ export function useGraphEditor(showToast: ShowToast) {
     while (changed) {
       changed = false;
       edges.forEach((edge) => {
+        if (edgeSignalKind(edge) !== "audio") return;
         if (reachableFromInput.has(edge.source) && !reachableFromInput.has(edge.target)) {
           reachableFromInput.add(edge.target);
           changed = true;
@@ -492,6 +514,7 @@ export function useGraphEditor(showToast: ShowToast) {
     while (changed) {
       changed = false;
       edges.forEach((edge) => {
+        if (edgeSignalKind(edge) !== "audio") return;
         if (canReachOutput.has(edge.target) && !canReachOutput.has(edge.source)) {
           canReachOutput.add(edge.source);
           changed = true;
@@ -507,6 +530,7 @@ export function useGraphEditor(showToast: ShowToast) {
       return { ...node, data: { ...node.data, isRouted } };
     });
     const nextEdges = edges.map((edge) => {
+      if (edgeSignalKind(edge) === "midi") return edge;
       const sourceNode = nodes.find((node) => node.id === edge.source);
       if (!sourceNode) return edge;
       const sourceMuted = !!sourceNode.data.muted;
@@ -598,18 +622,51 @@ export function useGraphEditor(showToast: ShowToast) {
 
   const onConnect = useCallback<NonNullable<FlowProps["onConnect"]>>((connection: Connection) => {
     if (connection.source === connection.target || !connection.sourceHandle || !connection.targetHandle) return;
+    const sourceNode = nodesRef.current.find((node) => node.id === connection.source);
+    const targetNode = nodesRef.current.find((node) => node.id === connection.target);
+    const usesMidiHandle = connection.sourceHandle === "out-midi" || connection.targetHandle === "in-midi";
+    if (usesMidiHandle) {
+      const validShape =
+        connection.sourceHandle === "out-midi" &&
+        connection.targetHandle === "in-midi" &&
+        sourceNode?.data.type === "midi_input" &&
+        targetNode?.data.type === "plugin";
+      if (!validShape) {
+        showToast("the midi route is invalid: connect a midi input to a plugin midi port", { type: "warning" });
+        return;
+      }
+      if (targetNode.data.midiCapabilities?.status !== "ready") {
+        showToast(`${targetNode.data.label.toLowerCase()} midi capability is still pending`, { type: "warning" });
+        return;
+      }
+      if (targetNode.data.midiCapabilities.accepts_midi !== true) {
+        showToast(`${targetNode.data.label.toLowerCase()} does not accept midi input`, { type: "warning" });
+        return;
+      }
+      if (edgesRef.current.some((edge) => edge.source === connection.source && edge.target === connection.target && edgeSignalKind(edge) === "midi")) {
+        showToast("the midi route is invalid: this route already exists", { type: "warning" });
+        return;
+      }
+      commitGraphHistory();
+      setEdges((current) => addEdge({
+        ...connection,
+        data: { kind: "midi" },
+        ...midiEdgePresentation(),
+      }, current));
+      return;
+    }
     // One history entry per connection, committed after validation and
     // immediately before the edge is added.
     commitGraphHistory();
-    const sourceNode = nodes.find((node) => node.id === connection.source);
     const sourceMuted = !!sourceNode?.data.muted;
     const stroke = sourceMuted ? "#9ca3af" : sourceNode?.data.type === "input" || sourceNode?.data.bypassed ? "#ff6600" : "#00ff66";
     setEdges((current) => addEdge({
       ...connection,
+      data: { kind: "audio" },
       animated: !sourceMuted,
       style: { stroke, strokeWidth: 2, strokeDasharray: "6, 4" },
     }, current));
-  }, [nodes, setEdges, commitGraphHistory]);
+  }, [commitGraphHistory, edgesRef, nodesRef, setEdges, showToast]);
 
   const onReconnectStart = useCallback<NonNullable<FlowProps["onReconnectStart"]>>(() => {
     edgeReconnectSuccessful.current = false;
@@ -619,12 +676,34 @@ export function useGraphEditor(showToast: ShowToast) {
   }, [commitGraphHistory]);
 
   const onReconnect = useCallback<NonNullable<FlowProps["onReconnect"]>>((oldEdge, connection) => {
+    const wasMidi = edgeSignalKind(oldEdge) === "midi";
+    const usesMidiHandle = connection.sourceHandle === "out-midi" || connection.targetHandle === "in-midi";
+    const sourceNode = nodesRef.current.find((node) => node.id === connection.source);
+    const targetNode = nodesRef.current.find((node) => node.id === connection.target);
+    if (wasMidi !== usesMidiHandle || (wasMidi && (
+      connection.sourceHandle !== "out-midi" ||
+      connection.targetHandle !== "in-midi" ||
+      sourceNode?.data.type !== "midi_input" ||
+      targetNode?.data.type !== "plugin" ||
+      targetNode.data.midiCapabilities?.status !== "ready" ||
+      targetNode.data.midiCapabilities.accepts_midi !== true ||
+      edgesRef.current.some((edge) => edge.id !== oldEdge.id && edge.source === connection.source && edge.target === connection.target && edgeSignalKind(edge) === "midi")
+    ))) {
+      edgeReconnectSuccessful.current = true;
+      showToast("the midi route is invalid", { type: "warning" });
+      return;
+    }
     edgeReconnectSuccessful.current = true;
     setEdges((current) => reconnectEdge(oldEdge, connection, current));
-  }, [setEdges]);
+  }, [edgesRef, nodesRef, setEdges, showToast]);
 
   const onReconnectEnd = useCallback<NonNullable<FlowProps["onReconnectEnd"]>>((_, edge) => {
     if (!edgeReconnectSuccessful.current) {
+      if (edgeSignalKind(edge) === "midi") {
+        void invoke("midi_panic", {
+          target: { kind: "plugin", node_id: edge.target },
+        }).catch(() => {});
+      }
       setEdges((current) => current.filter((candidate) => candidate.id !== edge.id));
     }
     edgeReconnectSuccessful.current = true;

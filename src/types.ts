@@ -4,6 +4,58 @@ export interface EngineEvent {
   message: string;
 }
 
+/** Runtime MIDI input row. Identity is always the backend identifier, never the display name. */
+export interface MidiInputDescriptor {
+  identifier: string;
+  name: string;
+  protocol: string;
+  available: boolean;
+}
+
+export interface MidiInputCatalog {
+  revision: number;
+  inputs: MidiInputDescriptor[];
+}
+
+/** Persisted binding for a MIDI input node (preset schema v3). */
+export interface MidiBinding {
+  identifier: string;
+  name: string;
+  protocol: string;
+}
+
+export type MidiSourceStatus =
+  | "missing"
+  | "opening"
+  | "connected"
+  | "disconnected"
+  | "reconnecting"
+  | "error";
+
+export interface MidiSourceActivity {
+  recent_message_count: number;
+  last_event_age_ms: number | null;
+  overflow_count: number;
+}
+
+export interface PluginMidiCapabilities {
+  status: "pending" | "ready" | "error";
+  accepts_midi?: boolean;
+  produces_midi?: boolean;
+  is_midi_effect?: boolean;
+  supports_mpe?: boolean;
+  error?: string;
+}
+
+export interface MidiChannelFilter {
+  /** User-facing MIDI channel numbers. Empty/absent means all channels. */
+  channels?: number[];
+}
+
+export type GraphEdgeData =
+  | { kind: "audio" }
+  | { kind: "midi"; filter?: MidiChannelFilter };
+
 export interface Telemetry {
   cpu_load: number;
   headroom_us: number;
@@ -374,12 +426,20 @@ export interface DeviceBinding {
 }
 
 /** §5.3 persisted graph connection (one per-channel audio route). */
-export interface PresetGraphConnection {
-  source: string;
-  source_channel: number;
-  target: string;
-  target_channel: number;
-}
+export type PresetGraphConnection =
+  | {
+      kind?: "audio";
+      source: string;
+      source_channel: number;
+      target: string;
+      target_channel: number;
+    }
+  | {
+      kind: "midi";
+      source: string;
+      target: string;
+      filter?: MidiChannelFilter;
+    };
 
 /** §5.3 persisted graph node (schema_version 2). */
 export interface PresetGraphNodeV2 {
@@ -413,6 +473,25 @@ export interface PresetGraphV2 {
   schema_version: 2;
   device_affinity: DeviceAffinity;
   nodes: PresetGraphNodeV2[];
+  connections: PresetGraphConnection[];
+  latency_samples?: number;
+}
+
+export interface PresetMidiInputNodeV3 {
+  id: string;
+  type: "midi_input";
+  x?: number;
+  y?: number;
+  label?: string;
+  midi_binding: MidiBinding;
+}
+
+/** Canonical preset graph written by the frontend after a v1/v2 in-memory migration. */
+export interface PresetGraphV3 {
+  $schema?: string;
+  schema_version: 3;
+  device_affinity?: DeviceAffinity;
+  nodes: Array<PresetGraphNodeV2 | PresetMidiInputNodeV3>;
   connections: PresetGraphConnection[];
   latency_samples?: number;
 }
@@ -499,7 +578,7 @@ export type PatchNodeData = {
    * (or path-stem / "VST3 Plugin" fallback after restore).
    */
   label: string;
-  type: "input" | "output" | "plugin";
+  type: "input" | "output" | "plugin" | "midi_input";
   path?: string;
   /**
    * Phase D: persisted plugin display name (UI-only, merged into presets).
@@ -532,6 +611,16 @@ export type PatchNodeData = {
    * a healthy session.
    */
   sessionMuted?: boolean;
+  /** Persisted exact MIDI source binding; meaningful only for midi_input nodes. */
+  midi_binding?: MidiBinding;
+  /** Runtime catalog used by the node configuration select. Never persisted. */
+  midiInputs?: MidiInputDescriptor[];
+  /** Runtime source lifecycle and bounded activity telemetry. Never persisted. */
+  midiStatus?: MidiSourceStatus;
+  midiErrorCode?: string;
+  midiActivity?: MidiSourceActivity;
+  /** Runtime processor facts. These are never persisted as routing authority. */
+  midiCapabilities?: PluginMidiCapabilities;
   /** Commits a user-defined node display name. */
   onRename?: (id: string, label: string) => void;
   onToggleBypass?: (id: string) => void;
@@ -543,6 +632,8 @@ export type PatchNodeData = {
   onSetParam?: (id: string, paramId: number, valueNorm: number) => void;
   onPageChange?: (id: string, page: number) => void;
   onToggleConfigure?: (id: string) => void;
+  onMidiBindingChange?: (id: string, binding: MidiBinding) => void;
+  onMidiPanic?: (target: { kind: "plugin" | "source" | "all"; node_id?: string; identifier?: string }) => void;
   /**
    * Update the 6-slot customization for a specific page (page-aware).
    * `page` is 0-based; `grid` is length-6 param IDs (`-1` = empty).

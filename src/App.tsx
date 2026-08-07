@@ -18,17 +18,18 @@ import { StatusBar, type TutorialMode } from "./components/StatusBar";
 import { ContextMenu } from "./components/ContextMenu";
 import { UpdateNotice, UpdateRecoveryScreen } from "./components/UpdateUi";
 import { PortConfigDialog } from "./components/PortConfigDialog";
+import { MidiEdgeConfigDialog } from "./components/MidiEdgeConfigDialog";
 import { useAppDialog } from "./components/AppDialog";
 import { useAppToast } from "./components/AppToast";
 import { GraphCanvas } from "./components/GraphCanvas";
 import {
   FREE_TIER_VST3_NODE_LIMIT,
 } from "./constants";
-import type { AppSettings, DeviceBinding, KeyBinding, PatchNodeData, SettingsUpdate, TutorialState } from "./types";
+import type { AppSettings, DeviceBinding, GraphEdgeData, KeyBinding, MidiBinding, MidiChannelFilter, PatchNodeData, SettingsUpdate, TutorialState } from "./types";
 import { DEFAULT_APP_SETTINGS, DEFAULT_TUTORIAL_STATE, KEYBINDING_MOD } from "./types";
 import { TutorialChrome } from "./tutorial/TutorialChrome";
 import { useTutorialBridge } from "./tutorial/useTutorialBridge";
-import { serializeGraph, graphSignature } from "./utils/graphUtils";
+import { serializeGraph, graphSignature, midiEdgePresentation } from "./utils/graphUtils";
 import type { FlowPosition, SettingsPatch } from "./app/types";
 import { genericChannelNames, nodeBinding } from "./app/graphModel";
 import { useAppTheme } from "./app/hooks/useAppTheme";
@@ -60,7 +61,7 @@ import {
   type GraphShortcutMap,
   type GraphShortcutOverrides,
 } from "./app/graphCommands";
-import { createPluginNodeId } from "./app/graphCommands";
+import { createMidiNodeId, createPluginNodeId } from "./app/graphCommands";
 
 /* ---------------------------------------------------------------------- */
 /* Graph-shortcut persistence bridge                                      */
@@ -308,6 +309,7 @@ function App() {
   const [setupFinishing, setSetupFinishing] = useState(false);
   const setupInProgressRef = useRef(false);
   const [portConfigNodeId, setPortConfigNodeId] = useState<string | null>(null);
+  const [midiEdgeConfigId, setMidiEdgeConfigId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTab>("audio");
   const [tutorialState, setTutorialState] = useState<TutorialState>(DEFAULT_TUTORIAL_STATE);
   const [showMiniMap, setShowMiniMap] = useState(false);
@@ -411,6 +413,7 @@ function App() {
     deviceCapabilities,
     deviceCatalog,
     voiceMeeterObservation,
+    midiInputCatalog,
     latencySamples,
     capabilityProbeTargetRef,
     setProbedDeviceCapabilities: setDeviceCapabilities,
@@ -425,6 +428,94 @@ function App() {
     backgroundedRef: mainWindowBackgroundedRef,
     showToast,
   });
+
+  const sendMidiPanic = useCallback((target: {
+    kind: "plugin" | "source" | "all";
+    node_id?: string;
+    identifier?: string;
+  }) => {
+    void invoke("midi_panic", { target }).then(
+      () => showToast("midi panic sent", { type: "success" }),
+      (error) => showToast(`midi panic failed: ${String(error).toLowerCase()}`, { type: "error" }),
+    );
+  }, [showToast]);
+
+  const changeMidiBinding = useCallback((nodeId: string, requested: MidiBinding) => {
+    const descriptor = midiInputCatalog.inputs.find((input) => input.identifier === requested.identifier);
+    if (!descriptor) {
+      showToast("choose a midi input from the current exact-id catalog", { type: "warning" });
+      return;
+    }
+    const binding: MidiBinding = {
+      identifier: descriptor.identifier,
+      name: descriptor.name,
+      protocol: descriptor.protocol,
+    };
+    const current = nodesRef.current;
+    const target = current.find((node) => node.id === nodeId && node.data.type === "midi_input");
+    if (!target || target.data.midi_binding?.identifier === binding.identifier) return;
+    if (target.data.midi_binding?.identifier) {
+      void invoke("midi_panic", {
+        target: { kind: "source", node_id: nodeId, identifier: target.data.midi_binding.identifier },
+      }).catch(() => {});
+    }
+    commitGraphHistory();
+    const next = current.map((node) => node.id === nodeId
+      ? {
+          ...node,
+          data: {
+            ...node.data,
+            midi_binding: binding,
+            midiStatus: descriptor.available ? "opening" as const : "missing" as const,
+            midiErrorCode: undefined,
+          },
+        }
+      : node);
+    nodesRef.current = next;
+    setNodes(next);
+  }, [commitGraphHistory, midiInputCatalog.inputs, nodesRef, setNodes, showToast]);
+
+  const attachMidiRuntime = useCallback((flowNodes: Node<PatchNodeData>[]) => {
+    let changed = false;
+    const attached = flowNodes.map((node) => {
+      if (node.data.type === "midi_input") {
+        if (
+          node.data.midiInputs === midiInputCatalog.inputs &&
+          node.data.onMidiBindingChange === changeMidiBinding &&
+          node.data.onMidiPanic === sendMidiPanic
+        ) return node;
+        changed = true;
+        return {
+          ...node,
+          data: {
+            ...node.data,
+            midiInputs: midiInputCatalog.inputs,
+            onMidiBindingChange: changeMidiBinding,
+            onMidiPanic: sendMidiPanic,
+          },
+        };
+      }
+      if (node.data.type === "plugin" && node.data.onMidiPanic !== sendMidiPanic) {
+        changed = true;
+        return { ...node, data: { ...node.data, onMidiPanic: sendMidiPanic } };
+      }
+      return node;
+    });
+    return changed ? attached : flowNodes;
+  }, [changeMidiBinding, midiInputCatalog.inputs, sendMidiPanic]);
+
+  const needsMidiRuntimeAttachment = nodes.some((node) =>
+    node.data.type === "midi_input"
+      ? node.data.midiInputs !== midiInputCatalog.inputs ||
+        node.data.onMidiBindingChange !== changeMidiBinding ||
+        node.data.onMidiPanic !== sendMidiPanic
+      : node.data.type === "plugin" && node.data.onMidiPanic !== sendMidiPanic,
+  );
+
+  useEffect(() => {
+    if (!needsMidiRuntimeAttachment) return;
+    setNodes((current) => attachMidiRuntime(current));
+  }, [attachMidiRuntime, needsMidiRuntimeAttachment, setNodes]);
 
   const {
     contextMenu,
@@ -831,6 +922,7 @@ function App() {
         channels: 2,
         bypassed: false,
         muted: false,
+        midiCapabilities: { status: "pending" },
         onToggleBypass: toggleBypass,
         onDelete: deletePlugin,
         onOpenEditor: openEditor,
@@ -852,6 +944,43 @@ function App() {
     setNodes(next);
     tutorial.notifyPluginAdded(id);
   }, [isProActive, nodesRef, toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, addParamPage, handleSetParam, renameNode, commitGraphHistory, setNodes, showDialogAlert, tutorial]);
+
+  const addMidiInputNode = useCallback((position: FlowPosition) => {
+    const descriptor = midiInputCatalog.inputs.find((input) => input.available) ?? midiInputCatalog.inputs[0];
+    if (!descriptor) {
+      showToast("no midi inputs are currently available", { type: "warning" });
+      return;
+    }
+    const id = createMidiNodeId();
+    const current = nodesRef.current;
+    const node: Node<PatchNodeData> = {
+      id,
+      type: "patch",
+      position,
+      draggable: true,
+      deletable: true,
+      data: {
+        label: "MIDI Input",
+        type: "midi_input",
+        channels: 0,
+        midi_binding: {
+          identifier: descriptor.identifier,
+          name: descriptor.name,
+          protocol: descriptor.protocol,
+        },
+        midiInputs: midiInputCatalog.inputs,
+        midiStatus: descriptor.available ? "opening" : "missing",
+        midiActivity: { recent_message_count: 0, last_event_age_ms: null, overflow_count: 0 },
+        onRename: renameNode,
+        onMidiBindingChange: changeMidiBinding,
+        onMidiPanic: sendMidiPanic,
+      },
+    };
+    commitGraphHistory();
+    const next = [...current, node];
+    nodesRef.current = next;
+    setNodes(next);
+  }, [changeMidiBinding, commitGraphHistory, midiInputCatalog.inputs, nodesRef, renameNode, sendMidiPanic, setNodes, showToast]);
 
   const handleAddPluginDir = useCallback((dir: string) => {
     if (pluginDirs.includes(dir)) return;
@@ -916,8 +1045,8 @@ function App() {
   }, [deviceState.driver_name, deviceState.status, selectedDevice]);
 
   const prepareLoadedNodes = useCallback(
-    (flowNodes: Node<PatchNodeData>[]) => withLiveDriverName(attachPluginCallbacks(flowNodes)),
-    [attachPluginCallbacks, withLiveDriverName],
+    (flowNodes: Node<PatchNodeData>[]) => attachMidiRuntime(withLiveDriverName(attachPluginCallbacks(flowNodes))),
+    [attachMidiRuntime, attachPluginCallbacks, withLiveDriverName],
   );
 
   const {
@@ -1238,9 +1367,35 @@ function App() {
     [nodes],
   );
 
+  const configuredMidiEdge = midiEdgeConfigId
+    ? edges.find((edge) => edge.id === midiEdgeConfigId) ?? null
+    : null;
+
+  const saveMidiEdgeFilter = useCallback((filter?: MidiChannelFilter) => {
+    if (!midiEdgeConfigId) return;
+    const target = edgesRef.current.find((edge) => edge.id === midiEdgeConfigId);
+    if (!target || (target.data as GraphEdgeData | undefined)?.kind !== "midi") {
+      setMidiEdgeConfigId(null);
+      return;
+    }
+    void invoke("midi_panic", { target: { kind: "plugin", node_id: target.target } }).catch(() => {});
+    commitGraphHistory();
+    const next = edgesRef.current.map((edge) => edge.id === midiEdgeConfigId
+      ? {
+          ...edge,
+          data: { kind: "midi" as const, ...(filter ? { filter } : {}) },
+          ...midiEdgePresentation(filter),
+        }
+      : edge);
+    edgesRef.current = next;
+    setEdges(next);
+    setMidiEdgeConfigId(null);
+  }, [commitGraphHistory, edgesRef, midiEdgeConfigId, setEdges]);
+
   const contextMenuItems = useContextMenuItems({
     contextMenu,
     nodes,
+    edges,
     filteredPlugins,
     isProActive,
     selectedPreset,
@@ -1261,6 +1416,7 @@ function App() {
       deletePlugin,
       deleteIoNode,
       addIoNode,
+      addMidiInput: addMidiInputNode,
       addPluginByPath,
       togglePluginDisabled: handleTogglePluginDisabled,
       fitView: graphCommands.commands["fit-view"],
@@ -1274,6 +1430,8 @@ function App() {
       duplicateNode: (id) => { void graphCommands.actions.duplicateNodes(contextNodeIsSelected(id) ? undefined : [id]); },
       deleteEdge: (id) => { void graphCommands.actions.deleteEdge(id); },
       pasteAt: (position) => { void graphCommands.actions.pasteAt(position); },
+      configureMidiEdge: setMidiEdgeConfigId,
+      sendMidiPanic,
     },
   });
   const statusRunning = deviceState.status === "Running";
@@ -1496,6 +1654,16 @@ function App() {
           occupiedOutputChannels={occupiedOutputChannels}
           onClose={() => { setPortConfigNodeId(null); }}
           onSave={(binding) => handleSavePortConfig(configNode.id, binding)}
+        />
+      )}
+
+      {configuredMidiEdge && (
+        <MidiEdgeConfigDialog
+          filter={(configuredMidiEdge.data as GraphEdgeData | undefined)?.kind === "midi"
+            ? (configuredMidiEdge.data as Extract<GraphEdgeData, { kind: "midi" }>).filter
+            : undefined}
+          onClose={() => setMidiEdgeConfigId(null)}
+          onSave={saveMidiEdgeFilter}
         />
       )}
 

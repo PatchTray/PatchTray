@@ -1,13 +1,23 @@
 import type { Edge, Node } from "@xyflow/react";
 
-import type { DeviceAffinity, ParamDescriptor, ParamPageGrid, ParamPages, PatchNodeData } from "../types";
+import type {
+  DeviceAffinity,
+  GraphEdgeData,
+  MidiBinding,
+  MidiChannelFilter,
+  ParamDescriptor,
+  ParamPageGrid,
+  ParamPages,
+  PatchNodeData,
+} from "../types";
 import { PARAM_GRID_SLOTS } from "../types";
 
 type SerializedGraph = {
+  schema_version?: 1 | 2 | 3;
   device_affinity?: DeviceAffinity;
   nodes: Array<{
     id: string;
-    type: "input" | "output" | "plugin";
+    type: "input" | "output" | "plugin" | "midi_input";
     path?: string;
     bypassed?: boolean;
     muted?: boolean;
@@ -35,14 +45,60 @@ type SerializedGraph = {
     currentPage?: number;
     collapsed?: boolean;
     configureMode?: boolean;
+    midi_binding?: MidiBinding;
   }>;
-  connections: Array<{
-    source: string;
-    source_channel: number;
-    target: string;
-    target_channel: number;
-  }>;
+  connections: Array<
+    | {
+        kind?: "audio";
+        source: string;
+        source_channel: number;
+        target: string;
+        target_channel: number;
+      }
+    | {
+        kind: "midi";
+        source: string;
+        target: string;
+        filter?: MidiChannelFilter;
+      }
+  >;
 };
+
+/** Untyped legacy React Flow edges are audio for in-memory v1/v2 compatibility. */
+export function edgeSignalKind(edge: Edge): "audio" | "midi" {
+  return (edge.data as GraphEdgeData | undefined)?.kind === "midi" ? "midi" : "audio";
+}
+
+export function midiEdgeFilter(edge: Edge): MidiChannelFilter | undefined {
+  const data = edge.data as GraphEdgeData | undefined;
+  return data?.kind === "midi" ? normalizeMidiFilter(data.filter) : undefined;
+}
+
+/** Canonical 1..16 channel allow-list; undefined means all channels. */
+export function normalizeMidiFilter(filter?: MidiChannelFilter): MidiChannelFilter | undefined {
+  const channels = Array.from(new Set(filter?.channels ?? []))
+    .filter((channel) => Number.isInteger(channel) && channel >= 1 && channel <= 16)
+    .sort((left, right) => left - right);
+  return channels.length > 0 && channels.length < 16 ? { channels } : undefined;
+}
+
+export function midiEdgePresentation(filter?: MidiChannelFilter) {
+  const normalized = normalizeMidiFilter(filter);
+  return {
+    label: normalized?.channels?.length
+      ? `MIDI · ch ${normalized.channels.join(",")}`
+      : "MIDI · all ch",
+    ariaLabel: normalized?.channels?.length
+      ? `MIDI route, channels ${normalized.channels.join(", ")}`
+      : "MIDI route, all channels",
+    animated: false,
+    style: { stroke: "#ff9f43", strokeWidth: 2.5, strokeDasharray: "2, 5" },
+    labelStyle: { fill: "#f5f5f5", fontFamily: "monospace", fontSize: 10 },
+    labelBgStyle: { fill: "#0a090d", fillOpacity: 0.94 },
+    labelBgPadding: [5, 3] as [number, number],
+    labelBgBorderRadius: 0,
+  };
+}
 
 /**
  * UI handle convention (single port per side):
@@ -333,12 +389,22 @@ export function serializeGraph(
   edges: Edge[],
   deviceAffinity?: DeviceAffinity,
 ): string {
-  // Expand each UI edge into per-channel backend connections.
-  const connections: Array<{ source: string; source_channel: number; target: string; target_channel: number }> = [];
+  const connections: SerializedGraph["connections"] = [];
   for (const edge of edges) {
     const sourceNode = nodes.find((n) => n.id === edge.source);
     const targetNode = nodes.find((n) => n.id === edge.target);
     if (!sourceNode || !targetNode) continue;
+
+    if (edgeSignalKind(edge) === "midi") {
+      const filter = midiEdgeFilter(edge);
+      connections.push({
+        kind: "midi",
+        source: edge.source,
+        target: edge.target,
+        ...(filter ? { filter } : {}),
+      });
+      continue;
+    }
 
     const sourceChCount = channelCount(sourceNode);
     const targetChCount = channelCount(targetNode);
@@ -346,6 +412,7 @@ export function serializeGraph(
 
     for (let ch = 0; ch < linkChCount; ch++) {
       connections.push({
+        kind: "audio",
         source: edge.source,
         source_channel: ch,
         target: edge.target,
@@ -355,8 +422,21 @@ export function serializeGraph(
   }
 
   return JSON.stringify({
+    schema_version: 3,
     ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
     nodes: nodes.map((node) => {
+      if (node.data.type === "midi_input") {
+        return {
+          id: node.id,
+          type: "midi_input" as const,
+          x: node.position.x,
+          y: node.position.y,
+          ...(normalizePluginLabel(node.data.label) !== "MIDI Input"
+            ? { label: normalizePluginLabel(node.data.label) }
+            : {}),
+          midi_binding: node.data.midi_binding ?? { identifier: "", name: "Unassigned", protocol: "midi1" },
+        };
+      }
       const paramPages = normalizeParamPages(node.data.paramPages, node.data.paramGrid);
       const pageCount = normalizePageCount(node.data.pageCount);
       // Plugin labels retain their legacy field; I/O labels use `label`.
@@ -400,25 +480,38 @@ export function graphSignature(
   edges: Edge[],
   deviceAffinity?: DeviceAffinity,
 ): string {
-  const serializedNodes = nodes.map((node) => ({
-    id: node.id,
-    type: node.data.type,
-    path: node.data.path ?? "",
-    state: node.data.state ?? "",
-    bypassed: !!node.data.bypassed,
-    muted: !!node.data.muted,
-    num_inputs: node.data.type === "input" ? 0 : channelCount(node),
-    num_outputs: node.data.type === "output" ? 0 : channelCount(node),
-    device_binding: canonicalBinding(node),
-  }));
+  const serializedNodes = nodes.map((node) => node.data.type === "midi_input"
+    ? { id: node.id, type: "midi_input" as const, midi_binding: node.data.midi_binding }
+    : {
+        id: node.id,
+        type: node.data.type,
+        path: node.data.path ?? "",
+        state: node.data.state ?? "",
+        bypassed: !!node.data.bypassed,
+        muted: !!node.data.muted,
+        num_inputs: node.data.type === "input" ? 0 : channelCount(node),
+        num_outputs: node.data.type === "output" ? 0 : channelCount(node),
+        device_binding: canonicalBinding(node),
+      });
   serializedNodes.sort((a, b) => a.id.localeCompare(b.id));
 
   // Expand edges to per-channel connections for signature stability.
-  const serializedConnections: Array<{ source: string; source_channel: number; target: string; target_channel: number }> = [];
+  const serializedConnections: SerializedGraph["connections"] = [];
   for (const edge of edges) {
     const sourceNode = nodes.find((n) => n.id === edge.source);
     const targetNode = nodes.find((n) => n.id === edge.target);
     if (!sourceNode || !targetNode) continue;
+
+    if (edgeSignalKind(edge) === "midi") {
+      const filter = midiEdgeFilter(edge);
+      serializedConnections.push({
+        kind: "midi",
+        source: edge.source,
+        target: edge.target,
+        ...(filter ? { filter } : {}),
+      });
+      continue;
+    }
 
     const sourceChCount = channelCount(sourceNode);
     const targetChCount = channelCount(targetNode);
@@ -426,6 +519,7 @@ export function graphSignature(
 
     for (let ch = 0; ch < linkChCount; ch++) {
       serializedConnections.push({
+        kind: "audio",
         source: edge.source,
         source_channel: ch,
         target: edge.target,
@@ -438,11 +532,13 @@ export function graphSignature(
     if (cmpSource !== 0) return cmpSource;
     const cmpTarget = a.target.localeCompare(b.target);
     if (cmpTarget !== 0) return cmpTarget;
+    if (a.kind === "midi" || b.kind === "midi") return a.kind === b.kind ? 0 : a.kind === "midi" ? 1 : -1;
     if (a.source_channel !== b.source_channel) return a.source_channel - b.source_channel;
     return a.target_channel - b.target_channel;
   });
 
   return JSON.stringify({
+    schema_version: 3,
     ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
     nodes: serializedNodes,
     connections: serializedConnections,
@@ -463,7 +559,16 @@ export function presetFingerprint(
   edges: Edge[],
   deviceAffinity?: DeviceAffinity,
 ): string {
-  const serializedNodes = nodes.map((node) => ({
+  const serializedNodes = nodes.map((node) => node.data.type === "midi_input" ? {
+    id: node.id,
+    type: "midi_input" as const,
+    midi_binding: node.data.midi_binding,
+    x: node.position.x,
+    y: node.position.y,
+    label: normalizePluginLabel(node.data.label) !== "MIDI Input"
+      ? normalizePluginLabel(node.data.label)
+      : undefined,
+  } : ({
     id: node.id,
     type: node.data.type,
     path: node.data.path ?? "",
@@ -480,11 +585,16 @@ export function presetFingerprint(
       node.data.type === "plugin"
         ? normalizePluginLabel(node.data.pluginLabel ?? node.data.label)
         : undefined,
-    label:
-      (node.data.type === "input" || node.data.type === "output") &&
-      normalizePluginLabel(node.data.label) !== (node.data.type === "input" ? "Device Input" : "Device Output")
-        ? normalizePluginLabel(node.data.label)
-        : undefined,
+    label: (() => {
+      if (node.data.type === "plugin") return undefined;
+      const defaultLabel = node.data.type === "input"
+        ? "Device Input"
+        : node.data.type === "output"
+          ? "Device Output"
+          : "MIDI Input";
+      const label = normalizePluginLabel(node.data.label);
+      return label !== defaultLabel ? label : undefined;
+    })(),
     paramPages: normalizeParamPages(node.data.paramPages, node.data.paramGrid),
     pageCount: normalizePageCount(node.data.pageCount),
     currentPage: node.data.currentPage,
@@ -494,11 +604,22 @@ export function presetFingerprint(
   serializedNodes.sort((a, b) => a.id.localeCompare(b.id));
 
   // Expand edges to per-channel connections for fingerprint stability.
-  const serializedConnections: Array<{ source: string; source_channel: number; target: string; target_channel: number }> = [];
+  const serializedConnections: SerializedGraph["connections"] = [];
   for (const edge of edges) {
     const sourceNode = nodes.find((n) => n.id === edge.source);
     const targetNode = nodes.find((n) => n.id === edge.target);
     if (!sourceNode || !targetNode) continue;
+
+    if (edgeSignalKind(edge) === "midi") {
+      const filter = midiEdgeFilter(edge);
+      serializedConnections.push({
+        kind: "midi",
+        source: edge.source,
+        target: edge.target,
+        ...(filter ? { filter } : {}),
+      });
+      continue;
+    }
 
     const sourceChCount = channelCount(sourceNode);
     const targetChCount = channelCount(targetNode);
@@ -506,6 +627,7 @@ export function presetFingerprint(
 
     for (let ch = 0; ch < linkChCount; ch++) {
       serializedConnections.push({
+        kind: "audio",
         source: edge.source,
         source_channel: ch,
         target: edge.target,
@@ -518,11 +640,13 @@ export function presetFingerprint(
     if (cmpSource !== 0) return cmpSource;
     const cmpTarget = a.target.localeCompare(b.target);
     if (cmpTarget !== 0) return cmpTarget;
+    if (a.kind === "midi" || b.kind === "midi") return a.kind === b.kind ? 0 : a.kind === "midi" ? 1 : -1;
     if (a.source_channel !== b.source_channel) return a.source_channel - b.source_channel;
     return a.target_channel - b.target_channel;
   });
 
   return JSON.stringify({
+    schema_version: 3,
     ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
     nodes: serializedNodes,
     connections: serializedConnections,
@@ -547,8 +671,22 @@ export function graphToFlow(
   // All channels between the same pair collapse to one stereo edge.
   const edgeMap = new Map<string, Edge>();
   graphConnections.forEach((conn, i) => {
-    const key = `${conn.source}->${conn.target}`;
+    const kind = conn.kind === "midi" ? "midi" : "audio";
+    const key = `${kind}:${conn.source}->${conn.target}`;
     if (!edgeMap.has(key)) {
+      if (kind === "midi") {
+        const filter = normalizeMidiFilter(conn.kind === "midi" ? conn.filter : undefined);
+        edgeMap.set(key, {
+          id: `preset-midi-edge-${i}`,
+          source: conn.source,
+          sourceHandle: "out-midi",
+          target: conn.target,
+          targetHandle: "in-midi",
+          data: { kind: "midi", ...(filter ? { filter } : {}) },
+          ...midiEdgePresentation(filter),
+        });
+        return;
+      }
       const sourceNode = graphNodes.find((n) => n.id === conn.source);
       const isSourceMuted = sourceNode?.muted === true;
       const isSourceInput = sourceNode?.type === "input";
@@ -559,6 +697,7 @@ export function graphToFlow(
         sourceHandle: "out-stereo",
         target: conn.target,
         targetHandle: "in-stereo",
+        data: { kind: "audio" },
         animated: !isSourceMuted,
         style: { stroke, strokeWidth: 3, strokeDasharray: "6, 4" },
       });
@@ -568,6 +707,23 @@ export function graphToFlow(
   return {
     ...(graph.device_affinity ? { deviceAffinity: graph.device_affinity } : {}),
     nodes: graphNodes.map((node) => {
+      if (node.type === "midi_input") {
+        const binding = node.midi_binding ?? { identifier: "", name: "Unassigned", protocol: "midi1" };
+        return {
+          id: node.id,
+          type: "patch",
+          position: { x: node.x ?? 80, y: node.y ?? 420 },
+          draggable: true,
+          deletable: true,
+          data: {
+            label: normalizePluginLabel(node.label) ?? "MIDI Input",
+            type: "midi_input",
+            channels: 0,
+            midi_binding: binding,
+            midiStatus: "missing",
+          },
+        };
+      }
       // Prefer paramPages; fall back to legacy flat paramGrid → page 0.
       const paramPages = normalizeParamPages(node.paramPages, node.paramGrid);
       const pageCount = normalizePageCount(node.pageCount);
@@ -611,6 +767,7 @@ export function graphToFlow(
           currentPage: node.currentPage,
           collapsed: node.collapsed,
           configureMode: node.configureMode,
+          ...(isPlugin ? { midiCapabilities: { status: "pending" as const } } : {}),
         },
       };
     }),

@@ -548,10 +548,13 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
     // finishes, and let the result describe the final post-rollback state.
     ApplyResult result;
     result.status = ApplyResultStatus::failed;
-    result.error_code = apply_result_code::kGraphApplyFailed;
-    result.error_message =
-        "graph construction or publication failed; the previous session was "
-        "restored";
+    result.error_code = last_graph_error_code.empty()
+                            ? apply_result_code::kGraphApplyFailed
+                            : last_graph_error_code;
+    result.error_message = last_graph_error_message.empty()
+                               ? "graph construction or publication failed; "
+                                 "the previous session was restored"
+                               : last_graph_error_message;
     if (!layout_unchanged) {
         close_device_on_message_thread(false);
         result.rollback_attempted = old_was_open;

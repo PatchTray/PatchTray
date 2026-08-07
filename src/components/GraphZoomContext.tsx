@@ -32,6 +32,15 @@ function hasActiveDevice(data: PatchNodeData): boolean {
 export function describeNodeStatus(data: PatchNodeData): NodeStatusSummary {
   if (data.bindingError) return { label: "binding error", tone: "error" };
 
+  if (data.type === "midi_input") {
+    if (data.midiStatus === "error") return { label: "error", tone: "error" };
+    if (data.midiStatus === "connected") return { label: "connected", tone: "active" };
+    if (data.midiStatus === "opening" || data.midiStatus === "reconnecting") {
+      return { label: "opening", tone: "warning" };
+    }
+    return { label: "missing", tone: "idle" };
+  }
+
   if (data.type === "plugin") {
     if (data.muted) return { label: "muted", tone: "muted" };
     if (data.bypassed) return { label: "bypassed", tone: "warning" };
@@ -47,6 +56,7 @@ export function describeNodeStatus(data: PatchNodeData): NodeStatusSummary {
 export function nodeTypeLabel(type: PatchNodeData["type"]): string {
   if (type === "input") return "device input";
   if (type === "output") return "device output";
+  if (type === "midi_input") return "midi input";
   return "plugin";
 }
 
@@ -54,6 +64,11 @@ export function nodeBindingSummary(data: PatchNodeData): string {
   if (data.type === "plugin") {
     const count = filterEligibleNodeParams(data.params).length;
     return count > 0 ? `${count} parameter${count === 1 ? "" : "s"}` : "stereo processor";
+  }
+
+  if (data.type === "midi_input") {
+    const binding = data.midi_binding;
+    return binding ? `${binding.name} · ${binding.protocol}` : "unassigned";
   }
 
   const channels = data.device_binding?.channels ?? data.selectedChannels ?? [];
@@ -67,7 +82,10 @@ export function nodeBindingSummary(data: PatchNodeData): string {
 
 export function accessibleNodeLabel(data: PatchNodeData): string {
   const status = describeNodeStatus(data);
-  return `${data.label}, ${nodeTypeLabel(data.type)}, ${status.label}, ${nodeBindingSummary(data)}`;
+  const activity = data.type === "midi_input"
+    ? `, ${data.midiActivity?.recent_message_count ?? 0} recent midi messages, ${data.midiActivity?.overflow_count ?? 0} overflows`
+    : "";
+  return `${data.label}, ${nodeTypeLabel(data.type)}, ${status.label}, ${nodeBindingSummary(data)}${activity}`;
 }
 
 type GraphZoomContextValue = {

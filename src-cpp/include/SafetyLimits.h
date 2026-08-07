@@ -9,9 +9,42 @@ inline constexpr std::size_t kMiB = 1024u * 1024u;
 
 inline constexpr std::size_t kGraphJsonBytes = 16u * kMiB;
 inline constexpr std::size_t kGraphNodes = 128;
+inline constexpr std::size_t kAudioConnections = 512;
+inline constexpr std::size_t kMidiConnections = 256;
 inline constexpr std::size_t kGraphConnections = 512;
 inline constexpr std::size_t kNodeIdBytes = 128;
 inline constexpr std::size_t kPluginPathBytes = 4096;
+inline constexpr std::size_t kMidiIdentifierBytes = 1024;
+inline constexpr std::size_t kMidiNameBytes = 256;
+inline constexpr std::size_t kMidiCatalogEntries = 256;
+inline constexpr std::size_t kMidiInputNodes = 32;
+inline constexpr std::size_t kQueuedMidiPacketsPerSource = 4096;
+inline constexpr std::size_t kMidiEventsPerSourcePerBlock = 256;
+inline constexpr std::size_t kMidiEventsPerBlock = 1024;
+inline constexpr std::size_t kMidiChannels = 16;
+inline constexpr std::size_t kMidiPanicEventsPerSource = kMidiChannels * 3;
+inline constexpr std::size_t kMidiPluginOutputEventsPerBlock = 1024;
+// JUCE MidiBuffer stores six bytes of metadata in addition to the short MIDI
+// message payload. Reserve all callback storage before graph publication.
+inline constexpr std::size_t kMidiBufferBytesPerShortEvent = 9;
+inline constexpr std::size_t kMidiSourceBufferBytes =
+    (kMidiEventsPerSourcePerBlock + kMidiPanicEventsPerSource) *
+    kMidiBufferBytesPerShortEvent;
+inline constexpr std::size_t midi_plugin_buffer_bytes(
+    std::size_t source_route_count) noexcept {
+    const auto bounded_routes = source_route_count < kMidiInputNodes
+                                    ? source_route_count
+                                    : kMidiInputNodes;
+    const auto routed_events = bounded_routes * kMidiEventsPerSourcePerBlock;
+    const auto bounded_events = routed_events < kMidiEventsPerBlock
+                                    ? routed_events
+                                    : kMidiEventsPerBlock;
+    return (bounded_events + bounded_routes * kMidiPanicEventsPerSource +
+            kMidiPanicEventsPerSource + kMidiPluginOutputEventsPerBlock) *
+           kMidiBufferBytesPerShortEvent;
+}
+inline constexpr std::size_t kMidiPluginBufferBytes =
+    midi_plugin_buffer_bytes(kMidiInputNodes);
 inline constexpr int kChannelsPerNode = 64;
 // Separate DEVICE ceiling (general-device-io plan section 4.1 item 6): the
 // maximum channels a device may report or activate per direction. Deliberately

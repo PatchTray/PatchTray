@@ -3,7 +3,7 @@ use crate::bridge::ffi;
 use crate::presets;
 use crate::state::{
     DeviceCatalogCache, EngineEventPayload, EngineState, MainWindowActivityState,
-    PendingGraphRequest, PendingSave,
+    MidiInputCatalogCache, PendingGraphRequest, PendingSave,
 };
 use std::fs;
 use std::thread;
@@ -18,6 +18,8 @@ const EVENT_DEVICE_CATALOG: u32 = 16;
 const EVENT_DEVICE_CAPABILITIES: u32 = 17;
 const EVENT_PLUGIN_METERS: u32 = 15;
 const EVENT_IO_METERS: u32 = 18;
+const EVENT_MIDI_INPUT_CATALOG: u32 = 19;
+const EVENT_MIDI_ACTIVITY: u32 = 21;
 
 /// Presentation-only frames (telemetry, plugin meters, IO meters) are
 /// forwarded to the frontend at most once per interval. Intermediate frames
@@ -41,7 +43,7 @@ fn should_forward_to_frontend(kind: u32, backgrounded: bool) -> bool {
     !backgrounded
         || !matches!(
             kind,
-            EVENT_TELEMETRY | EVENT_PLUGIN_METERS | EVENT_IO_METERS
+            EVENT_TELEMETRY | EVENT_PLUGIN_METERS | EVENT_IO_METERS | EVENT_MIDI_ACTIVITY
         )
 }
 
@@ -104,6 +106,21 @@ fn ingest_device_catalog(cache: &mut DeviceCatalogCache, message: &str) -> Cache
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("event_pump: dropping malformed device catalog event: {error}");
+            return CacheIngest::Malformed;
+        }
+    };
+    if incoming.revision < cache.revision {
+        return CacheIngest::Stale;
+    }
+    *cache = incoming;
+    CacheIngest::Updated
+}
+
+fn ingest_midi_catalog(cache: &mut MidiInputCatalogCache, message: &str) -> CacheIngest {
+    let incoming: MidiInputCatalogCache = match serde_json::from_str(message) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("event_pump: dropping malformed MIDI input catalog: {error}");
             return CacheIngest::Malformed;
         }
     };
@@ -271,6 +288,7 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
         let mut last_telemetry_forward = Instant::now();
         let mut last_meter_forward = Instant::now();
         let mut last_io_meter_forward = Instant::now();
+        let mut last_midi_activity_forward = Instant::now();
         loop {
             if shutdown_clone.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -580,6 +598,13 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                         }
                     }
                 }
+                if payload.kind == EVENT_MIDI_INPUT_CATALOG {
+                    if let Some(ref state) = state_opt {
+                        if let Ok(mut cache) = state.midi_input_catalog.write() {
+                            let _ = ingest_midi_catalog(&mut cache, &payload.message);
+                        }
+                    }
+                }
                 if payload.kind == EVENT_IO_METERS {
                     if should_forward_to_frontend(payload.kind, main_window_backgrounded)
                         && throttle_forward(&mut last_io_meter_forward, FRONTEND_FORWARD_INTERVAL)
@@ -592,6 +617,11 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                     && should_forward_to_frontend(payload.kind, main_window_backgrounded)
                     && (payload.kind != EVENT_TELEMETRY
                         || throttle_forward(&mut last_telemetry_forward, FRONTEND_FORWARD_INTERVAL))
+                    && (payload.kind != EVENT_MIDI_ACTIVITY
+                        || throttle_forward(
+                            &mut last_midi_activity_forward,
+                            FRONTEND_FORWARD_INTERVAL,
+                        ))
                 {
                     let _ = app.emit_to("main", "engine-event", payload);
                 }
@@ -846,18 +876,23 @@ mod tests {
         for kind in [9, 11, 12, 13, 14, 15, 16, 17, 18] {
             assert!(!needs_generic_frontend_event(kind), "event kind {kind}");
         }
-        for kind in [1, 2, 3, 4, 5, 6, 7, 8, 19] {
+        for kind in [1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22] {
             assert!(needs_generic_frontend_event(kind), "event kind {kind}");
         }
     }
 
     #[test]
     fn background_mode_suppresses_only_ephemeral_presentation_events() {
-        for kind in [EVENT_TELEMETRY, EVENT_PLUGIN_METERS, EVENT_IO_METERS] {
+        for kind in [
+            EVENT_TELEMETRY,
+            EVENT_PLUGIN_METERS,
+            EVENT_IO_METERS,
+            EVENT_MIDI_ACTIVITY,
+        ] {
             assert!(!should_forward_to_frontend(kind, true), "event kind {kind}");
             assert!(should_forward_to_frontend(kind, false), "event kind {kind}");
         }
-        for kind in [1, 2, 4, 5, 7, 9, 11, 13, 14, 16, 17, 19] {
+        for kind in [1, 2, 4, 5, 7, 9, 11, 13, 14, 16, 17, 19, 20, 22] {
             assert!(should_forward_to_frontend(kind, true), "event kind {kind}");
         }
     }

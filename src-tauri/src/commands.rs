@@ -387,6 +387,57 @@ pub fn enumerate_devices(state: tauri::State<'_, EngineState>) -> Result<(), Str
     state::enqueue_engine_command(&state, cmd_kind::ENUMERATE_DEVICES, String::new())
 }
 
+#[tauri::command]
+pub fn list_midi_inputs(
+    state: tauri::State<'_, EngineState>,
+) -> Result<state::MidiInputCatalogCache, String> {
+    state
+        .midi_input_catalog
+        .read()
+        .map(|catalog| catalog.clone())
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MidiPanicTarget {
+    Plugin {
+        node_id: String,
+    },
+    Source {
+        identifier: Option<String>,
+        node_id: Option<String>,
+    },
+    All,
+}
+
+#[tauri::command]
+pub fn midi_panic(
+    target: MidiPanicTarget,
+    state: tauri::State<'_, EngineState>,
+) -> Result<(), String> {
+    match &target {
+        MidiPanicTarget::Plugin { node_id } if node_id.trim().is_empty() => {
+            return Err("midi panic plugin target needs a node id".to_string());
+        }
+        MidiPanicTarget::Source {
+            identifier,
+            node_id,
+        } if identifier
+            .as_deref()
+            .map_or(true, |value| value.trim().is_empty())
+            && node_id
+                .as_deref()
+                .map_or(true, |value| value.trim().is_empty()) =>
+        {
+            return Err("midi panic source target needs an identifier or node id".to_string());
+        }
+        _ => {}
+    }
+    let payload = serde_json::to_string(&target).map_err(|error| error.to_string())?;
+    state::enqueue_engine_command(&state, cmd_kind::MIDI_PANIC, payload)
+}
+
 /// Lazily probes one catalog descriptor for its full capabilities (spec
 /// §3.2). The result arrives asynchronously as EVENT_DEVICE_CAPABILITIES
 /// (kind 17) → `audio-device-capabilities`.
@@ -949,8 +1000,19 @@ pub fn save_preset(
     state.lifecycle.ensure_engine_work_allowed()?;
     presets::validate_preset_name(&name)?;
     let trimmed_name = name.trim().to_string();
+    let is_pro = state::has_pro_license(&license);
 
-    if !state::has_pro_license(&license) {
+    // The UI graph crosses a trust boundary here. Normalize legacy audio
+    // connections, then run the same structural/safety policy used for live
+    // session application before reserving a save slot or asking native to
+    // capture plug-in state.
+    let mut ui_graph: serde_json::Value =
+        serde_json::from_str(&current_ui_graph).map_err(|e| e.to_string())?;
+    presets::migrate_preset_graph(&mut ui_graph)?;
+    graph_policy::authorize_session_graph(&ui_graph, is_pro, None)?;
+    let current_ui_graph = serde_json::to_string(&ui_graph).map_err(|e| e.to_string())?;
+
+    if !is_pro {
         // Free tier: one slot, derived from what is actually on disk.
         let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
         let active = read_active_preset(&settings);
@@ -1760,7 +1822,9 @@ pub async fn load_preset(
     // A preset file is untrusted input: it may have been written while the
     // installation was Pro, or edited by hand. It gets the same authorization
     // as a live canvas update.
-    let graph: serde_json::Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+    let mut graph: serde_json::Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+    presets::migrate_preset_graph(&mut graph)?;
+    let migrated_content = serde_json::to_string(&graph).map_err(|e| e.to_string())?;
     let current_request = state
         .session_request
         .read()
@@ -1782,7 +1846,9 @@ pub async fn load_preset(
     // Reached only after native commit (or when no session apply was needed):
     // keep active_preset in sync on load for consistency.
     record_active_preset(&settings, &trimmed_name);
-    Ok(content)
+    // Return the in-memory migration to the canvas. The source file is not
+    // rewritten; only the next explicit save emits schema v3.
+    Ok(migrated_content)
 }
 
 #[tauri::command]
@@ -2848,6 +2914,7 @@ mod tests {
             open_editors: Mutex::new(std::collections::HashSet::new()),
             lifecycle: std::sync::Arc::new(state::ApplicationLifecycle::new(false)),
             device_catalog: RwLock::new(DeviceCatalogCache::default()),
+            midi_input_catalog: RwLock::new(state::MidiInputCatalogCache::default()),
             device_capabilities: RwLock::new(None),
             voicemeeter_observation: RwLock::new(None),
             session_request: RwLock::new(None),

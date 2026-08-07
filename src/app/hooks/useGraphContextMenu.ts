@@ -43,7 +43,11 @@ export function useGraphContextMenu({
     if (isEditableContextTarget(event.target)) return;
     event.preventDefault();
     setContextMenu({
-      type: node.data.type === "input" || node.data.type === "output" ? "io-node" : "plugin-node",
+      type: node.data.type === "input" || node.data.type === "output"
+        ? "io-node"
+        : node.data.type === "midi_input"
+          ? "midi-node"
+          : "plugin-node",
       x: event.clientX,
       y: event.clientY,
       targetId: node.id,

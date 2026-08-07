@@ -12,6 +12,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_core/juce_core.h>
 
+#include "MidiTypes.h"
 #include "ParameterTypes.h"
 
 namespace patchtray {
@@ -21,14 +22,26 @@ using PluginHandle = std::shared_ptr<HostedPlugin>;
 
 enum class NodeKind {
     Input,
+    MidiInput,
     Plugin,
     Output,
+};
+
+enum class ConnectionKind {
+    Audio,
+    Midi,
 };
 
 struct CompiledRoute {
     std::size_t source_node{};
     int source_channel{};
     int target_channel{};
+};
+
+struct CompiledMidiRoute {
+    std::size_t source_node{};
+    std::size_t source_index{};
+    std::uint16_t channel_mask{0xffffu};
 };
 
 enum class DeviceBindingMode {
@@ -58,12 +71,14 @@ struct CompiledDeviceOutput {
 };
 
 struct Connection {
+    ConnectionKind kind{ConnectionKind::Audio};
     juce::String source_node_id;
     std::string source_node_id_str;
     int source_channel{};
     juce::String target_node_id;
     std::string target_node_id_str;
     int target_channel{};
+    std::uint16_t midi_channel_mask{0xffffu};
 };
 
 struct NodeState {
@@ -77,10 +92,17 @@ struct NodeState {
     bool bypassed{};
     bool muted{};
     DeviceBinding device_binding;
+    MidiBinding midi_binding;
     int num_inputs{};
     int num_outputs{};
+    bool accepts_midi{};
+    bool produces_midi{};
+    bool is_midi_effect{};
+    bool supports_mpe{};
     std::atomic<bool> failed{false};
+    std::atomic<bool> midi_panic_required{false};
     juce::AudioPluginInstance* plugin{};
+    std::shared_ptr<MidiSourceHandle> midi_source;
 
     NodeState() = default;
     NodeState(const NodeState& other) {
@@ -94,10 +116,19 @@ struct NodeState {
         bypassed = other.bypassed;
         muted = other.muted;
         device_binding = other.device_binding;
+        midi_binding = other.midi_binding;
         num_inputs = other.num_inputs;
         num_outputs = other.num_outputs;
+        accepts_midi = other.accepts_midi;
+        produces_midi = other.produces_midi;
+        is_midi_effect = other.is_midi_effect;
+        supports_mpe = other.supports_mpe;
         failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
+        midi_panic_required.store(
+            other.midi_panic_required.load(std::memory_order_acquire),
+            std::memory_order_release);
         plugin = other.plugin;
+        midi_source = other.midi_source;
     }
     NodeState& operator=(const NodeState& other) {
         if (this != &other) {
@@ -111,10 +142,19 @@ struct NodeState {
             bypassed = other.bypassed;
             muted = other.muted;
             device_binding = other.device_binding;
+            midi_binding = other.midi_binding;
             num_inputs = other.num_inputs;
             num_outputs = other.num_outputs;
+            accepts_midi = other.accepts_midi;
+            produces_midi = other.produces_midi;
+            is_midi_effect = other.is_midi_effect;
+            supports_mpe = other.supports_mpe;
             failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
+            midi_panic_required.store(
+                other.midi_panic_required.load(std::memory_order_acquire),
+                std::memory_order_release);
             plugin = other.plugin;
+            midi_source = other.midi_source;
         }
         return *this;
     }
@@ -129,10 +169,19 @@ struct NodeState {
         bypassed = other.bypassed;
         muted = other.muted;
         device_binding = std::move(other.device_binding);
+        midi_binding = std::move(other.midi_binding);
         num_inputs = other.num_inputs;
         num_outputs = other.num_outputs;
+        accepts_midi = other.accepts_midi;
+        produces_midi = other.produces_midi;
+        is_midi_effect = other.is_midi_effect;
+        supports_mpe = other.supports_mpe;
         failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
+        midi_panic_required.store(
+            other.midi_panic_required.load(std::memory_order_acquire),
+            std::memory_order_release);
         plugin = other.plugin;
+        midi_source = std::move(other.midi_source);
     }
     NodeState& operator=(NodeState&& other) noexcept {
         if (this != &other) {
@@ -146,10 +195,19 @@ struct NodeState {
             bypassed = other.bypassed;
             muted = other.muted;
             device_binding = std::move(other.device_binding);
+            midi_binding = std::move(other.midi_binding);
             num_inputs = other.num_inputs;
             num_outputs = other.num_outputs;
+            accepts_midi = other.accepts_midi;
+            produces_midi = other.produces_midi;
+            is_midi_effect = other.is_midi_effect;
+            supports_mpe = other.supports_mpe;
             failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
+            midi_panic_required.store(
+                other.midi_panic_required.load(std::memory_order_acquire),
+                std::memory_order_release);
             plugin = other.plugin;
+            midi_source = std::move(other.midi_source);
         }
         return *this;
     }
@@ -162,6 +220,9 @@ struct GraphSnapshot {
     std::vector<Connection> connections;
     std::unordered_map<std::string, std::size_t> node_index;
     std::vector<std::vector<CompiledRoute>> incoming_routes;
+    std::vector<std::vector<CompiledMidiRoute>> incoming_midi_routes;
+    std::vector<std::shared_ptr<MidiSourceHandle>> midi_sources;
+    std::vector<int> midi_source_index_by_node;
     // Per-node input local-channel -> dense callback slot. Empty for all
     // non-input nodes.
     std::vector<std::vector<int>> compiled_input_slots;
@@ -169,6 +230,8 @@ struct GraphSnapshot {
     std::vector<CompiledDeviceOutput> compiled_device_outputs;
     std::vector<std::unique_ptr<juce::AudioBuffer<float>>> output_buffers;
     std::vector<std::unique_ptr<juce::AudioBuffer<float>>> input_buffers;
+    std::vector<std::unique_ptr<juce::MidiBuffer>> midi_source_buffers;
+    std::vector<std::unique_ptr<juce::MidiBuffer>> midi_work_buffers;
     int total_latency_samples{};
     int max_block_size{};
     std::uint64_t device_layout_generation{};
@@ -183,10 +246,15 @@ struct GraphSnapshot {
         connections = std::move(other.connections);
         node_index = std::move(other.node_index);
         incoming_routes = std::move(other.incoming_routes);
+        incoming_midi_routes = std::move(other.incoming_midi_routes);
+        midi_sources = std::move(other.midi_sources);
+        midi_source_index_by_node = std::move(other.midi_source_index_by_node);
         compiled_input_slots = std::move(other.compiled_input_slots);
         compiled_device_outputs = std::move(other.compiled_device_outputs);
         output_buffers = std::move(other.output_buffers);
         input_buffers = std::move(other.input_buffers);
+        midi_source_buffers = std::move(other.midi_source_buffers);
+        midi_work_buffers = std::move(other.midi_work_buffers);
         total_latency_samples = other.total_latency_samples;
         max_block_size = other.max_block_size;
         device_layout_generation = other.device_layout_generation;
@@ -199,10 +267,15 @@ struct GraphSnapshot {
             connections = std::move(other.connections);
             node_index = std::move(other.node_index);
             incoming_routes = std::move(other.incoming_routes);
+            incoming_midi_routes = std::move(other.incoming_midi_routes);
+            midi_sources = std::move(other.midi_sources);
+            midi_source_index_by_node = std::move(other.midi_source_index_by_node);
             compiled_input_slots = std::move(other.compiled_input_slots);
             compiled_device_outputs = std::move(other.compiled_device_outputs);
             output_buffers = std::move(other.output_buffers);
             input_buffers = std::move(other.input_buffers);
+            midi_source_buffers = std::move(other.midi_source_buffers);
+            midi_work_buffers = std::move(other.midi_work_buffers);
             total_latency_samples = other.total_latency_samples;
             max_block_size = other.max_block_size;
             device_layout_generation = other.device_layout_generation;

@@ -1,11 +1,14 @@
 #include "AudioEngineCallback.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdint>
+#include <limits>
+#include <thread>
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_core/juce_core.h>
@@ -114,6 +117,63 @@ void apply_gain_and_meter(float* data,
     rms = std::sqrt(sum_squares / static_cast<double>(numSamples));
 }
 
+void inject_midi_panic(juce::MidiBuffer& buffer,
+                       std::uint16_t channel_mask) {
+    for (int channel = 0; channel < 16; ++channel) {
+        if ((channel_mask & static_cast<std::uint16_t>(1u << channel)) == 0) {
+            continue;
+        }
+        const std::uint8_t status = static_cast<std::uint8_t>(0xb0u + channel);
+        const std::uint8_t sustain_off[3]{status, 64u, 0u};
+        const std::uint8_t all_notes_off[3]{status, 123u, 0u};
+        const std::uint8_t all_sound_off[3]{status, 120u, 0u};
+        buffer.addEvent(sustain_off, 3, 0);
+        buffer.addEvent(all_notes_off, 3, 0);
+        buffer.addEvent(all_sound_off, 3, 0);
+    }
+}
+
+bool midi_channel_allowed(const juce::MidiMessageMetadata& metadata,
+                          std::uint16_t channel_mask) noexcept {
+    if (metadata.numBytes <= 0 || metadata.data == nullptr) return false;
+    const auto status = metadata.data[0];
+    if (status < 0x80u) return false;
+    if (status >= 0xf0u) return true;
+    const auto channel = static_cast<unsigned>(status & 0x0fu);
+    return (channel_mask & static_cast<std::uint16_t>(1u << channel)) != 0;
+}
+
+bool midi_buffer_fits_short_message_budget(const juce::MidiBuffer& buffer,
+                                           std::size_t maximum_bytes,
+                                           std::size_t* used_bytes = nullptr) noexcept {
+    std::size_t total = 0;
+    for (const auto metadata : buffer) {
+        // Phase one intentionally carries MIDI 1.0 short messages only. A
+        // plug-in that introduces SysEx is stopped before its scratch buffer
+        // can keep growing on subsequent callbacks.
+        if (metadata.data == nullptr || metadata.numBytes <= 0 ||
+            metadata.numBytes > 3) {
+            return false;
+        }
+        const auto event_bytes = static_cast<std::size_t>(metadata.numBytes) + 6u;
+        if (total > maximum_bytes || event_bytes > maximum_bytes - total) {
+            return false;
+        }
+        total += event_bytes;
+    }
+    if (used_bytes != nullptr) *used_bytes = total;
+    return true;
+}
+
+void reset_midi_timing(GraphSnapshot* graph) noexcept {
+    if (graph == nullptr) return;
+    for (const auto& source : graph->midi_sources) {
+        if (!source) continue;
+        source->discard_queued();
+        source->request_panic();
+    }
+}
+
 }  // namespace
 
 AudioEngineCallback::AudioEngineCallback(TelemetryFIFOBase& telemetry_fifo,
@@ -134,11 +194,21 @@ void AudioEngineCallback::set_graph_snapshot(GraphSnapshot* snapshot) noexcept {
 }
 
 void AudioEngineCallback::set_session_ready(bool ready) noexcept {
-    session_ready_.store(ready, std::memory_order_release);
+    session_ready_.store(ready, std::memory_order_seq_cst);
 }
 
 bool AudioEngineCallback::session_ready() const noexcept {
-    return session_ready_.load(std::memory_order_acquire);
+    return session_ready_.load(std::memory_order_seq_cst);
+}
+
+bool AudioEngineCallback::wait_until_quiescent(
+    std::chrono::milliseconds timeout) const noexcept {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (callbacks_in_flight_.load(std::memory_order_seq_cst) != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
 }
 
 void AudioEngineCallback::set_device_layout(const DeviceIoLayout& layout) noexcept {
@@ -151,6 +221,7 @@ void AudioEngineCallback::set_device_layout(const DeviceIoLayout& layout) noexce
 }
 
 void AudioEngineCallback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
+    reset_midi_timing(graph_snapshot_.load(std::memory_order_acquire));
     const double sr = device != nullptr ? device->getCurrentSampleRate() : 0.0;
     const int bs = device != nullptr ? device->getCurrentBufferSizeSamples() : 0;
     sample_rate_.store(sr, std::memory_order_release);
@@ -191,7 +262,8 @@ void AudioEngineCallback::audioDeviceStopped() {
     // process even one buffer through plug-ins prepared for the old format.
     // The message thread explicitly re-enables the session only after every
     // hosted instance has completed its in-place reprepare.
-    session_ready_.store(false, std::memory_order_release);
+    session_ready_.store(false, std::memory_order_seq_cst);
+    reset_midi_timing(graph_snapshot_.load(std::memory_order_acquire));
     sample_rate_.store(0.0, std::memory_order_release);
     buffer_size_.store(0, std::memory_order_release);
     input_channels_.store(0, std::memory_order_release);
@@ -212,7 +284,8 @@ void AudioEngineCallback::audioDeviceError(const juce::String&) {
     // A driver error may be followed by callbacks before the control-thread
     // watchdog observes it. Apply the same immediate transition mute as the
     // normal stopped lifecycle.
-    session_ready_.store(false, std::memory_order_release);
+    session_ready_.store(false, std::memory_order_seq_cst);
+    reset_midi_timing(graph_snapshot_.load(std::memory_order_acquire));
     device_error_.store(true, std::memory_order_release);
 }
 
@@ -221,7 +294,14 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
                                                            float* const* outputChannelData,
                                                            int numOutputChannels,
                                                            int numSamples,
-                                                           const juce::AudioIODeviceCallbackContext&) {
+                                                           const juce::AudioIODeviceCallbackContext& context) {
+    callbacks_in_flight_.fetch_add(1, std::memory_order_seq_cst);
+    struct InFlightGuard {
+        std::atomic<std::uint32_t>& count;
+        ~InFlightGuard() {
+            count.fetch_sub(1, std::memory_order_seq_cst);
+        }
+    } in_flight_guard{callbacks_in_flight_};
     // FTZ/DAZ floating-point mode is thread-local on Windows. Enabling it in
     // the engine constructor affects the message thread only; hosted VST DSP
     // runs here on the ASIO callback thread. Reverb/delay/modulation tails can
@@ -260,7 +340,7 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     // device, layout, format, or graph. Silence is mandatory here: falling
     // through to the legacy no-graph passthrough would expose live hardware
     // while the snapshot and dense callback layout disagree.
-    if (!session_ready_.load(std::memory_order_acquire)) {
+    if (!session_ready_.load(std::memory_order_seq_cst)) {
         for (int ch = 0; ch < numOutputChannels; ++ch) {
             if (auto* out = outputChannelData != nullptr ? outputChannelData[ch] : nullptr) {
                 juce::FloatVectorOperations::clear(out, numSamples);
@@ -378,8 +458,18 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
 
     if (has_graph) {
         const auto graph_generation = graph->generation;
+        const auto monotonic_now = midi_monotonic_time_ns();
+        std::uint64_t block_start_ns = monotonic_now;
+        if (context.hostTimeNs != nullptr) {
+            const auto host_ns = *context.hostTimeNs;
+            const auto distance = host_ns > monotonic_now ? host_ns - monotonic_now
+                                                          : monotonic_now - host_ns;
+            if (distance <= 60'000'000'000ULL) block_start_ns = host_ns;
+        }
         process_graph(*graph, inputChannelData, numInputChannels,
-                      outputChannelData, numOutputChannels, numSamples, input_gain);
+                      outputChannelData, numOutputChannels, numSamples, input_gain,
+                      block_start_ns,
+                      sample_rate_.load(std::memory_order_relaxed));
         // This is deliberately the final access associated with this graph.
         // A release store proves that this non-reentrant callback has finished
         // every use of this and all older published generations.
@@ -499,19 +589,38 @@ std::uint64_t AudioEngineCallback::completed_callback_count() const noexcept {
     return completed_callback_count_.load(std::memory_order_acquire);
 }
 
+#if PATCHTRAY_NATIVE_TESTS
+void AudioEngineCallback::process_graph_for_test(GraphSnapshot& graph,
+                                                 int numSamples,
+                                                 std::uint64_t blockStartNs,
+                                                 double sampleRate) noexcept {
+    process_graph(graph, nullptr, 0, nullptr, 0, numSamples, 1.0f,
+                  blockStartNs, sampleRate);
+}
+#endif
+
 void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                                         const float* const* inputChannelData,
                                         int numInputChannels,
                                         float* const* outputChannelData,
                                         int numOutputChannels,
                                         int numSamples,
-                                        float input_gain) noexcept {
+                                        float input_gain,
+                                        std::uint64_t block_start_ns,
+                                        double sample_rate) noexcept {
     // Graph buffers are allocated off the audio thread. A later device switch
     // may report a larger block than the snapshot was built for; do not let
     // AudioBuffer::setSize allocate (or throw into this noexcept callback).
     // Outputs were already cleared by the caller, so the safe fallback is one
     // silent block until the control thread republishes a compatible graph.
     if (numSamples <= 0 || numSamples > graph.max_block_size) {
+        return;
+    }
+    const auto node_count = graph.nodes.size();
+    if (graph.input_buffers.size() < node_count ||
+        graph.output_buffers.size() < node_count ||
+        graph.incoming_routes.size() < node_count ||
+        graph.midi_source_buffers.size() < graph.midi_sources.size()) {
         return;
     }
 
@@ -524,10 +633,81 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                     numInputChannels, numOutputChannels, numSamples);
     }
 
-    juce::MidiBuffer midi;
+    // Device callbacks should report an ordinary audio rate. Sanitize hostile
+    // or corrupt values before the floating-point result is converted to an
+    // integer timestamp (converting NaN/Inf is undefined in C++).
+    const auto safe_sample_rate =
+        std::isfinite(sample_rate) && sample_rate >= 1'000.0 &&
+                sample_rate <= 1'000'000.0
+            ? sample_rate
+            : 48'000.0;
+    const auto block_duration_ns = static_cast<std::uint64_t>(
+        std::ceil(static_cast<double>(numSamples) * 1'000'000'000.0 /
+                  safe_sample_rate));
+    const auto block_end_ns = block_duration_ns >
+            std::numeric_limits<std::uint64_t>::max() - block_start_ns
+        ? std::numeric_limits<std::uint64_t>::max()
+        : block_start_ns + block_duration_ns;
+
+    // Drain each physical source at most once. A global budget bounds callback
+    // work under simultaneous USB bursts; the rotating start avoids starving
+    // later sources while their fixed FIFOs absorb the remainder.
+    const auto source_count = graph.midi_sources.size();
+    const auto source_start = source_count == 0
+                                  ? 0
+                                  : midi_source_drain_cursor_ % source_count;
+    std::size_t total_drained = 0;
+    for (std::size_t offset = 0; offset < source_count; ++offset) {
+        const auto source_index = (source_start + offset) % source_count;
+        if (graph.midi_source_buffers[source_index] == nullptr) continue;
+        auto& source_buffer = *graph.midi_source_buffers[source_index];
+        source_buffer.clear();
+        const auto& source = graph.midi_sources[source_index];
+        if (!source) continue;
+
+        try {
+            if (source->consume_panic_request()) {
+                source->discard_queued();
+                inject_midi_panic(source_buffer, 0xffffu);
+                continue;
+            }
+            if (total_drained >= safety_limits::kMidiEventsPerBlock) continue;
+
+            const auto source_budget = std::min(
+                safety_limits::kMidiEventsPerSourcePerBlock,
+                safety_limits::kMidiEventsPerBlock - total_drained);
+            std::size_t drained = 0;
+            MidiPacket packet;
+            while (drained < source_budget && source->peek(packet)) {
+                if (packet.timestamp_ns >= block_end_ns) break;
+                source->pop();
+                const auto delta_ns = packet.timestamp_ns > block_start_ns
+                                          ? packet.timestamp_ns - block_start_ns
+                                          : 0;
+                const auto sample_offset = std::clamp(
+                    static_cast<int>(static_cast<double>(delta_ns) *
+                                     safe_sample_rate / 1'000'000'000.0),
+                    0, numSamples - 1);
+                source_buffer.addEvent(packet.data.data(), packet.size,
+                                       sample_offset);
+                ++drained;
+            }
+            total_drained += drained;
+        } catch (...) {
+            source_buffer.clear();
+            source->request_panic();
+        }
+    }
+    if (source_count != 0) {
+        midi_source_drain_cursor_ = (source_start + 1) % source_count;
+    }
 
     for (std::size_t i = 0; i < graph.nodes.size(); ++i) {
         auto& node = graph.nodes[i];
+        if (graph.input_buffers[i] == nullptr ||
+            graph.output_buffers[i] == nullptr) {
+            return;
+        }
         auto& in_buf = *graph.input_buffers[i];
         auto& out_buf = *graph.output_buffers[i];
         in_buf.setSize(in_buf.getNumChannels(), numSamples, false, false, true);
@@ -538,13 +718,17 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
         out_buf.clear();
 
         if (node.kind == NodeKind::Input) {
+            if (i >= graph.compiled_input_slots.size()) continue;
             // --- Diagnostic: log first-call input node channel mapping. ---
             if (pg_n == 1) {
                 RT_DBG_LOGF("  input node[%zu]: copying min(numIn=%d, num_out=%d) channels",
                             i, numInputChannels, node.num_outputs);
             }
             const auto& slots = graph.compiled_input_slots[i];
-            for (int ch = 0; ch < node.num_outputs && ch < static_cast<int>(slots.size()); ++ch) {
+            for (int ch = 0;
+                 ch < node.num_outputs &&
+                 ch < static_cast<int>(slots.size()) &&
+                 ch < out_buf.getNumChannels(); ++ch) {
                 const int slot = slots[static_cast<std::size_t>(ch)];
                 if (slot >= 0 && slot < numInputChannels && inputChannelData != nullptr && inputChannelData[slot] != nullptr) {
                     copy_with_gain(out_buf.getWritePointer(ch), inputChannelData[slot], workSamples, input_gain);
@@ -556,12 +740,88 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
             continue;
         }
 
+        if (node.kind == NodeKind::MidiInput) {
+            continue;
+        }
+
         for (const auto& route : graph.incoming_routes[i]) {
+            if (route.source_node >= graph.output_buffers.size() ||
+                graph.output_buffers[route.source_node] == nullptr ||
+                route.source_channel < 0 || route.target_channel < 0) {
+                continue;
+            }
             auto& src = *graph.output_buffers[route.source_node];
+            if (route.source_channel >= src.getNumChannels() ||
+                route.target_channel >= in_buf.getNumChannels()) {
+                continue;
+            }
             in_buf.addFrom(route.target_channel, 0, src, route.source_channel, 0, workSamples);
         }
 
         if (node.kind == NodeKind::Plugin) {
+            if (i >= graph.midi_work_buffers.size() ||
+                graph.midi_work_buffers[i] == nullptr ||
+                i >= graph.incoming_midi_routes.size()) {
+                node.failed.store(true, std::memory_order_release);
+                out_buf.clear();
+                continue;
+            }
+            auto& midi = *graph.midi_work_buffers[i];
+            midi.clear();
+            try {
+                std::array<juce::MidiBufferIterator,
+                           safety_limits::kMidiInputNodes> cursors{};
+                std::array<juce::MidiBufferIterator,
+                           safety_limits::kMidiInputNodes> ends{};
+                std::array<std::uint16_t,
+                           safety_limits::kMidiInputNodes> channel_masks{};
+                std::size_t stream_count = 0;
+                for (const auto& route : graph.incoming_midi_routes[i]) {
+                    if (stream_count >= cursors.size() ||
+                        route.source_index >= graph.midi_source_buffers.size() ||
+                        graph.midi_source_buffers[route.source_index] == nullptr) {
+                        continue;
+                    }
+                    const auto& source_buffer =
+                        *graph.midi_source_buffers[route.source_index];
+                    cursors[stream_count] = source_buffer.cbegin();
+                    ends[stream_count] = source_buffer.cend();
+                    channel_masks[stream_count] = route.channel_mask;
+                    ++stream_count;
+                }
+
+                // Each source is already ordered. This bounded k-way merge
+                // keeps MidiBuffer on its append path instead of repeatedly
+                // inserting into the middle of a large fan-in buffer.
+                for (;;) {
+                    std::size_t selected = stream_count;
+                    int selected_sample = 0;
+                    for (std::size_t stream = 0; stream < stream_count; ++stream) {
+                        while (cursors[stream] != ends[stream] &&
+                               !midi_channel_allowed(*cursors[stream],
+                                                     channel_masks[stream])) {
+                            ++cursors[stream];
+                        }
+                        if (cursors[stream] == ends[stream]) continue;
+                        const auto metadata = *cursors[stream];
+                        if (selected == stream_count ||
+                            metadata.samplePosition < selected_sample) {
+                            selected = stream;
+                            selected_sample = metadata.samplePosition;
+                        }
+                    }
+                    if (selected == stream_count) break;
+                    const auto metadata = *cursors[selected];
+                    midi.addEvent(metadata.data, metadata.numBytes,
+                                  metadata.samplePosition);
+                    ++cursors[selected];
+                }
+            } catch (...) {
+                node.failed.store(true, std::memory_order_release);
+                out_buf.clear();
+                midi.clear();
+                continue;
+            }
             if (!node.muted) {
                 const int copy_channels = std::min(in_buf.getNumChannels(), out_buf.getNumChannels());
                 for (int ch = 0; ch < copy_channels; ++ch) {
@@ -570,7 +830,30 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                 if (!node.bypassed && !node.failed.load(std::memory_order_acquire) &&
                     node.plugin != nullptr && !node.plugin->isSuspended()) {
                     try {
-                        node.plugin->processBlock(out_buf, midi);
+                        if (node.midi_panic_required.exchange(
+                                false, std::memory_order_acq_rel)) {
+                            inject_midi_panic(midi, 0xffffu);
+                        }
+
+                        std::size_t input_midi_bytes = 0;
+                        if (!midi_buffer_fits_short_message_budget(
+                                midi, std::numeric_limits<std::size_t>::max(),
+                                &input_midi_bytes)) {
+                            node.failed.store(true, std::memory_order_release);
+                            out_buf.clear();
+                        } else {
+                            node.plugin->processBlock(out_buf, midi);
+                            const auto maximum_returned_bytes =
+                                input_midi_bytes +
+                                safety_limits::kMidiPluginOutputEventsPerBlock *
+                                    safety_limits::kMidiBufferBytesPerShortEvent;
+                            if (!midi_buffer_fits_short_message_budget(
+                                    midi, maximum_returned_bytes)) {
+                                node.failed.store(true,
+                                                  std::memory_order_release);
+                                out_buf.clear();
+                            }
+                        }
                     } catch (...) {
                         node.failed.store(true, std::memory_order_release);
                         out_buf.clear();
@@ -593,7 +876,8 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
         if (outputChannelData == nullptr || output.callback_slot < 0 ||
             output.callback_slot >= numOutputChannels ||
             outputChannelData[output.callback_slot] == nullptr ||
-            output.node >= graph.output_buffers.size()) {
+            output.node >= graph.output_buffers.size() ||
+            graph.output_buffers[output.node] == nullptr) {
             continue;
         }
         auto& src = *graph.output_buffers[output.node];

@@ -33,6 +33,17 @@ const PORT_BASE_CLASS =
 const PLUGIN_FOOTER_PORT_CLASS =
   "group !w-3 !h-3 !min-w-0 !min-h-0 !rounded-none !bg-transparent !border-0 !shadow-none !cursor-pointer !overflow-visible !opacity-100";
 
+const MIDI_PORT_CLASS =
+  "!h-3 !w-3 !rounded-none !border !border-[#ff9f43] !bg-[#0f0e12] !shadow-none !opacity-100 !rotate-45 hover:!bg-[#ff9f43]";
+
+const MIDI_PORT_ANCHOR_CLASS =
+  "group !min-w-0 !min-h-0 !rounded-none !border-0 !bg-transparent !shadow-none !overflow-visible !opacity-100";
+
+const DETAILED_MIDI_PORT_HALF_SIZE = 6;
+const DETAILED_MIDI_PORT_TIP_RADIUS = DETAILED_MIDI_PORT_HALF_SIZE * Math.SQRT2;
+const DETAILED_MIDI_INPUT_HANDLE_LEFT =
+  -1 - DETAILED_MIDI_PORT_TIP_RADIUS;
+
 function JackInner() {
   return <span className="w-1 h-1 rounded-none bg-[#0f0e12] block pointer-events-none" />;
 }
@@ -47,6 +58,29 @@ function PluginFooterJack({ side }: { side: "left" | "right" }) {
     >
       <JackInner />
     </span>
+  );
+}
+
+function MidiPortVisual({
+  anchorAtLeftTip = false,
+  overview = false,
+  side,
+}: {
+  anchorAtLeftTip?: boolean;
+  overview?: boolean;
+  side: "left" | "right";
+}) {
+  const halfSize = overview ? 8 : 6;
+  const left = anchorAtLeftTip ? halfSize * (Math.SQRT2 - 1) : -halfSize;
+  return (
+    <span
+      data-midi-port-visual
+      aria-hidden="true"
+      className={`${MIDI_PORT_CLASS} ${anchorAtLeftTip ? "pointer-events-auto" : "pointer-events-none"} absolute top-0 block group-hover:!bg-[#ff9f43] ${
+        overview ? "!h-4 !w-4" : ""
+      }`}
+      style={side === "left" ? { left: `${left}px` } : { right: `-${halfSize}px` }}
+    />
   );
 }
 
@@ -249,6 +283,44 @@ function EditableNodeLabel({
 }
 
 const OVERVIEW_PORT_CLASS = `${PORT_BASE_CLASS} semantic-node-port !w-4 !h-4 !cursor-default`;
+const OVERVIEW_MIDI_PORT_CLASS = `${MIDI_PORT_CLASS} semantic-node-port !w-4 !h-4 !cursor-default`;
+
+function SemanticAudioPorts({
+  hasInput,
+  hasOutput,
+}: {
+  hasInput: boolean;
+  hasOutput: boolean;
+}) {
+  return (
+    <>
+      {hasInput && (
+        <Handle
+          id="in-stereo"
+          type="target"
+          position={Position.Left}
+          isConnectable={false}
+          className={OVERVIEW_PORT_CLASS}
+          style={{ left: "-8px", top: "50%", transform: "translateY(-50%)" }}
+        >
+          <JackInner />
+        </Handle>
+      )}
+      {hasOutput && (
+        <Handle
+          id="out-stereo"
+          type="source"
+          position={Position.Right}
+          isConnectable={false}
+          className={OVERVIEW_PORT_CLASS}
+          style={{ right: "-8px", top: "50%", transform: "translateY(-50%)" }}
+        >
+          <JackInner />
+        </Handle>
+      )}
+    </>
+  );
+}
 
 function SemanticPluginActions({ id, data }: { id: string; data: PatchNodeData }) {
   const actions = [
@@ -294,11 +366,12 @@ function SemanticPluginActions({ id, data }: { id: string; data: PatchNodeData }
   ];
 
   return (
-    <div
+    <footer
       className="semantic-node-footer semantic-node-actions nodrag nopan"
       role="toolbar"
       aria-label={`plugin controls for ${data.label}`}
     >
+      <SemanticAudioPorts hasInput hasOutput />
       {actions.map((action) => (
         <button
           key={action.id}
@@ -320,7 +393,7 @@ function SemanticPluginActions({ id, data }: { id: string; data: PatchNodeData }
           {action.label}
         </button>
       ))}
-    </div>
+    </footer>
   );
 }
 
@@ -335,8 +408,11 @@ function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
   const status = describeNodeStatus(data);
   const type = nodeTypeLabel(data.type);
   const binding = nodeBindingSummary(data);
-  const hasInput = data.type !== "input";
-  const hasOutput = data.type !== "output";
+  const hasAudioInput = data.type === "plugin" || data.type === "output";
+  const hasAudioOutput = data.type === "plugin" || data.type === "input";
+  const hasMidiOutput = data.type === "midi_input";
+  const hasMidiInput = data.type === "plugin" && data.midiCapabilities?.status === "ready" && data.midiCapabilities.accepts_midi === true;
+  const deviceChannels = data.selectedChannels ?? data.device_binding?.channels ?? [];
 
   useEffect(() => {
     // The semantic card replaces a differently sized edit card. Refresh once
@@ -353,33 +429,19 @@ function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
       data-overview-node
       data-node-kind={data.type}
       data-binding-invalid={data.bindingError ? "true" : undefined}
-      className={`node-card semantic-node-card relative flex flex-col select-none ${data.bindingError ? "!border-[#ef4444]" : ""}`}
+      className={`node-card semantic-node-card relative select-none ${data.bindingError ? "!border-[#ef4444]" : ""}`}
       role="group"
       aria-label={accessibleNodeLabel(data)}
     >
-      {hasInput && (
+      {hasMidiOutput && (
         <Handle
-          id="in-stereo"
-          type="target"
-          position={Position.Left}
-          isConnectable={false}
-          className={OVERVIEW_PORT_CLASS}
-          style={{ left: "-8px", top: "50%", transform: "translateY(-50%)" }}
-        >
-          <JackInner />
-        </Handle>
-      )}
-      {hasOutput && (
-        <Handle
-          id="out-stereo"
+          id="out-midi"
           type="source"
           position={Position.Right}
           isConnectable={false}
-          className={OVERVIEW_PORT_CLASS}
-          style={{ right: "-8px", top: "50%", transform: "translateY(-50%)" }}
-        >
-          <JackInner />
-        </Handle>
+          className={OVERVIEW_MIDI_PORT_CLASS}
+          style={{ right: "-10px", top: "calc(50% - 8px)", transform: "none" }}
+        />
       )}
       <button
         type="button"
@@ -404,33 +466,56 @@ function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
             zoomToNode(id);
           }
         }}
-        className="node-zoom-summary-button w-full cursor-grab bg-transparent text-left outline-none active:cursor-grabbing"
-      >
+        className="node-zoom-summary-button cursor-grab bg-transparent outline-none active:cursor-grabbing"
+      />
+      <header className="semantic-node-header" data-semantic-node-header>
         <span className="node-zoom-summary-heading">
           <span className="semantic-status-mark" data-status-tone={status.tone} aria-hidden="true" />
           <span className="node-zoom-summary-title">{data.label}</span>
         </span>
+      </header>
+      <section className="semantic-node-body" data-semantic-node-body>
+        {hasMidiInput && (
+          <Handle
+            id="in-midi"
+            type="target"
+            position={Position.Left}
+            isConnectable={false}
+            className={`${MIDI_PORT_ANCHOR_CLASS} semantic-node-port !h-4 !w-4 !cursor-default`}
+            style={{ left: "-2px", top: "calc(50% - 8px)", transform: "none" }}
+            data-semantic-midi-port
+            aria-label="MIDI input"
+          >
+            <MidiPortVisual overview side="left" />
+          </Handle>
+        )}
         <span className="node-zoom-summary-meta">
           <span>{type}</span>
           <span aria-hidden="true">·</span>
           <span className="semantic-status-text" data-status-tone={status.tone}>{status.label}</span>
         </span>
         <span className="node-zoom-summary-binding">{binding}</span>
-      </button>
+      </section>
       {data.type === "plugin" ? (
         <SemanticPluginActions id={id} data={data} />
-      ) : (
-        <div
+      ) : data.type === "input" || data.type === "output" ? (
+        <footer
           data-semantic-node-meter={data.type}
+          data-channel-count={deviceChannels.length}
           className="semantic-node-footer semantic-node-meter"
           role="img"
           aria-label={`${data.label} channel levels`}
         >
+          <SemanticAudioPorts hasInput={hasAudioInput} hasOutput={hasAudioOutput} />
           <DeviceChannelMeters
             direction={data.type === "input" ? "input" : "output"}
-            channels={data.selectedChannels ?? data.device_binding?.channels ?? []}
+            channels={deviceChannels}
           />
-        </div>
+        </footer>
+      ) : (
+        <footer className="semantic-node-footer semantic-node-activity">
+          activity: {data.midiActivity?.recent_message_count ?? 0} recent · overflow: {data.midiActivity?.overflow_count ?? 0}
+        </footer>
       )}
     </div>
   );
@@ -444,6 +529,7 @@ export function PatchNode(props: NodeProps<Node<PatchNodeData>>) {
 function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>>) {
   const isInput = data.type === "input";
   const isOutput = data.type === "output";
+  const isMidiInput = data.type === "midi_input";
   const updateNodeInternals = useUpdateNodeInternals();
   const { selectNode } = useGraphZoom();
   const selectFocusedNode = () => {
@@ -498,7 +584,92 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
     data.driverName,
     data.portType,
     data.selectedChannels,
+    data.midiStatus,
+    data.midi_binding?.identifier,
+    data.midiCapabilities?.status,
+    data.midiCapabilities?.accepts_midi,
   ]);
+
+  if (isMidiInput) {
+    const bound = data.midi_binding;
+    const status = data.midiStatus === "connected"
+      ? "connected"
+      : data.midiStatus === "opening" || data.midiStatus === "reconnecting"
+        ? "opening"
+        : data.midiStatus === "error"
+          ? "error"
+          : "missing";
+    const inputs = data.midiInputs ?? [];
+    const boundInCatalog = inputs.some((input) => input.identifier === bound?.identifier);
+    const count = data.midiActivity?.recent_message_count ?? 0;
+    const overflow = data.midiActivity?.overflow_count ?? 0;
+    return (
+      <div
+        className="node-card relative flex w-[300px] select-none flex-col"
+        data-node-kind="midi_input"
+        role="group"
+        aria-label={accessibleNodeLabel(data)}
+        onFocusCapture={selectFocusedNode}
+      >
+        <div className="node-header flex items-center gap-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] px-3 py-2 cursor-grab active:cursor-grabbing">
+          <span className="h-2 w-2 rotate-45 border border-[#ff9f43] bg-[#0f0e12]" aria-hidden="true" />
+          <EditableNodeLabel label={data.label} nodeId={id} selected={!!selected} commandRename onRename={(label) => data.onRename?.(id, label)} />
+        </div>
+        <div className="flex flex-col gap-3 px-3 py-3 font-mono text-[11px]">
+          <label className="nodrag flex flex-col gap-1 text-[#b2b2b2]">
+            source
+            <select
+              aria-label={`midi source for ${data.label}`}
+              value={bound?.identifier ?? ""}
+              onChange={(event) => {
+                const input = inputs.find((candidate) => candidate.identifier === event.target.value);
+                if (input) data.onMidiBindingChange?.(id, input);
+              }}
+              className="nowheel h-8 w-full border border-[#e5e5e5]/20 bg-[#0f0e12] px-2 text-[11px] text-[#f5f5f5] outline-none focus:border-[#ff6600]"
+            >
+              {bound && !boundInCatalog && (
+                <option value={bound.identifier}>{bound.name} [ missing ]</option>
+              )}
+              {inputs.map((input) => (
+                <option key={input.identifier} value={input.identifier}>
+                  {input.name}{input.available ? "" : " [ unavailable ]"}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div>
+            <span className="block text-[#b2b2b2]">status</span>
+            <span data-midi-source-status={`[ ${status} ]`} className={status === "connected" ? "text-[#00ff66]" : status === "error" ? "text-[#ef4444]" : "text-[#ff9f43]"}>
+              [ {status} ]
+            </span>
+            {data.midiErrorCode && <span className="ml-2 text-[#ef4444]">{data.midiErrorCode}</span>}
+          </div>
+          <div aria-live="polite" data-midi-activity-text className="border-t border-[#e5e5e5]/10 pt-2 text-[#b2b2b2]">
+            activity: {count > 0 ? `${count} recent message${count === 1 ? "" : "s"}` : "idle"}
+            <span className={overflow > 0 ? "block text-[#ef4444]" : "block"}>overflow: {overflow}</span>
+          </div>
+          <div className="relative flex items-center justify-between border-t border-[#e5e5e5]/10 pt-2">
+            <button
+              type="button"
+              className="nodrag text-[#b2b2b2] hover:text-[#ff9f43] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+              onClick={() => data.onMidiPanic?.({ kind: "source", identifier: bound?.identifier, node_id: id })}
+            >
+              [ panic ]
+            </button>
+            <span className="pr-1 text-[#f5f5f5]">MIDI out ◇</span>
+            <Handle
+              id="out-midi"
+              type="source"
+              position={Position.Right}
+              className={MIDI_PORT_CLASS}
+              style={{ right: "-18px", top: "75%" }}
+              aria-label="MIDI output"
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (isInput) {
     return (
@@ -791,7 +962,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
 
   return (
     <div
-      className={`node-card w-[400px] flex flex-col select-none relative transition-colors duration-200 ${
+      className={`node-card edit-plugin-card w-[400px] flex flex-col select-none relative transition-colors duration-200 ${
         nodeEntering ? "node-entering" : ""
       } ${
         data.configureMode
@@ -802,13 +973,41 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
       role="group"
       aria-label={accessibleNodeLabel(data)}
       onFocusCapture={selectFocusedNode}
+      data-edit-plugin-card
     >
-      <div data-node-detail>
+      {data.midiCapabilities?.status === "ready" && data.midiCapabilities.accepts_midi === true && (
+        <>
+          <Handle
+            id="in-midi"
+            type="target"
+            position={Position.Left}
+            className={`${MIDI_PORT_ANCHOR_CLASS} !h-3 !w-0`}
+            style={{ left: `${DETAILED_MIDI_INPUT_HANDLE_LEFT}px`, top: "calc(50% - 6px)", transform: "none" }}
+            data-edit-plugin-midi-port
+            aria-label="MIDI input"
+          >
+            <MidiPortVisual anchorAtLeftTip side="left" />
+          </Handle>
+          {!data.configureMode && (
+            <span
+              className="pointer-events-none absolute left-2 top-1/2 z-10 -translate-y-1/2 font-mono text-[9px] tracking-[0.08em] text-[#ff9f43]"
+              data-edit-plugin-midi-label
+              aria-hidden="true"
+            >
+              MIDI
+            </span>
+          )}
+        </>
+      )}
+      <div className="edit-plugin-layout" data-node-detail data-edit-plugin-layout>
         {addingAtIndex !== null && data.configureMode && (
           <div className="fixed inset-0 z-40 nodrag" onClick={() => { setAddingAtIndex(null); setSearchQuery(""); }} />
         )}
 
-      <div className="node-header flex items-center gap-3 px-3 py-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing">
+      <div
+        className="node-header edit-plugin-header flex items-center gap-3 px-3 py-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing"
+        data-edit-plugin-header
+      >
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <div
             className="te-led w-3 h-3 rounded-none flex-shrink-0"
@@ -816,6 +1015,12 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
             aria-label={isMuted ? "Muted" : isBypassed ? "Bypassed" : isRouted ? "Active" : "Disconnected"}
           />
           <EditableNodeLabel label={data.label} nodeId={id} selected={!!selected} commandRename onRename={(label) => data.onRename?.(id, label)} />
+          {data.midiCapabilities?.status === "pending" && (
+            <span className="shrink-0 font-mono text-[9px] text-[#b2b2b2]">[ midi pending ]</span>
+          )}
+          {data.midiCapabilities?.status === "error" && (
+            <span className="shrink-0 font-mono text-[9px] text-[#ef4444]" title={data.midiCapabilities.error}>[ midi error ]</span>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center justify-end gap-2.5 nodrag">
@@ -877,7 +1082,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
       </div>
 
       {/* Body (~140px) */}
-      <div className="flex-1 flex flex-col">
+      <div className="edit-plugin-body flex flex-col" data-edit-plugin-body>
         <div className="grid grid-cols-2 gap-x-4 gap-y-3 p-4 place-items-center">
           {gridSlots.slice(0, visibleSlotCount).map((slot, index) => {
             if (slot) {
@@ -990,8 +1195,9 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
       {/* Footer (32px) — 3 sections: pagination | cfg (centered) | sample count.
          px-8 (32px) padding clears the absolutely-positioned "in"/"out" port labels. */}
       <div
-        className="relative h-[32px] flex items-center justify-between px-8 border-t border-[#e5e5e5]/10 bg-[#0a090d]"
+        className="edit-plugin-footer relative h-[32px] flex items-center justify-between px-8 border-t border-[#e5e5e5]/10 bg-[#0a090d]"
         data-plugin-footer
+        data-edit-plugin-footer
       >
         {/* Each handle owns an inward hit area while its visible jack is
             centered on React Flow's side endpoint at the footer boundary. */}
@@ -1017,7 +1223,10 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
         >
           <PluginFooterJack side="right" />
         </Handle>
-        <div className="pointer-events-none absolute right-[10px] top-1/2 -translate-y-1/2 font-mono text-[11px] lowercase tracking-[0.1em] text-[#b2b2b2]">
+        <div
+          className="pointer-events-none absolute right-[10px] top-1/2 -translate-y-1/2 font-mono text-[11px] lowercase tracking-[0.1em] text-[#b2b2b2]"
+          data-plugin-output-label
+        >
           out
         </div>
 
@@ -1075,10 +1284,11 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           )}
         </div>
 
-        {/* Center: Configure button */}
-        <div className="flex-1 flex justify-center nodrag">
+        {/* Center against the full footer, independent of asymmetric side controls. */}
+        <div className="absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 justify-center nodrag">
           <button
             onClick={() => data.onToggleConfigure?.(id)}
+            data-plugin-configure-button
             className={`font-mono text-[13px] tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
               data.configureMode
                 ? "text-[#ff6600]"
@@ -1092,7 +1302,10 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
         {/* Right: sample latency */}
         <div className="flex justify-end shrink-0">
           {data.latency !== undefined && data.latency > 0 && (
-            <span className="font-mono text-[11px] tracking-[0.08em] text-[#b2b2b2] select-none whitespace-nowrap">
+            <span
+              className="edit-plugin-latency font-mono text-[11px] tracking-[0.08em] text-[#b2b2b2] select-none whitespace-nowrap"
+              data-plugin-latency
+            >
               {data.latency} smp
             </span>
           )}

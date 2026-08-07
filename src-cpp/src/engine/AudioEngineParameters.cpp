@@ -101,6 +101,25 @@ std::string meter_change_json(const std::string& node_id,
     return json_to_string(root);
 }
 
+std::string plugin_capabilities_json(const std::string& node_id,
+                                     const HostedPlugin& plugin) {
+    auto root = make_object();
+    auto* object = root.getDynamicObject();
+    object->setProperty("node_id", juce::String::fromUTF8(
+        node_id.data(), static_cast<int>(node_id.size())));
+    object->setProperty("accepts_midi", plugin.accepts_midi);
+    object->setProperty("produces_midi", plugin.produces_midi);
+    object->setProperty("is_midi_effect", plugin.is_midi_effect);
+    object->setProperty("supports_mpe", plugin.supports_mpe);
+    object->setProperty("audio_inputs", plugin.instance != nullptr
+                                            ? plugin.instance->getTotalNumInputChannels()
+                                            : plugin.num_inputs);
+    object->setProperty("audio_outputs", plugin.instance != nullptr
+                                             ? plugin.instance->getTotalNumOutputChannels()
+                                             : plugin.num_outputs);
+    return json_to_string(root);
+}
+
 }  // namespace
 
 void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
@@ -211,6 +230,11 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
         return;
     }
 
+    // Parameter discovery is also the renderer's explicit metadata refresh
+    // after a preset load. Re-emit runtime-only MIDI facts here so a graph
+    // publication event cannot be lost while React is replacing the canvas.
+    push_event(Event{EVENT_PLUGIN_CAPABILITIES, 0,
+        plugin_capabilities_json(key, *plugin)});
     push_event(Event{EVENT_PLUGIN_PARAMS, 0,
         serializeParamDescriptors(node_id, *descriptors).toStdString()});
 }

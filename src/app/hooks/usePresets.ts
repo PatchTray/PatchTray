@@ -144,6 +144,12 @@ export function usePresets({
     nodesRef.current = restoredNodes;
     setNodes(restoredNodes);
     setEdges(restored.edges);
+    for (const node of restoredNodes) {
+      if (node.data.type !== "plugin") continue;
+      void invoke("get_plugin_params", { nodeId: node.id }).catch((error) => {
+        console.error("Preset plugin metadata refresh failed:", error);
+      });
+    }
     baselineFingerprintRef.current = presetFingerprint(restoredNodes, restored.edges, currentDeviceAffinity);
     paramsDirtyRef.current = false;
     suppressParamDirtyTimeoutRef.current = window.setTimeout(() => {

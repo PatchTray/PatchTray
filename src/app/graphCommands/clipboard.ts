@@ -1,6 +1,7 @@
 import type { Edge, Node } from "@xyflow/react";
-import type { ParamPageGrid, PatchNodeData } from "../../types";
-import { createEdgeId, createPluginNodeId } from "./operations";
+import type { MidiBinding, MidiChannelFilter, ParamPageGrid, PatchNodeData } from "../../types";
+import { edgeSignalKind, midiEdgeFilter, midiEdgePresentation, normalizeMidiFilter } from "../../utils/graphUtils";
+import { createEdgeId, createMidiNodeId, createPluginNodeId } from "./operations";
 
 /**
  * Strict, versioned text payload codec and materializer for copying plugin
@@ -22,24 +23,26 @@ export const GRAPH_CLIPBOARD_MAX_TEXT_BYTES = 32 * 1024 * 1024;
 export const GRAPH_CLIPBOARD_MAX_PARAM_PAGES = 256;
 export const GRAPH_CLIPBOARD_MAX_PARAM_PAGE_SLOTS = 64;
 
-export interface GraphClipboardNode {
+interface GraphClipboardNodeBase {
   /**
    * Opaque source key: only used to reconnect internal edges. The materializer
    * always remaps it to a fresh node ID.
    */
   key: string;
-  path: string;
-  state: string;
   label: string;
-  pluginLabel?: string;
-  bypassed: boolean;
-  muted: boolean;
-  /** Positive integer channel count. */
-  channels: number;
   /** Position relative to the selection's min-x/min-y origin. */
   x: number;
   y: number;
-  /** Page-aware grid customization; `null` entries mean auto-populate. */
+}
+
+export interface GraphClipboardPluginNode extends GraphClipboardNodeBase {
+  type: "plugin";
+  path: string;
+  state: string;
+  pluginLabel?: string;
+  bypassed: boolean;
+  muted: boolean;
+  channels: number;
   paramPages?: Array<ParamPageGrid | null>;
   pageCount?: number;
   currentPage?: number;
@@ -47,11 +50,20 @@ export interface GraphClipboardNode {
   configureMode?: boolean;
 }
 
+export interface GraphClipboardMidiNode extends GraphClipboardNodeBase {
+  type: "midi_input";
+  midi_binding: MidiBinding;
+}
+
+export type GraphClipboardNode = GraphClipboardPluginNode | GraphClipboardMidiNode;
+
 export interface GraphClipboardEdge {
   /** Source key of a payload node. */
   source: string;
   /** Target key of a payload node. */
   target: string;
+  kind: "audio" | "midi";
+  filter?: MidiChannelFilter;
 }
 
 export interface GraphClipboardPayload {
@@ -74,38 +86,52 @@ export function createGraphClipboardPayload(
   edges: Edge[],
   stateOverrides?: Record<string, string>,
 ): GraphClipboardPayload {
-  const pluginNodes = nodes.filter((node) => node.data.type === "plugin");
-  const bounds = getMinCorner(pluginNodes);
-  const nodeIds = new Set(pluginNodes.map((node) => node.id));
+  const copyableNodes = nodes.filter((node) => node.data.type === "plugin" || node.data.type === "midi_input");
+  const bounds = getMinCorner(copyableNodes);
+  const nodeIds = new Set(copyableNodes.map((node) => node.id));
   const internalEdges = edges.filter(
     (edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target),
   );
 
   return {
     kind: GRAPH_CLIPBOARD_KIND,
-    nodes: pluginNodes.map((node) => ({
-      key: node.id,
-      path: node.data.path ?? "",
-      state: stateOverrides?.[node.id] ?? node.data.state ?? "",
-      label: node.data.label,
-      pluginLabel: node.data.pluginLabel,
-      bypassed: node.data.bypassed ?? false,
-      muted: node.data.muted ?? false,
-      channels:
-        typeof node.data.channels === "number" &&
-        Number.isInteger(node.data.channels) &&
-        node.data.channels > 0
-          ? node.data.channels
-          : 2,
-      x: bounds ? node.position.x - bounds.minX : node.position.x,
-      y: bounds ? node.position.y - bounds.minY : node.position.y,
-      paramPages: node.data.paramPages?.map((page) => (page ? [...page] : null)),
-      pageCount: node.data.pageCount,
-      currentPage: node.data.currentPage,
-      collapsed: node.data.collapsed,
-      configureMode: node.data.configureMode,
-    })),
-    edges: internalEdges.map((edge) => ({ source: edge.source, target: edge.target })),
+    nodes: copyableNodes.map((node): GraphClipboardNode => {
+      const position = {
+        x: bounds ? node.position.x - bounds.minX : node.position.x,
+        y: bounds ? node.position.y - bounds.minY : node.position.y,
+      };
+      if (node.data.type === "midi_input") {
+        return {
+          key: node.id,
+          type: "midi_input",
+          label: node.data.label,
+          midi_binding: node.data.midi_binding ?? { identifier: "", name: "Unassigned", protocol: "midi1" },
+          ...position,
+        };
+      }
+      return {
+        key: node.id,
+        type: "plugin",
+        path: node.data.path ?? "",
+        state: stateOverrides?.[node.id] ?? node.data.state ?? "",
+        label: node.data.label,
+        pluginLabel: node.data.pluginLabel,
+        bypassed: node.data.bypassed ?? false,
+        muted: node.data.muted ?? false,
+        channels: Number.isInteger(node.data.channels) && node.data.channels > 0 ? node.data.channels : 2,
+        ...position,
+        paramPages: node.data.paramPages?.map((page) => (page ? [...page] : null)),
+        pageCount: node.data.pageCount,
+        currentPage: node.data.currentPage,
+        collapsed: node.data.collapsed,
+        configureMode: node.data.configureMode,
+      };
+    }),
+    edges: internalEdges.map((edge) => {
+      const kind = edgeSignalKind(edge);
+      const filter = kind === "midi" ? midiEdgeFilter(edge) : undefined;
+      return { source: edge.source, target: edge.target, kind, ...(filter ? { filter } : {}) };
+    }),
   };
 }
 
@@ -177,8 +203,27 @@ export function materializeGraphClipboardPayload(
   const keyToId = new Map<string, string>();
 
   const nodes: Node<PatchNodeData>[] = payload.nodes.map((node) => {
-    const id = idFactory.nodeId(node.key);
+    const id = node.type === "midi_input"
+      ? (idFactory.midiNodeId?.(node.key) ?? createMidiNodeId())
+      : idFactory.nodeId(node.key);
     keyToId.set(node.key, id);
+    if (node.type === "midi_input") {
+      return {
+        id,
+        type: "patch",
+        position: { x: anchor.x + node.x, y: anchor.y + node.y },
+        draggable: true,
+        deletable: true,
+        selected: true,
+        data: {
+          label: node.label,
+          type: "midi_input",
+          channels: 0,
+          midi_binding: { ...node.midi_binding },
+          midiStatus: "missing",
+        },
+      };
+    }
     const data: PatchNodeData = {
       label: node.label,
       type: "plugin",
@@ -214,10 +259,14 @@ export function materializeGraphClipboardPayload(
       id: idFactory.edgeId(),
       source,
       target,
-      sourceHandle: "out-stereo",
-      targetHandle: "in-stereo",
-      animated: true,
-      style: { stroke: "#00ff66", strokeWidth: 2, strokeDasharray: "6, 4" },
+      sourceHandle: entry.kind === "midi" ? "out-midi" : "out-stereo",
+      targetHandle: entry.kind === "midi" ? "in-midi" : "in-stereo",
+      data: entry.kind === "midi"
+        ? { kind: "midi", ...(normalizeMidiFilter(entry.filter) ? { filter: normalizeMidiFilter(entry.filter) } : {}) }
+        : { kind: "audio" },
+      ...(entry.kind === "midi"
+        ? midiEdgePresentation(entry.filter)
+        : { animated: true, style: { stroke: "#00ff66", strokeWidth: 2, strokeDasharray: "6, 4" } }),
     });
   }
 
@@ -232,6 +281,7 @@ export function materializeGraphClipboardPayload(
 export interface GraphClipboardIdFactory {
   /** Fresh, collision-safe ID for the node materialized from `sourceKey`. */
   nodeId(sourceKey: string): string;
+  midiNodeId?(sourceKey: string): string;
   /** Fresh, collision-safe ID for each materialized edge. */
   edgeId(): string;
 }
@@ -280,15 +330,32 @@ function isNonNegativeInteger(value: unknown): value is number {
 
 function decodeNode(raw: unknown, seenKeys: Set<string>): GraphClipboardNode | null {
   if (!isRecord(raw)) return null;
-  const { key, path, state, label, pluginLabel, bypassed, muted: rawMuted, channels, x, y } = raw;
+  const { key, label, x, y } = raw;
   if (!isNonEmptyString(key) || seenKeys.has(key)) return null;
-  if (typeof path !== "string" || typeof state !== "string") return null;
   if (!isNonEmptyString(label)) return null;
+  if (!isFiniteNumber(x) || !isFiniteNumber(y)) return null;
+  const type = raw.type === undefined ? "plugin" : raw.type;
+  if (type === "midi_input") {
+    if (!isRecord(raw.midi_binding)) return null;
+    const { identifier, name, protocol } = raw.midi_binding;
+    if (typeof identifier !== "string" || !isNonEmptyString(name) || !isNonEmptyString(protocol)) return null;
+    seenKeys.add(key);
+    return {
+      key,
+      type: "midi_input",
+      label,
+      x,
+      y,
+      midi_binding: { identifier, name, protocol },
+    };
+  }
+  if (type !== "plugin") return null;
+
+  const { path, state, pluginLabel, bypassed, muted: rawMuted, channels } = raw;
+  if (typeof path !== "string" || typeof state !== "string") return null;
   if (typeof bypassed !== "boolean") return null;
-  // `muted` is optional for backward compatibility with older clipboards.
   const muted = typeof rawMuted === "boolean" ? rawMuted : false;
   if (!isPositiveInteger(channels)) return null;
-  if (!isFiniteNumber(x) || !isFiniteNumber(y)) return null;
   if (pluginLabel !== undefined && typeof pluginLabel !== "string") return null;
 
   const { pageCount, currentPage, collapsed, configureMode } = raw;
@@ -322,6 +389,7 @@ function decodeNode(raw: unknown, seenKeys: Set<string>): GraphClipboardNode | n
   seenKeys.add(key);
   return {
     key,
+    type: "plugin",
     path,
     state,
     label,
@@ -345,5 +413,14 @@ function decodeEdge(raw: unknown, keys: ReadonlySet<string>): GraphClipboardEdge
   if (!isNonEmptyString(source) || !isNonEmptyString(target)) return null;
   if (source === target) return null;
   if (!keys.has(source) || !keys.has(target)) return null;
-  return { source, target };
+  const kind = raw.kind === undefined ? "audio" : raw.kind;
+  if (kind !== "audio" && kind !== "midi") return null;
+  let filter: MidiChannelFilter | undefined;
+  if (kind === "midi" && raw.filter !== undefined) {
+    if (!isRecord(raw.filter) || (raw.filter.channels !== undefined && !Array.isArray(raw.filter.channels))) return null;
+    const channels = raw.filter.channels ?? [];
+    if (!channels.every((channel) => Number.isInteger(channel) && channel >= 1 && channel <= 16)) return null;
+    filter = normalizeMidiFilter({ channels });
+  }
+  return { source, target, kind, ...(filter ? { filter } : {}) };
 }

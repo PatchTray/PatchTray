@@ -73,6 +73,7 @@ add_library(patchtray_engine STATIC
   src/engine/AudioEngineSplitDuplex.cpp
   src/engine/AudioEngineTelemetry.cpp
   src/engine/Diagnostics.cpp
+  src/engine/MidiDeviceRegistry.cpp
   src/engine/WindowsEndpointIdentity.cpp
   src/JsonUtils.cpp
   src/ParameterDiscovery.cpp

@@ -25,6 +25,13 @@ pub const FREE_TIER_IO_UPSELL_MESSAGE: &str =
 /// Pro is bounded by the native safety limit rather than by entitlement.
 pub const NATIVE_GRAPH_NODE_LIMIT: u32 = 128;
 
+/// Initial MIDI safety ceilings from the MIDI architecture specification.
+pub const MAX_MIDI_INPUT_NODES: usize = 32;
+pub const MAX_MIDI_CONNECTIONS: usize = 256;
+
+pub const MIDI_03: &str = "MIDI-03";
+pub const MIDI_04: &str = "MIDI-04";
+
 /// The maximum number of plug-in nodes the current entitlement permits.
 pub fn effective_plugin_node_limit(is_pro: bool) -> u32 {
     if is_pro {
@@ -57,6 +64,109 @@ pub fn authorize_graph(graph_json: &str, is_pro: bool) -> Result<u32, String> {
 
 fn rule_error(code: &str, message: impl Into<String>) -> String {
     serde_json::json!({ "code": code, "message": message.into() }).to_string()
+}
+
+fn midi_route_error(reason: impl AsRef<str>) -> String {
+    rule_error(
+        MIDI_04,
+        format!("The MIDI route is invalid: {}.", reason.as_ref()),
+    )
+}
+
+fn midi_target_error(node: &Value, fallback: &str) -> String {
+    let name = node
+        .get("pluginLabel")
+        .or_else(|| node.get("label"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(fallback);
+    rule_error(MIDI_03, format!("“{name}” does not accept MIDI input."))
+}
+
+fn validate_midi_binding(node: &Value) -> Result<(), String> {
+    let binding = node
+        .get("midi_binding")
+        .and_then(Value::as_object)
+        .ok_or_else(|| midi_route_error("a MIDI input needs a valid MIDI binding"))?;
+    if binding
+        .keys()
+        .any(|field| !matches!(field.as_str(), "identifier" | "name" | "protocol"))
+    {
+        return Err(midi_route_error(
+            "the MIDI binding contains an unsupported field",
+        ));
+    }
+    for field in ["identifier", "name"] {
+        if binding
+            .get(field)
+            .and_then(Value::as_str)
+            .map_or(true, |value| value.trim().is_empty())
+        {
+            return Err(midi_route_error(format!(
+                "midi_binding.{field} must not be empty"
+            )));
+        }
+    }
+    let identifier_bytes = binding
+        .get("identifier")
+        .and_then(Value::as_str)
+        .map_or(0, str::len);
+    let name_bytes = binding
+        .get("name")
+        .and_then(Value::as_str)
+        .map_or(0, str::len);
+    if identifier_bytes > 1024 {
+        return Err(midi_route_error(
+            "midi_binding.identifier exceeds 1024 UTF-8 bytes",
+        ));
+    }
+    if name_bytes > 256 {
+        return Err(midi_route_error(
+            "midi_binding.name exceeds 256 UTF-8 bytes",
+        ));
+    }
+    if binding.get("protocol").and_then(Value::as_str) != Some("midi1") {
+        return Err(midi_route_error("midi_binding.protocol must be \"midi1\""));
+    }
+    Ok(())
+}
+
+fn validate_midi_filter(connection: &Value) -> Result<(), String> {
+    let Some(filter_value) = connection.get("filter") else {
+        return Ok(());
+    };
+    let filter = filter_value
+        .as_object()
+        .ok_or_else(|| midi_route_error("the channel filter must be an object"))?;
+    if filter.keys().any(|field| field != "channels") {
+        return Err(midi_route_error(
+            "the channel filter contains an unsupported field",
+        ));
+    }
+    let Some(channels_value) = filter.get("channels") else {
+        return Ok(());
+    };
+    let channels = channels_value
+        .as_array()
+        .ok_or_else(|| midi_route_error("filter channels must be an array"))?;
+    if channels.len() > 16 {
+        return Err(midi_route_error(
+            "filter channels may contain at most 16 channels",
+        ));
+    }
+    let mut seen_channels = 0u16;
+    for channel in channels {
+        let channel = channel
+            .as_u64()
+            .filter(|channel| (1..=16).contains(channel))
+            .ok_or_else(|| midi_route_error("filter channels must be integers from 1 to 16"))?;
+        let channel_bit = 1u16 << (channel - 1);
+        if seen_channels & channel_bit != 0 {
+            return Err(midi_route_error("filter channels must be unique"));
+        }
+        seen_channels |= channel_bit;
+    }
+    Ok(())
 }
 
 fn binding_for_node(node: &Value) -> Result<DeviceBinding, String> {
@@ -132,6 +242,21 @@ pub fn authorize_session_graph(
             "The routing graph is invalid: root must be an object.",
         )
     })?;
+    if let Some(version) = root.get("schema_version") {
+        let supported = version
+            .as_u64()
+            .is_some_and(|version| (1..=presets::PRESET_SCHEMA_VERSION).contains(&version));
+        if !supported {
+            return Err(rule_error(
+                audio_config::codes::V25,
+                "The routing graph is invalid: unsupported preset schema version.",
+            ));
+        }
+    }
+    let schema_version = root
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
     let nodes = root.get("nodes").and_then(Value::as_array).ok_or_else(|| {
         rule_error(
             audio_config::codes::V25,
@@ -147,6 +272,20 @@ pub fn authorize_session_graph(
                 "The routing graph is invalid: connections must be an array.",
             )
         })?;
+    if nodes.len() > NATIVE_GRAPH_NODE_LIMIT as usize {
+        return Err(rule_error(
+            audio_config::codes::V25,
+            format!(
+                "The routing graph is invalid: a graph may contain at most {NATIVE_GRAPH_NODE_LIMIT} nodes."
+            ),
+        ));
+    }
+    if connections.len() > 512 {
+        return Err(rule_error(
+            audio_config::codes::V25,
+            "The routing graph is invalid: a graph may contain at most 512 connections.",
+        ));
+    }
 
     let limit = effective_plugin_node_limit(is_pro);
     let plugin_count = nodes
@@ -163,11 +302,12 @@ pub fn authorize_session_graph(
             "Free tier is limited to {FREE_TIER_VST3_NODE_LIMIT} VST3 nodes. Please purchase PatchTray Pro."));
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Kind {
         Input,
         Plugin,
         Output,
+        MidiInput,
     }
     struct NodeInfo {
         kind: Kind,
@@ -179,6 +319,7 @@ pub fn authorize_session_graph(
     let mut info = Vec::<NodeInfo>::with_capacity(nodes.len());
     let mut input_count = 0usize;
     let mut output_count = 0usize;
+    let mut midi_input_count = 0usize;
     let mut output_owners = HashMap::<u32, String>::new();
     for node in nodes {
         let id = node
@@ -201,6 +342,12 @@ pub fn authorize_session_graph(
             Some("input") => Kind::Input,
             Some("plugin") => Kind::Plugin,
             Some("output") => Kind::Output,
+            Some("midi_input") => Kind::MidiInput,
+            Some(kind) if kind.starts_with("midi") => {
+                return Err(midi_route_error(format!(
+                    "unsupported MIDI node kind \"{kind}\""
+                )))
+            }
             _ => {
                 return Err(rule_error(
                     audio_config::codes::V25,
@@ -208,8 +355,16 @@ pub fn authorize_session_graph(
                 ))
             }
         };
-        let default_inputs = if kind == Kind::Input { 0 } else { 2 };
-        let default_outputs = if kind == Kind::Output { 0 } else { 2 };
+        let default_inputs = if matches!(kind, Kind::Input | Kind::MidiInput) {
+            0
+        } else {
+            2
+        };
+        let default_outputs = if matches!(kind, Kind::Output | Kind::MidiInput) {
+            0
+        } else {
+            2
+        };
         let mut inputs = node
             .get("num_inputs")
             .and_then(Value::as_u64)
@@ -220,7 +375,40 @@ pub fn authorize_session_graph(
             .and_then(Value::as_u64)
             .map(|v| v as usize)
             .unwrap_or(default_outputs);
-        if kind == Kind::Input || kind == Kind::Output {
+        if kind == Kind::MidiInput {
+            if schema_version < presets::PRESET_SCHEMA_VERSION {
+                return Err(midi_route_error(
+                    "MIDI input nodes require preset schema version 3",
+                ));
+            }
+            midi_input_count += 1;
+            if midi_input_count > MAX_MIDI_INPUT_NODES {
+                return Err(midi_route_error(format!(
+                    "a graph may contain at most {MAX_MIDI_INPUT_NODES} MIDI input nodes"
+                )));
+            }
+            validate_midi_binding(node)?;
+            if node.get("device_binding").is_some() {
+                return Err(midi_route_error(
+                    "MIDI input nodes cannot have an audio device binding",
+                ));
+            }
+            let invalid_input_count = node
+                .get("num_inputs")
+                .is_some_and(|value| value.as_u64() != Some(0));
+            let invalid_output_count = node
+                .get("num_outputs")
+                .is_some_and(|value| value.as_u64() != Some(0));
+            if invalid_input_count || invalid_output_count || inputs != 0 || outputs != 0 {
+                return Err(midi_route_error(
+                    "MIDI input nodes cannot expose audio channels",
+                ));
+            }
+        } else if node.get("midi_binding").is_some() {
+            return Err(midi_route_error(
+                "only midi_input nodes may have a MIDI binding",
+            ));
+        } else if kind == Kind::Input || kind == Kind::Output {
             let binding = binding_for_node(node)?;
             let width = binding.channels.len();
             if kind == Kind::Input {
@@ -295,8 +483,23 @@ pub fn authorize_session_graph(
 
     let mut adjacency = vec![Vec::<usize>::new(); info.len()];
     let mut indegree = vec![0usize; info.len()];
-    let mut tuples = HashSet::<(usize, usize, usize, usize)>::new();
+    let mut audio_tuples = HashSet::<(usize, usize, usize, usize)>::new();
+    let mut midi_tuples = HashSet::<(usize, usize)>::new();
+    let legacy_connections = schema_version <= 2;
+    let mut midi_connection_count = 0usize;
     for connection in connections {
+        let connection_kind = match connection.get("kind") {
+            Some(Value::String(kind)) if kind == "audio" => "audio",
+            Some(Value::String(kind)) if kind == "midi" && !legacy_connections => "midi",
+            Some(Value::String(kind)) if kind == "midi" => {
+                return Err(midi_route_error(
+                    "MIDI connections require preset schema version 3",
+                ))
+            }
+            None if legacy_connections => "audio",
+            None => return Err(midi_route_error("every v3 connection needs a kind")),
+            _ => return Err(midi_route_error("the connection kind is unsupported")),
+        };
         let source_id = connection
             .get("source")
             .and_then(Value::as_str)
@@ -305,43 +508,121 @@ pub fn authorize_session_graph(
             .get("target")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let source = *index.get(source_id).ok_or_else(|| {
-            rule_error(
-                audio_config::codes::V25,
-                "The routing graph is invalid: connection references an unknown endpoint.",
-            )
-        })?;
-        let target = *index.get(target_id).ok_or_else(|| {
-            rule_error(
-                audio_config::codes::V25,
-                "The routing graph is invalid: connection references an unknown endpoint.",
-            )
-        })?;
-        let source_channel = connection
-            .get("source_channel")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(0);
-        let target_channel = connection
-            .get("target_channel")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(0);
-        if info[source].kind == Kind::Output
-            || info[target].kind == Kind::Input
-            || source_channel >= info[source].outputs
-            || target_channel >= info[target].inputs
-        {
-            return Err(rule_error(
-                audio_config::codes::V25,
-                "The routing graph is invalid: connection direction or channel is invalid.",
-            ));
-        }
-        if !tuples.insert((source, source_channel, target, target_channel)) {
-            return Err(rule_error(
-                audio_config::codes::V24,
-                "This channel connection already exists and would duplicate the signal.",
-            ));
+        let endpoint_error = || {
+            if connection_kind == "midi" {
+                midi_route_error("the connection references an unknown endpoint")
+            } else {
+                rule_error(
+                    audio_config::codes::V25,
+                    "The routing graph is invalid: connection references an unknown endpoint.",
+                )
+            }
+        };
+        let source = *index.get(source_id).ok_or_else(&endpoint_error)?;
+        let target = *index.get(target_id).ok_or_else(endpoint_error)?;
+
+        if connection_kind == "audio" {
+            if connection.as_object().is_some_and(|connection| {
+                connection.keys().any(|field| {
+                    !matches!(
+                        field.as_str(),
+                        "kind"
+                            | "source"
+                            | "source_channel"
+                            | "target"
+                            | "target_channel"
+                            | "filter"
+                    )
+                })
+            }) {
+                return Err(rule_error(
+                    audio_config::codes::V25,
+                    "The routing graph is invalid: audio connection contains an unsupported field.",
+                ));
+            }
+            if connection.get("filter").is_some() {
+                return Err(midi_route_error(
+                    "audio connections cannot have a MIDI channel filter",
+                ));
+            }
+            let source_channel = connection
+                .get("source_channel")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| {
+                    rule_error(
+                        audio_config::codes::V25,
+                        "The routing graph is invalid: audio connections require a source channel.",
+                    )
+                })?;
+            let target_channel = connection
+                .get("target_channel")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| {
+                    rule_error(
+                        audio_config::codes::V25,
+                        "The routing graph is invalid: audio connections require a target channel.",
+                    )
+                })?;
+            if matches!(info[source].kind, Kind::Output | Kind::MidiInput)
+                || matches!(info[target].kind, Kind::Input | Kind::MidiInput)
+                || source_channel >= info[source].outputs
+                || target_channel >= info[target].inputs
+            {
+                return Err(rule_error(
+                    audio_config::codes::V25,
+                    "The routing graph is invalid: connection direction or channel is invalid.",
+                ));
+            }
+            if !audio_tuples.insert((source, source_channel, target, target_channel)) {
+                return Err(rule_error(
+                    audio_config::codes::V24,
+                    "This channel connection already exists and would duplicate the signal.",
+                ));
+            }
+        } else {
+            if connection.as_object().is_some_and(|connection| {
+                connection
+                    .keys()
+                    .any(|field| !matches!(field.as_str(), "kind" | "source" | "target" | "filter"))
+            }) {
+                return Err(midi_route_error(
+                    "the connection contains an unsupported field",
+                ));
+            }
+            midi_connection_count += 1;
+            if midi_connection_count > MAX_MIDI_CONNECTIONS {
+                return Err(midi_route_error(format!(
+                    "a graph may contain at most {MAX_MIDI_CONNECTIONS} MIDI connections"
+                )));
+            }
+            if connection.get("source_channel").is_some()
+                || connection.get("target_channel").is_some()
+            {
+                return Err(midi_route_error(
+                    "MIDI connections cannot contain audio channel indices",
+                ));
+            }
+            if info[source].kind != Kind::MidiInput {
+                return Err(midi_route_error(
+                    "a MIDI connection must start at a MIDI input node",
+                ));
+            }
+            if info[target].kind != Kind::Plugin {
+                return Err(midi_target_error(&nodes[target], target_id));
+            }
+            let accepts_midi = nodes[target]
+                .get("accepts_midi")
+                .or_else(|| nodes[target].get("acceptsMidi"))
+                .and_then(Value::as_bool);
+            if accepts_midi == Some(false) {
+                return Err(midi_target_error(&nodes[target], target_id));
+            }
+            validate_midi_filter(connection)?;
+            if !midi_tuples.insert((source, target)) {
+                return Err(midi_route_error("this MIDI connection already exists"));
+            }
         }
         adjacency[source].push(target);
         indegree[target] += 1;
@@ -564,5 +845,247 @@ mod tests {
         assert!(authorize_session_graph(&duplicate_edge, true, None)
             .unwrap_err()
             .contains("\"code\":\"V24\""));
+    }
+
+    fn midi_session() -> Value {
+        serde_json::json!({
+            "schema_version": 3,
+            "nodes": [
+                io_node("in", "input", &[0, 1]),
+                {
+                    "id": "midi", "type": "midi_input",
+                    "midi_binding": {
+                        "identifier": "not-currently-connected-is-still-valid",
+                        "name": "Saved Controller",
+                        "protocol": "midi1"
+                    }
+                },
+                {
+                    "id": "plugin", "type": "plugin", "pluginLabel": "Synth",
+                    "num_inputs": 2, "num_outputs": 2, "accepts_midi": true
+                },
+                io_node("out", "output", &[0, 1])
+            ],
+            "connections": [
+                {
+                    "kind": "audio", "source": "in", "source_channel": 0,
+                    "target": "plugin", "target_channel": 0
+                },
+                {
+                    "kind": "midi", "source": "midi", "target": "plugin",
+                    "filter": {"channels": [1, 16]}
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn midi_session_accepts_saved_binding_without_hardware_lookup() {
+        authorize_session_graph(&midi_session(), true, None)
+            .expect("saved hardware identity is representable while disconnected");
+    }
+
+    #[test]
+    fn midi_binding_is_required_only_on_midi_inputs() {
+        for binding in [
+            serde_json::json!(null),
+            serde_json::json!({"identifier":"", "name":"Controller", "protocol":"midi1"}),
+            serde_json::json!({"identifier":"id", "name":" ", "protocol":"midi1"}),
+            serde_json::json!({"identifier":"id", "name":"Controller", "protocol":"midi2"}),
+        ] {
+            let mut graph = midi_session();
+            graph["nodes"][1]["midi_binding"] = binding;
+            assert!(authorize_session_graph(&graph, true, None)
+                .unwrap_err()
+                .contains("\"code\":\"MIDI-04\""));
+        }
+
+        let mut graph = midi_session();
+        graph["nodes"][2]["midi_binding"] = serde_json::json!({
+            "identifier": "id", "name": "Controller", "protocol": "midi1"
+        });
+        assert!(authorize_session_graph(&graph, true, None)
+            .unwrap_err()
+            .contains("\"code\":\"MIDI-04\""));
+
+        let mut extra_binding_field = midi_session();
+        extra_binding_field["nodes"][1]["midi_binding"]["device_index"] = 7.into();
+        assert!(authorize_session_graph(&extra_binding_field, true, None)
+            .unwrap_err()
+            .contains("\"code\":\"MIDI-04\""));
+
+        let mut audio_channels = midi_session();
+        audio_channels["nodes"][1]["num_outputs"] = "two".into();
+        assert!(authorize_session_graph(&audio_channels, true, None)
+            .unwrap_err()
+            .contains("\"code\":\"MIDI-04\""));
+    }
+
+    #[test]
+    fn discriminated_connections_enforce_audio_and_midi_fields() {
+        let mut missing_audio_channel = midi_session();
+        missing_audio_channel["connections"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_channel");
+        assert!(authorize_session_graph(&missing_audio_channel, true, None)
+            .unwrap_err()
+            .contains("require a source channel"));
+
+        let mut midi_with_audio_channel = midi_session();
+        midi_with_audio_channel["connections"][1]["source_channel"] = 0.into();
+        assert!(
+            authorize_session_graph(&midi_with_audio_channel, true, None)
+                .unwrap_err()
+                .contains("\"code\":\"MIDI-04\"")
+        );
+
+        let mut v3_without_kind = midi_session();
+        v3_without_kind["connections"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("kind");
+        assert!(authorize_session_graph(&v3_without_kind, true, None)
+            .unwrap_err()
+            .contains("\"code\":\"MIDI-04\""));
+
+        let legacy = serde_json::json!({
+            "schema_version": 2,
+            "nodes": [io_node("in", "input", &[0]), io_node("out", "output", &[0])],
+            "connections": [{
+                "source": "in", "source_channel": 0,
+                "target": "out", "target_channel": 0
+            }]
+        });
+        authorize_session_graph(&legacy, true, None).expect("legacy audio discriminant");
+
+        let mut legacy_midi = midi_session();
+        legacy_midi["schema_version"] = 2.into();
+        assert!(authorize_session_graph(&legacy_midi, true, None)
+            .unwrap_err()
+            .contains("\"code\":\"MIDI-04\""));
+    }
+
+    #[test]
+    fn midi_filters_are_bounded_unique_channel_sets() {
+        let mut all_channels = midi_session();
+        all_channels["connections"][1]["filter"]["channels"] = serde_json::json!([]);
+        authorize_session_graph(&all_channels, true, None)
+            .expect("an empty list has the same all-channel meaning as an omitted filter");
+
+        for channels in [
+            serde_json::json!([0]),
+            serde_json::json!([17]),
+            serde_json::json!([1, 1]),
+            serde_json::json!([1.5]),
+        ] {
+            let mut graph = midi_session();
+            graph["connections"][1]["filter"]["channels"] = channels;
+            assert!(authorize_session_graph(&graph, true, None)
+                .unwrap_err()
+                .contains("\"code\":\"MIDI-04\""));
+        }
+    }
+
+    #[test]
+    fn midi_endpoint_direction_capability_and_duplicates_use_stable_codes() {
+        let mut unknown = midi_session();
+        unknown["connections"][1]["source"] = "missing".into();
+        assert!(authorize_session_graph(&unknown, true, None)
+            .unwrap_err()
+            .contains("\"code\":\"MIDI-04\""));
+
+        let mut wrong_source = midi_session();
+        wrong_source["connections"][1]["source"] = "plugin".into();
+        assert!(authorize_session_graph(&wrong_source, true, None)
+            .unwrap_err()
+            .contains("\"code\":\"MIDI-04\""));
+
+        let mut wrong_target = midi_session();
+        wrong_target["connections"][1]["target"] = "out".into();
+        assert!(authorize_session_graph(&wrong_target, true, None)
+            .unwrap_err()
+            .contains("\"code\":\"MIDI-03\""));
+
+        let mut rejects_midi = midi_session();
+        rejects_midi["nodes"][2]["accepts_midi"] = false.into();
+        let error = authorize_session_graph(&rejects_midi, true, None).unwrap_err();
+        assert!(error.contains("\"code\":\"MIDI-03\""));
+        assert!(error.contains("Synth"));
+
+        let mut duplicate = midi_session();
+        let route = duplicate["connections"][1].clone();
+        duplicate["connections"].as_array_mut().unwrap().push(route);
+        assert!(authorize_session_graph(&duplicate, true, None)
+            .unwrap_err()
+            .contains("\"code\":\"MIDI-04\""));
+    }
+
+    #[test]
+    fn midi_node_and_route_limits_are_enforced() {
+        let mut too_many_nodes = midi_session();
+        let nodes = too_many_nodes["nodes"].as_array_mut().unwrap();
+        for index in 1..=32 {
+            nodes.push(serde_json::json!({
+                "id": format!("midi-{index}"),
+                "type": "midi_input",
+                "midi_binding": {
+                    "identifier": format!("id-{index}"),
+                    "name": format!("Controller {index}"),
+                    "protocol": "midi1"
+                }
+            }));
+        }
+        assert!(authorize_session_graph(&too_many_nodes, true, None)
+            .unwrap_err()
+            .contains("at most 32 MIDI input nodes"));
+
+        let mut too_many_routes = serde_json::json!({
+            "schema_version": 3,
+            "nodes": [io_node("in", "input", &[0]), io_node("out", "output", &[0])],
+            "connections": []
+        });
+        for source in 0..32 {
+            too_many_routes["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": format!("midi-{source}"), "type": "midi_input",
+                    "midi_binding": {
+                        "identifier": format!("id-{source}"),
+                        "name": format!("Controller {source}"), "protocol": "midi1"
+                    }
+                }));
+        }
+        for target in 0..9 {
+            too_many_routes["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": format!("plugin-{target}"), "type": "plugin", "accepts_midi": true
+                }));
+        }
+        for route in 0..=MAX_MIDI_CONNECTIONS {
+            too_many_routes["connections"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "kind": "midi",
+                    "source": format!("midi-{}", route % 32),
+                    "target": format!("plugin-{}", route / 32)
+                }));
+        }
+        assert!(authorize_session_graph(&too_many_routes, true, None)
+            .unwrap_err()
+            .contains("at most 256 MIDI connections"));
+    }
+
+    #[test]
+    fn unsupported_midi_node_kind_uses_midi_04() {
+        let mut graph = midi_session();
+        graph["nodes"][1]["type"] = "midi_output".into();
+        assert!(authorize_session_graph(&graph, true, None)
+            .unwrap_err()
+            .contains("\"code\":\"MIDI-04\""));
     }
 }

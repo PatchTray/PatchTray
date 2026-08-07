@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -25,6 +26,9 @@ import type {
   DeviceDescriptor,
   DeviceState,
   EngineEvent,
+  MidiInputCatalog,
+  MidiInputDescriptor,
+  MidiSourceStatus,
   ParamDescriptor,
   PatchNodeData,
   Telemetry,
@@ -63,6 +67,7 @@ export function useEngineEvents({
   const [probedDeviceCapabilities, setProbedDeviceCapabilities] = useState<DeviceCapabilities | null>(null);
   const [deviceCatalog, setDeviceCatalog] = useState<DeviceCatalogSnapshot | null>(null);
   const [voiceMeeterObservation, setVoiceMeeterObservation] = useState<VoiceMeeterObservation | null>(null);
+  const [midiInputCatalog, setMidiInputCatalog] = useState<MidiInputCatalog>({ revision: 0, inputs: [] });
   const [latencySamples, setLatencySamples] = useState(0);
   const [pluginLatencies, setPluginLatencies] = useState<Record<string, number>>({});
   const capabilityProbeTargetRef = useRef<string | null>(null);
@@ -71,6 +76,8 @@ export function useEngineEvents({
     bufferSizeSamples: 0,
     emitted: false,
   });
+  const lastMidiOverflowToastAtRef = useRef(0);
+  const midiCatalogRevisionRef = useRef(0);
 
   const voiceMeeterConnected = voiceMeeterObservation?.status === "connected";
   const voiceMeeterType = voiceMeeterObservation?.voicemeeter_type ?? null;
@@ -96,6 +103,30 @@ export function useEngineEvents({
       vm_layout_warning: map.warning,
     };
   }, [probedDeviceCapabilities, voiceMeeterRemoteType]);
+
+  const adoptMidiCatalog = useCallback((catalog: MidiInputCatalog) => {
+    if (catalog.revision < midiCatalogRevisionRef.current) return;
+    midiCatalogRevisionRef.current = catalog.revision;
+    setMidiInputCatalog(catalog);
+    const available = new Set(catalog.inputs.filter((input) => input.available).map((input) => input.identifier));
+    setNodes((nodes) => nodes.map((node) => {
+      if (node.data.type !== "midi_input") return node;
+      const identifier = node.data.midi_binding?.identifier ?? "";
+      const nextStatus: MidiSourceStatus = identifier && available.has(identifier) ? "opening" : "missing";
+      if (node.data.midiStatus === "connected" && nextStatus === "opening") return node;
+      return node.data.midiStatus === nextStatus ? node : { ...node, data: { ...node.data, midiStatus: nextStatus } };
+    }));
+  }, [setNodes]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<MidiInputCatalog | MidiInputDescriptor[]>("list_midi_inputs").then((result) => {
+      if (!cancelled) {
+        adoptMidiCatalog(Array.isArray(result) ? { revision: 0, inputs: result } : result);
+      }
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [adoptMidiCatalog]);
 
   useEffect(() => {
     if (deviceCapabilities?.vm_layout_warning) {
@@ -132,7 +163,7 @@ export function useEngineEvents({
       // High-rate engine diagnostics therefore inflated the renderer's
       // working set even with DevTools closed. Keep the useful trace in dev
       // builds only; release errors still use the explicit warning/error paths.
-      if (import.meta.env.DEV && kind !== 3) {
+      if (import.meta.env.DEV && kind !== 3 && kind !== 21) {
         console.debug(`${new Date().toLocaleTimeString()} ${label}: ${message}`);
       }
       if (kind === 3 && !backgroundedRef.current) {
@@ -198,6 +229,134 @@ export function useEngineEvents({
           ));
         } else if (event.payload.code === 1) {
           console.warn("Plugin editor error:", message);
+        }
+      }
+      if (kind === 19) {
+        const parsed = parseJson<MidiInputCatalog>(message);
+        if (parsed && Array.isArray(parsed.inputs)) adoptMidiCatalog(parsed);
+      }
+      if (kind === 20) {
+        type MidiSourceStateEvent = {
+          identifier: string;
+          node_id?: string;
+          node_ids?: string[];
+          state: string;
+          error_code?: string;
+        };
+        const parsed = parseJson<MidiSourceStateEvent | { sources: MidiSourceStateEvent[] }>(message);
+        const updates = parsed && "sources" in parsed ? parsed.sources : parsed ? [parsed] : [];
+        if (updates.length > 0) {
+          const byNodeId = new Map<string, MidiSourceStateEvent>();
+          const byIdentifier = new Map<string, MidiSourceStateEvent>();
+          for (const update of updates) {
+            if (update.identifier) byIdentifier.set(update.identifier, update);
+            if (update.node_id) byNodeId.set(update.node_id, update);
+            for (const nodeId of update.node_ids ?? []) byNodeId.set(nodeId, update);
+          }
+          setNodes((nodes) => {
+            let changed = false;
+            const next = nodes.map((node) => {
+              if (node.data.type !== "midi_input") return node;
+              const update = byNodeId.get(node.id) ?? byIdentifier.get(node.data.midi_binding?.identifier ?? "");
+              if (!update) return node;
+              const state: MidiSourceStatus = update.state === "unresolved"
+                ? "missing"
+                : (["missing", "opening", "connected", "disconnected", "reconnecting", "error"].includes(update.state)
+                  ? update.state as MidiSourceStatus
+                  : "error");
+              if (node.data.midiStatus === state && node.data.midiErrorCode === update.error_code) return node;
+              changed = true;
+              return { ...node, data: { ...node.data, midiStatus: state, midiErrorCode: update.error_code } };
+            });
+            return changed ? next : nodes;
+          });
+        }
+      }
+      if (kind === 21 && !backgroundedRef.current) {
+        type MidiActivityEvent = {
+          identifier: string;
+          node_id?: string;
+          node_ids?: string[];
+          recent_message_count?: number;
+          message_count?: number;
+          last_event_age_ms?: number | null;
+          overflow_delta?: number;
+          overflow_count?: number;
+        };
+        const parsed = parseJson<MidiActivityEvent | { sources: MidiActivityEvent[] }>(message);
+        const updates = parsed && "sources" in parsed ? parsed.sources : parsed ? [parsed] : [];
+        if (updates.length > 0) {
+          const byNodeId = new Map<string, MidiActivityEvent>();
+          const byIdentifier = new Map<string, MidiActivityEvent>();
+          for (const update of updates) {
+            if (update.identifier) byIdentifier.set(update.identifier, update);
+            if (update.node_id) byNodeId.set(update.node_id, update);
+            for (const nodeId of update.node_ids ?? []) byNodeId.set(nodeId, update);
+          }
+          setNodes((nodes) => {
+            let changed = false;
+            const next = nodes.map((node) => {
+              if (node.data.type !== "midi_input") return node;
+              const update = byNodeId.get(node.id) ?? byIdentifier.get(node.data.midi_binding?.identifier ?? "");
+              if (!update) return node;
+              const priorOverflow = node.data.midiActivity?.overflow_count ?? 0;
+              const recentMessageCount = Math.max(0, update.recent_message_count ?? update.message_count ?? 0);
+              const overflowCount = Math.max(0, update.overflow_count ?? priorOverflow + (update.overflow_delta ?? 0));
+              if (
+                node.data.midiActivity?.recent_message_count === recentMessageCount &&
+                node.data.midiActivity.overflow_count === overflowCount
+              ) return node;
+              changed = true;
+              return {
+                ...node,
+                data: {
+                  ...node.data,
+                  midiActivity: {
+                    recent_message_count: recentMessageCount,
+                    last_event_age_ms: update.last_event_age_ms ?? null,
+                    overflow_count: overflowCount,
+                  },
+                },
+              };
+            });
+            return changed ? next : nodes;
+          });
+          const now = Date.now();
+          if (
+            updates.some((update) => (update.overflow_delta ?? 0) > 0) &&
+            now - lastMidiOverflowToastAtRef.current >= 4000
+          ) {
+            lastMidiOverflowToastAtRef.current = now;
+            showToast("midi input overflowed; held notes were reset", { type: "warning" });
+          }
+        }
+      }
+      if (kind === 22) {
+        const parsed = parseJson<{
+          node_id: string;
+          accepts_midi?: boolean;
+          produces_midi?: boolean;
+          is_midi_effect?: boolean;
+          supports_mpe?: boolean;
+          error?: string;
+        }>(message);
+        if (parsed?.node_id) {
+          setNodes((nodes) => nodes.map((node) => node.id === parsed.node_id
+            ? {
+                ...node,
+                data: {
+                  ...node.data,
+                  midiCapabilities: {
+                    status: parsed.error ? "error" : "ready",
+                    accepts_midi: parsed.accepts_midi === true,
+                    produces_midi: parsed.produces_midi === true,
+                    is_midi_effect: parsed.is_midi_effect === true,
+                    supports_mpe: parsed.supports_mpe === true,
+                    error: parsed.error,
+                  },
+                },
+              }
+            : node));
         }
       }
     });
@@ -318,6 +477,7 @@ export function useEngineEvents({
     deviceCapabilities,
     deviceCatalog,
     voiceMeeterObservation,
+    midiInputCatalog,
     latencySamples,
     capabilityProbeTargetRef,
     setProbedDeviceCapabilities,

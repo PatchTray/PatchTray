@@ -1,4 +1,4 @@
-import { expect, test } from "../fixtures/browser.fixture";
+import { emitMockEvent, expect, test } from "../fixtures/browser.fixture";
 import type { Locator, Page } from "@playwright/test";
 
 const REAEQ_PATH = "C:\\VST3\\ReaEQ.vst3";
@@ -23,6 +23,7 @@ const PRESET = JSON.stringify({
       num_outputs: 2,
       path: REAEQ_PATH,
       pluginLabel: "KHS Gate",
+      pageCount: 22,
       x: 400,
       y: 200,
     },
@@ -93,11 +94,31 @@ async function edgeEndpoint(path: Locator, end: "start" | "end") {
 test("plugin header stays on one row and edge endpoints meet the footer port centers", async ({ page }) => {
   await bootWithPreset(page);
 
+  await emitMockEvent(page, "engine-event", {
+    kind: 22,
+    code: 0,
+    message: JSON.stringify({ node_id: "preset-plugin", accepts_midi: true, produces_midi: false }),
+  });
+  await emitMockEvent(page, "latency-changed", {
+    kind: 0,
+    code: 106,
+    message: JSON.stringify({
+      latency_samples: 106,
+      plugins: [{ node_id: "preset-plugin", latency_samples: 106 }],
+    }),
+  });
   const card = page.locator('.react-flow__node[data-id="preset-plugin"] .node-card');
-  const header = card.locator(":scope > [data-node-detail] > .node-header");
+  const detailLayout = card.locator(":scope > [data-edit-plugin-layout]");
+  const header = detailLayout.locator(":scope > [data-edit-plugin-header]");
   const footer = card.locator("[data-plugin-footer]");
+  const midiInput = card.locator(":scope > [data-edit-plugin-midi-port]");
+  const midiVisual = midiInput.locator("[data-midi-port-visual]");
+  const midiLabel = card.locator(":scope > [data-edit-plugin-midi-label]");
+  const latency = footer.locator("[data-plugin-latency]");
+  const outputLabel = footer.locator("[data-plugin-output-label]");
   const inputHandle = footer.locator(":scope > .react-flow__handle-left");
   const outputHandle = footer.locator(":scope > .react-flow__handle-right");
+  const configureButton = footer.locator("[data-plugin-configure-button]");
   const ioCardWidths = await Promise.all([
     page.locator('.node-card[data-node-kind="input"]').evaluate((element) => Number.parseFloat(getComputedStyle(element).width)),
     page.locator('.node-card[data-node-kind="output"]').evaluate((element) => Number.parseFloat(getComputedStyle(element).width)),
@@ -123,6 +144,61 @@ test("plugin header stays on one row and edge endpoints meet the footer port cen
   expect(headerLayout.headerHeight).toBeLessThan(50);
   expect(headerLayout.buttonCenters).toHaveLength(4);
   expect(Math.max(...headerLayout.buttonCenters) - Math.min(...headerLayout.buttonCenters)).toBeLessThan(1);
+
+  await expect(midiVisual).toBeVisible();
+  await expect(midiLabel).toHaveText("MIDI");
+  await expect(latency).toHaveText("106 smp");
+  await expect(footer.getByText("1/22", { exact: true })).toBeVisible();
+  await expect(configureButton).toHaveText("[ cfg ]");
+  const hardenedLayout = await card.evaluate((element) => {
+    const cardRect = element.getBoundingClientRect();
+    const layout = element.querySelector("[data-edit-plugin-layout]") as HTMLElement;
+    const header = layout.querySelector("[data-edit-plugin-header]") as HTMLElement;
+    const body = layout.querySelector("[data-edit-plugin-body]") as HTMLElement;
+    const footer = layout.querySelector("[data-edit-plugin-footer]") as HTMLElement;
+    const midi = element.querySelector("[data-edit-plugin-midi-port]") as HTMLElement;
+    const midiVisual = midi.querySelector("[data-midi-port-visual]") as HTMLElement;
+    const midiLabel = element.querySelector("[data-edit-plugin-midi-label]") as HTMLElement;
+    const midiRect = midiVisual.getBoundingClientRect();
+    const midiLabelRect = midiLabel.getBoundingClientRect();
+    const latencyRect = (footer.querySelector("[data-plugin-latency]") as HTMLElement).getBoundingClientRect();
+    const outputLabelRect = (footer.querySelector("[data-plugin-output-label]") as HTMLElement).getBoundingClientRect();
+    return {
+      display: getComputedStyle(layout).display,
+      orderedSections:
+        layout.children[0] === header &&
+        layout.children[1] === body &&
+        layout.children[2] === footer,
+      footerHeight: footer.getBoundingClientRect().height,
+      midiIsCardChild: midi.parentElement === element,
+      midiCenterOffsetX: Math.abs((midiRect.left + midiRect.width / 2) - cardRect.left),
+      midiCenterOffsetY: Math.abs(
+        (midiRect.top + midiRect.height / 2) - (cardRect.top + cardRect.height / 2),
+      ),
+      midiLabelCenterOffsetY: Math.abs(
+        (midiLabelRect.top + midiLabelRect.height / 2) - (cardRect.top + cardRect.height / 2),
+      ),
+      latencyOutputGap: outputLabelRect.left - latencyRect.right,
+    };
+  });
+
+  expect(hardenedLayout.display).toBe("grid");
+  expect(hardenedLayout.orderedSections).toBe(true);
+  expect(hardenedLayout.footerHeight).toBeCloseTo(32, 1);
+  expect(hardenedLayout.midiIsCardChild).toBe(true);
+  expect(hardenedLayout.midiCenterOffsetX).toBeLessThan(1);
+  expect(hardenedLayout.midiCenterOffsetY).toBeLessThan(1);
+  expect(hardenedLayout.midiLabelCenterOffsetY).toBeLessThan(1);
+  expect(hardenedLayout.latencyOutputGap).toBeGreaterThanOrEqual(12);
+
+  const configureAlignment = await footer.evaluate((element) => {
+    const footerRect = element.getBoundingClientRect();
+    const buttonRect = (element.querySelector("[data-plugin-configure-button]") as HTMLElement).getBoundingClientRect();
+    return Math.abs(
+      (buttonRect.left + buttonRect.width / 2) - (footerRect.left + footerRect.width / 2),
+    );
+  });
+  expect(configureAlignment).toBeLessThan(1);
 
   const portLayout = await footer.evaluate((element) => {
     const footerRect = element.getBoundingClientRect();
@@ -158,4 +234,13 @@ test("plugin header stays on one row and edge endpoints meet the footer port cen
 
   await expect(inputHandle).toBeVisible();
   await expect(outputHandle).toBeVisible();
+
+  await configureButton.click();
+  await expect(configureButton).toHaveText("[ done ]");
+  await expect(midiLabel).toHaveCount(0);
+  await expect(midiVisual).toBeVisible();
+
+  await configureButton.click();
+  await expect(configureButton).toHaveText("[ cfg ]");
+  await expect(midiLabel).toHaveText("MIDI");
 });

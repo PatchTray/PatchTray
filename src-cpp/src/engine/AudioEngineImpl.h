@@ -6,6 +6,7 @@
 #include "AudioEngineSplitDuplex.h"
 #include "GraphTypes.h"
 #include "IOMeterFIFO.h"
+#include "MidiDeviceRegistry.h"
 #include "PluginEditorChildWindow.h"
 #include "SafetyLimits.h"
 #include "TelemetryFIFO.h"
@@ -406,6 +407,10 @@ struct HostedPlugin {
     std::atomic<bool> editor_open{false};
     std::atomic<double> prepared_sample_rate{0.0};
     std::atomic<int> prepared_block_size{0};
+    bool accepts_midi{};
+    bool produces_midi{};
+    bool is_midi_effect{};
+    bool supports_mpe{};
 
     // Access to the following discovery/polling metadata is serialized by
     // AudioEngine::Impl::plugin_mutex. Keeping it on the shared handle means a
@@ -778,6 +783,7 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     juce::String active_plugin_path;
     std::unordered_map<std::string, PluginCacheEntry> plugin_cache;
     std::unordered_map<std::string, EditorEntry> editor_windows;
+    MidiDeviceRegistry midi_registry;
     // Bounded retry queue for editor closes that could not be posted to the
     // message thread (MessageManager unavailable, or callAsync failed). A
     // JUCE editor must never be destroyed off the message thread, so the
@@ -800,6 +806,8 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     std::vector<RetiredGraph> retired_graphs;
     std::uint64_t next_graph_generation{1};
     bool last_graph_apply_succeeded{false};
+    std::string last_graph_error_code;
+    std::string last_graph_error_message;
     bool preserve_existing_plugin_instances_for_apply{false};
     int last_latency_samples{0};
     int last_total_latency_samples{-1};
@@ -1096,6 +1104,12 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     void set_graph(const std::string& graph_json, std::uint32_t max_plugin_nodes);
 
     void get_graph();
+
+    void publish_midi_catalog_and_states();
+
+    void publish_midi_activity();
+
+    void midi_panic(const std::string& payload);
 
     void get_plugin_params(const std::string& payload);
 

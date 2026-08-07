@@ -219,6 +219,7 @@ export function SemanticNodeInspector({
   const inspectorId = `semantic-node-inspector-${id}`;
   const titleId = `${inspectorId}-title`;
   const isPlugin = data.type === "plugin";
+  const isMidiInput = data.type === "midi_input";
 
   const commitParameter = (paramId: number, value: number) => {
     parameterStore.update(`${id}:${paramId}`, value);
@@ -308,6 +309,17 @@ export function SemanticNodeInspector({
                 [ delete ]
               </InspectorAction>
             </>
+          ) : isMidiInput ? (
+            <InspectorAction
+              ariaLabel={`send panic for ${data.label}`}
+              onClick={() => data.onMidiPanic?.({
+                kind: "source",
+                node_id: id,
+                identifier: data.midi_binding?.identifier,
+              })}
+            >
+              [ send panic ]
+            </InspectorAction>
           ) : (
             <InspectorAction
               ariaLabel={`configure channels for ${data.label}`}
@@ -372,7 +384,35 @@ export function SemanticNodeInspector({
           </section>
         )}
 
-        {!isPlugin && (
+        {isMidiInput && (
+          <div className="px-4 py-3 font-mono text-[10px] leading-5 text-[#a9a9ad]">
+            <label className="flex flex-col gap-1">
+              exact midi source
+              <select
+                aria-label={`midi source for ${data.label}`}
+                value={data.midi_binding?.identifier ?? ""}
+                onChange={(event) => {
+                  const input = data.midiInputs?.find((candidate) => candidate.identifier === event.target.value);
+                  if (input) data.onMidiBindingChange?.(id, input);
+                }}
+                className="h-8 border border-[#e5e5e5]/20 bg-[#0f0e12] px-2 text-[#f5f5f5] outline-none focus:border-[#ff6600]"
+              >
+                {data.midi_binding && !data.midiInputs?.some((input) => input.identifier === data.midi_binding?.identifier) && (
+                  <option value={data.midi_binding.identifier}>{data.midi_binding.name} [ missing ]</option>
+                )}
+                {(data.midiInputs ?? []).map((input) => (
+                  <option key={input.identifier} value={input.identifier}>{input.name}{input.available ? "" : " [ unavailable ]"}</option>
+                ))}
+              </select>
+            </label>
+            <p className="mt-2" aria-live="polite">
+              activity: {data.midiActivity?.recent_message_count ?? 0} recent messages<br />
+              overflow: {data.midiActivity?.overflow_count ?? 0}
+            </p>
+          </div>
+        )}
+
+        {!isPlugin && !isMidiInput && (
           <div className="px-4 py-3 font-mono text-[10px] leading-5 text-[#a9a9ad]">
             <p className="truncate text-[#f5f5f5]" title={data.driverName}>{data.driverName || "no device open"}</p>
             {data.bindingError && <p role="alert" className="mt-2 text-[#ef4444]">{data.bindingError}</p>}

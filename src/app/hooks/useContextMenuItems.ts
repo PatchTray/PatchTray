@@ -9,6 +9,7 @@ import { FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION } from "../../constants";
 import type { PatchNodeData, PluginLibraryItem } from "../../types";
 import type { GraphCommandId } from "../graphCommands";
 import type { FlowPosition, GraphContextMenuState } from "../types";
+import { edgeSignalKind } from "../../utils/graphUtils";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
 type ShowConfirm = (options: DialogOptions | string) => Promise<boolean>;
@@ -21,6 +22,7 @@ type ContextMenuActions = {
   deletePlugin: (id: string) => void;
   deleteIoNode: (id: string) => void;
   addIoNode: (kind: "input" | "output", position: FlowPosition) => void | Promise<void>;
+  addMidiInput: (position: FlowPosition) => void | Promise<void>;
   addPluginByPath: (name: string, path: string, position?: FlowPosition) => void | Promise<unknown>;
   togglePluginDisabled: (path: string) => void;
   fitView: () => void;
@@ -36,11 +38,14 @@ type ContextMenuActions = {
   duplicateNode: (id: string) => void;
   deleteEdge: (id: string) => void;
   pasteAt: (position: FlowPosition) => void;
+  configureMidiEdge: (id: string) => void;
+  sendMidiPanic: (target: { kind: "plugin" | "source" | "all"; node_id?: string; identifier?: string }) => void;
 };
 
 type UseContextMenuItemsOptions = {
   contextMenu: GraphContextMenuState | null;
   nodes: Node<PatchNodeData>[];
+  edges: Edge[];
   filteredPlugins: PluginLibraryItem[];
   isProActive: boolean;
   selectedPreset: string;
@@ -61,6 +66,7 @@ type UseContextMenuItemsOptions = {
 export function useContextMenuItems({
   contextMenu,
   nodes,
+  edges,
   filteredPlugins,
   isProActive,
   selectedPreset,
@@ -93,8 +99,13 @@ export function useContextMenuItems({
         ];
 
       case "edge":
+        const edge = edges.find((candidate) => candidate.id === contextMenu.targetId);
         return [
           { label: "connections / routing", isHeader: true },
+          ...(edge && edgeSignalKind(edge) === "midi" ? [{
+            label: "configure midi channels",
+            onClick: () => { actions.configureMidiEdge(edge.id); },
+          }] : []),
           {
             label: "disconnect",
             shortcut: deleteHint,
@@ -127,6 +138,10 @@ export function useContextMenuItems({
             shortcut: hints["toggle-bypass"][0],
             onClick: () => { actions.toggleBypass(node.id); },
           },
+          ...(edges.some((edge) => edge.target === node.id && edgeSignalKind(edge) === "midi") ? [{
+            label: "send midi panic",
+            onClick: () => { actions.sendMidiPanic({ kind: "plugin", node_id: node.id }); },
+          }] : []),
           {
             label: "reload plugin",
             onClick: async () => {
@@ -138,6 +153,9 @@ export function useContextMenuItems({
               });
               if (!confirmed) return;
               try {
+                if (edges.some((edge) => edge.target === node.id && edgeSignalKind(edge) === "midi")) {
+                  actions.sendMidiPanic({ kind: "plugin", node_id: node.id });
+                }
                 await invoke("reload_plugin", { nodeId: node.id });
               } catch (error) {
                 showToast(`failed to reload plugin: ${String(error)}`, { type: "error" });
@@ -167,6 +185,29 @@ export function useContextMenuItems({
             danger: true,
             onClick: () => { actions.deletePlugin(node.id); },
           },
+        ];
+      }
+
+      case "midi-node": {
+        const node = nodes.find((candidate) => candidate.id === contextMenu.targetId);
+        if (!node || node.data.type !== "midi_input") return [];
+        return [
+          { label: node.data.label.toLowerCase(), isHeader: true },
+          { label: `source: ${node.data.midi_binding?.name?.toLowerCase() ?? "unassigned"}`, disabled: true },
+          {
+            label: "send midi panic",
+            onClick: () => actions.sendMidiPanic({
+              kind: "source",
+              node_id: node.id,
+              identifier: node.data.midi_binding?.identifier,
+            }),
+          },
+          { isDivider: true },
+          { label: "cut", shortcut: hints.cut[0], onClick: () => actions.cutNode(node.id) },
+          { label: "copy", shortcut: hints.copy[0], onClick: () => actions.copyNode(node.id) },
+          { label: "duplicate", shortcut: hints.duplicate[0], onClick: () => actions.duplicateNode(node.id) },
+          { isDivider: true },
+          { label: "delete node", shortcut: deleteHint, danger: true, onClick: () => actions.deletePlugin(node.id) },
         ];
       }
 
@@ -247,6 +288,17 @@ export function useContextMenuItems({
               });
             },
           },
+          {
+            label: "add midi input",
+            onClick: () => actions.addMidiInput({
+              x: contextMenu.flowPosition.x - 110,
+              y: contextMenu.flowPosition.y - 70,
+            }),
+          },
+          {
+            label: "send all midi panic",
+            onClick: () => actions.sendMidiPanic({ kind: "all" }),
+          },
           { isDivider: true },
           {
             label: "fit view",
@@ -304,6 +356,7 @@ export function useContextMenuItems({
     actions,
     contextMenu,
     filteredPlugins,
+    edges,
     hasInMemoryClipboard,
     hints,
     isProActive,

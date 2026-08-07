@@ -24,7 +24,7 @@ export type FlowPosition = { x: number; y: number };
 
 export type GraphContextMenuState =
   | { type: "pane"; x: number; y: number; flowPosition: FlowPosition }
-  | { type: "plugin-node" | "io-node" | "edge"; x: number; y: number; targetId: string }
+  | { type: "plugin-node" | "io-node" | "midi-node" | "edge"; x: number; y: number; targetId: string }
   | { type: "sidebar-plugin"; x: number; y: number; plugin: PluginLibraryItem }
   | { type: "preset-save"; x: number; y: number };
 

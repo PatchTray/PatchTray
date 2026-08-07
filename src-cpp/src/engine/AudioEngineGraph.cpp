@@ -4,8 +4,10 @@
 #include "MessageThreadHelpers.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -147,9 +149,96 @@ bool bool_property(const juce::var& object, const char* name, bool fallback) {
 
 NodeKind parse_node_kind(const juce::String& type) {
     if (type == "input") return NodeKind::Input;
+    if (type == "midi_input") return NodeKind::MidiInput;
     if (type == "plugin") return NodeKind::Plugin;
     if (type == "output") return NodeKind::Output;
     throw std::runtime_error("unsupported node type: " + type.toStdString());
+}
+
+void require_only_properties(
+    const juce::var& value,
+    std::initializer_list<std::string_view> allowed,
+    const char* error_message) {
+    const auto* object = value.getDynamicObject();
+    if (object == nullptr) throw std::runtime_error("expected an object");
+    const auto& properties = object->getProperties();
+    for (int index = 0; index < properties.size(); ++index) {
+        const auto name = properties.getName(index).toString().toStdString();
+        const bool known = std::any_of(
+            allowed.begin(), allowed.end(), [&name](std::string_view candidate) {
+                return candidate == name;
+            });
+        if (!known) throw std::runtime_error(error_message);
+    }
+}
+
+MidiBinding parse_midi_binding(const juce::var& node_value) {
+    const auto value = property(node_value, "midi_binding");
+    if (!value.isObject()) {
+        throw std::runtime_error(
+            "midi_input node requires a midi_binding object");
+    }
+    require_only_properties(
+        value, {"identifier", "name", "protocol"},
+        "[MIDI-04] MIDI binding contains an unsupported field");
+    MidiBinding binding;
+    binding.identifier = string_property(value, "identifier", true).toStdString();
+    binding.name = string_property(value, "name", true).toStdString();
+    binding.protocol = string_property(value, "protocol", true).toStdString();
+    if (binding.identifier.empty()) {
+        throw std::runtime_error("midi_binding.identifier must not be empty");
+    }
+    if (binding.name.empty()) {
+        throw std::runtime_error("midi_binding.name must not be empty");
+    }
+    if (binding.identifier.size() > safety_limits::kMidiIdentifierBytes) {
+        throw std::runtime_error("midi_binding.identifier exceeds 1024 UTF-8 bytes");
+    }
+    if (binding.name.size() > safety_limits::kMidiNameBytes) {
+        throw std::runtime_error("midi_binding.name exceeds 256 UTF-8 bytes");
+    }
+    if (binding.protocol != "midi1") {
+        throw std::runtime_error("only the midi1 protocol is supported");
+    }
+    return binding;
+}
+
+std::uint16_t parse_midi_channel_mask(const juce::var& connection_value) {
+    const auto filter = property(connection_value, "filter");
+    if (filter.isVoid()) return 0xffffu;
+    if (!filter.isObject()) {
+        throw std::runtime_error("[MIDI-04] MIDI filter must be an object");
+    }
+    require_only_properties(
+        filter, {"channels"},
+        "[MIDI-04] MIDI filter contains an unsupported field");
+    const auto channels_value = property(filter, "channels");
+    if (channels_value.isVoid()) return 0xffffu;
+    const auto* channels = channels_value.getArray();
+    if (channels == nullptr) {
+        throw std::runtime_error(
+            "[MIDI-04] MIDI filter channels must be an array");
+    }
+    if (channels->isEmpty()) return 0xffffu;
+    std::uint16_t mask = 0;
+    for (const auto& value : *channels) {
+        if (!(value.isInt() || value.isInt64())) {
+            throw std::runtime_error(
+                "[MIDI-04] MIDI filter channels must be integers from 1 to 16");
+        }
+        const auto channel = static_cast<int>(value);
+        if (channel < 1 || channel > 16) {
+            throw std::runtime_error(
+                "[MIDI-04] MIDI filter channel is outside 1..16");
+        }
+        const auto bit = static_cast<std::uint16_t>(1u << (channel - 1));
+        if ((mask & bit) != 0) {
+            throw std::runtime_error(
+                "[MIDI-04] MIDI filter contains a duplicate channel");
+        }
+        mask = static_cast<std::uint16_t>(mask | bit);
+    }
+    return mask;
 }
 
 DeviceBinding parse_device_binding(const juce::var& node_value,
@@ -288,6 +377,38 @@ std::string latency_json(const GraphSnapshot& graph, double sample_rate) {
     return json_to_string(root);
 }
 
+std::string plugin_capabilities_json(const NodeState& node) {
+    auto root = make_object();
+    auto* object = root.getDynamicObject();
+    object->setProperty("node_id", node.id);
+    object->setProperty("accepts_midi", node.accepts_midi);
+    object->setProperty("produces_midi", node.produces_midi);
+    object->setProperty("is_midi_effect", node.is_midi_effect);
+    object->setProperty("supports_mpe", node.supports_mpe);
+    object->setProperty("audio_inputs", node.plugin != nullptr
+                                            ? node.plugin->getTotalNumInputChannels()
+                                            : node.num_inputs);
+    object->setProperty("audio_outputs", node.plugin != nullptr
+                                             ? node.plugin->getTotalNumOutputChannels()
+                                             : node.num_outputs);
+    return json_to_string(root);
+}
+
+std::vector<std::string> midi_route_signature(const GraphSnapshot& graph,
+                                               std::size_t target) {
+    std::vector<std::string> signature;
+    if (target >= graph.incoming_midi_routes.size()) return signature;
+    signature.reserve(graph.incoming_midi_routes[target].size());
+    for (const auto& route : graph.incoming_midi_routes[target]) {
+        if (route.source_node >= graph.nodes.size()) continue;
+        signature.push_back(
+            graph.nodes[route.source_node].id.toStdString() + "\n" +
+            std::to_string(route.channel_mask));
+    }
+    std::sort(signature.begin(), signature.end());
+    return signature;
+}
+
 }  // namespace
 
 PluginHandle AudioEngine::Impl::create_plugin_instance(const juce::String& path,
@@ -323,6 +444,11 @@ PluginHandle AudioEngine::Impl::create_plugin_instance(const juce::String& path,
         return {};
     }
 
+    hosted->accepts_midi = hosted->instance->acceptsMidi();
+    hosted->produces_midi = hosted->instance->producesMidi();
+    hosted->is_midi_effect = hosted->instance->isMidiEffect();
+    hosted->supports_mpe = hosted->instance->supportsMPE();
+
     hosted->instance->setPlayConfigDetails(
         std::max(1, num_inputs), std::max(1, num_outputs), sample_rate, block_size);
     hosted->instance->prepareToPlay(sample_rate, block_size);
@@ -335,7 +461,11 @@ PluginHandle AudioEngine::Impl::create_plugin_instance(const juce::String& path,
 void AudioEngine::Impl::set_graph(const std::string& graph_json,
                                   std::uint32_t max_plugin_nodes) {
     last_graph_apply_succeeded = false;
+    last_graph_error_code.clear();
+    last_graph_error_message.clear();
     bool graph_published = false;
+    bool midi_registry_reconciled = false;
+    const auto previous_midi_requests = midi_registry.required_sources();
     try {
         if (graph_json.size() > safety_limits::kGraphJsonBytes) {
             throw std::runtime_error("graph JSON exceeds 16 MiB");
@@ -352,6 +482,10 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
         auto parsed = juce::JSON::parse(text);
         if (!parsed.isObject()) {
             throw std::runtime_error("graph root must be an object");
+        }
+        const int schema_version = int_property(parsed, "schema_version", 1);
+        if (schema_version < 1 || schema_version > 3) {
+            throw std::runtime_error("unsupported graph schema_version");
         }
 
         auto nodes_value = property(parsed, "nodes");
@@ -375,6 +509,7 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
         validated_index.reserve(static_cast<std::size_t>(nodes_array->size()));
         std::size_t total_state_bytes = 0;
         std::size_t plugin_node_count = 0;
+        std::size_t midi_input_node_count = 0;
 
         for (const auto& node_value : *nodes_array) {
             if (!node_value.isObject()) {
@@ -398,8 +533,14 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
                 throw std::runtime_error("node id must not be empty");
             }
 
-            const int default_inputs = node.kind == NodeKind::Input ? 0 : 2;
-            const int default_outputs = node.kind == NodeKind::Output ? 0 : 2;
+            const int default_inputs =
+                node.kind == NodeKind::Input || node.kind == NodeKind::MidiInput
+                    ? 0
+                    : 2;
+            const int default_outputs =
+                node.kind == NodeKind::Output || node.kind == NodeKind::MidiInput
+                    ? 0
+                    : 2;
             node.num_inputs = int_property(node_value, "num_inputs", default_inputs);
             node.num_outputs = int_property(node_value, "num_outputs", default_outputs);
 
@@ -438,6 +579,20 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
                 }
             } else if (!property(node_value, "device_binding").isVoid()) {
                 throw std::runtime_error("only input/output nodes may contain device_binding");
+            }
+
+            if (node.kind == NodeKind::MidiInput) {
+                if (node.num_inputs != 0 || node.num_outputs != 0) {
+                    throw std::runtime_error(
+                        "midi_input nodes must have zero audio channels");
+                }
+                if (node.path.isNotEmpty()) {
+                    throw std::runtime_error("midi_input nodes cannot contain a plugin path");
+                }
+                node.midi_binding = parse_midi_binding(node_value);
+            } else if (!property(node_value, "midi_binding").isVoid()) {
+                throw std::runtime_error(
+                    "only midi_input nodes may contain midi_binding");
             }
 
             if (node.id.isEmpty()) {
@@ -514,6 +669,8 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
 
             if (node.kind == NodeKind::Plugin) {
                 ++plugin_node_count;
+            } else if (node.kind == NodeKind::MidiInput) {
+                ++midi_input_node_count;
             }
 
             validated_index.emplace(key, validated_nodes.size());
@@ -521,12 +678,19 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
         }
 
         std::unordered_map<int, std::string> output_owners;
+        std::unordered_map<std::string, MidiSourceRequest> midi_request_map;
         std::size_t input_nodes = 0;
         std::size_t output_nodes = 0;
         for (const auto& validated : validated_nodes) {
             const auto& node = validated.node;
             if (node.kind == NodeKind::Input) {
                 ++input_nodes; // duplicate input bindings are explicitly allowed (V10)
+            } else if (node.kind == NodeKind::MidiInput) {
+                auto [iterator, inserted] = midi_request_map.emplace(
+                    node.midi_binding.identifier,
+                    MidiSourceRequest{node.midi_binding.identifier,
+                                      node.midi_binding.name, {}});
+                iterator->second.node_ids.push_back(node.id.toStdString());
             } else if (node.kind == NodeKind::Output) {
                 ++output_nodes;
                 for (const int channel : node.device_binding.channels) {
@@ -545,6 +709,9 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
         // (V15). APPLY_AUDIO_SESSION enforces it before this compiler is entered.
         (void)input_nodes;
         (void)output_nodes;
+        if (midi_input_node_count > safety_limits::kMidiInputNodes) {
+            throw std::runtime_error("MIDI input node limit exceeded");
+        }
 
         // The entitlement limit is re-checked here, on the far side of the FFI
         // boundary, so a graph that reached the engine without authorization
@@ -561,12 +728,31 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
         std::vector<std::vector<std::size_t>> adjacency(validated_nodes.size());
         std::vector<std::size_t> indegree(validated_nodes.size(), 0);
         std::unordered_set<std::string> connection_keys;
+        std::unordered_set<std::string> midi_target_ids;
+        std::size_t audio_connection_count = 0;
+        std::size_t midi_connection_count = 0;
 
         for (const auto& connection_value : *connections_array) {
             if (!connection_value.isObject()) {
                 throw std::runtime_error("every graph connection must be an object");
             }
             Connection connection;
+            const auto kind_value = property(connection_value, "kind");
+            if (kind_value.isVoid()) {
+                if (schema_version >= 3) {
+                    throw std::runtime_error(
+                        "[MIDI-04] schema v3 connections require a kind");
+                }
+                connection.kind = ConnectionKind::Audio;
+            } else if (!kind_value.isString()) {
+                throw std::runtime_error("connection kind must be audio or midi");
+            } else if (kind_value.toString() == "audio") {
+                connection.kind = ConnectionKind::Audio;
+            } else if (kind_value.toString() == "midi") {
+                connection.kind = ConnectionKind::Midi;
+            } else {
+                throw std::runtime_error("connection kind must be audio or midi");
+            }
             connection.source_node_id = string_property(connection_value, "source", true);
             connection.target_node_id = string_property(connection_value, "target", true);
             if (connection.source_node_id.isEmpty() ||
@@ -579,8 +765,6 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
             }
             connection.source_node_id_str = connection.source_node_id.toStdString();
             connection.target_node_id_str = connection.target_node_id.toStdString();
-            connection.source_channel = int_property(connection_value, "source_channel", 0);
-            connection.target_channel = int_property(connection_value, "target_channel", 0);
 
             const auto source_it = validated_index.find(connection.source_node_id_str);
             const auto target_it = validated_index.find(connection.target_node_id_str);
@@ -589,28 +773,87 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
             }
             const auto& source = validated_nodes[source_it->second].node;
             const auto& target = validated_nodes[target_it->second].node;
-            if (source.kind == NodeKind::Output) {
-                throw std::runtime_error("connections cannot originate from an output node");
-            }
-            if (target.kind == NodeKind::Input) {
-                throw std::runtime_error("connections cannot target an input node");
-            }
-            if (connection.source_channel < 0 ||
-                connection.source_channel >= source.num_outputs) {
-                throw std::runtime_error("connection source channel is out of range");
-            }
-            if (connection.target_channel < 0 ||
-                connection.target_channel >= target.num_inputs) {
-                throw std::runtime_error("connection target channel is out of range");
-            }
 
-            const auto connection_key = connection.source_node_id_str + "\n" +
-                std::to_string(connection.source_channel) + "\n" +
-                connection.target_node_id_str + "\n" +
-                std::to_string(connection.target_channel);
+            std::string connection_key;
+            if (connection.kind == ConnectionKind::Audio) {
+                require_only_properties(
+                    connection_value,
+                    {"kind", "source", "source_channel", "target",
+                     "target_channel"},
+                    "audio connection contains an unsupported field");
+                ++audio_connection_count;
+                if (audio_connection_count > safety_limits::kAudioConnections) {
+                    throw std::runtime_error("audio connection limit exceeded");
+                }
+                if (!property(connection_value, "filter").isVoid()) {
+                    throw std::runtime_error("audio connections cannot contain a MIDI filter");
+                }
+                connection.source_channel =
+                    int_property(connection_value, "source_channel", -1);
+                connection.target_channel =
+                    int_property(connection_value, "target_channel", -1);
+                if (source.kind == NodeKind::Output) {
+                    throw std::runtime_error(
+                        "audio connection cannot originate from an output");
+                }
+                if (source.kind == NodeKind::MidiInput) {
+                    throw std::runtime_error(
+                        "audio connection cannot originate from a MIDI input");
+                }
+                if (target.kind == NodeKind::Input) {
+                    throw std::runtime_error(
+                        "audio connection cannot target an input");
+                }
+                if (target.kind == NodeKind::MidiInput) {
+                    throw std::runtime_error(
+                        "audio connection cannot target a MIDI input");
+                }
+                if (connection.source_channel < 0 ||
+                    connection.source_channel >= source.num_outputs) {
+                    throw std::runtime_error(
+                        "connection source channel is out of range");
+                }
+                if (connection.target_channel < 0 ||
+                    connection.target_channel >= target.num_inputs) {
+                    throw std::runtime_error(
+                        "connection target channel is out of range");
+                }
+                connection_key = "audio\n" + connection.source_node_id_str + "\n" +
+                    std::to_string(connection.source_channel) + "\n" +
+                    connection.target_node_id_str + "\n" +
+                    std::to_string(connection.target_channel);
+            } else {
+                require_only_properties(
+                    connection_value,
+                    {"kind", "source", "target", "filter"},
+                    "[MIDI-04] MIDI route contains an unsupported field");
+                ++midi_connection_count;
+                if (midi_connection_count > safety_limits::kMidiConnections) {
+                    throw std::runtime_error("[MIDI-04] MIDI route limit exceeded");
+                }
+                if (!property(connection_value, "source_channel").isVoid() ||
+                    !property(connection_value, "target_channel").isVoid()) {
+                    throw std::runtime_error(
+                        "[MIDI-04] MIDI routes cannot contain audio channel fields");
+                }
+                if (source.kind != NodeKind::MidiInput) {
+                    throw std::runtime_error(
+                        "[MIDI-04] MIDI routes must originate from a MIDI input");
+                }
+                if (target.kind != NodeKind::Plugin) {
+                    throw std::runtime_error(
+                        "[MIDI-03] MIDI routes must target a plugin");
+                }
+                connection.midi_channel_mask =
+                    parse_midi_channel_mask(connection_value);
+                connection_key = "midi\n" + connection.source_node_id_str + "\n" +
+                                 connection.target_node_id_str;
+                midi_target_ids.insert(connection.target_node_id_str);
+            }
             if (!connection_keys.insert(connection_key).second) {
-                throw std::runtime_error(
-                    "This channel connection already exists and would duplicate the signal. (V24)");
+                throw std::runtime_error(connection.kind == ConnectionKind::Midi
+                    ? "[MIDI-04] This MIDI route already exists"
+                    : "This channel connection already exists and would duplicate the signal. (V24)");
             }
 
             adjacency[source_it->second].push_back(target_it->second);
@@ -653,6 +896,33 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
             throw std::runtime_error("graph contains a cycle");
         }
 
+        std::vector<MidiSourceRequest> candidate_midi_requests;
+        candidate_midi_requests.reserve(midi_request_map.size());
+        for (auto& [_, request] : midi_request_map) {
+            candidate_midi_requests.push_back(std::move(request));
+        }
+        std::sort(candidate_midi_requests.begin(), candidate_midi_requests.end(),
+                  [](const auto& lhs, const auto& rhs) {
+                      return lhs.identifier < rhs.identifier;
+                  });
+
+        // Keep current sources alive until the candidate has been completely
+        // compiled. This preserves the active graph if plugin capability or
+        // allocation validation rejects the candidate.
+        auto required_during_compile = previous_midi_requests;
+        for (const auto& request : candidate_midi_requests) {
+            const auto existing = std::find_if(
+                required_during_compile.begin(), required_during_compile.end(),
+                [&request](const auto& value) {
+                    return value.identifier == request.identifier;
+                });
+            if (existing == required_during_compile.end()) {
+                required_during_compile.push_back(request);
+            }
+        }
+        midi_registry.set_required_sources(required_during_compile);
+        midi_registry_reconciled = true;
+
         const bool callback_active =
             audio_callback_registered.load(std::memory_order_acquire);
         drain_retired_graphs(!callback_active);
@@ -682,12 +952,16 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
         candidate->plugin_handles.reserve(validated_nodes.size());
         candidate->output_buffers.reserve(validated_nodes.size());
         candidate->input_buffers.reserve(validated_nodes.size());
+        candidate->midi_work_buffers.reserve(validated_nodes.size());
+        candidate->midi_source_index_by_node.reserve(validated_nodes.size());
         candidate->node_index.reserve(validated_nodes.size());
         candidate->connections = validated_connections;
         candidate->device_layout_generation = current_device_layout.generation;
 
         std::unordered_map<std::string, PluginCacheEntry> candidate_cache;
         candidate_cache.reserve(validated_nodes.size());
+        std::unordered_map<std::string, std::size_t> midi_source_indices;
+        midi_source_indices.reserve(candidate_midi_requests.size());
 
         for (const auto source_index : topological_order) {
             const auto& validated = validated_nodes[source_index];
@@ -741,6 +1015,14 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
                 }
 
                 node.plugin = handle->instance.get();
+                node.accepts_midi = handle->accepts_midi;
+                node.produces_midi = handle->produces_midi;
+                node.is_midi_effect = handle->is_midi_effect;
+                node.supports_mpe = handle->supports_mpe;
+                if (midi_target_ids.contains(key) && !node.accepts_midi) {
+                    throw std::runtime_error(
+                        "[MIDI-03] Plugin does not accept MIDI input: " + key);
+                }
                 candidate_cache.emplace(key, PluginCacheEntry{handle});
             }
 
@@ -749,6 +1031,26 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
             node.state = {};
 
             candidate->node_index.emplace(node.id.toStdString(), candidate->nodes.size());
+            int midi_source_index = -1;
+            if (node.kind == NodeKind::MidiInput) {
+                auto source = midi_registry.source_for(node.midi_binding.identifier);
+                if (!source) {
+                    throw std::runtime_error(
+                        "MIDI source registry failed to resolve exact identifier");
+                }
+                node.midi_source = source;
+                const auto [iterator, inserted] = midi_source_indices.emplace(
+                    node.midi_binding.identifier, candidate->midi_sources.size());
+                if (inserted) {
+                    candidate->midi_sources.push_back(std::move(source));
+                    auto source_buffer = std::make_unique<juce::MidiBuffer>();
+                    source_buffer->ensureSize(static_cast<int>(
+                        safety_limits::kMidiSourceBufferBytes));
+                    candidate->midi_source_buffers.push_back(
+                        std::move(source_buffer));
+                }
+                midi_source_index = static_cast<int>(iterator->second);
+            }
             int output_channels = std::max(1, node.num_outputs);
             if (node.kind == NodeKind::Output) {
                 output_channels = std::max(1, node.num_inputs);
@@ -762,18 +1064,47 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
                 std::max(1, node.num_inputs), graph_buffer_capacity));
             candidate->output_buffers.push_back(std::make_unique<juce::AudioBuffer<float>>(
                 output_channels, graph_buffer_capacity));
+            std::unique_ptr<juce::MidiBuffer> midi_work;
+            if (node.kind == NodeKind::Plugin) {
+                midi_work = std::make_unique<juce::MidiBuffer>();
+            }
+            candidate->midi_work_buffers.push_back(std::move(midi_work));
+            candidate->midi_source_index_by_node.push_back(midi_source_index);
             candidate->plugin_handles.push_back(std::move(handle));
             candidate->nodes.push_back(std::move(node));
         }
 
         candidate->incoming_routes.resize(candidate->nodes.size());
+        candidate->incoming_midi_routes.resize(candidate->nodes.size());
         candidate->compiled_input_slots.resize(candidate->nodes.size());
         for (const auto& connection : candidate->connections) {
             const auto source = candidate->node_index.at(connection.source_node_id_str);
             const auto target = candidate->node_index.at(connection.target_node_id_str);
-            const CompiledRoute route{source, connection.source_channel,
-                                      connection.target_channel};
-            candidate->incoming_routes[target].push_back(route);
+            if (connection.kind == ConnectionKind::Audio) {
+                const CompiledRoute route{source, connection.source_channel,
+                                          connection.target_channel};
+                candidate->incoming_routes[target].push_back(route);
+            } else {
+                const auto source_index =
+                    candidate->midi_source_index_by_node[source];
+                if (source_index < 0) {
+                    throw std::runtime_error(
+                        "[MIDI-04] MIDI route source did not compile");
+                }
+                candidate->incoming_midi_routes[target].push_back(
+                    CompiledMidiRoute{
+                        source, static_cast<std::size_t>(source_index),
+                        connection.midi_channel_mask});
+            }
+        }
+        for (std::size_t i = 0; i < candidate->nodes.size(); ++i) {
+            if (candidate->nodes[i].kind != NodeKind::Plugin ||
+                candidate->midi_work_buffers[i] == nullptr) {
+                continue;
+            }
+            candidate->midi_work_buffers[i]->ensureSize(
+                safety_limits::midi_plugin_buffer_bytes(
+                    candidate->incoming_midi_routes[i].size()));
         }
         for (std::size_t i = 0; i < candidate->nodes.size(); ++i) {
             const auto& node = candidate->nodes[i];
@@ -820,7 +1151,9 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
         auto initial_latency_json = latency_json(*candidate, sample_rate);
         const int candidate_total_latency = candidate->total_latency_samples;
         std::unordered_map<std::string, int> candidate_plugin_latencies;
+        std::vector<std::string> capability_payloads;
         candidate_plugin_latencies.reserve(candidate->nodes.size());
+        capability_payloads.reserve(candidate->nodes.size());
         for (std::size_t i = 0; i < candidate->nodes.size(); ++i) {
             if (candidate->nodes[i].kind == NodeKind::Plugin) {
                 const auto latency = candidate->plugin_handles[i]
@@ -829,11 +1162,61 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
                     : 0;
                 candidate_plugin_latencies.emplace(
                     candidate->nodes[i].id.toStdString(), latency);
+                capability_payloads.push_back(
+                    plugin_capabilities_json(candidate->nodes[i]));
             }
         }
         std::vector<EditorCloseRequest> editor_closes;
         {
             std::lock_guard<std::mutex> lock(plugin_mutex);
+            if (active_graph) {
+                const bool has_active_midi_routes = std::any_of(
+                    active_graph->incoming_midi_routes.begin(),
+                    active_graph->incoming_midi_routes.end(),
+                    [](const auto& routes) { return !routes.empty(); });
+                if (has_active_midi_routes &&
+                    audio_callback_registered.load(std::memory_order_acquire)) {
+                    if (audio_callback.session_ready()) {
+                        throw std::runtime_error(
+                            "MIDI graph replacement requires a muted audio callback");
+                    }
+                    if (!audio_callback.wait_until_quiescent(
+                            std::chrono::milliseconds(2000))) {
+                        throw std::runtime_error(
+                            "MIDI graph replacement timed out waiting for the audio callback");
+                    }
+                }
+                for (std::size_t old_index = 0;
+                     old_index < active_graph->nodes.size(); ++old_index) {
+                    const auto& old_node = active_graph->nodes[old_index];
+                    if (old_node.kind != NodeKind::Plugin ||
+                        old_index >= active_graph->incoming_midi_routes.size() ||
+                        active_graph->incoming_midi_routes[old_index].empty()) {
+                        continue;
+                    }
+                    const auto candidate_index = candidate->node_index.find(
+                        old_node.id.toStdString());
+                    bool reset_required = candidate_index == candidate->node_index.end();
+                    if (!reset_required) {
+                        const auto next_index = candidate_index->second;
+                        reset_required = candidate->nodes[next_index].bypassed ||
+                            candidate->nodes[next_index].muted ||
+                            candidate->plugin_handles[next_index] !=
+                                active_graph->plugin_handles[old_index] ||
+                            midi_route_signature(*active_graph, old_index) !=
+                                midi_route_signature(*candidate, next_index);
+                    }
+                    if (reset_required && active_graph->plugin_handles[old_index] &&
+                        active_graph->plugin_handles[old_index]->instance) {
+                        try {
+                            active_graph->plugin_handles[old_index]->instance->reset();
+                        } catch (...) {
+                            active_graph->nodes[old_index].failed.store(
+                                true, std::memory_order_release);
+                        }
+                    }
+                }
+            }
             editor_closes.reserve(plugin_cache.size());
             for (const auto& [key, old_entry] : plugin_cache) {
                 const auto replacement = candidate_cache.find(key);
@@ -933,14 +1316,43 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
             latency_dirty.store(true, std::memory_order_release);
         }
         push_event(Event{EVENT_ACK, 0, "graph snapshot applied"});
+        for (auto& payload : capability_payloads) {
+            push_event(Event{EVENT_PLUGIN_CAPABILITIES, 0, std::move(payload)});
+        }
+        midi_registry.set_required_sources(candidate_midi_requests);
+        publish_midi_catalog_and_states();
     } catch (const std::exception& error) {
+        const std::string message = error.what();
+        if (!graph_published) {
+            last_graph_error_message = message;
+            if (message.find("[MIDI-03]") != std::string::npos) {
+                last_graph_error_code = "MIDI-03";
+            } else if (message.find("[MIDI-04]") != std::string::npos) {
+                last_graph_error_code = "MIDI-04";
+            }
+            if (midi_registry_reconciled) {
+                try {
+                    midi_registry.set_required_sources(previous_midi_requests);
+                } catch (...) {
+                }
+            }
+        }
         try {
             push_event(Event{EVENT_ERROR, 1,
                 std::string(graph_published ? "SetGraph notification failed: "
-                                            : "SetGraph rejected: ") + error.what()});
+                                            : "SetGraph rejected: ") + message});
         } catch (...) {
         }
     } catch (...) {
+        if (!graph_published) {
+            last_graph_error_message = "unknown graph error";
+            if (midi_registry_reconciled) {
+                try {
+                    midi_registry.set_required_sources(previous_midi_requests);
+                } catch (...) {
+                }
+            }
+        }
         try {
             push_event(Event{EVENT_ERROR, 1, graph_published
                 ? "SetGraph notification failed: unknown error"
@@ -959,6 +1371,7 @@ void AudioEngine::Impl::get_graph() {
         std::lock_guard<std::mutex> lock(plugin_mutex);
         auto root = make_object();
         auto* root_object = root.getDynamicObject();
+        root_object->setProperty("schema_version", 3);
         juce::Array<juce::var> nodes;
         juce::Array<juce::var> connections;
         std::size_t total_state_bytes = 0;
@@ -990,6 +1403,18 @@ void AudioEngine::Impl::get_graph() {
                     }
                     binding_object->setProperty("channels", juce::var(std::move(channels)));
                     node_object->setProperty("device_binding", std::move(binding));
+                } else if (node.kind == NodeKind::MidiInput) {
+                    auto binding = make_object();
+                    auto* binding_object = binding.getDynamicObject();
+                    binding_object->setProperty(
+                        "identifier",
+                        juce::String::fromUTF8(node.midi_binding.identifier.data(),
+                            static_cast<int>(node.midi_binding.identifier.size())));
+                    binding_object->setProperty(
+                        "name", juce::String::fromUTF8(node.midi_binding.name.data(),
+                            static_cast<int>(node.midi_binding.name.size())));
+                    binding_object->setProperty("protocol", "midi1");
+                    node_object->setProperty("midi_binding", std::move(binding));
                 }
 
                 const auto& handle = active_graph->plugin_handles[i];
@@ -1014,10 +1439,29 @@ void AudioEngine::Impl::get_graph() {
             for (const auto& connection : active_graph->connections) {
                 auto connection_value = make_object();
                 auto* connection_object = connection_value.getDynamicObject();
+                connection_object->setProperty(
+                    "kind", connection.kind == ConnectionKind::Audio
+                                ? "audio" : "midi");
                 connection_object->setProperty("source", connection.source_node_id);
-                connection_object->setProperty("source_channel", connection.source_channel);
                 connection_object->setProperty("target", connection.target_node_id);
-                connection_object->setProperty("target_channel", connection.target_channel);
+                if (connection.kind == ConnectionKind::Audio) {
+                    connection_object->setProperty(
+                        "source_channel", connection.source_channel);
+                    connection_object->setProperty(
+                        "target_channel", connection.target_channel);
+                } else if (connection.midi_channel_mask != 0xffffu) {
+                    auto filter = make_object();
+                    juce::Array<juce::var> channels;
+                    for (int channel = 1; channel <= 16; ++channel) {
+                        if ((connection.midi_channel_mask &
+                             static_cast<std::uint16_t>(1u << (channel - 1))) != 0) {
+                            channels.add(channel);
+                        }
+                    }
+                    filter.getDynamicObject()->setProperty(
+                        "channels", juce::var(std::move(channels)));
+                    connection_object->setProperty("filter", std::move(filter));
+                }
                 connections.add(std::move(connection_value));
             }
         }
@@ -1086,6 +1530,77 @@ void AudioEngine::Impl::get_graph() {
     }
     push_event(Event{EVENT_GRAPH_STATE, capture_error.empty() ? 0 : 1,
                      std::move(graph_json_out)});
+}
+
+void AudioEngine::Impl::publish_midi_catalog_and_states() {
+    push_event(Event{EVENT_MIDI_INPUT_CATALOG, 0,
+                     midi_registry.catalog_json()});
+    push_event(Event{EVENT_MIDI_SOURCE_STATE, 0,
+                     midi_registry.source_states_json()});
+}
+
+void AudioEngine::Impl::publish_midi_activity() {
+    if (!midi_registry.has_required_sources()) return;
+    push_event(Event{EVENT_MIDI_ACTIVITY, 0, midi_registry.activity_json()});
+}
+
+void AudioEngine::Impl::midi_panic(const std::string& payload) {
+    auto parsed = juce::JSON::parse(juce::String::fromUTF8(
+        payload.data(), static_cast<int>(payload.size())));
+    auto* target = parsed.getDynamicObject();
+    if (target == nullptr) {
+        throw std::runtime_error("midi_panic target must be an object");
+    }
+    const auto nested = target->getProperty("target");
+    if (nested.isObject()) target = nested.getDynamicObject();
+    const auto kind_value = target->getProperty("kind");
+    if (!kind_value.isString()) {
+        throw std::runtime_error("midi_panic target.kind is required");
+    }
+    const auto kind = kind_value.toString();
+    const auto node_id = target->getProperty("node_id").toString().toStdString();
+    const auto identifier =
+        target->getProperty("identifier").toString().toStdString();
+    if (kind != "all" && kind != "plugin" && kind != "source") {
+        throw std::runtime_error("midi_panic target.kind is invalid");
+    }
+
+    bool matched = kind == "all";
+    std::lock_guard<std::mutex> lock(plugin_mutex);
+    if (active_graph) {
+        if (kind == "all" || kind == "source") {
+            for (auto& node : active_graph->nodes) {
+                if (node.kind != NodeKind::MidiInput || !node.midi_source) continue;
+                if (kind == "all" ||
+                    node.midi_binding.identifier == identifier ||
+                    node.id.toStdString() == node_id) {
+                    node.midi_source->request_panic();
+                    matched = true;
+                }
+            }
+        }
+        if (kind == "plugin") {
+            for (std::size_t index = 0; index < active_graph->nodes.size(); ++index) {
+                auto& node = active_graph->nodes[index];
+                if (node.kind != NodeKind::Plugin) continue;
+                if (node.id.toStdString() == node_id) {
+                    if ((node.bypassed || node.muted ||
+                         node.failed.load(std::memory_order_acquire)) &&
+                        node.plugin != nullptr) {
+                        node.plugin->reset();
+                    } else {
+                        node.midi_panic_required.store(
+                            true, std::memory_order_release);
+                    }
+                    matched = true;
+                }
+            }
+        }
+    }
+    if (!matched) {
+        throw std::runtime_error("midi_panic target was not found");
+    }
+    push_event(Event{EVENT_ACK, 0, "MIDI panic scheduled"});
 }
 
 void AudioEngine::Impl::re_evaluate_latency() {

@@ -60,6 +60,7 @@ constexpr std::uint32_t kProbeDevice = 18;
 constexpr std::uint32_t kApplyAudioSession = 19;
 constexpr std::uint32_t kReloadPlugin = 20;
 constexpr std::uint32_t kSetVoiceMeeterEngineState = 21;
+constexpr std::uint32_t kMidiPanic = 22;
 }  // namespace cmd_kind
 
 namespace {
@@ -70,7 +71,8 @@ double db_to_linear(double db) noexcept {
 
 bool is_replaceable_event(std::uint32_t kind) noexcept {
     return kind == EVENT_TELEMETRY || kind == EVENT_METER_UPDATE ||
-           kind == EVENT_PARAMETER_CHANGED || kind == EVENT_IO_METERS;
+           kind == EVENT_PARAMETER_CHANGED || kind == EVENT_IO_METERS ||
+           kind == EVENT_MIDI_ACTIVITY;
 }
 
 bool add_dropped_event_count(Event& event, std::uint64_t count) {
@@ -458,6 +460,8 @@ void AudioEngine::Impl::control_loop() {
     push_event(Event{EVENT_STATUS, 0, "engine control thread started"});
     dbg_log("control_loop: ENTER");
     auto next_telemetry = std::chrono::steady_clock::now() + std::chrono::milliseconds(33);
+    auto next_midi_catalog = std::chrono::steady_clock::now();
+    publish_midi_catalog_and_states();
 
     while (running.load(std::memory_order_acquire)) {
         std::optional<Command> next_command;
@@ -523,7 +527,12 @@ void AudioEngine::Impl::control_loop() {
             // Retry editor closes that could not be posted while the message
             // pump was down; cheap empty-vector early-out.
             retry_pending_editor_closes();
+            publish_midi_activity();
             next_telemetry = now + std::chrono::milliseconds(33);
+        }
+        if (now >= next_midi_catalog) {
+            if (midi_registry.refresh()) publish_midi_catalog_and_states();
+            next_midi_catalog = now + std::chrono::seconds(1);
         }
     }
 
@@ -556,6 +565,7 @@ void AudioEngine::Impl::control_loop() {
     } else {
         dbg_log("control_loop: device already closed, skipping epilogue close_device");
     }
+    midi_registry.close_all();
     push_event(Event{EVENT_STATUS, 0, "engine control thread stopped"});
     dbg_log("control_loop: EXIT");
 }
@@ -614,6 +624,9 @@ void AudioEngine::Impl::handle_command(const Command& c) {
             break;
         case cmd_kind::kSetParam:
             set_param(c.payload);
+            break;
+        case cmd_kind::kMidiPanic:
+            midi_panic(c.payload);
             break;
         case cmd_kind::kNoop:
         default:

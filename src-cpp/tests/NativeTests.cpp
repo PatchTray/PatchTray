@@ -61,6 +61,7 @@ using namespace std::chrono_literals;
 using patchtray::AudioEngine;
 using patchtray::Command;
 using patchtray::CompiledRoute;
+using patchtray::CompiledMidiRoute;
 using patchtray::Connection;
 using patchtray::EditorCloseRequest;
 using patchtray::EditorEntry;
@@ -69,6 +70,7 @@ using patchtray::GraphSnapshot;
 using patchtray::HostedPlugin;
 using patchtray::NodeKind;
 using patchtray::NodeState;
+using patchtray::MidiSourceHandle;
 using patchtray::ParamDescriptor;
 using patchtray::PluginCacheEntry;
 using patchtray::PluginHandle;
@@ -88,6 +90,11 @@ constexpr std::uint32_t kUnlimitedPlugins =
 static_assert(limits::kGraphJsonBytes == 16u * limits::kMiB);
 static_assert(limits::kGraphNodes == 128);
 static_assert(limits::kGraphConnections == 512);
+static_assert(limits::kMidiInputNodes == 32);
+static_assert(limits::kMidiConnections == 256);
+static_assert(limits::kQueuedMidiPacketsPerSource == 4096);
+static_assert(limits::kMidiEventsPerSourcePerBlock == 256);
+static_assert(limits::kMidiEventsPerBlock == 1024);
 static_assert(limits::kNodeIdBytes == 128);
 static_assert(limits::kPluginPathBytes == 4096);
 static_assert(limits::kChannelsPerNode == 64);
@@ -249,8 +256,10 @@ public:
     }
     void releaseResources() override { ++release_calls; }
     void reset() override { ++reset_calls; }
-    void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override {
+    void processBlock(juce::AudioBuffer<float>& buffer,
+                      juce::MidiBuffer& midi) override {
         ++process_calls;
+        last_midi_events.store(midi.getNumEvents(), std::memory_order_release);
         {
             std::unique_lock<std::mutex> lock(process_gate_mutex_);
             if (process_gate_enabled_) {
@@ -260,10 +269,16 @@ public:
             }
         }
         if (process_gain != 1.0f) buffer.applyGain(process_gain);
+        for (int index = 0; index < output_midi_events; ++index) {
+            midi.addEvent(
+                juce::MidiMessage::noteOn(
+                    1, 60, static_cast<juce::uint8>(100)),
+                0);
+        }
     }
     double getTailLengthSeconds() const override { return 0.0; }
-    bool acceptsMidi() const override { return false; }
-    bool producesMidi() const override { return false; }
+    bool acceptsMidi() const override { return accepts_midi; }
+    bool producesMidi() const override { return produces_midi; }
     juce::AudioProcessorEditor* createEditor() override { return nullptr; }
     bool hasEditor() const override { return false; }
     int getNumPrograms() override { return 1; }
@@ -324,9 +339,13 @@ public:
     std::atomic<int> release_calls{0};
     std::atomic<int> reset_calls{0};
     std::atomic<int> process_calls{0};
+    std::atomic<int> last_midi_events{0};
     std::atomic<int> set_state_calls{0};
     std::atomic<int> get_state_calls{0};
     float process_gain{1.0f};
+    bool accepts_midi{false};
+    bool produces_midi{false};
+    int output_midi_events{0};
     std::vector<std::uint8_t> state;
     std::function<void(TestPlugin&)> on_set_state;
 
@@ -823,10 +842,15 @@ void test_05_retirement_generations_and_cap() {
             make_node("plugin-a", NodeKind::Plugin, 1, 1, plugin_a_raw));
         graph_a->plugin_handles.push_back(plugin_a);
         graph_a->incoming_routes.resize(1);
+        graph_a->incoming_midi_routes.resize(1);
         graph_a->input_buffers.push_back(
             std::make_unique<juce::AudioBuffer<float>>(1, 64));
         graph_a->output_buffers.push_back(
             std::make_unique<juce::AudioBuffer<float>>(1, 64));
+        auto midi_work = std::make_unique<juce::MidiBuffer>();
+        midi_work->ensureSize(
+            static_cast<int>(limits::kMidiPluginBufferBytes));
+        graph_a->midi_work_buffers.push_back(std::move(midi_work));
         auto* const graph_a_raw = graph_a.get();
         impl.active_graph = std::move(graph_a);
         impl.next_graph_generation = 2;
@@ -3024,10 +3048,138 @@ void test_28_device_default_xrun_bursts_stay_advisory() {
     impl.reconnect_device_identity = {};
 }
 
+void test_29_midi_callback_routing_and_bounded_recovery() {
+    AudioEngine engine;
+    auto& callback = engine.impl_->audio_callback;
+    GraphSnapshot graph;
+    graph.max_block_size = 64;
+
+    auto source = std::make_shared<MidiSourceHandle>("test-midi-input");
+    NodeState midi_node;
+    midi_node.id = "midi";
+    midi_node.type = "midi_input";
+    midi_node.kind = NodeKind::MidiInput;
+    midi_node.midi_source = source;
+    graph.nodes.push_back(std::move(midi_node));
+
+    TestPlugin plugin;
+    plugin.accepts_midi = true;
+    NodeState plugin_node;
+    plugin_node.id = "plugin";
+    plugin_node.type = "plugin";
+    plugin_node.kind = NodeKind::Plugin;
+    plugin_node.num_inputs = 2;
+    plugin_node.num_outputs = 2;
+    plugin_node.plugin = &plugin;
+    plugin_node.accepts_midi = true;
+    graph.nodes.push_back(std::move(plugin_node));
+
+    graph.incoming_routes.resize(2);
+    graph.incoming_midi_routes.resize(2);
+    graph.incoming_midi_routes[1].push_back(
+        CompiledMidiRoute{0, 0, 0x0001u});
+    graph.compiled_input_slots.resize(2);
+    graph.midi_sources.push_back(source);
+    graph.midi_source_index_by_node = {0, -1};
+    auto source_buffer = std::make_unique<juce::MidiBuffer>();
+    source_buffer->ensureSize(
+        static_cast<int>(limits::kMidiSourceBufferBytes));
+    graph.midi_source_buffers.push_back(std::move(source_buffer));
+    for (int index = 0; index < 2; ++index) {
+        graph.input_buffers.push_back(
+            std::make_unique<juce::AudioBuffer<float>>(2, 64));
+        graph.output_buffers.push_back(
+            std::make_unique<juce::AudioBuffer<float>>(2, 64));
+        auto work = std::make_unique<juce::MidiBuffer>();
+        work->ensureSize(static_cast<int>(limits::kMidiPluginBufferBytes));
+        graph.midi_work_buffers.push_back(std::move(work));
+    }
+
+    const auto process = [&] {
+        callback.process_graph_for_test(
+            graph, 64, patchtray::midi_monotonic_time_ns(), 1000.0);
+    };
+
+    source->handleIncomingMidiMessage(
+        nullptr, juce::MidiMessage::noteOn(1, 60, static_cast<juce::uint8>(100)));
+    process();
+    PT_REQUIRE(plugin.last_midi_events.load(std::memory_order_acquire) == 1);
+
+    source->handleIncomingMidiMessage(
+        nullptr, juce::MidiMessage::noteOn(2, 60, static_cast<juce::uint8>(100)));
+    process();
+    PT_REQUIRE(plugin.last_midi_events.load(std::memory_order_acquire) == 0);
+
+    source->request_panic();
+    process();
+    PT_REQUIRE(plugin.last_midi_events.load(std::memory_order_acquire) == 3);
+
+    for (std::size_t index = 0;
+         index <= limits::kQueuedMidiPacketsPerSource; ++index) {
+        source->handleIncomingMidiMessage(
+            nullptr,
+            juce::MidiMessage::noteOn(1, 60,
+                                      static_cast<juce::uint8>(100)));
+    }
+    PT_REQUIRE(source->overflow_count() == 1);
+    process();
+    PT_REQUIRE(plugin.last_midi_events.load(std::memory_order_acquire) == 3);
+
+    const std::uint8_t sysex_payload[]{0x01u, 0x02u, 0x03u, 0x04u};
+    source->handleIncomingMidiMessage(
+        nullptr,
+        juce::MidiMessage::createSysExMessage(sysex_payload,
+                                               sizeof(sysex_payload)));
+    PT_REQUIRE(source->sysex_drop_count() == 1);
+
+    // Native plug-ins are trusted executable code, but their returned MIDI is
+    // still bounded at the host boundary. One event beyond the preallocated
+    // output headroom fails the slot so it cannot grow again every callback.
+    plugin.produces_midi = true;
+    plugin.output_midi_events = static_cast<int>(
+        limits::kMidiPluginOutputEventsPerBlock + 1);
+    process();
+    PT_REQUIRE(graph.nodes[1].failed.load(std::memory_order_acquire));
+}
+
+void test_30_midi_graph_rejects_capabilities_and_invalid_filters() {
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+    impl.plugin_format_manager.addFormat(std::make_unique<TestPluginFormat>());
+
+    const std::string incompatible = R"({
+        "schema_version":3,
+        "nodes":[
+          {"id":"m","type":"midi_input","midi_binding":{"identifier":"missing-test-device","name":"Test MIDI","protocol":"midi1"}},
+          {"id":"p","type":"plugin","path":"fake://no-midi","num_inputs":2,"num_outputs":2}
+        ],
+        "connections":[{"kind":"midi","source":"m","target":"p"}]
+    })";
+    impl.set_graph(incompatible, kUnlimitedPlugins);
+    auto events = drain_events(engine);
+    PT_REQUIRE(!impl.last_graph_apply_succeeded);
+    PT_REQUIRE(impl.last_graph_error_code == "MIDI-03");
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, "[MIDI-03]"));
+
+    const std::string invalid_filter = R"({
+        "schema_version":3,
+        "nodes":[
+          {"id":"m","type":"midi_input","midi_binding":{"identifier":"missing-test-device","name":"Test MIDI","protocol":"midi1"}},
+          {"id":"p","type":"plugin","path":"fake://no-midi","num_inputs":2,"num_outputs":2}
+        ],
+        "connections":[{"kind":"midi","source":"m","target":"p","filter":{"channels":[17]}}]
+    })";
+    impl.set_graph(invalid_filter, kUnlimitedPlugins);
+    events = drain_events(engine);
+    PT_REQUIRE(!impl.last_graph_apply_succeeded);
+    PT_REQUIRE(impl.last_graph_error_code == "MIDI-04");
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, "[MIDI-04]"));
+}
+
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 28> tests{{
+    const std::array<NamedTest, 30> tests{{
         {"01 graph-build failure preserves old graph and reusable owners",
          test_01_transactional_graph_failure},
         {"02 graph and standalone state restoration use fresh unpublished instances",
@@ -3084,6 +3236,10 @@ int patchtray_run_native_tests() {
          test_27_native_device_xruns_stay_advisory_for_explicit_buffers},
         {"28 Device Default xrun bursts remain advisory and stay active",
          test_28_device_default_xrun_bursts_stay_advisory},
+        {"29 MIDI callback routes filters and recovers bounded overflow",
+         test_29_midi_callback_routing_and_bounded_recovery},
+        {"30 MIDI graph rejects incompatible plugins and invalid filters",
+         test_30_midi_graph_rejects_capabilities_and_invalid_filters},
     }};
 
     int passed = 0;

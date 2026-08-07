@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 
 #include <juce_audio_devices/juce_audio_devices.h>
@@ -24,6 +26,7 @@ public:
     void set_session_ready(bool ready) noexcept;
     void set_device_layout(const DeviceIoLayout& layout) noexcept;
     bool session_ready() const noexcept;
+    bool wait_until_quiescent(std::chrono::milliseconds timeout) const noexcept;
 
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
     void audioDeviceStopped() override;
@@ -56,6 +59,13 @@ public:
     std::uint64_t last_callback_time_ms() const noexcept;
     bool consume_device_error() noexcept;
 
+#if PATCHTRAY_NATIVE_TESTS
+    void process_graph_for_test(GraphSnapshot& graph,
+                                int numSamples,
+                                std::uint64_t blockStartNs,
+                                double sampleRate) noexcept;
+#endif
+
 private:
     void process_graph(GraphSnapshot& graph,
                        const float* const* inputChannelData,
@@ -63,7 +73,9 @@ private:
                        float* const* outputChannelData,
                        int numOutputChannels,
                        int numSamples,
-                       float input_gain) noexcept;
+                       float input_gain,
+                       std::uint64_t block_start_ns,
+                       double sample_rate) noexcept;
 
     TelemetryFIFOBase& telemetry_fifo_;
     IOMeterFIFOBase& io_meter_fifo_;
@@ -72,6 +84,7 @@ private:
     std::atomic<juce::AudioPluginInstance*> active_plugin_{nullptr};
     std::atomic<GraphSnapshot*> graph_snapshot_{nullptr};
     std::atomic<bool> session_ready_{false};
+    std::atomic<std::uint32_t> callbacks_in_flight_{0};
     std::atomic<std::uint64_t> completed_graph_generation_{0};
     std::atomic<std::uint64_t> completed_callback_count_{0};
     std::atomic<double> sample_rate_{0.0};
@@ -93,6 +106,7 @@ private:
     std::array<int, safety_limits::kDeviceChannelsPerDirection> output_absolute_channels_{};
     int input_absolute_count_{};
     int output_absolute_count_{};
+    std::size_t midi_source_drain_cursor_{};
 };
 
 }  // namespace patchtray

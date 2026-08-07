@@ -23,6 +23,13 @@ export function getSelectedPluginNodes(nodes: Node<PatchNodeData>[]): Node<Patch
   return nodes.filter((node) => node.data.type === "plugin" && node.selected);
 }
 
+/** Nodes supported by graph clipboard/duplicate operations. Device audio I/O stays session-owned. */
+export function getSelectedCopyableNodes(nodes: Node<PatchNodeData>[]): Node<PatchNodeData>[] {
+  return nodes.filter(
+    (node) => (node.data.type === "plugin" || node.data.type === "midi_input") && node.selected,
+  );
+}
+
 /**
  * Edges whose source AND target both belong to the supplied node-ID set.
  * Used to pick the edges that survive alongside a copied/duplicated selection.
@@ -234,6 +241,10 @@ function freshUuid(): string {
 /** Fresh, collision-safe plugin node ID (<= 128 chars, batch-safe). */
 export function createPluginNodeId(): string {
   return `plugin-${freshUuid()}`;
+}
+
+export function createMidiNodeId(): string {
+  return `midi-input-${freshUuid()}`;
 }
 
 /** Fresh, collision-safe edge ID (<= 128 chars, batch-safe). */

@@ -34,6 +34,24 @@ juce::AudioPluginInstance* raw_instance(const PluginHandle& plugin) noexcept {
     return plugin && plugin->instance ? plugin->instance.get() : nullptr;
 }
 
+std::string plugin_capability_event_json(const juce::String& node_id,
+                                         const PluginHandle& plugin) {
+    juce::var root(new juce::DynamicObject());
+    auto* object = root.getDynamicObject();
+    object->setProperty("node_id", node_id);
+    object->setProperty("accepts_midi", plugin && plugin->accepts_midi);
+    object->setProperty("produces_midi", plugin && plugin->produces_midi);
+    object->setProperty("is_midi_effect", plugin && plugin->is_midi_effect);
+    object->setProperty("supports_mpe", plugin && plugin->supports_mpe);
+    object->setProperty(
+        "audio_inputs", plugin && plugin->instance
+                            ? plugin->instance->getTotalNumInputChannels() : 0);
+    object->setProperty(
+        "audio_outputs", plugin && plugin->instance
+                             ? plugin->instance->getTotalNumOutputChannels() : 0);
+    return json_to_string(root);
+}
+
 // Tracks whether this operation synchronously removed the device callback and
 // restores it on every exit.  The registration mutex remains held through the
 // owner/raw-pointer publication, excluding an asynchronous device open.
@@ -617,6 +635,7 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
         int inputs = 0;
         int outputs = 0;
         std::size_t node_index = 0;
+        bool has_midi_routes = false;
         juce::String lookup_error;
         {
             std::lock_guard<std::mutex> lock(plugin_mutex);
@@ -633,6 +652,9 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
                     path = active_graph->nodes[node_index].path;
                     inputs = active_graph->nodes[node_index].num_inputs;
                     outputs = active_graph->nodes[node_index].num_outputs;
+                    has_midi_routes =
+                        node_index < active_graph->incoming_midi_routes.size() &&
+                        !active_graph->incoming_midi_routes[node_index].empty();
                     active_graph->nodes[node_index].failed.store(true, std::memory_order_release);
                 }
             }
@@ -657,6 +679,13 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
         }
         if (audio_callback.completed_callback_count() < in_flight) {
             fail("The audio callback did not quiesce.");
+            return;
+        }
+
+        try {
+            expected->instance->reset();
+        } catch (...) {
+            fail("MIDI panic/reset failed before reload.");
             return;
         }
 
@@ -691,6 +720,21 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
             fail("Replacement creation or same-rate state restore failed.");
             return;
         }
+        if (has_midi_routes && !replacement->accepts_midi) {
+            {
+                std::lock_guard<std::mutex> lock(plugin_mutex);
+                if (active_graph && node_index < active_graph->nodes.size() &&
+                    active_graph->plugin_handles[node_index] == expected) {
+                    active_graph->nodes[node_index].failed.store(
+                        false, std::memory_order_release);
+                }
+            }
+            push_event(Event{
+                EVENT_ERROR, 3,
+                "[MIDI-03] Reloaded plugin does not accept MIDI input: " +
+                    node_id.toStdString()});
+            return;
+        }
 
         PluginHandle retired;
         bool committed = false;
@@ -705,6 +749,14 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
                 retired = std::move(active_graph->plugin_handles[node_index]);
                 active_graph->plugin_handles[node_index] = replacement;
                 active_graph->nodes[node_index].plugin = replacement->instance.get();
+                active_graph->nodes[node_index].accepts_midi =
+                    replacement->accepts_midi;
+                active_graph->nodes[node_index].produces_midi =
+                    replacement->produces_midi;
+                active_graph->nodes[node_index].is_midi_effect =
+                    replacement->is_midi_effect;
+                active_graph->nodes[node_index].supports_mpe =
+                    replacement->supports_mpe;
                 active_graph->nodes[node_index].failed.store(false, std::memory_order_release);
                 plugin_cache[node_id.toStdString()] = PluginCacheEntry{replacement};
                 param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -719,6 +771,8 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
         retired.reset(); // message thread: safe after callback quiescence
         push_event(Event{EVENT_ACK, 0,
                          "plugin reloaded: " + node_id.toStdString()});
+        push_event(Event{EVENT_PLUGIN_CAPABILITIES, 0,
+                         plugin_capability_event_json(node_id, replacement)});
     };
 
     if (run_inline_for_test) {
