@@ -320,7 +320,7 @@ circle.react-flow__edgeupdater[type="target"] {
 
 /* Zoom compensation — at/below 60% zoom a 1px border lands on a fractional
    device pixel and blends with the card (selected orange turns muddy brown).
-   App.tsx toggles .rf-zoomed-out on the canvas container from React Flow's
+   GraphCanvas toggles .rf-zoomed-out on the canvas container from React Flow's
    onMove; doubling the width puts the border back on whole device pixels
    (2 CSS px at 50% zoom = 1 crisp physical px). Width only — the state rules
    above still own border-color and box-shadow. box-sizing: border-box keeps
@@ -328,6 +328,226 @@ circle.react-flow__edgeupdater[type="target"] {
 .rf-zoomed-out .node-card,
 .rf-zoomed-out .react-flow__selection {
   border-width: 2px;
+}
+
+/* Semantic graph zoom ------------------------------------------------------
+   At overview zoom PatchNode mounts a different, deliberately sparse card.
+   This is the node React Flow measures—not an overlay—so its single border,
+   intrinsic height, common width, and ports all describe the visible shape. */
+.semantic-node-card {
+  --semantic-node-edge-padding: 20px;
+  box-sizing: border-box;
+  width: 360px;
+  min-height: 184px;
+  background: var(--color-te-carbon);
+}
+
+.node-zoom-summary-button {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  padding: var(--semantic-node-edge-padding) 24px 12px;
+  color: #f5f5f5;
+  font-family: var(--font-mono);
+}
+
+.node-zoom-summary-button:focus-visible {
+  outline: 4px solid #ff6600;
+  outline-offset: -6px;
+}
+
+.node-zoom-summary-heading,
+.node-zoom-summary-meta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+}
+
+.node-zoom-summary-meta {
+  flex-wrap: wrap;
+}
+
+.node-zoom-summary-heading {
+  align-items: flex-start;
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(229, 229, 229, 0.1);
+}
+
+.node-zoom-summary-title {
+  min-width: 0;
+  color: #ffffff;
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.node-zoom-summary-meta,
+.node-zoom-summary-binding {
+  min-width: 0;
+  color: #c6c6ca;
+  font-size: 22px;
+  letter-spacing: 0.03em;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.semantic-node-footer {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  min-height: 52px;
+  align-items: center;
+  border-top: 1px solid rgba(229, 229, 229, 0.1);
+  padding: 10px 24px var(--semantic-node-edge-padding);
+  font-family: var(--font-mono);
+}
+
+.semantic-node-meter [data-io-meters] {
+  width: 100%;
+  gap: 8px;
+}
+
+.semantic-node-meter [data-io-meters] > div {
+  gap: 8px;
+}
+
+.semantic-node-meter [data-io-meters] > div > span:first-child {
+  width: 40px;
+  flex: 0 0 40px;
+  font-size: 22px;
+  line-height: 1;
+}
+
+.semantic-node-meter [data-io-meters] > div > div {
+  height: 8px;
+}
+
+.semantic-node-meter [data-io-meters] > div > span:last-child {
+  width: 8px;
+  height: 8px;
+}
+
+.semantic-node-actions {
+  justify-content: flex-end;
+  gap: 20px;
+}
+
+.semantic-node-action {
+  height: 36px;
+  min-width: 0;
+  flex: 0 0 auto;
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: #f5f5f5;
+  font-family: var(--font-mono);
+  font-size: 18px;
+  letter-spacing: 0.08em;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 120ms var(--ease-out-quart);
+}
+
+.semantic-node-action:hover {
+  color: #ff6600;
+}
+
+.semantic-node-action:focus-visible {
+  outline: 3px solid #ff6600;
+  outline-offset: 2px;
+}
+
+.semantic-node-action:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+
+.semantic-node-action[data-semantic-node-action="bypass"][data-active="true"] {
+  color: #ff6600;
+}
+
+.semantic-node-action[data-semantic-node-action="mute"][data-active="true"] {
+  color: #9ca3af;
+}
+
+.semantic-node-action[data-semantic-node-action="gui"],
+.semantic-node-action[data-semantic-node-action="close"] {
+  color: #b2b2b2;
+}
+
+.semantic-node-action[data-semantic-node-action="gui"][data-active="true"] {
+  color: #00ff66;
+}
+
+.semantic-node-action[data-semantic-node-action="gui"]:hover {
+  color: #f5f5f5;
+}
+
+.semantic-node-action[data-semantic-node-action="close"]:hover {
+  color: #ef4444;
+}
+
+/* Ports belong to the semantic card and sit above its button, so the inner
+   half cannot disappear behind the interaction surface. React Flow keeps the
+   node wrapper overflow-visible, allowing the outer half to remain intact. */
+.semantic-node-port {
+  z-index: 2 !important;
+  pointer-events: none !important;
+  opacity: 1 !important;
+  cursor: default !important;
+}
+
+.semantic-status-mark {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border: 1px solid rgba(229, 229, 229, 0.25);
+  background: #5f5f66;
+}
+
+.semantic-node-card .semantic-status-mark {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
+  margin-top: 7px;
+}
+
+.semantic-status-mark[data-status-tone="active"] { background: #00ff66; }
+.semantic-status-mark[data-status-tone="warning"] { background: #ff6600; }
+.semantic-status-mark[data-status-tone="muted"] { background: #9ca3af; }
+.semantic-status-mark[data-status-tone="error"] { background: #ef4444; }
+.semantic-status-mark[data-status-tone="idle"] { background: #5f5f66; }
+
+.semantic-status-text[data-status-tone="active"] { color: #00ff66; }
+.semantic-status-text[data-status-tone="warning"] { color: #ff8a3d; }
+.semantic-status-text[data-status-tone="muted"] { color: #c4c9d1; }
+.semantic-status-text[data-status-tone="error"] { color: #ff6b6b; }
+.semantic-status-text[data-status-tone="idle"] { color: #b2b2b2; }
+
+/* Parameter widgets are shared with edit-mode graph nodes. Keep their graph
+   typography unchanged while making labels denser in the screen-space inspector. */
+[data-node-inspector] .param-control-label {
+  font-size: 12px;
+}
+
+/* Dense grill dots compete with simplified overview labels; lower their local
+   contrast without changing the regular edit canvas. */
+.speaker-grill[data-zoom-tier="overview"] {
+  background-image:
+    radial-gradient(circle at 50% 50%, rgba(0, 0, 0, 0.72) 22%, transparent 26%),
+    radial-gradient(circle at 50% 55%, rgba(255, 255, 255, 0.025) 24%, transparent 28%);
 }
 
 /* ReactFlow node wrapper must not clip the protruding jack ports. */

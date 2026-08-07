@@ -98,7 +98,10 @@ export function createInitialNodes(): Node<PatchNodeData>[] {
       type: "patch",
       position: { x: 50, y: 180 },
       draggable: true,
-      deletable: false,
+      // The shared graph deletion policy, rather than a permanently protected
+      // node, keeps the final input alive. This lets either input be removed
+      // once the graph contains more than one.
+      deletable: true,
       data: {
         label: "Device Input",
         type: "input",
@@ -114,7 +117,7 @@ export function createInitialNodes(): Node<PatchNodeData>[] {
       type: "patch",
       position: { x: 820, y: 180 },
       draggable: true,
-      deletable: false,
+      deletable: true,
       data: {
         label: "Device Output",
         type: "output",

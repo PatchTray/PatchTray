@@ -104,17 +104,17 @@ export function Dropdown({ nodeId, param, onCommit }: DropdownProps) {
         style={{
           border: `1px solid ${DIVIDER}`,
           background: "#0a090d",
-          maxWidth: 120,
+          maxWidth: 144,
         }}
       >
         <span
-          className="font-mono text-[9px] truncate"
+          className="font-mono text-[13px] truncate"
           style={{ color: "#f5f5f5", textTransform: "lowercase", letterSpacing: "0.08em" }}
         >
           {currentLabel}
         </span>
         <span
-          className="font-mono text-[9px] shrink-0 ml-1 inline-block transition-transform duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]"
+          className="font-mono text-[13px] shrink-0 ml-1 inline-block transition-transform duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]"
           style={{ color: "#b2b2b2", transform: open ? "rotate(180deg)" : "rotate(0deg)" }}
         >
           ⮟
@@ -131,7 +131,7 @@ export function Dropdown({ nodeId, param, onCommit }: DropdownProps) {
             left: 0,
             border: `1px solid ${DIVIDER}`,
             background: "#0a090d",
-            maxHeight: MAX_VISIBLE * 20 + 4,
+            maxHeight: MAX_VISIBLE * 28 + 4,
           }}
         >
           {options.map((opt, i) => {
@@ -149,7 +149,7 @@ export function Dropdown({ nodeId, param, onCommit }: DropdownProps) {
                   background: isActive ? `rgba(255,102,0,0.15)` : "transparent",
                   color: isActive ? ACCENT : "#b2b2b2",
                   fontFamily: "var(--font-mono)",
-                  fontSize: "9px",
+                  fontSize: "13px",
                   letterSpacing: "0.08em",
                   textTransform: "lowercase",
                   whiteSpace: "nowrap",
@@ -166,7 +166,7 @@ export function Dropdown({ nodeId, param, onCommit }: DropdownProps) {
       )}
 
       <span
-        className="font-mono text-[9px] lowercase truncate w-full text-center"
+        className="param-control-label font-mono text-[13px] lowercase truncate w-full text-center"
         style={{ color: "#b2b2b2", letterSpacing: "0.08em" }}
         title={param.title}
       >

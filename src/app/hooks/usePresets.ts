@@ -112,7 +112,9 @@ export function usePresets({
       return [{
         ...node,
         position,
-        deletable: false,
+        // Deletion is allowed at the node level; deleteGraphElements enforces
+        // that the last I/O node in either direction must survive.
+        deletable: true,
         data: {
           ...node.data,
           label: kind === "input" ? "Device Input" : "Device Output",

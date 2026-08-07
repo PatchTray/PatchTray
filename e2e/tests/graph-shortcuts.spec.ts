@@ -7,8 +7,8 @@
  * validation passes. Clipboard IPC is backed by the shared in-memory mock
  * clipboard in e2e/mocks/tauri-ipc.ts.
  *
- * Layout note: plugin nodes are 340 flow units wide, so preset positions are
- * spaced accordingly to avoid overlaps (which would intercept clicks).
+ * Layout note: I/O nodes are 280 flow units wide and plugin nodes are 400,
+ * so preset positions leave a visible gap for clickable edges.
  */
 
 import { expect, test } from "../fixtures/browser.fixture";
@@ -130,7 +130,7 @@ const BASE_GRAPH: { nodes: PresetNode[]; connections: Array<{ source: string; ta
 };
 
 const singlePluginGraph = () => ({
-  nodes: [...BASE_GRAPH.nodes, { id: "preset-plugin-a", type: "plugin" as const, x: 300, y: 200, path: REAEQ_PATH, pluginLabel: "ReaEQ" }],
+  nodes: [...BASE_GRAPH.nodes, { id: "preset-plugin-a", type: "plugin" as const, x: 400, y: 200, path: REAEQ_PATH, pluginLabel: "ReaEQ" }],
   connections: [] as Array<{ source: string; target: string }>,
 });
 
@@ -168,9 +168,9 @@ test("copy/paste of two connected plugins preserves the internal edge, remaps id
     page,
     [
       { id: "preset-input", type: "input", x: 40, y: 200 },
-      { id: "preset-plugin-a", type: "plugin", x: 300, y: 200, path: REAEQ_PATH, pluginLabel: "ReaEQ" },
-      { id: "preset-plugin-b", type: "plugin", x: 700, y: 200, path: REACOMP_PATH, pluginLabel: "ReaComp" },
-      { id: "preset-output", type: "output", x: 1100, y: 200 },
+      { id: "preset-plugin-a", type: "plugin", x: 400, y: 200, path: REAEQ_PATH, pluginLabel: "ReaEQ" },
+      { id: "preset-plugin-b", type: "plugin", x: 850, y: 200, path: REACOMP_PATH, pluginLabel: "ReaComp" },
+      { id: "preset-output", type: "output", x: 1300, y: 200 },
     ],
     [
       { source: "preset-input", target: "preset-plugin-a" },
@@ -220,9 +220,9 @@ test("context-menu copy on a selected node copies the whole selection; paste kee
     page,
     [
       { id: "preset-input", type: "input", x: 40, y: 200 },
-      { id: "preset-plugin-a", type: "plugin", x: 300, y: 200, path: REAEQ_PATH, pluginLabel: "ReaEQ" },
-      { id: "preset-plugin-b", type: "plugin", x: 700, y: 500, path: REACOMP_PATH, pluginLabel: "ReaComp" },
-      { id: "preset-output", type: "output", x: 1100, y: 200 },
+      { id: "preset-plugin-a", type: "plugin", x: 400, y: 200, path: REAEQ_PATH, pluginLabel: "ReaEQ" },
+      { id: "preset-plugin-b", type: "plugin", x: 850, y: 500, path: REACOMP_PATH, pluginLabel: "ReaComp" },
+      { id: "preset-output", type: "output", x: 1300, y: 200 },
     ],
     [],
   );

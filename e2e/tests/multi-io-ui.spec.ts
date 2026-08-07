@@ -118,10 +118,13 @@ test("multiple I/O nodes enforce binding ownership and apply one mask edit once"
   await expect(picker.locator('[data-channels="2,3"]')).toBeEnabled();
   await picker.getByRole("button", { name: "[ cancel ]" }).click();
 
-  await secondInput.click({ button: "right" });
+  // The original node is not permanently special: with another input present,
+  // it can be removed and the generated node becomes the survivor.
+  await inputNodes.first().click({ button: "right" });
   await page.getByRole("button", { name: "delete node" }).click();
   await expect(inputNodes).toHaveCount(1);
-  await inputNodes.first().click({ button: "right" });
+  await expect(secondInput).toBeVisible();
+  await secondInput.click({ button: "right" });
   await expect(page.getByRole("button", { name: "keep last input" })).toBeDisabled();
 });
 
@@ -146,10 +149,68 @@ test("clearing the routing graph collapses multi-I/O back to one input and one o
 
   await expect(inputNodes).toHaveCount(1);
   await expect(outputNodes).toHaveCount(1);
-  // The survivor reverts to the canonical un-numbered label and is undeletable.
+  // The survivor reverts to the canonical un-numbered label and the UI blocks
+  // deleting it because it is the last input, not because that node is fixed.
   await expect(page.locator(".react-flow__node", { hasText: "Device Input 2" })).toHaveCount(0);
   await inputNodes.first().click({ button: "right" });
   await expect(page.getByRole("button", { name: "keep last input" })).toBeDisabled();
+});
+
+test("an extra input restored from a preset can be deleted", async ({ page }) => {
+  await configureDevice(page);
+
+  const multiInputPreset = JSON.stringify({
+    schema_version: 2,
+    nodes: [
+      {
+        id: "loaded-input-primary",
+        type: "input",
+        label: "a2",
+        num_inputs: 0,
+        num_outputs: 2,
+        device_binding: { mode: "stereo", channels: [2, 3] },
+        x: 50,
+        y: 180,
+      },
+      {
+        id: "loaded-input-extra",
+        type: "input",
+        label: "Device Input 2",
+        num_inputs: 0,
+        num_outputs: 2,
+        device_binding: { mode: "stereo", channels: [4, 5] },
+        x: 50,
+        y: 420,
+      },
+      {
+        id: "loaded-output",
+        type: "output",
+        num_inputs: 2,
+        num_outputs: 0,
+        device_binding: { mode: "stereo", channels: [0, 1] },
+      },
+    ],
+    connections: [],
+  });
+  await page.evaluate((preset) => {
+    (window as any).__TAURI_MOCK_OVERRIDE__.load_preset = () => preset;
+  }, multiInputPreset);
+
+  await page.locator("header select").selectOption("Default");
+  await page.getByRole("button", { name: "[ discard ]" }).click();
+
+  const inputNodes = page.locator(".react-flow__node").filter({
+    has: page.locator('[data-node-kind="input"]'),
+  });
+  await expect(inputNodes).toHaveCount(2);
+
+  const extraInput = page.locator(".react-flow__node", { hasText: "Device Input 2" });
+  await extraInput.click({ button: "right" });
+  await page.getByRole("button", { name: "delete node" }).click();
+
+  await expect(extraInput).toHaveCount(0);
+  await expect(inputNodes).toHaveCount(1);
+  await expect(page.getByText("the graph must keep at least one input node")).toHaveCount(0);
 });
 
 test("an out-of-range loaded binding remains visible and blocks Start", async ({ page }) => {

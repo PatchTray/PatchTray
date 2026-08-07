@@ -26,6 +26,7 @@ export function FloatingToolbar({
       <div className="flex items-center bg-[#0a090d] border border-[#e5e5e5]/15 h-7">
         <button
           onClick={() => { onUserCameraChange?.(); zoomOut(); }}
+          aria-label="zoom graph out"
           className="h-full px-2 text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] border-r border-[#e5e5e5]/15 transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Zoom Out"
         >
@@ -33,6 +34,7 @@ export function FloatingToolbar({
         </button>
         <button
           onClick={() => { onUserCameraChange?.(); setViewport({ zoom: 1, x, y }); }}
+          aria-label={`reset graph zoom, current zoom ${zoomPercent} percent`}
           className="h-full px-2 text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] border-r border-[#e5e5e5]/15 transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Reset Zoom to 100%"
         >
@@ -40,6 +42,7 @@ export function FloatingToolbar({
         </button>
         <button
           onClick={() => { onUserCameraChange?.(); zoomIn(); }}
+          aria-label="zoom graph in"
           className="h-full px-2 text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Zoom In"
         >
@@ -51,6 +54,7 @@ export function FloatingToolbar({
       <div className="flex items-center bg-[#0a090d] border border-[#e5e5e5]/15 h-7">
         <button
           onClick={() => { onUserCameraChange?.(); void fitView({ duration: 200 }); }}
+          aria-label="fit graph to viewport"
           className="h-full px-2.5 text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] border-r border-[#e5e5e5]/15 transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Fit Graph to Viewport"
         >
@@ -58,6 +62,7 @@ export function FloatingToolbar({
         </button>
         <button
           onClick={onToggleMiniMap}
+          aria-label={showMiniMap ? "hide graph minimap" : "show graph minimap"}
           className={`h-full px-2.5 text-[9px] font-mono tracking-[0.08em] lowercase transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
             showMiniMap
               ? "text-[#ff6600] font-semibold"
@@ -68,6 +73,9 @@ export function FloatingToolbar({
           [ map ]
         </button>
       </div>
+      <span role="status" aria-live="polite" className="sr-only">
+        Graph zoom {zoomPercent} percent.
+      </span>
     </Panel>
   );
 }

@@ -1364,6 +1364,7 @@ function App() {
           flowInteraction={tutorial.flowInteraction}
           showMiniMap={showMiniMap}
           onToggleMiniMap={toggleMiniMap}
+          onConfigureIoNode={setPortConfigNodeId}
           onUserCameraChange={handleUserCameraChange}
           onNodeDragStart={handleNodeDragStart}
         />

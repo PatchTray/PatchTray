@@ -1,0 +1,161 @@
+import { expect, test } from "../fixtures/browser.fixture";
+import type { Locator, Page } from "@playwright/test";
+
+const REAEQ_PATH = "C:\\VST3\\ReaEQ.vst3";
+
+const PRESET = JSON.stringify({
+  schema_version: 2,
+  nodes: [
+    {
+      id: "preset-input",
+      type: "input",
+      num_inputs: 0,
+      num_outputs: 2,
+      device_binding: { mode: "stereo", channels: [0, 1] },
+      path: "",
+      x: 40,
+      y: 200,
+    },
+    {
+      id: "preset-plugin",
+      type: "plugin",
+      num_inputs: 2,
+      num_outputs: 2,
+      path: REAEQ_PATH,
+      pluginLabel: "KHS Gate",
+      x: 400,
+      y: 200,
+    },
+    {
+      id: "preset-output",
+      type: "output",
+      num_inputs: 2,
+      num_outputs: 0,
+      device_binding: { mode: "stereo", channels: [0, 1] },
+      path: "",
+      x: 940,
+      y: 200,
+    },
+  ],
+  connections: [
+    { source: "preset-input", target: "preset-plugin" },
+    { source: "preset-plugin", target: "preset-output" },
+  ],
+});
+
+async function bootWithPreset(page: Page) {
+  await page.addInitScript(({ preset }) => {
+    const overrides = ((window as any).__TAURI_MOCK_OVERRIDE__ ||= {});
+    overrides.get_settings = () => ({
+      $schema: "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
+      schema_version: 2,
+      audio_device: null,
+      preferences: {
+        ui_scale: 100,
+        start_with_windows: false,
+        minimize_to_system_tray: true,
+        hardware_acceleration: true,
+        match_device_sample_rate_on_startup: true,
+      },
+      plugin_directories: ["C:\\Program Files\\Common Files\\VST3"],
+      setup: { completed: true, completed_at: "2026-01-01T00:00:00Z", skipped: false },
+      tutorial: { completed: true, completed_at: "2026-01-01T00:00:00Z", skipped: false, current_step: 0 },
+      keybindings: {},
+      active_preset: "Test",
+    });
+    overrides.list_presets = () => ["Test"];
+    overrides.load_preset = () => preset;
+  }, { preset: PRESET });
+
+  await page.reload();
+  await page.locator("header").waitFor({ state: "visible" });
+  await page.locator('.react-flow__node[data-id="preset-plugin"]').waitFor({ state: "visible" });
+  await page.waitForTimeout(250);
+  await page.locator('button[title="Reset Zoom to 100%"]').click();
+  await expect.poll(async () => page.locator(".react-flow__viewport").evaluate((element) => {
+    const match = /scale\(([-\d.]+)\)/.exec((element as HTMLElement).style.transform);
+    return match ? Number(match[1]) : 0;
+  })).toBeCloseTo(1, 3);
+  await expect(page.locator('[data-tour="canvas-drop"]')).toHaveAttribute("data-zoom-tier", "edit");
+}
+
+async function edgeEndpoint(path: Locator, end: "start" | "end") {
+  return path.evaluate((element, endpoint) => {
+    const edgePath = element as SVGPathElement;
+    const localPoint = edgePath.getPointAtLength(endpoint === "start" ? 0 : edgePath.getTotalLength());
+    const matrix = edgePath.getScreenCTM();
+    if (!matrix) throw new Error("edge path has no screen transform");
+    const screenPoint = new DOMPoint(localPoint.x, localPoint.y).matrixTransform(matrix);
+    return { x: screenPoint.x, y: screenPoint.y };
+  }, end);
+}
+
+test("plugin header stays on one row and edge endpoints meet the footer port centers", async ({ page }) => {
+  await bootWithPreset(page);
+
+  const card = page.locator('.react-flow__node[data-id="preset-plugin"] .node-card');
+  const header = card.locator(":scope > [data-node-detail] > .node-header");
+  const footer = card.locator("[data-plugin-footer]");
+  const inputHandle = footer.locator(":scope > .react-flow__handle-left");
+  const outputHandle = footer.locator(":scope > .react-flow__handle-right");
+  const ioCardWidths = await Promise.all([
+    page.locator('.node-card[data-node-kind="input"]').evaluate((element) => Number.parseFloat(getComputedStyle(element).width)),
+    page.locator('.node-card[data-node-kind="output"]').evaluate((element) => Number.parseFloat(getComputedStyle(element).width)),
+  ]);
+
+  const headerLayout = await header.evaluate((element) => {
+    const headerRect = element.getBoundingClientRect();
+    const actionButtons = Array.from(element.querySelectorAll("button")).slice(-4);
+    return {
+      cardWidth: Number.parseFloat(getComputedStyle(element.closest(".node-card") as HTMLElement).width),
+      flexDirection: getComputedStyle(element).flexDirection,
+      headerHeight: headerRect.height,
+      buttonCenters: actionButtons.map((button) => {
+        const rect = button.getBoundingClientRect();
+        return rect.top + rect.height / 2;
+      }),
+    };
+  });
+
+  expect(headerLayout.cardWidth).toBeCloseTo(400, 0);
+  expect(ioCardWidths).toEqual([280, 280]);
+  expect(headerLayout.flexDirection).toBe("row");
+  expect(headerLayout.headerHeight).toBeLessThan(50);
+  expect(headerLayout.buttonCenters).toHaveLength(4);
+  expect(Math.max(...headerLayout.buttonCenters) - Math.min(...headerLayout.buttonCenters)).toBeLessThan(1);
+
+  const portLayout = await footer.evaluate((element) => {
+    const footerRect = element.getBoundingClientRect();
+    const elementCenter = (selector: string) => {
+      const rect = (element.querySelector(selector) as HTMLElement).getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    };
+    return {
+      footerCenterY: footerRect.top + footerRect.height / 2,
+      input: elementCenter('[data-plugin-port-visual="left"]'),
+      output: elementCenter('[data-plugin-port-visual="right"]'),
+    };
+  });
+
+  expect(Math.abs(portLayout.input.y - portLayout.footerCenterY)).toBeLessThan(1);
+  expect(Math.abs(portLayout.output.y - portLayout.footerCenterY)).toBeLessThan(1);
+
+  const incomingPath = page.locator(
+    '.react-flow__edge[aria-label="Edge from preset-input to preset-plugin"] .react-flow__edge-path',
+  );
+  const outgoingPath = page.locator(
+    '.react-flow__edge[aria-label="Edge from preset-plugin to preset-output"] .react-flow__edge-path',
+  );
+  await expect(incomingPath).toHaveCount(1);
+  await expect(outgoingPath).toHaveCount(1);
+
+  const incomingTarget = await edgeEndpoint(incomingPath, "end");
+  const outgoingSource = await edgeEndpoint(outgoingPath, "start");
+  expect(incomingTarget.x).toBeCloseTo(portLayout.input.x, 1);
+  expect(incomingTarget.y).toBeCloseTo(portLayout.input.y, 1);
+  expect(outgoingSource.x).toBeCloseTo(portLayout.output.x, 1);
+  expect(outgoingSource.y).toBeCloseTo(portLayout.output.y, 1);
+
+  await expect(inputHandle).toBeVisible();
+  await expect(outputHandle).toBeVisible();
+});

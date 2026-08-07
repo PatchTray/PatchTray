@@ -68,6 +68,7 @@ test("multi-I/O bindings round-trip independently and participate in signatures"
 
   const restored = graphToFlow(JSON.stringify(serialized));
   expect(restored.deviceAffinity).toEqual(affinity);
+  expect(restored.nodes.filter((node) => node.data.type !== "plugin").every((node) => node.deletable)).toBe(true);
   const roundTrip = JSON.parse(serializeGraph(restored.nodes, restored.edges, restored.deviceAffinity));
   expect(roundTrip.nodes.map((node: any) => [node.id, node.device_binding])).toEqual(
     serialized.nodes.map((node: any) => [node.id, node.device_binding]),

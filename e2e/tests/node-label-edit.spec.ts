@@ -86,6 +86,9 @@ async function bootWithPlugin(page: Page) {
   }, { preset });
   await page.reload();
   await page.locator("header").waitFor({ state: "visible" });
+  await page.waitForTimeout(250);
+  await page.locator('button[title="Reset Zoom to 100%"]').click();
+  await expect(page.locator('[data-tour="canvas-drop"]')).toHaveAttribute("data-zoom-tier", "edit");
 }
 
 const pluginNode = (page: import("@playwright/test").Page) =>
@@ -121,6 +124,7 @@ async function stableBox(locator: Locator) {
 test("pressing and moving over the displayed label drags the node", async ({ page }) => {
   const button = renameButton(page);
   await button.waitFor({ state: "visible" });
+  await expect(button).toHaveText("Device Input");
   const node = inputNode(page);
 
   const before = await stableBox(node);
@@ -168,6 +172,7 @@ test("F2 on a uniquely selected plugin commits a long label without widening the
   const node = pluginNode(page);
   await node.waitFor({ state: "visible" });
   const header = node.locator(".node-header");
+  await expect(node.getByRole("button", { name: "rename ReaEQ", exact: true })).toHaveText("ReaEQ");
 
   // Select exactly one plugin via its body, not the label button, so focus
   // stays off the button and F2 must come through the keymap's

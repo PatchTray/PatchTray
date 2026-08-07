@@ -102,6 +102,36 @@ export function filterEligibleNodeParams(
   return (params || []).filter(isEligibleNodeParam);
 }
 
+const COMMON_NODE_PARAM_NAMES = [
+  "gain",
+  "output",
+  "mix",
+  "drive",
+  "cutoff",
+  "frequency",
+  "resonance",
+  "threshold",
+  "ratio",
+  "attack",
+  "release",
+  "volume",
+  "pan",
+];
+
+/** Promote commonly adjusted parameters while preserving order within each group. */
+export function prioritizeCommonNodeParams(params: ParamDescriptor[]): ParamDescriptor[] {
+  return [...params].sort((left, right) => {
+    const leftCommon = COMMON_NODE_PARAM_NAMES.some((name) =>
+      left.title.toLowerCase().includes(name),
+    );
+    const rightCommon = COMMON_NODE_PARAM_NAMES.some((name) =>
+      right.title.toLowerCase().includes(name),
+    );
+    if (leftCommon === rightCommon) return 0;
+    return leftCommon ? -1 : 1;
+  });
+}
+
 /** Six empty slots (`-1`) — explicit user page baseline. */
 export function emptyParamPageGrid(): ParamPageGrid {
   return Array(PARAM_GRID_SLOTS).fill(-1);
@@ -555,7 +585,11 @@ export function graphToFlow(
         type: "patch",
         position: { x: node.x ?? (node.type === "output" ? 820 : node.type === "input" ? 50 : 380), y: node.y ?? 180 },
         draggable: true,
-        deletable: node.type === "plugin",
+        // All restored I/O nodes must remain individually deletable. The
+        // centralized graph policy blocks only an attempt to remove the last
+        // input or output; marking every restored I/O node non-deletable made
+        // extra nodes from a preset impossible to remove.
+        deletable: true,
         data: {
           label,
           type: node.type,

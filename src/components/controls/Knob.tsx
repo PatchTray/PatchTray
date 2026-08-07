@@ -243,7 +243,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
     <div
       ref={containerRef}
       className="knob nodrag relative flex flex-col items-center select-none"
-      style={{ width: 48 }}
+      style={{ width: 120 }}
     >
       <div
         role="slider"
@@ -344,7 +344,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
       </div>
 
       {/* Label */}
-      <div className="flex items-center gap-1 mt-0.5 max-w-[56px]">
+      <div className="flex items-center gap-1 mt-0.5 max-w-[120px]">
         {param.isModulated && (
           <span
             className="inline-block w-1 h-1 rounded-none"
@@ -353,7 +353,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
           />
         )}
         <span
-          className="font-mono text-[9px] lowercase truncate"
+          className="param-control-label font-mono text-[13px] lowercase truncate"
           style={{ color: "#b2b2b2", letterSpacing: "0.08em" }}
           title={param.title}
         >
@@ -369,13 +369,13 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
           onChange={(e) => { setEditText(e.target.value); }}
           onKeyDown={onEditKeyDown}
           onBlur={commitEdit}
-          className="absolute font-mono text-[9px] text-center bg-[#0e1013] border border-[#ff6600] rounded-none px-1 py-0.5 w-14 outline-none"
+          className="absolute font-mono text-[13px] text-center bg-[#0e1013] border border-[#ff6600] rounded-none px-1 py-0.5 w-24 outline-none"
           style={{ bottom: -2, left: "50%", transform: "translateX(-50%)", color: "#dfdfdf" }}
           aria-label={`${param.title} value`}
         />
       ) : (
         <span
-          className="font-mono text-[9px] truncate max-w-[56px]"
+          className="font-mono text-[13px] truncate max-w-[120px]"
           style={{ color: "#b2b2b2" }}
           title={plain}
         >

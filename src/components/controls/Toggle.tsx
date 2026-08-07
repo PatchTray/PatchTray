@@ -40,7 +40,7 @@ export function Toggle({ nodeId, param, onCommit }: ToggleProps) {
   const label = param.shortTitle || param.title;
 
   return (
-    <div className="nodrag flex flex-col items-center gap-0.5 select-none" style={{ width: 56 }}>
+    <div className="nodrag flex flex-col items-center gap-0.5 select-none" style={{ width: 120 }}>
       <div
         role="switch"
         tabIndex={0}
@@ -62,7 +62,7 @@ export function Toggle({ nodeId, param, onCommit }: ToggleProps) {
         }}
       >
         <span
-          className="font-mono text-[9px] font-semibold lowercase"
+          className="font-mono text-[13px] font-semibold lowercase"
           style={{
             color: isOn ? ON_COLOR : "#b2b2b2",
             letterSpacing: "0.08em",
@@ -72,13 +72,13 @@ export function Toggle({ nodeId, param, onCommit }: ToggleProps) {
         </span>
       </div>
       <span
-        className="font-mono text-[9px] lowercase truncate max-w-[64px]"
+        className="param-control-label font-mono text-[13px] lowercase truncate max-w-[120px]"
         style={{ color: "#b2b2b2", letterSpacing: "0.08em" }}
         title={param.title}
       >
         {label}
       </span>
-      <span className="font-mono text-[9px] truncate max-w-[64px]" style={{ color: "#b2b2b2" }} title={param.currentValuePlain}>
+      <span className="font-mono text-[13px] truncate max-w-[120px]" style={{ color: "#b2b2b2" }} title={param.currentValuePlain}>
         {param.currentValuePlain}
       </span>
     </div>
