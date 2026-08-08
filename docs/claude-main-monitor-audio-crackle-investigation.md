@@ -1,31 +1,39 @@
 # Claude Main-Monitor Audio Crackle Investigation
 
-**Status:** Resolved after updating the NVIDIA driver from 610.74 to 610.88 and
-restarting Windows. The failure was outside PatchTray's DSP path; no PatchTray
-scheduling workaround is approved or required.
+**Status:** Resolved in PatchTray. Windows 11 was allowed to ignore the
+process's multimedia timer-resolution request while PatchTray was fully
+occluded, minimized, or hidden. PatchTray now explicitly opts out of that
+occlusion policy before starting Tauri or the audio engine.
 
 **Investigation date:** 2026-08-08
 
 ## Summary
 
 PatchTray audio routed through VoiceMeeter Potato Insert ASIO became crackly
-when any window entered the native maximized state on the primary display.
-Instrumented runs show that PatchTray completes its DSP work comfortably within
-the audio deadline, but the ASIO callback is delivered late and in bursts
-during the failure.
+when PatchTray's only window was fully occluded on Windows 11. A maximized
+window on the primary display was the original reliable way to produce that
+state. Instrumented runs show that PatchTray completes its DSP work comfortably
+within the audio deadline, but the ASIO callback is delivered late and in
+roughly 15.6 ms bursts during the failure.
 
 Claude was the first reproducible trigger, not the cause. Brave and Notepad
-reproduced the same callback starvation when truly maximized on the primary
-display. The same windows remained clean when tiled to cover the display without
-the native maximized state or when maximized on the secondary display.
+reproduced the same callback starvation when truly maximized over PatchTray on
+the primary display. PatchTray remained clean while focused/on top or visible
+on the secondary display. An unrelated overlay did not restore clean audio
+while PatchTray remained occluded, ruling out a generic maximized-window or
+composition-mode transition as the complete cause.
 
 Changing refresh rate, disabling Chromium DirectComposition, pausing Komorebi,
-and disabling HDR did not provide a durable fix. Updating the NVIDIA driver from
-610.74 to 610.88 and restarting Windows removed the failure; Claude and the
-generic maximized-window controls are now clean. This identifies the NVIDIA/
-Windows primary-display presentation stack as the resolved causal boundary,
-although the driver update plus restart does not distinguish a fixed driver bug
-from stale driver state cleared by the restart.
+and disabling HDR did not provide a durable fix. Updating the NVIDIA driver and
+restarting Windows removed the failure only temporarily.
+
+The decisive control was Windows' process power-throttling policy. JUCE already
+requests a 1 ms multimedia timer period. With PatchTray hidden, the default
+policy produced 312 late callbacks in 5 seconds. Applying
+`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` in the control mask with the
+corresponding state bit cleared reduced the same test to one late callback in
+5 seconds. A release build containing that startup policy subsequently produced
+one late callback across 2,127 callbacks in a 10-second hidden-window test.
 
 Direct VoiceMeeter audio remains clean because it does not require PatchTray to
 complete the Insert client round trip before each VoiceMeeter engine deadline.
@@ -37,7 +45,7 @@ complete the Insert client round trip before each VoiceMeeter engine deadline.
 - 48 kHz sample rate
 - 256-sample buffer, giving an expected callback period of 5.33 ms
 - NVIDIA GeForce RTX 4080 SUPER, failing driver 610.74 (32.0.16.1074)
-- Resolved driver 610.88 after a Windows restart
+- NVIDIA 610.88 after a Windows restart (temporary mitigation only)
 - Main display path reported as 3440x1440 at 240 Hz
 - Hardware-accelerated GPU scheduling enabled
 - Active LG ULTRAGEAR+ and AOC Q27G1WG4 displays
@@ -58,12 +66,18 @@ complete the Insert client round trip before each VoiceMeeter engine deadline.
 | Komorebi paused | Still crackles |
 | HDR disabled | Still crackles in the final user control |
 | Audio monitored directly through VoiceMeeter | Clean |
-| NVIDIA 610.88 after restart, Claude maximized on primary | Clean |
+| NVIDIA 610.88 after restart, Claude maximized on primary | Initially clean; failure returned the next day |
+| PatchTray focused/on top of maximized Claude | Clean |
+| PatchTray visible on the secondary display | Clean |
+| PatchTray hidden, maximized control held foreground | About 60-65 late callbacks/second |
+| PatchTray occluded with an unrelated overlay visible | Still about 60 late callbacks/second |
+| Hidden with timer-resolution policy applied externally | One late callback in 5 seconds |
+| Hidden with the policy integrated in the release build | One late callback in 10 seconds (2,127 callbacks) |
 
-PatchTray's own focus, visibility, and minimized state are therefore not the
-controlling variables. Generic window occlusion is also insufficient; the
-pre-update failure required the native maximized presentation state on the
-primary display.
+PatchTray's visibility is the controlling variable. Native maximize on the
+primary display mattered because it fully occluded PatchTray; keeping any part
+of PatchTray visible on another display prevented Windows from applying the
+same occlusion treatment.
 
 ## Telemetry evidence
 
@@ -112,13 +126,20 @@ Win32 error 1552, `ERROR_THREAD_ALREADY_IN_TASK`. The VoiceMeeter ASIO callback
 thread was already participating in an MMCSS task. Enabling the additional
 PatchTray request did not change the crackling or late-arrival rate.
 
-### Ruled out: generic PatchTray occlusion or power throttling
+### Confirmed: Windows 11 occlusion timer policy
 
-Tiled windows can cover PatchTray without causing crackling, while native
-maximize reproduced with Notepad, Brave, and Claude on the primary display.
-PatchTray can remain minimized while the result changes solely according to the
-display and native maximize state. A PatchTray process-wide timer-resolution or
-execution-speed override is therefore not justified by the evidence.
+Microsoft documents that Windows 11 may stop honoring high-resolution timer
+requests for a fully occluded, minimized, hidden, and non-audible
+window-owning process. VoiceMeeter Insert is an ASIO path outside the Windows
+Audio session stack, so PatchTray is not guaranteed to receive the audible-
+process exemption.
+
+JUCE already calls `timeBeginPeriod(1)` for the process. PatchTray does not need
+a second timer request. The production fix explicitly controls only
+`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` and clears that state bit,
+which tells Windows to continue honoring JUCE's existing and future requests.
+The isolated policy control and the integrated release build both removed the
+occlusion-dependent 15.6 ms callback bursts.
 
 ### Ruled out: PatchTray frontend or event-pump pressure
 
@@ -142,21 +163,20 @@ application rendering engine is therefore not the controlling variable.
 
 The evidence isolates the failure to an interaction among:
 
-1. Native maximized-window presentation on the primary display.
-2. The Windows/NVIDIA display stack while running driver 610.74 or its retained
-   runtime state.
-3. VoiceMeeter Insert ASIO's client callback pacing or signaling.
+1. Windows 11 classifying PatchTray as fully occluded and not detectably
+   audible.
+2. Windows no longer guaranteeing PatchTray's requested multimedia timer
+   resolution in that state.
+3. VoiceMeeter Insert ASIO's callback pacing depending on the effective timer
+   resolution of its client process.
 
-The approximately 15.6 ms batching resembles a 64 Hz timing boundary. The
-application, refresh-rate, tiling-manager, and HDR controls show that generic
-Windows timer throttling or one application renderer cannot explain the
-failure. The most likely mechanism is a display-presentation/driver stall that
-causes VoiceMeeter's client callbacks to arrive in three-block bursts.
-
-The successful 610.88 update and restart is the only durable mitigation
-observed. Because those two operations occurred together, this investigation
-does not claim whether 610.88 contains a specific fix or the restart cleared a
-bad 610.74 display-driver state.
+The approximately 15.6 ms batching matches the default Windows timer quantum.
+The callback thread remains in MMCSS and PatchTray's DSP remains healthy, so a
+priority boost, watchdog change, or DSP optimization does not address this
+failure. NVIDIA presentation behavior helped make full occlusion reproducible
+on the primary display but was not the durable causal boundary: the problem
+returned after the driver update, and the Windows process-policy control fixes
+the failing state without changing the display driver.
 
 ## Investigation instrumentation
 
@@ -179,52 +199,73 @@ provide a native xrun signal for this client-side starvation. The MMCSS probe
 is not a fix and should remain default-off or be removed before release unless
 it serves another supported diagnostic use case.
 
+The production fix adds these Rust surfaces:
+
+- `src-tauri/src/windows_audio_policy.rs` - narrowly scoped Windows process
+  policy, startup diagnostic, and contract/API tests.
+- `src-tauri/src/lib.rs` - applies the policy before constructing the Tauri
+  runtime or audio engine. A policy error is logged but does not prevent the
+  app from starting.
+
+The policy does not change the process priority class, EcoQoS execution-speed
+state, MMCSS membership, or individual thread priorities. Keeping multimedia
+timer requests effective while hidden has a power-efficiency cost, but that is
+an intentional requirement for a real-time audio application whose ASIO work
+continues with no visible window.
+
 ## Verification completed
 
 - Native CTest passed, including 18 deterministic arrival/MMCSS cases.
-- Rust tests passed: 234 passed, 5 ignored.
+- Rust tests passed: 236 passed, 5 ignored.
 - Production Cargo/native Windows linking passed.
 - `git diff --check` passed.
 - Instrumented live runs reproduced the failure and the clean controls.
-- NVIDIA 610.88 plus a Windows restart removed the crackling with Claude
-  maximized on the primary display.
+- The policy-only control reduced the hidden-window result from 312 late
+  callbacks in 5 seconds to one.
+- The rebuilt release executable logged the requested policy masks and, while
+  hidden behind a natively maximized foreground Notepad window, recorded one
+  late callback over 2,127 callbacks in 10 seconds. The foreground control had
+  zero focus misses.
 
 ## Recommended action if the failure returns
 
-1. Record the exact NVIDIA driver version and whether the failure survives a
-   restart before changing other display settings.
-2. Capture clean and crackling intervals with LatencyMon or WPR/WPA.
-   - Inspect `nvlddmkm.sys` and `dxgkrnl.sys` ISR/DPC time.
-   - Measure the ASIO callback thread's ready-to-running latency.
-3. Compare a clean boot on the last known-good driver with the failing driver
-   to separate a driver regression from accumulated runtime state.
-4. Test larger VoiceMeeter buffers, such as 512 or 1024 samples, only as a
-   latency-increasing workaround.
+1. Confirm startup logged `windows audio timer policy applied` rather than a
+   Win32 error.
+2. Capture clean and crackling intervals with WPR/WPA, including the ASIO
+   callback thread's ready-to-running latency and process power/QoS state.
+3. Record Windows build, CPU/platform power mode, audio driver, buffer size,
+   and whether the process is fully occluded.
+4. Test a larger VoiceMeeter buffer only as a temporary, latency-increasing
+   workaround.
 
-Do not add PatchTray process priority, watchdog, metering, or timer-resolution
-policy changes without new evidence that connects one of those mechanisms to
-the monitor-specific trigger.
+Do not add process priority, watchdog, metering, or a duplicate
+`timeBeginPeriod` call without evidence of a separate failure. JUCE owns the
+timer-period request; PatchTray owns only the Windows 11 occlusion exception.
 
 ## Resolution and fallback workarounds
 
-- Current resolution: NVIDIA driver 610.88 plus a Windows restart.
-- If it returns, keep natively maximized windows on the secondary display or
-  use a tiled full-display layout (`IsZoomed == false`).
+- Current resolution: apply the timer-resolution occlusion policy at PatchTray
+  process startup.
+- On builds without the fix, keep PatchTray at least partially visible or on a
+  secondary display.
 - If acceptable, increase the VoiceMeeter buffer to trade latency for more
   tolerance of delayed Insert callbacks; this masks rather than fixes the
   scheduling failure.
 
 ## Document maintenance
 
-Update this report if the issue recurs on 610.88 or a later driver, or when an
-ETW/LatencyMon trace identifies the delaying system component. Keep the driver
-update and restart described as one combined mitigation unless a controlled
-driver/restart comparison separates them.
+Update this report if the issue recurs in a build containing the process-policy
+fix. Preserve the startup policy diagnostic and callback-arrival telemetry so a
+future report can distinguish policy rejection from an unrelated real-time
+audio failure.
 
 ## References
 
 - [Electron `app.disableHardwareAcceleration`](https://www.electronjs.org/docs/latest/api/app#appdisablehardwareacceleration)
 - [Microsoft Multimedia Class Scheduler Service](https://learn.microsoft.com/windows/win32/procthread/multimedia-class-scheduler-service)
+- [Microsoft `timeBeginPeriod`](https://learn.microsoft.com/windows/win32/api/timeapi/nf-timeapi-timebeginperiod)
+- [Microsoft `SetProcessInformation`](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessinformation)
+- [Microsoft Quality of Service](https://learn.microsoft.com/windows/win32/procthread/quality-of-service)
 - [Microsoft hardware-accelerated GPU scheduling](https://devblogs.microsoft.com/directx/hardware-accelerated-gpu-scheduling/)
 - [Microsoft multiplane overlay support](https://learn.microsoft.com/windows-hardware/drivers/display/multiplane-overlay-support)
 - [LatencyMon](https://www.resplendence.com/latencymon)
