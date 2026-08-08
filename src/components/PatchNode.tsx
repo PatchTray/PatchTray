@@ -19,6 +19,7 @@ import {
 } from "../utils/graphUtils";
 
 import { ParamWidget } from "./controls/ParamWidget";
+import { useMidiActivityPulse } from "./useMidiActivityPulse";
 import { parameterStore } from "../stores/parameterStore";
 import { ioMeterStore, type IoMeterDirection, type IoMeterValue } from "../stores/ioMeterStore";
 import {
@@ -45,7 +46,7 @@ const DETAILED_MIDI_PORT_HALF_SIZE = 6;
 const DETAILED_MIDI_PORT_TIP_RADIUS = DETAILED_MIDI_PORT_HALF_SIZE * Math.SQRT2;
 const DETAILED_MIDI_INPUT_HANDLE_LEFT =
   -1 - DETAILED_MIDI_PORT_TIP_RADIUS;
-/* The MIDI-out anchor hangs off the "MIDI out" label rather than the card, so
+/* The MIDI-out anchor hangs off the "out" label rather than the card, so
    it inherits the label's vertical centre. Clearing the card's 1px border plus
    the body's 12px px-3 padding puts the diamond's centre back on the card's
    right edge, with its right tip on React Flow's endpoint. */
@@ -425,6 +426,8 @@ function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
   const hasMidiOutput = data.type === "midi_input";
   const hasMidiInput = data.type === "plugin" && data.midiCapabilities?.status === "ready" && data.midiCapabilities.accepts_midi === true;
   const deviceChannels = data.selectedChannels ?? data.device_binding?.channels ?? [];
+  const receiving = useMidiActivityPulse(data.midiActivity);
+  const overflow = data.midiActivity?.overflow_count ?? 0;
 
   useEffect(() => {
     // The semantic card replaces a differently sized edit card. Refresh once
@@ -525,8 +528,16 @@ function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
           />
         </footer>
       ) : (
-        <footer className="semantic-node-footer semantic-node-activity">
-          activity: {data.midiActivity?.recent_message_count ?? 0} recent · overflow: {data.midiActivity?.overflow_count ?? 0}
+        <footer
+          className="semantic-node-footer semantic-node-activity"
+          data-midi-activity={receiving ? "receiving" : "idle"}
+        >
+          <span
+            className={`semantic-node-activity-led ${receiving ? "te-midi-led-live" : "te-midi-led"}`}
+            aria-hidden="true"
+          />
+          {receiving ? "receiving" : "no midi"}
+          {overflow > 0 && <span className="semantic-node-activity-alert">· dropped {overflow}</span>}
         </footer>
       )}
     </div>
@@ -758,6 +769,9 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
   const isMidiInput = data.type === "midi_input";
   const updateNodeInternals = useUpdateNodeInternals();
   const { selectNode } = useGraphZoom();
+  // Hoisted above the `isMidiInput` branch below so hook order stays stable
+  // across node types; it idles at `false` for everything but MIDI inputs.
+  const receiving = useMidiActivityPulse(data.midiActivity);
   const selectFocusedNode = () => {
     selectNode(id);
   };
@@ -1003,7 +1017,6 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           : "missing";
     const inputs = data.midiInputs ?? [];
     const boundInCatalog = inputs.some((input) => input.identifier === bound?.identifier);
-    const count = data.midiActivity?.recent_message_count ?? 0;
     const overflow = data.midiActivity?.overflow_count ?? 0;
     return (
       <div
@@ -1041,15 +1054,40 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           </label>
           <div>
             <span className="block text-[#b2b2b2]">status</span>
-            <span data-midi-source-status={`[ ${status} ]`} className={status === "connected" ? "text-[#00ff66]" : status === "error" ? "text-[#ef4444]" : "text-[#ff9f43]"}>
-              [ {status} ]
+            <span className="flex items-center gap-2">
+              <span data-midi-source-status={`[ ${status} ]`} className={status === "connected" ? "text-[#00ff66]" : status === "error" ? "text-[#ef4444]" : "text-[#ff9f43]"}>
+                [ {status} ]
+              </span>
+              {data.midiErrorCode && <span className="text-[#ef4444]">{data.midiErrorCode}</span>}
+              {/* The receiving light rides the status row rather than owning a
+                  section of its own: it answers a follow-up to "connected"
+                  ("...and is anything actually coming through?"), and the two
+                  are read together. */}
+              <span
+                className="ml-auto flex items-center gap-1.5 text-[#8f8f94]"
+                data-midi-activity={receiving ? "receiving" : "idle"}
+              >
+                <span
+                  className={`h-1.5 w-1.5 ${receiving ? "te-midi-led-live bg-[#ff6600]" : "te-midi-led bg-[#4a4a52]"}`}
+                  aria-hidden="true"
+                />
+                {receiving ? "rx" : "idle"}
+              </span>
             </span>
-            {data.midiErrorCode && <span className="ml-2 text-[#ef4444]">{data.midiErrorCode}</span>}
           </div>
-          <div aria-live="polite" data-midi-activity-text className="border-t border-[#e5e5e5]/10 pt-2 text-[#b2b2b2]">
-            activity: {count > 0 ? `${count} recent message${count === 1 ? "" : "s"}` : "idle"}
-            <span className={overflow > 0 ? "block text-[#ef4444]" : "block"}>overflow: {overflow}</span>
-          </div>
+          {/* Overflow only means something when it happens: the ring buffer
+              filled and queued notes were dropped. A permanent "overflow: 0"
+              is noise, so this line stays absent until there is a real loss to
+              report. `useEngineEvents` also toasts on the transition. */}
+          {overflow > 0 && (
+            <p role="alert" data-midi-overflow={overflow} className="text-[#ef4444]">
+              dropped {overflow} message{overflow === 1 ? "" : "s"}
+            </p>
+          )}
+          {/* Screen readers get the state change without the visual row. */}
+          <span className="sr-only" aria-live="polite" data-midi-activity-text>
+            {receiving ? "receiving midi" : "no midi"}
+          </span>
           <div className="relative flex items-center justify-between border-t border-[#e5e5e5]/10 pt-2">
             <button
               type="button"
@@ -1061,7 +1099,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
             {/* The port hangs off the label so it tracks the label's baseline
                 row; the negative right offset walks it back out to the card edge. */}
             <span className="relative flex items-center text-[#f5f5f5]" data-midi-output-label>
-              MIDI out
+              out
               <Handle
                 id="out-midi"
                 type="source"

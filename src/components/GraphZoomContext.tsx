@@ -82,8 +82,12 @@ export function nodeBindingSummary(data: PatchNodeData): string {
 
 export function accessibleNodeLabel(data: PatchNodeData): string {
   const status = describeNodeStatus(data);
-  const activity = data.type === "midi_input"
-    ? `, ${data.midiActivity?.recent_message_count ?? 0} recent midi messages, ${data.midiActivity?.overflow_count ?? 0} overflows`
+  // Only report dropped messages — the per-poll message delta is noise in a
+  // label that gets re-announced on every change. The live "receiving" state
+  // is announced separately by the node's own aria-live region.
+  const overflow = data.type === "midi_input" ? data.midiActivity?.overflow_count ?? 0 : 0;
+  const activity = overflow > 0
+    ? `, ${overflow} dropped midi message${overflow === 1 ? "" : "s"}`
     : "";
   return `${data.label}, ${nodeTypeLabel(data.type)}, ${status.label}, ${nodeBindingSummary(data)}${activity}`;
 }

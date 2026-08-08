@@ -36,6 +36,14 @@ export interface MidiSourceActivity {
   recent_message_count: number;
   last_event_age_ms: number | null;
   overflow_count: number;
+  /**
+   * Messages seen since the source opened. `recent_message_count` is a delta
+   * over one 33 ms publish window, so it returns to the same small value poll
+   * after poll during sustained play; only this cumulative counter reliably
+   * distinguishes "still receiving" from "stopped". Absent until the first
+   * activity event arrives.
+   */
+  total_message_count?: number;
 }
 
 export interface PluginMidiCapabilities {

@@ -15,6 +15,7 @@ import { parameterStore } from "../stores/parameterStore";
 import { usePluginParamDiscoveryState } from "../stores/pluginParamDiscoveryStore";
 import { requestPluginParams } from "../app/pluginParamRequests";
 import { ParamWidget } from "./controls/ParamWidget";
+import { useMidiActivityPulse } from "./useMidiActivityPulse";
 import {
   describeNodeStatus,
   nodeBindingSummary,
@@ -226,6 +227,10 @@ export function SemanticNodeInspector({
       : null;
   }, [tier, selectedNodeId, selectedNodeData]);
 
+  // Above the early return so hook order survives selection changes; idles at
+  // `false` whenever the selection is not a MIDI input.
+  const midiReceiving = useMidiActivityPulse(selectedNodeData?.midiActivity);
+
   if (tier === "edit" || !selectedNode) return null;
 
   const { data, id } = selectedNode;
@@ -235,6 +240,7 @@ export function SemanticNodeInspector({
   const titleId = `${inspectorId}-title`;
   const isPlugin = data.type === "plugin";
   const isMidiInput = data.type === "midi_input";
+  const midiOverflow = data.midiActivity?.overflow_count ?? 0;
 
   const commitParameter = (paramId: number, value: number) => {
     parameterStore.update(`${id}:${paramId}`, value);
@@ -491,10 +497,18 @@ export function SemanticNodeInspector({
                 ))}
               </select>
             </label>
-            <p className="mt-2" aria-live="polite">
-              activity: {data.midiActivity?.recent_message_count ?? 0} recent messages<br />
-              overflow: {data.midiActivity?.overflow_count ?? 0}
+            <p className="mt-2 flex items-center gap-1.5" aria-live="polite" data-midi-activity={midiReceiving ? "receiving" : "idle"}>
+              <span
+                className={`h-1.5 w-1.5 ${midiReceiving ? "te-midi-led-live bg-[#ff6600]" : "te-midi-led bg-[#4a4a52]"}`}
+                aria-hidden="true"
+              />
+              {midiReceiving ? "receiving midi" : "no midi"}
             </p>
+            {midiOverflow > 0 && (
+              <p role="alert" className="mt-1 text-[#ef4444]">
+                dropped {midiOverflow} message{midiOverflow === 1 ? "" : "s"}
+              </p>
+            )}
           </div>
         )}
 

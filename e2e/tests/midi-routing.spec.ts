@@ -142,8 +142,49 @@ test("exact identity, status/activity text, capability port, and MIDI edge treat
     message: JSON.stringify({ identifier: "saved-exact-id", recent_message_count: 7, last_event_age_ms: 3, overflow_delta: 2 }),
   });
   await expect(midi.getByText("[ connected ]")).toBeVisible();
-  await expect(midi.getByText("activity: 7 recent messages")).toBeVisible();
-  await expect(midi.getByText("overflow: 2")).toBeVisible();
+  // Messages just landed, so the receive lamp latches on; overflow is only
+  // rendered because this payload actually dropped messages.
+  await expect(midi.locator('[data-midi-activity="receiving"]')).toBeVisible();
+  await expect(midi.getByText("dropped 2 messages")).toBeVisible();
+
+  // The lamp is a latch, not a level: with no further activity events it
+  // releases on its own and the card reads idle again.
+  await expect(midi.locator('[data-midi-activity="idle"]')).toBeVisible();
+  await expect(midi.getByText("dropped 2 messages")).toBeVisible();
+});
+
+test("the receive lamp stays lit through a stream that reports an unchanging per-poll delta", async ({ page }) => {
+  const midi = page.locator('.react-flow__node[data-id="midi"]');
+  await emitMockEvent(page, "engine-event", {
+    kind: 20,
+    code: 0,
+    message: JSON.stringify({ identifier: "saved-exact-id", node_id: "midi", state: "connected" }),
+  });
+
+  // Sustained play at a steady rate reports the same `recent_message_count`
+  // on every 33 ms publish. Deduping on that field alone would coalesce the
+  // whole stream into "no change" and let the latch expire mid-performance,
+  // so the cumulative total is what has to keep the lamp alive here.
+  for (let poll = 0; poll < 8; poll += 1) {
+    await emitMockEvent(page, "engine-event", {
+      kind: 21,
+      code: 0,
+      message: JSON.stringify({
+        identifier: "saved-exact-id",
+        recent_message_count: 1,
+        message_count: poll + 1,
+        last_event_age_ms: 2,
+      }),
+    });
+    await page.waitForTimeout(33);
+  }
+  await expect(midi.locator('[data-midi-activity="receiving"]')).toBeVisible();
+
+  // No overflow in any of those payloads, so the alert line never appears.
+  await expect(midi.getByText(/dropped/)).toHaveCount(0);
+
+  // And the latch still releases once the stream stops.
+  await expect(midi.locator('[data-midi-activity="idle"]')).toBeVisible({ timeout: 3000 });
 });
 
 test("MIDI out port centers on the card edge, tracks its label, and anchors the edge at its right tip", async ({ page }) => {

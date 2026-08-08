@@ -8,6 +8,10 @@ document or automated test.
 
 ## Audio and routing
 
+- [`direct-mixer-mode-spec.md`](direct-mixer-mode-spec.md) — proposed target
+  architecture for preserving the current low-latency Direct Mode while adding
+  a canonical multi-device Mixer Mode, PatchTray virtual audio endpoints, and
+  first-class VST3 routing without a VoiceMeeter dependency.
 - [`general-device-io-plan.md`](general-device-io-plan.md) — architecture,
   persistence schemas, backend rules, error contracts, and release criteria.
 - [`general-device-io-checklist.md`](general-device-io-checklist.md) — concise

@@ -408,11 +408,18 @@ export function useEngineEvents({
               const update = byNodeId.get(node.id) ?? byIdentifier.get(node.data.midi_binding?.identifier ?? "");
               if (!update) return node;
               const priorOverflow = node.data.midiActivity?.overflow_count ?? 0;
+              const priorTotal = node.data.midiActivity?.total_message_count ?? 0;
               const recentMessageCount = Math.max(0, update.recent_message_count ?? update.message_count ?? 0);
               const overflowCount = Math.max(0, update.overflow_count ?? priorOverflow + (update.overflow_delta ?? 0));
+              // A steady stream reports the same `recent_message_count` every
+              // poll, so comparing only the deltas would coalesce it into "no
+              // change" and let the activity indicator time out mid-play. The
+              // cumulative total keeps advancing while messages keep arriving.
+              const totalMessageCount = Math.max(0, update.message_count ?? priorTotal + recentMessageCount);
               if (
                 node.data.midiActivity?.recent_message_count === recentMessageCount &&
-                node.data.midiActivity.overflow_count === overflowCount
+                node.data.midiActivity.overflow_count === overflowCount &&
+                node.data.midiActivity.total_message_count === totalMessageCount
               ) return node;
               changed = true;
               return {
@@ -423,6 +430,7 @@ export function useEngineEvents({
                     recent_message_count: recentMessageCount,
                     last_event_age_ms: update.last_event_age_ms ?? null,
                     overflow_count: overflowCount,
+                    total_message_count: totalMessageCount,
                   },
                 },
               };
