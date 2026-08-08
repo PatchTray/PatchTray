@@ -551,10 +551,28 @@ export interface ParamDescriptor {
   isModulated: boolean;
   /** Modulation depth in normalized units, centered on the base value. */
   modDepth: number;
+  /**
+   * Auto-page recommendation from native discovery: true when the engine
+   * curates this param for the node grid. `prioritizeCommonNodeParams` ranks
+   * curated params ahead of common-title matches when auto-populating pages.
+   */
+  isCurated: boolean;
+  /**
+   * Deep display metadata readiness: true when the native side has hydrated
+   * full display info (options, units, plain-value text) for this param.
+   * Lightweight discovery entries carry id/title only until deep hydration.
+   */
+  isHydrated: boolean;
 }
 
 /** Number of parameter slots on each node page (2×3 grid). */
 export const PARAM_GRID_SLOTS = 6;
+
+/** Hard upper bound on parameter pages per node (hard five-page model). */
+export const MAX_PARAM_PAGES = 5;
+
+/** Maximum params assignable across all pages (2×3 grid × 5 pages). */
+export const MAX_CURATED_PARAMS = PARAM_GRID_SLOTS * MAX_PARAM_PAGES;
 
 /**
  * One page of grid slot assignments: param IDs in fixed 6-slot order.
@@ -568,6 +586,7 @@ export type ParamPageGrid = number[];
  * - `null` / missing entry = auto-populate that page from ordered eligible params.
  * - Explicit grid (including all `-1`) = user-configured page; all `-1` is cleared
  *   (empty slots), not the same as auto.
+ * Normalization clamps the map to at most `MAX_PARAM_PAGES` pages.
  */
 export type ParamPages = Array<ParamPageGrid | null | undefined>;
 
@@ -637,8 +656,15 @@ export type PatchNodeData = {
   /**
    * Update the 6-slot customization for a specific page (page-aware).
    * `page` is 0-based; `grid` is length-6 param IDs (`-1` = empty).
+   * Pass `null` for `grid` to reset that page back to auto-population
+   * (distinct from writing an all-`-1` grid, which keeps it explicitly empty).
    */
-  onUpdateParamGrid?: (id: string, page: number, grid: ParamPageGrid) => void;
+  onUpdateParamGrid?: (id: string, page: number, grid: ParamPageGrid | null) => void;
+  /**
+   * Reset all page customizations (paramPages + pageCount) for a node back to
+   * auto-derived pagination.
+   */
+  onResetParamPages?: (id: string) => void;
   /**
    * Append a user page: empty 6-slot grid + persisted `pageCount`.
    * Navigates to the new page after add.
@@ -657,11 +683,12 @@ export type PatchNodeData = {
    */
   paramGrid?: number[];
   /**
-   * User-defined minimum page count (persisted). When set, total pages is
-   * max(derived-from-params, pageCount). Absent → pure derived pagination.
+   * User-defined minimum page count (persisted, hard 1..5 bound). When set,
+   * total pages is max(derived-from-params, pageCount), capped at 5. Absent →
+   * pure derived pagination.
    */
   pageCount?: number;
-  /** Current parameter page (0-based) when params exceed grid capacity. */
+  /** Current parameter page (0-based, always < MAX_PARAM_PAGES). */
   currentPage?: number;
   /** Whether the parameter grid is collapsed to a single summary row. */
   collapsed?: boolean;

@@ -12,6 +12,37 @@ pub const PRESET_SCHEMA_URL: &str =
 /// memory until the user explicitly saves them.
 pub const PRESET_SCHEMA_VERSION: u64 = 3;
 
+/// Hard five-page model (mirrors `MAX_PARAM_PAGES` in the frontend): UI graph
+/// fields can never persist page indexes >= 5.
+pub const MAX_PARAM_PAGES: u64 = 5;
+
+/// Defense-in-depth clamp for UI-owned parameter page fields being merged into
+/// the engine-captured graph. Truncates `paramPages` to the first five entries
+/// (preserving null auto entries and 6-slot grids), clamps `pageCount` to
+/// 1..=5 when present, and `currentPage` to 0..=4.
+fn clamp_param_page_fields(node: &mut serde_json::Value) {
+    if let Some(pages) = node
+        .get_mut("paramPages")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        pages.truncate(MAX_PARAM_PAGES as usize);
+    }
+    if let Some(page_count) = node.get_mut("pageCount") {
+        clamp_json_number(page_count, 1, MAX_PARAM_PAGES);
+    }
+    if let Some(current_page) = node.get_mut("currentPage") {
+        clamp_json_number(current_page, 0, MAX_PARAM_PAGES - 1);
+    }
+}
+
+fn clamp_json_number(value: &mut serde_json::Value, min: u64, max: u64) {
+    if let Some(number) = value.as_i64() {
+        *value = serde_json::json!(number.clamp(min as i64, max as i64));
+    } else if let Some(number) = value.as_u64() {
+        *value = serde_json::json!(number.clamp(min, max));
+    }
+}
+
 /// Add the v3 audio discriminant to legacy v1/v2 connections without changing
 /// the document's declared version. Callers that loaded a preset can therefore
 /// use the migrated graph while leaving the source file byte-for-byte intact.
@@ -254,6 +285,9 @@ pub fn merge_ui_graph(engine_graph: &str, ui_graph: &str) -> Result<String, Stri
                     node["configureMode"] = configure_mode;
                 }
             }
+            // Hard five-page model applied to every merged node (UI-sourced or
+            // stale engine-captured fields alike).
+            clamp_param_page_fields(node);
         }
 
         // Native capture may omit MIDI source nodes because their binding and
@@ -425,6 +459,82 @@ mod tests {
         migrate_preset_graph(&mut graph).expect("migration itself is version-aware");
         assert!(graph["connections"][0].get("kind").is_none());
         assert!(format_preset_json(graph).is_err());
+    }
+
+    #[test]
+    fn merge_clamps_param_pages_page_count_and_current_page() {
+        let engine = r#"{"nodes":[{"id":"plugin-1","type":"plugin"}],"connections":[]}"#;
+        let pages: Vec<serde_json::Value> = (0..7)
+            .map(|page| serde_json::json!([page * 10 + 1, -1, -1, -1, -1, -1]))
+            .collect();
+        let ui = serde_json::json!({
+            "nodes": [{
+                "id": "plugin-1",
+                "type": "plugin",
+                "paramPages": pages,
+                "pageCount": 22,
+                "currentPage": 9
+            }],
+            "connections": []
+        })
+        .to_string();
+
+        let merged: serde_json::Value =
+            serde_json::from_str(&merge_ui_graph(engine, &ui).expect("merge")).unwrap();
+        let node = &merged["nodes"][0];
+        let merged_pages = node["paramPages"].as_array().unwrap();
+        assert_eq!(merged_pages.len(), MAX_PARAM_PAGES as usize);
+        assert_eq!(merged_pages[0], serde_json::json!([1, -1, -1, -1, -1, -1]));
+        assert_eq!(merged_pages[4], serde_json::json!([41, -1, -1, -1, -1, -1]));
+        assert_eq!(node["pageCount"], 5);
+        assert_eq!(node["currentPage"], 4);
+    }
+
+    #[test]
+    fn merge_preserves_null_pages_and_six_slot_grids_within_the_cap() {
+        let engine = r#"{"nodes":[{"id":"plugin-1","type":"plugin"}],"connections":[]}"#;
+        let ui = serde_json::json!({
+            "nodes": [{
+                "id": "plugin-1",
+                "type": "plugin",
+                "paramPages": [null, [101, 202, -1, -1, -1, -1]],
+                "pageCount": 2,
+                "currentPage": 1
+            }],
+            "connections": []
+        })
+        .to_string();
+
+        let merged: serde_json::Value =
+            serde_json::from_str(&merge_ui_graph(engine, &ui).expect("merge")).unwrap();
+        let node = &merged["nodes"][0];
+        assert!(node["paramPages"][0].is_null());
+        assert_eq!(
+            node["paramPages"][1],
+            serde_json::json!([101, 202, -1, -1, -1, -1])
+        );
+        assert_eq!(node["pageCount"], 2);
+        assert_eq!(node["currentPage"], 1);
+    }
+
+    #[test]
+    fn merge_clamps_out_of_range_page_counts() {
+        let engine = r#"{"nodes":[{"id":"plugin-1","type":"plugin"}],"connections":[]}"#;
+        let ui = serde_json::json!({
+            "nodes": [{
+                "id": "plugin-1",
+                "type": "plugin",
+                "pageCount": 0,
+                "currentPage": 0
+            }],
+            "connections": []
+        })
+        .to_string();
+
+        let merged: serde_json::Value =
+            serde_json::from_str(&merge_ui_graph(engine, &ui).expect("merge")).unwrap();
+        assert_eq!(merged["nodes"][0]["pageCount"], 1);
+        assert_eq!(merged["nodes"][0]["currentPage"], 0);
     }
 
     #[test]

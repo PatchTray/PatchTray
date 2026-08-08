@@ -148,7 +148,10 @@ test("plugin header stays on one row and edge endpoints meet the footer port cen
   await expect(midiVisual).toBeVisible();
   await expect(midiLabel).toHaveText("MIDI");
   await expect(latency).toHaveText("106 smp");
-  await expect(footer.getByText("1/22", { exact: true })).toBeVisible();
+  // Legacy migration: the persisted 22-page preset clamps to the five-page
+  // layout model — the footer reports 1/5, never the stale 1/22.
+  await expect(footer.getByText("1/5", { exact: true })).toBeVisible();
+  await expect(footer.getByText("1/22", { exact: true })).toHaveCount(0);
   await expect(configureButton).toHaveText("[ cfg ]");
   const hardenedLayout = await card.evaluate((element) => {
     const cardRect = element.getBoundingClientRect();
@@ -243,4 +246,41 @@ test("plugin header stays on one row and edge endpoints meet the footer port cen
   await configureButton.click();
   await expect(configureButton).toHaveText("[ cfg ]");
   await expect(midiLabel).toHaveText("MIDI");
+});
+
+test("a legacy 22-page preset renders 1/5, navigation caps at 5/5, and the add-page control disables at the cap", async ({ page }) => {
+  await bootWithPreset(page);
+
+  const card = page.locator('.react-flow__node[data-id="preset-plugin"] .node-card');
+  const footer = card.locator("[data-plugin-footer]");
+  const nextPage = page.getByTitle("Next Page");
+  const previousPage = page.getByTitle("Previous Page");
+  const configureButton = footer.locator("[data-plugin-configure-button]");
+
+  // Migration clamp: the fixture's over-cap pageCount renders as 1/5 and the
+  // legacy total never surfaces.
+  await expect(footer.getByText("1/5", { exact: true })).toBeVisible();
+  await expect(footer.getByText("1/22", { exact: true })).toHaveCount(0);
+
+  // Next-page navigation must not exceed the clamped five-page layout.
+  for (let i = 0; i < 4; i += 1) {
+    await nextPage.click();
+  }
+  await expect(footer.getByText("5/5", { exact: true })).toBeVisible();
+  await expect(nextPage).toBeDisabled();
+
+  // A previous/next round-trip stays pinned to the cap.
+  await previousPage.click();
+  await expect(footer.getByText("4/5", { exact: true })).toBeVisible();
+  await nextPage.click();
+  await expect(footer.getByText("5/5", { exact: true })).toBeVisible();
+
+  // At 5/5 in configure mode the add-page control stays visible but disabled,
+  // explaining the cap instead of hiding it.
+  await configureButton.click();
+  const addPage = page.getByRole("button", { name: "Add parameter page" });
+  await expect(addPage).toBeVisible();
+  await expect(addPage).toBeDisabled();
+  await expect(addPage).toHaveAttribute("title", "maximum of 5 pages");
+  await expect(addPage).toHaveAttribute("aria-disabled", "true");
 });

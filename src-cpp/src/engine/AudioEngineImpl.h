@@ -10,6 +10,7 @@
 #include "PluginEditorChildWindow.h"
 #include "SafetyLimits.h"
 #include "TelemetryFIFO.h"
+#include "../ParameterDiscovery.h"
 
 #include <algorithm>
 #include <atomic>
@@ -415,12 +416,17 @@ struct HostedPlugin {
     // Access to the following discovery/polling metadata is serialized by
     // AudioEngine::Impl::plugin_mutex. Keeping it on the shared handle means a
     // transactional graph candidate cannot lose a delayed discovery result.
+    // `parameter_catalog_ready` distinguishes a never-discovered handle from
+    // one with a complete cached catalog (basic pass + curation + the
+    // originally hydrated detail); a graph/plugin replacement creates a fresh
+    // HostedPlugin, so the cache naturally invalidates.
     juce::Array<ParamDescriptor> param_descriptors;
     std::vector<double> last_param_values;
     std::vector<int> meter_parameter_indices;
     std::vector<int> non_meter_parameter_indices;
     std::size_t meter_poll_cursor{};
     std::size_t non_meter_poll_cursor{};
+    bool parameter_catalog_ready{};
 
     ~HostedPlugin() noexcept;
 };
@@ -782,6 +788,14 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     PluginHandle active_plugin;
     juce::String active_plugin_path;
     std::unordered_map<std::string, PluginCacheEntry> plugin_cache;
+    // In-flight cooperative parameter discovery jobs (Phase 7 async pipeline),
+    // keyed by node id. Guarded by plugin_mutex: the control thread creates
+    // and cancels entries, the message thread removes them at job end. A stale
+    // job (its exact node_id + PluginHandle no longer current) suppresses its
+    // own result on the next pumped slice, so plugin replacement/reload and
+    // engine shutdown need no cross-thread job teardown.
+    std::unordered_map<std::string, std::shared_ptr<ParameterDiscoveryJob>>
+        param_discovery_jobs;
     std::unordered_map<std::string, EditorEntry> editor_windows;
     MidiDeviceRegistry midi_registry;
     // Bounded retry queue for editor closes that could not be posted to the

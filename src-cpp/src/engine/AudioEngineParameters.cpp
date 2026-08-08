@@ -23,7 +23,6 @@
 namespace patchtray {
 
 using engine_detail::safe_call_async;
-using engine_detail::safe_call_async_blocking;
 
 namespace {
 
@@ -41,6 +40,23 @@ bool parse_param_id_str(const juce::String& id_string, std::uint32_t& output) {
 
 juce::var make_object() {
     return juce::var(new juce::DynamicObject());
+}
+
+// EVENT_PLUGIN_PARAM_DISCOVERY payload: exactly a JSON object with node_id and
+// status; an optional error string is present only on failures. There is no
+// partial catalog and no progress percentage.
+std::string discovery_status_json(const juce::String& node_id,
+                                  const char* status,
+                                  const std::string& error = {}) {
+    auto root = make_object();
+    auto* object = root.getDynamicObject();
+    object->setProperty("node_id", node_id);
+    object->setProperty("status", juce::String(status));
+    if (!error.empty()) {
+        object->setProperty("error", juce::String::fromUTF8(
+            error.data(), static_cast<int>(error.size())));
+    }
+    return json_to_string(root);
 }
 
 struct SelectedParameter {
@@ -138,105 +154,220 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
     const auto node_id = node_id_value.toString();
     const auto key = node_id.toStdString();
 
-    PluginHandle plugin;
-    {
-        std::lock_guard<std::mutex> lock(plugin_mutex);
-        const auto entry = plugin_cache.find(key);
-        if (entry != plugin_cache.end()) {
-            plugin = entry->second.plugin;
-        }
-    }
-    if (!plugin || !plugin->instance) {
-        push_event(Event{EVENT_ERROR, 1,
-                         "get_plugin_params: node not in cache: " + key});
-        return;
-    }
+    // Optional "hydrate_param_ids" array: validated, deduped, malformed
+    // entries ignored. These IDs get expensive detail work on later requests
+    // even though they were not part of the curated top-N.
+    const auto hydrate_ids =
+        parseHydrateParamIds(object->getProperty("hydrate_param_ids"));
 
-    auto* message_manager = juce::MessageManager::getInstanceWithoutCreating();
-    if (message_manager == nullptr) {
-        push_event(Event{EVENT_ERROR, 1,
-                         "get_plugin_params: MessageManager is null"});
-        return;
-    }
-
-    auto descriptors = std::make_shared<juce::Array<ParamDescriptor>>();
-    auto discovery_error = std::make_shared<std::string>();
-    auto discover = [alive = this->alive, plugin, descriptors, discovery_error] {
-        if (!alive->load(std::memory_order_acquire)) return;
-        try {
-            *descriptors = discoverParameters(plugin->instance.get());
-        } catch (const std::exception& error) {
-            *discovery_error = error.what();
-        } catch (...) {
-            *discovery_error = "unknown discovery error";
-        }
+    // Shared terminal emission: capabilities always precede params.
+    const auto emit_params = [this, node_id, key](
+                                 const PluginHandle& current,
+                                 const juce::Array<ParamDescriptor>& descriptors) {
+        push_event(Event{EVENT_PLUGIN_CAPABILITIES, 0,
+                         plugin_capabilities_json(key, *current)});
+        push_event(Event{EVENT_PLUGIN_PARAMS, 0,
+                         serializeParamDescriptors(node_id, descriptors).toStdString()});
     };
 
-    bool completed_in_time = true;
-    if (message_manager->isThisTheMessageThread()) {
-        discover();
-    } else {
-        auto done = std::make_shared<juce::WaitableEvent>();
-        auto completed = std::make_shared<std::atomic<bool>>(false);
-        const bool posted = safe_call_async_blocking(
-            message_manager, discover, done, completed);
-        const bool signaled = posted && done->wait(2000);
-        completed_in_time = posted &&
-            (signaled || completed->load(std::memory_order_acquire));
-    }
-
-    if (!completed_in_time) {
-        push_event(Event{EVENT_ERROR, 1,
-                         "get_plugin_params: discovery timed out for " + key});
-        return;
-    }
-    if (!discovery_error->empty()) {
-        push_event(Event{EVENT_ERROR, 1,
-                         "get_plugin_params: " + *discovery_error});
-        return;
-    }
-
-    bool still_current = false;
+    // ONE coherent plugin_mutex critical section decides everything a request
+    // needs before any message-thread work: the exact plugin handle, the
+    // in-flight job coalescing, the current parameter_catalog_ready flag, and
+    // the cached descriptor snapshot. A job commit runs under the same mutex
+    // and erases its registry entry atomically with the commit, so the flag
+    // read here can never be stale relative to the registry: a request can
+    // never observe "no job + catalog not ready" right after a commit, and a
+    // second full catalog job is never started for a just-committed catalog.
+    PluginHandle plugin;
+    bool immediate = false;
+    bool hydration_mode = false;
+    juce::Array<ParamDescriptor> cached_descriptors;
     {
         std::lock_guard<std::mutex> lock(plugin_mutex);
         const auto entry = plugin_cache.find(key);
-        still_current = entry != plugin_cache.end() &&
-                        entry->second.plugin == plugin;
-        if (still_current) {
-            plugin->param_descriptors = *descriptors;
-            plugin->last_param_values.assign(
-                static_cast<std::size_t>(descriptors->size()), 0.0);
-            plugin->meter_parameter_indices.clear();
-            plugin->non_meter_parameter_indices.clear();
-            plugin->meter_parameter_indices.reserve(
-                static_cast<std::size_t>(descriptors->size()));
-            plugin->non_meter_parameter_indices.reserve(
-                static_cast<std::size_t>(descriptors->size()));
-            for (int i = 0; i < descriptors->size(); ++i) {
-                const auto& descriptor = descriptors->getReference(i);
-                plugin->last_param_values[static_cast<std::size_t>(i)] =
-                    descriptor.currentValueNormalized;
-                if (descriptor.widgetType == WidgetType::Meter) {
-                    plugin->meter_parameter_indices.push_back(i);
-                } else {
-                    plugin->non_meter_parameter_indices.push_back(i);
+        if (entry != plugin_cache.end() && entry->second.plugin != nullptr &&
+            entry->second.plugin->instance != nullptr) {
+            plugin = entry->second.plugin;
+            // Coalesce with any in-flight job for this node. One job per
+            // plugin node supports both the initial catalog mode and cached
+            // hydration mode; concurrent requests append their hydrate IDs
+            // and receive the result when that job commits (late IDs are
+            // never lost).
+            const auto existing = param_discovery_jobs.find(key);
+            if (existing != param_discovery_jobs.end()) {
+                auto& job = existing->second;
+                if (!job->cancelled() && job->plugin_handle() == plugin) {
+                    job->appendHydrateIds(hydrate_ids);
+                    return;  // coalesced: no second discovering event, no new job
                 }
+                // Stale job (the plugin was replaced since it was posted):
+                // cancel it and start a fresh job for the current handle.
+                job->cancel();
+                param_discovery_jobs.erase(existing);
             }
-            plugin->meter_poll_cursor = 0;
-            plugin->non_meter_poll_cursor = 0;
+            const bool catalog_ready = plugin->parameter_catalog_ready;
+            if (catalog_ready && hydrate_ids.empty()) {
+                // Cached catalog and nothing to hydrate: emit the cached
+                // payload immediately, without any message-thread round trip
+                // or rediscovery. The snapshot is taken atomically with the
+                // decision above.
+                immediate = true;
+                cached_descriptors = plugin->param_descriptors;
+            } else if (catalog_ready) {
+                // Hydration-mode job against the current cached catalog; the
+                // snapshot is taken atomically with the decision above.
+                hydration_mode = true;
+                cached_descriptors = plugin->param_descriptors;
+            }
         }
     }
-    if (!still_current) {
+    if (plugin == nullptr) {
+        // Valid node_id but no hosted plugin: a typed discovery error lets
+        // the frontend clear pending coordinator state and offer retry. The
+        // generic EVENT_ERROR is kept for existing consumers.
+        const auto error = "get_plugin_params: node not in cache: " + key;
+        push_event(Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+                         discovery_status_json(node_id, "error", error)});
+        push_event(Event{EVENT_ERROR, 1, error});
+        return;
+    }
+    if (immediate) {
+        emit_params(plugin, cached_descriptors);
         return;
     }
 
-    // Parameter discovery is also the renderer's explicit metadata refresh
-    // after a preset load. Re-emit runtime-only MIDI facts here so a graph
-    // publication event cannot be lost while React is replacing the canvas.
-    push_event(Event{EVENT_PLUGIN_CAPABILITIES, 0,
-        plugin_capabilities_json(key, *plugin)});
-    push_event(Event{EVENT_PLUGIN_PARAMS, 0,
-        serializeParamDescriptors(node_id, *descriptors).toStdString()});
+    // Asynchronous job path: get_plugin_params returns immediately and the
+    // job's cooperative slices run on the JUCE message thread. No blocking
+    // wait and no timeout here.
+    auto* message_manager = juce::MessageManager::getInstanceWithoutCreating();
+    if (message_manager == nullptr) {
+        push_event(Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+                         discovery_status_json(
+                             node_id, "error",
+                             "get_plugin_params: MessageManager is null")});
+        return;
+    }
+
+    const auto alive = this->alive;
+    const auto is_current = [alive, this, key, plugin]() {
+        if (!alive->load(std::memory_order_acquire)) return false;
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        const auto entry = plugin_cache.find(key);
+        return entry != plugin_cache.end() && entry->second.plugin == plugin;
+    };
+    const auto commit =
+        [alive, this, key, plugin, emit_params](
+            ParameterDiscoveryJob* self,
+            const juce::Array<ParamDescriptor>& descriptors,
+            const std::vector<std::uint32_t>& hydrated_ids,
+            bool catalog_mode, bool* deferred) {
+            *deferred = false;
+            if (!alive->load(std::memory_order_acquire)) return false;
+            bool still_current = false;
+            {
+                // ONE atomic plugin_mutex critical section covers the
+                // pending-ID deferral check, the exact node_id + PluginHandle
+                // identity check, the commit, and the registry erase. A
+                // coalesced request's appendHydrateIds runs under this same
+                // mutex (lock order plugin_mutex -> job ids_mutex), so a late
+                // ID can never fall between the deferral drain and the erase:
+                // it is either drained here (commit defers) or appended after
+                // the erase (the request starts a fresh job).
+                std::lock_guard<std::mutex> lock(plugin_mutex);
+                if (self->deferCommitForPendingIds()) {
+                    // Late ids arrived: keep the job registered and resume
+                    // hydration; the commit is retried on the next turn.
+                    *deferred = true;
+                    return false;
+                }
+                const auto entry = plugin_cache.find(key);
+                still_current = entry != plugin_cache.end() &&
+                                entry->second.plugin == plugin;
+                if (still_current) {
+                    if (catalog_mode) {
+                        plugin->param_descriptors = descriptors;
+                        plugin->last_param_values.assign(
+                            static_cast<std::size_t>(descriptors.size()), 0.0);
+                        plugin->meter_parameter_indices.clear();
+                        plugin->non_meter_parameter_indices.clear();
+                        plugin->meter_parameter_indices.reserve(
+                            static_cast<std::size_t>(descriptors.size()));
+                        plugin->non_meter_parameter_indices.reserve(
+                            static_cast<std::size_t>(descriptors.size()));
+                        for (int i = 0; i < descriptors.size(); ++i) {
+                            const auto& descriptor = descriptors.getReference(i);
+                            plugin->last_param_values[static_cast<std::size_t>(i)] =
+                                descriptor.currentValueNormalized;
+                            if (descriptor.widgetType == WidgetType::Meter) {
+                                plugin->meter_parameter_indices.push_back(i);
+                            } else {
+                                plugin->non_meter_parameter_indices.push_back(i);
+                            }
+                        }
+                        plugin->meter_poll_cursor = 0;
+                        plugin->non_meter_poll_cursor = 0;
+                        plugin->parameter_catalog_ready = true;
+                    } else {
+                        // Cached catalog: swap the enriched copy back and
+                        // refresh the poll baseline for exactly the
+                        // descriptors hydrated in this job.
+                        plugin->param_descriptors = descriptors;
+                        for (const auto id : hydrated_ids) {
+                            for (int i = 0; i < descriptors.size(); ++i) {
+                                if (descriptors.getReference(i).id == id) {
+                                    if (static_cast<std::size_t>(i) <
+                                        plugin->last_param_values.size()) {
+                                        plugin->last_param_values[
+                                            static_cast<std::size_t>(i)] =
+                                            descriptors.getReference(i).currentValueNormalized;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                const auto it = param_discovery_jobs.find(key);
+                if (it != param_discovery_jobs.end() &&
+                    it->second.get() == self) {
+                    param_discovery_jobs.erase(it);
+                }
+            }
+            if (!still_current) return false;
+            emit_params(plugin, descriptors);
+            return true;
+        };
+    const auto on_finished = [alive, this, key](ParameterDiscoveryJob* self) {
+        if (!alive->load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        const auto it = param_discovery_jobs.find(key);
+        if (it != param_discovery_jobs.end() && it->second.get() == self) {
+            param_discovery_jobs.erase(it);
+        }
+    };
+    const auto on_error = [alive, this, node_id](const std::string& error) {
+        if (!alive->load(std::memory_order_acquire)) return;
+        push_event(Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+                         discovery_status_json(node_id, "error", error)});
+    };
+
+    auto job = std::make_shared<ParameterDiscoveryJob>(
+        key, plugin, plugin->instance.get(),
+        hydration_mode ? ParameterDiscoveryJob::Mode::HydrateCached
+                       : ParameterDiscoveryJob::Mode::Catalog,
+        hydrate_ids, std::move(cached_descriptors),
+        ParameterDiscoveryJob::Callbacks{std::move(is_current),
+                                         std::move(commit),
+                                         std::move(on_finished),
+                                         std::move(on_error)});
+    {
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        param_discovery_jobs.emplace(key, job);
+    }
+    // Emit the accepting status exactly once per accepted async job.
+    push_event(Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+                     discovery_status_json(node_id, "discovering")});
+    job->start();
 }
 
 void AudioEngine::Impl::set_param(const std::string& payload) {

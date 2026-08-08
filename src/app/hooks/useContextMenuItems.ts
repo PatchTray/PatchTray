@@ -18,6 +18,7 @@ type ContextMenuActions = {
   closeEditor: (id: string) => void;
   openEditor: (id: string, name?: string) => void;
   toggleConfigure: (id: string) => void;
+  resetParamPages: (id: string) => void;
   toggleBypass: (id: string) => void;
   deletePlugin: (id: string) => void;
   deleteIoNode: (id: string) => void;
@@ -132,6 +133,19 @@ export function useContextMenuItems({
             label: node.data.configureMode ? "exit param config" : "configure params",
             shortcut: hints["toggle-param-config"][0],
             onClick: () => { actions.toggleConfigure(node.id); },
+          },
+          {
+            label: "reset parameter pages",
+            onClick: async () => {
+              const confirmed = await showDialogConfirm({
+                title: "reset parameter pages",
+                message: "this removes your custom slot layout on every page, including pages you added, and returns the grid to the plugin's top parameters.",
+                confirmLabel: "reset",
+                cancelLabel: "cancel",
+              });
+              if (!confirmed) return;
+              actions.resetParamPages(node.id);
+            },
           },
           {
             label: node.data.bypassed ? "enable plugin" : "bypass plugin",

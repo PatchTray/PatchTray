@@ -1,5 +1,6 @@
 import type { Edge, Node } from "@xyflow/react";
 import type { MidiBinding, MidiChannelFilter, ParamPageGrid, PatchNodeData } from "../../types";
+import { MAX_PARAM_PAGES } from "../../types";
 import { edgeSignalKind, midiEdgeFilter, midiEdgePresentation, normalizeMidiFilter } from "../../utils/graphUtils";
 import { createEdgeId, createMidiNodeId, createPluginNodeId } from "./operations";
 
@@ -20,7 +21,12 @@ export const GRAPH_CLIPBOARD_MAX_NODES = 256;
 export const GRAPH_CLIPBOARD_MAX_EDGES = 4096;
 /** Oversized-text rejection budget: 32 MiB of UTF-8 text. */
 export const GRAPH_CLIPBOARD_MAX_TEXT_BYTES = 32 * 1024 * 1024;
-export const GRAPH_CLIPBOARD_MAX_PARAM_PAGES = 256;
+/**
+ * Effective param-page cap for decoded payloads: the hard five-page model
+ * (shared `MAX_PARAM_PAGES`; no duplicate magic 5). Legacy payloads carrying
+ * more pages are clamped to the first five instead of being rejected.
+ */
+export const GRAPH_CLIPBOARD_MAX_PARAM_PAGES = MAX_PARAM_PAGES;
 export const GRAPH_CLIPBOARD_MAX_PARAM_PAGE_SLOTS = 64;
 
 interface GraphClipboardNodeBase {
@@ -145,9 +151,11 @@ export function encodeGraphClipboardPayload(payload: GraphClipboardPayload): str
  *
  * Returns `null` for: invalid JSON, wrong marker/version, malformed or unknown
  * node/edge entries, duplicate source keys, non-finite positions, invalid
- * channel counts, dangling edge references, excessive node/edge/param-page
- * counts, and oversized text. Extra unknown properties on a node/edge are
- * ignored (forward compatibility) rather than treated as the entry itself.
+ * channel counts, dangling edge references, excessive node/edge counts, and
+ * oversized text. Legacy payloads with more than five param pages are clamped
+ * to the first five (pageCount to 1..5, currentPage to 0..4) rather than
+ * rejected. Extra unknown properties on a node/edge are ignored (forward
+ * compatibility) rather than treated as the entry itself.
  */
 export function decodeGraphClipboardPayload(text: string): GraphClipboardPayload | null {
   if (text.length === 0) return null;
@@ -358,18 +366,25 @@ function decodeNode(raw: unknown, seenKeys: Set<string>): GraphClipboardNode | n
   if (!isPositiveInteger(channels)) return null;
   if (pluginLabel !== undefined && typeof pluginLabel !== "string") return null;
 
-  const { pageCount, currentPage, collapsed, configureMode } = raw;
-  if (pageCount !== undefined && !isPositiveInteger(pageCount)) return null;
-  if (currentPage !== undefined && !isNonNegativeInteger(currentPage)) return null;
+  const { pageCount: rawPageCount, currentPage: rawCurrentPage, collapsed, configureMode } = raw;
+  if (rawPageCount !== undefined && !isPositiveInteger(rawPageCount)) return null;
+  if (rawCurrentPage !== undefined && !isNonNegativeInteger(rawCurrentPage)) return null;
   if (collapsed !== undefined && typeof collapsed !== "boolean") return null;
   if (configureMode !== undefined && typeof configureMode !== "boolean") return null;
+  // Hard five-page model: clamp legacy persisted page count / current page.
+  const pageCount = rawPageCount === undefined ? undefined : Math.min(rawPageCount, MAX_PARAM_PAGES);
+  const currentPage =
+    rawCurrentPage === undefined ? undefined : Math.min(rawCurrentPage, MAX_PARAM_PAGES - 1);
 
   let paramPages: Array<ParamPageGrid | null> | undefined;
   if (raw.paramPages !== undefined) {
     if (!Array.isArray(raw.paramPages)) return null;
-    if (raw.paramPages.length > GRAPH_CLIPBOARD_MAX_PARAM_PAGES) return null;
     paramPages = [];
+    // Legacy payloads may exceed the hard five-page cap. Entries are still
+    // validated, but only the first five pages are kept — a large page count
+    // alone is never a rejection reason.
     for (const page of raw.paramPages) {
+      if (paramPages.length >= MAX_PARAM_PAGES) break;
       if (page === null) {
         paramPages.push(null);
         continue;

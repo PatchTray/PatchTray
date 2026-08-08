@@ -64,9 +64,17 @@ class ParameterStore {
     }
   }
 
-  /** Bulk-set a value WITHOUT emitting (used for initial hydration). */
+  /**
+   * Bulk-set a value WITHOUT emitting (used for initial hydration).
+   * Skips the writes entirely when value/plain are already current, so
+   * re-hydrating a node whose values never changed stays allocation-free.
+   */
   hydrate(key: string, value: number, plain?: string): void {
-    this.values.set(key, Math.max(0, Math.min(1, value)));
+    const clamped = Math.max(0, Math.min(1, value));
+    const prevValue = this.values.get(key);
+    const prevPlain = this.plainValues.get(key);
+    if (prevValue === clamped && (plain === undefined || prevPlain === plain)) return;
+    this.values.set(key, clamped);
     if (plain !== undefined) {
       this.plainValues.set(key, plain);
     }

@@ -757,6 +757,17 @@ circle.react-flow__edgeupdater[type="target"] {
   animation: te-cable-pulse 320ms var(--ease-out-quart);
 }
 
+/* Parameter-discovery activity LED — an opacity-only pulse (no motion, no
+   layout) that stays calm next to the grid. Reduced motion makes it a
+   static square via the prefers-reduced-motion block below. */
+@keyframes te-discovery-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+.te-discovery-pulse {
+  animation: te-discovery-pulse 1.2s ease-in-out infinite;
+}
+
 /* Segmented control sliding indicator — transform-based, no layout animation.
    The indicator is absolutely positioned; we translateX it to the active slot. */
 .te-seg-indicator {
@@ -979,6 +990,7 @@ circle.react-flow__edgeupdater[type="target"] {
   .te-backdrop-enter,
   .te-backdrop-exit,
   .te-cable-pulse,
+  .te-discovery-pulse,
   .tutorial-coach-enter,
   .animate-viewfinder-pulse {
     animation: none !important;

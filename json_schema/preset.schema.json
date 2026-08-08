@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/preset.schema.json",
   "title": "PatchTray Preset Graph",
-  "description": "Routing graph + plugin state document stored at %APPDATA%/io.patchtray.desktop/presets/<name>.json. Engine fields (path, state, audio channel counts, latency) come from native capture; UI/preset fields (layout, MIDI binding and routes, labels, parameter grid) are merged by Rust.\n\nGraph version 3 adds midi_input nodes and discriminated audio/midi connections. Version 1/2 connections without kind remain valid read compatibility and migrate in memory to kind=audio; loading never rewrites the source file, and the next explicit save writes v3. Version 2 introduced device_affinity and per-I/O-node device_binding; those fields remain required in v3.",
+  "description": "Routing graph + plugin state document stored at %APPDATA%/io.patchtray.desktop/presets/<name>.json. Engine fields (path, state, audio channel counts, latency) come from native capture; UI/preset fields (layout, MIDI binding and routes, labels, parameter grid) are merged by Rust.\n\nGraph version 3 adds midi_input nodes and discriminated audio/midi connections. Version 1/2 connections without kind remain valid read compatibility and migrate in memory to kind=audio; loading never rewrites the source file, and the next explicit save writes v3. Version 2 introduced device_affinity and per-I/O-node device_binding; those fields remain required in v3.\n\nParameter pages follow a hard five-page model: paramPages maxItems 5, pageCount 1..5, currentPage 0..4. Legacy documents with more pages remain loadable; the frontend truncates in memory, warns, and only rewrites the file on an explicit save.",
   "type": "object",
   "additionalProperties": true,
   "required": ["nodes", "connections"],
@@ -369,7 +369,8 @@
         },
         "paramPages": {
           "type": "array",
-          "description": "Phase 7 page-aware parameter slot customizations. Index = page; each entry is a 6-slot array of param IDs (-1 = empty), or null for auto-populate.",
+          "maxItems": 5,
+          "description": "Phase 7 page-aware parameter slot customizations. Index = page; each entry is a 6-slot array of param IDs (-1 = empty), or null for auto-populate. Hard five-page model: new saves write at most 5 pages (indexes 0-4). Legacy presets with more pages remain loadable; the frontend truncates to the first 5 in memory and warns before an explicit save rewrites the file.",
           "items": {
             "oneOf": [
               {
@@ -398,7 +399,8 @@
         "pageCount": {
           "type": "integer",
           "minimum": 1,
-          "description": "Phase C user-defined minimum parameter page count. totalPages = max(ceil(eligibleParams/6), pageCount). Absent → pure derived pagination."
+          "maximum": 5,
+          "description": "Phase C user-defined minimum parameter page count (hard 1..5 bound). totalPages = max(ceil(eligibleParams/6), pageCount), capped at 5. Absent → pure derived pagination. Legacy values above 5 are clamped to 5 on load/save; they do not block opening the preset."
         },
         "pluginLabel": {
           "type": "string",
@@ -413,7 +415,8 @@
         "currentPage": {
           "type": "integer",
           "minimum": 0,
-          "description": "Phase 7 zero-based parameter page index (UI-only)."
+          "maximum": 4,
+          "description": "Phase 7 zero-based parameter page index (UI-only). Always < 5 under the hard five-page model; legacy values above 4 are clamped on load."
         },
         "collapsed": {
           "type": "boolean",

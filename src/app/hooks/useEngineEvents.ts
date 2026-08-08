@@ -19,6 +19,14 @@ import { ioMeterStore, type IoMeterFrame } from "../../stores/ioMeterStore";
 import { meterStore } from "../../stores/meterStore";
 import { parameterStore } from "../../stores/parameterStore";
 import { telemetryStore } from "../../stores/telemetryStore";
+import {
+  flushStagedPresetParamRequests,
+  markPluginParamApplyComplete,
+  markPluginParamsNativeFailed,
+  markPluginParamsReceived,
+  requestPluginParams,
+} from "../pluginParamRequests";
+import { setPluginParamDiscoveryPending } from "../../stores/pluginParamDiscoveryStore";
 import type {
   AppSettings,
   DeviceCapabilities,
@@ -31,6 +39,7 @@ import type {
   MidiSourceStatus,
   ParamDescriptor,
   PatchNodeData,
+  PluginMidiCapabilities,
   Telemetry,
   VoiceMeeterObservation,
 } from "../../types";
@@ -38,6 +47,79 @@ import { parseJson } from "../../utils/graphUtils";
 import { INITIAL_DEVICE_STATE, INITIAL_TELEMETRY } from "../defaults";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
+
+/**
+ * Rendering-relevant equality for a single parameter descriptor.
+ *
+ * Live current values are intentionally excluded: `currentValueNormalized` and
+ * `currentValuePlain` are delivered at audio rate through `parameterStore` and
+ * must not force a node remap. Every other field is compared — including
+ * metadata a refresh can change (defaults, units, flags, modulation state) so
+ * stale double-click defaults or modulation visuals never survive a metadata
+ * refresh, while the value-only no-remap optimization is preserved.
+ */
+function paramRenderingEqual(a: ParamDescriptor, b: ParamDescriptor): boolean {
+  if (
+    a.id !== b.id ||
+    a.isCurated !== b.isCurated ||
+    a.isHydrated !== b.isHydrated ||
+    a.title !== b.title ||
+    a.shortTitle !== b.shortTitle ||
+    a.units !== b.units ||
+    a.widgetType !== b.widgetType ||
+    a.taper !== b.taper ||
+    a.stepCount !== b.stepCount ||
+    a.defaultValueNormalized !== b.defaultValueNormalized ||
+    a.unitId !== b.unitId ||
+    a.unitName !== b.unitName ||
+    a.flags !== b.flags ||
+    a.isModulated !== b.isModulated ||
+    a.modDepth !== b.modDepth
+  ) {
+    return false;
+  }
+  return discreteOptionsEqual(a.discreteOptions, b.discreteOptions);
+}
+
+function discreteOptionsEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/** Order-sensitive metadata equality for whole descriptor lists. */
+function paramListsEqual(a: ParamDescriptor[], b: ParamDescriptor[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!paramRenderingEqual(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+function midiCapabilitiesEqual(a: PluginMidiCapabilities, b: PluginMidiCapabilities): boolean {
+  return (
+    a.status === b.status &&
+    a.accepts_midi === b.accepts_midi &&
+    a.produces_midi === b.produces_midi &&
+    a.is_midi_effect === b.is_midi_effect &&
+    a.supports_mpe === b.supports_mpe &&
+    a.error === b.error
+  );
+}
+
+function midiInputDescriptorsEqual(a: MidiInputDescriptor[], b: MidiInputDescriptor[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (x.identifier !== y.identifier || x.name !== y.name || x.protocol !== y.protocol || x.available !== y.available) {
+      return false;
+    }
+  }
+  return true;
+}
 
 type UseEngineEventsOptions = {
   selectedDevice: string;
@@ -78,6 +160,7 @@ export function useEngineEvents({
   });
   const lastMidiOverflowToastAtRef = useRef(0);
   const midiCatalogRevisionRef = useRef(0);
+  const midiCatalogContentRef = useRef<MidiInputCatalog | null>(null);
 
   const voiceMeeterConnected = voiceMeeterObservation?.status === "connected";
   const voiceMeeterType = voiceMeeterObservation?.voicemeeter_type ?? null;
@@ -106,16 +189,32 @@ export function useEngineEvents({
 
   const adoptMidiCatalog = useCallback((catalog: MidiInputCatalog) => {
     if (catalog.revision < midiCatalogRevisionRef.current) return;
+    // Same revision with byte-identical descriptors is a duplicate emission:
+    // skip the catalog state write and the node status remap entirely.
+    if (
+      catalog.revision === midiCatalogRevisionRef.current &&
+      midiCatalogContentRef.current !== null &&
+      midiInputDescriptorsEqual(midiCatalogContentRef.current.inputs, catalog.inputs)
+    ) {
+      return;
+    }
     midiCatalogRevisionRef.current = catalog.revision;
+    midiCatalogContentRef.current = catalog;
     setMidiInputCatalog(catalog);
     const available = new Set(catalog.inputs.filter((input) => input.available).map((input) => input.identifier));
-    setNodes((nodes) => nodes.map((node) => {
-      if (node.data.type !== "midi_input") return node;
-      const identifier = node.data.midi_binding?.identifier ?? "";
-      const nextStatus: MidiSourceStatus = identifier && available.has(identifier) ? "opening" : "missing";
-      if (node.data.midiStatus === "connected" && nextStatus === "opening") return node;
-      return node.data.midiStatus === nextStatus ? node : { ...node, data: { ...node.data, midiStatus: nextStatus } };
-    }));
+    setNodes((nodes) => {
+      let changed = false;
+      const next = nodes.map((node) => {
+        if (node.data.type !== "midi_input") return node;
+        const identifier = node.data.midi_binding?.identifier ?? "";
+        const nextStatus: MidiSourceStatus = identifier && available.has(identifier) ? "opening" : "missing";
+        if (node.data.midiStatus === "connected" && nextStatus === "opening") return node;
+        if (node.data.midiStatus === nextStatus) return node;
+        changed = true;
+        return { ...node, data: { ...node.data, midiStatus: nextStatus } };
+      });
+      return changed ? next : nodes;
+    });
   }, [setNodes]);
 
   useEffect(() => {
@@ -210,9 +309,18 @@ export function useEngineEvents({
         showToast(message.toLowerCase(), { type: "error" });
       }
       if (kind === 2 && message.startsWith("audio session transaction applied:")) {
+        // The engine has published the applied graph to its plugin cache:
+        // staged preset parameter requests can now enqueue safely. Flush them
+        // first so manual hydrate IDs establish pending state, then fall back
+        // to the generic base-request loop for nodes without metadata (those
+        // dedupe against the staged hydration's catalog-bearing invoke).
+        markPluginParamApplyComplete();
+        void flushStagedPresetParamRequests().catch((error) => {
+          console.error("Staged preset param requests failed:", error);
+        });
         nodesRef.current.forEach((node) => {
           if (node.data.type === "plugin" && !node.data.params) {
-            void invoke("get_plugin_params", { nodeId: node.id }).catch((error) => {
+            void requestPluginParams(node.id).catch((error) => {
               console.error("Rescan params failed:", error);
             });
           }
@@ -341,22 +449,25 @@ export function useEngineEvents({
           error?: string;
         }>(message);
         if (parsed?.node_id) {
-          setNodes((nodes) => nodes.map((node) => node.id === parsed.node_id
-            ? {
-                ...node,
-                data: {
-                  ...node.data,
-                  midiCapabilities: {
-                    status: parsed.error ? "error" : "ready",
-                    accepts_midi: parsed.accepts_midi === true,
-                    produces_midi: parsed.produces_midi === true,
-                    is_midi_effect: parsed.is_midi_effect === true,
-                    supports_mpe: parsed.supports_mpe === true,
-                    error: parsed.error,
-                  },
-                },
-              }
-            : node));
+          const nextCapabilities: PluginMidiCapabilities = {
+            status: parsed.error ? "error" : "ready",
+            accepts_midi: parsed.accepts_midi === true,
+            produces_midi: parsed.produces_midi === true,
+            is_midi_effect: parsed.is_midi_effect === true,
+            supports_mpe: parsed.supports_mpe === true,
+            error: parsed.error,
+          };
+          setNodes((nodes) => {
+            let changed = false;
+            const next = nodes.map((node) => {
+              if (node.id !== parsed.node_id) return node;
+              const current = node.data.midiCapabilities;
+              if (current && midiCapabilitiesEqual(current, nextCapabilities)) return node;
+              changed = true;
+              return { ...node, data: { ...node.data, midiCapabilities: nextCapabilities } };
+            });
+            return changed ? next : nodes;
+          });
         }
       }
     });
@@ -378,14 +489,47 @@ export function useEngineEvents({
       const parsed = parseJson<{ node_id: string; params: ParamDescriptor[] }>(event.payload.message);
       if (!parsed) return;
       const { node_id: nodeId, params } = parsed;
-      setNodes((nodes) => nodes.map((node) =>
-        node.id === nodeId ? { ...node, data: { ...node.data, params } } : node,
-      ));
+      markPluginParamsReceived(nodeId, params);
+      setNodes((nodes) => {
+        let changed = false;
+        const next = nodes.map((node) => {
+          if (node.id !== nodeId) return node;
+          const current = node.data.params;
+          // Identical metadata payloads (e.g. a re-emitted catalog) must not
+          // replace the node array; live values live in parameterStore anyway.
+          if (current && paramListsEqual(current, params)) return node;
+          changed = true;
+          return { ...node, data: { ...node.data, params } };
+        });
+        return changed ? next : nodes;
+      });
       for (const parameter of params) {
         parameterStore.update(
           `${nodeId}:${parameter.id}`,
           parameter.currentValueNormalized,
           parameter.currentValuePlain,
+        );
+      }
+    });
+    const unlistenParamDiscovery = listen<EngineEvent>("plugin-param-discovery", (event) => {
+      // Kind-23 lifecycle: {"node_id": "...", "status": "discovering"} or
+      // {"node_id": "...", "status": "error", "error": "..."}. Kind-13
+      // plugin-params remains the sole completion event (markPluginParamsReceived
+      // above transitions the store to ready). Unknown statuses and malformed
+      // payloads are ignored safely.
+      const parsed = parseJson<{ node_id?: string; status?: string; error?: string }>(
+        event.payload.message,
+      );
+      const nodeId = parsed?.node_id;
+      if (!parsed || typeof nodeId !== "string" || nodeId.length === 0) return;
+      if (parsed.status === "discovering") {
+        setPluginParamDiscoveryPending(nodeId);
+      } else if (parsed.status === "error") {
+        markPluginParamsNativeFailed(
+          nodeId,
+          typeof parsed.error === "string" && parsed.error.length > 0
+            ? parsed.error
+            : "plugin parameter discovery failed",
         );
       }
     });
@@ -399,16 +543,10 @@ export function useEngineEvents({
       if (!parsed) return;
       const { node_id: nodeId, param_id: paramId, value_norm: valueNorm, plain } = parsed;
       if (!suppressParamDirtyRef.current) paramsDirtyRef.current = true;
+      // Live values never touch node state: parameterStore's per-key equal-value
+      // guard already prevents emits for unchanged values, so a knob drag that
+      // the engine echoes back does not re-render the React Flow graph.
       parameterStore.update(`${nodeId}:${paramId}`, valueNorm, plain);
-      setNodes((nodes) => nodes.map((node) => {
-        if (node.id !== nodeId || !node.data.params) return node;
-        const params = node.data.params.map((parameter) =>
-          parameter.id === paramId
-            ? { ...parameter, currentValueNormalized: valueNorm, currentValuePlain: plain }
-            : parameter,
-        );
-        return { ...node, data: { ...node.data, params } };
-      }));
     });
     const unlistenMeterUpdate = listen<EngineEvent>("meter-update", (event) => {
       if (backgroundedRef.current) return;
@@ -440,6 +578,7 @@ export function useEngineEvents({
       void unlistenEngine.then((unlisten) => { unlisten(); });
       void unlistenLatency.then((unlisten) => { unlisten(); });
       void unlistenPluginParams.then((unlisten) => { unlisten(); });
+      void unlistenParamDiscovery.then((unlisten) => { unlisten(); });
       void unlistenParameterChanged.then((unlisten) => { unlisten(); });
       void unlistenMeterUpdate.then((unlisten) => { unlisten(); });
       void unlistenIoMeterUpdate.then((unlisten) => { unlisten(); });

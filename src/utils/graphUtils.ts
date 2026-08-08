@@ -10,7 +10,7 @@ import type {
   ParamPages,
   PatchNodeData,
 } from "../types";
-import { PARAM_GRID_SLOTS } from "../types";
+import { MAX_PARAM_PAGES, PARAM_GRID_SLOTS } from "../types";
 
 type SerializedGraph = {
   schema_version?: 1 | 2 | 3;
@@ -174,9 +174,14 @@ const COMMON_NODE_PARAM_NAMES = [
   "pan",
 ];
 
-/** Promote commonly adjusted parameters while preserving order within each group. */
+/**
+ * Promote curated params first, then commonly adjusted parameters, preserving
+ * original order within each tie group. Curated wins over common-title matches:
+ * `isCurated === true` params always precede them when auto-populating pages.
+ */
 export function prioritizeCommonNodeParams(params: ParamDescriptor[]): ParamDescriptor[] {
   return [...params].sort((left, right) => {
+    if (left.isCurated !== right.isCurated) return left.isCurated ? -1 : 1;
     const leftCommon = COMMON_NODE_PARAM_NAMES.some((name) =>
       left.title.toLowerCase().includes(name),
     );
@@ -222,13 +227,17 @@ function normalizeParamGrid(
 /**
  * Build canonical page-aware `paramPages` from either the new field or a legacy
  * flat `paramGrid` (mapped to page 0). Returns `undefined` when nothing is configured.
+ * Hard five-page model: truncates to the first `MAX_PARAM_PAGES` pages before
+ * dropping trailing nulls, so there is never page-6 state.
  */
 export function normalizeParamPages(
   paramPages?: ParamPages | null,
   legacyParamGrid?: number[] | null,
 ): ParamPages | undefined {
   if (paramPages && paramPages.length > 0) {
-    const pages: ParamPages = paramPages.map((page) => normalizeParamPageGrid(page ?? undefined));
+    const pages: ParamPages = paramPages
+      .slice(0, MAX_PARAM_PAGES)
+      .map((page) => normalizeParamPageGrid(page ?? undefined));
     // Drop trailing nulls so sparse maps stay compact.
     while (pages.length > 0 && (pages[pages.length - 1] == null)) {
       pages.pop();
@@ -257,12 +266,17 @@ export function getParamPageGrid(
  * Immutable update of one page's grid inside a sparse `paramPages` map.
  * Pass `null` for `grid` to clear that page back to auto (distinct from writing
  * an all-`-1` grid, which keeps the page explicitly empty).
+ * Hard five-page model: invalid page indexes (negative or >= `MAX_PARAM_PAGES`)
+ * are ignored — the map is never expanded past five pages.
  */
 export function setParamPageGrid(
   paramPages: ParamPages | undefined,
   page: number,
   grid: ParamPageGrid | null,
 ): ParamPages | undefined {
+  if (!Number.isInteger(page) || page < 0 || page >= MAX_PARAM_PAGES) {
+    return normalizeParamPages(paramPages);
+  }
   const next: ParamPages = paramPages ? [...paramPages] : [];
   while (next.length <= page) {
     next.push(null);
@@ -275,16 +289,20 @@ export function setParamPageGrid(
 }
 
 /**
- * Derived page count from eligible param length (at least 1).
- * Used when the node has no user `pageCount`.
+ * Derived page count from eligible param length (at least 1), capped at the
+ * hard `MAX_PARAM_PAGES` bound. Used when the node has no user `pageCount`.
  */
 export function derivedParamPageCount(paramCount: number): number {
-  return Math.max(1, Math.ceil(Math.max(0, paramCount) / PARAM_GRID_SLOTS));
+  return Math.min(
+    MAX_PARAM_PAGES,
+    Math.max(1, Math.ceil(Math.max(0, paramCount) / PARAM_GRID_SLOTS)),
+  );
 }
 
 /**
- * Total pages for a node: max(derived-from-params, user pageCount).
- * Without `pageCount`, pure derived pagination (legacy behavior).
+ * Total pages for a node: max(derived-from-params, user pageCount), capped at
+ * `MAX_PARAM_PAGES`. Without `pageCount`, pure derived pagination (legacy
+ * behavior, also capped).
  */
 export function resolveTotalParamPages(
   paramCount: number,
@@ -292,7 +310,7 @@ export function resolveTotalParamPages(
 ): number {
   const derived = derivedParamPageCount(paramCount);
   if (pageCount == null || pageCount < 1) return derived;
-  return Math.max(derived, Math.floor(pageCount));
+  return Math.min(MAX_PARAM_PAGES, Math.max(derived, Math.floor(pageCount)));
 }
 
 /** Clamp a 0-based page index into [0, totalPages - 1] (totalPages is at least 1). */
@@ -308,6 +326,8 @@ export function clampParamPage(page: number | undefined | null, totalPages: numb
 /**
  * Append one user page: empty 6-slot grid at the next index, bump `pageCount`.
  * Preserves existing page grids. Returns next paramPages + pageCount + new page index.
+ * Hard five-page model: saturates at `MAX_PARAM_PAGES` — when already capped,
+ * state is preserved and the returned index is the last page (4).
  */
 export function appendEmptyParamPage(
   paramPages: ParamPages | undefined,
@@ -315,6 +335,13 @@ export function appendEmptyParamPage(
   pageCount?: number | null,
 ): { paramPages: ParamPages; pageCount: number; newPageIndex: number } {
   const total = resolveTotalParamPages(paramCount, pageCount);
+  if (total >= MAX_PARAM_PAGES) {
+    return {
+      paramPages: normalizeParamPages(paramPages) ?? [],
+      pageCount: MAX_PARAM_PAGES,
+      newPageIndex: MAX_PARAM_PAGES - 1,
+    };
+  }
   const newPageIndex = total;
   const nextPageCount = total + 1;
   // Materialize an explicit empty grid; do not drop prior pages.
@@ -328,12 +355,95 @@ export function appendEmptyParamPage(
   };
 }
 
-/** Clamp / sanitize persisted pageCount (undefined when unset or invalid). */
+/**
+ * Clamp / sanitize persisted pageCount (undefined when unset or invalid).
+ * Hard five-page model: values above `MAX_PARAM_PAGES` clamp to the cap.
+ */
 export function normalizePageCount(pageCount?: number | null): number | undefined {
   if (pageCount == null || !Number.isFinite(pageCount)) return undefined;
   const n = Math.floor(pageCount);
   if (n < 1) return undefined;
-  return n;
+  return Math.min(n, MAX_PARAM_PAGES);
+}
+
+/**
+ * Content that the hard five-page model would drop from a source document.
+ * Produced by {@link inspectParamPageOverflow} BEFORE normalization so callers
+ * can warn about migration losses before `graphToFlow` truncates the data.
+ */
+export interface ParamPageOverflowReport {
+  /**
+   * Total page span declared by the source (per-node max of paramPages length
+   * and a numeric pageCount), before any clamping.
+   */
+  declaredPages: number;
+  /** Explicit page grids at page indexes >= MAX_PARAM_PAGES (dropped by normalization). */
+  overflowPages: number;
+  /** Distinct nonnegative param IDs assigned on the dropped pages. */
+  overflowParamIds: number[];
+}
+
+/**
+ * Inspect a serialized preset string (or already-parsed preset / single node
+ * data) for page content beyond the hard five-page model, without normalizing.
+ * Fails closed on malformed input: never throws, and returns a zero report
+ * (no overflow) for anything that is not a recognizable document.
+ */
+export function inspectParamPageOverflow(source: string | unknown): ParamPageOverflowReport {
+  const root: unknown = typeof source === "string" ? parseJson(source) : source;
+  const closed: ParamPageOverflowReport = {
+    declaredPages: 0,
+    overflowPages: 0,
+    overflowParamIds: [],
+  };
+  if (!isPlainObject(root)) return closed;
+
+  const rootNodes = Array.isArray(root.nodes) ? root.nodes : undefined;
+  const candidates: unknown[] =
+    rootNodes ??
+    (Array.isArray(root.paramPages) || typeof root.id === "string" ? [root] : []);
+
+  let declaredPages = 0;
+  let overflowPages = 0;
+  const overflowParamIds = new Set<number>();
+  for (const candidate of candidates) {
+    if (!isPlainObject(candidate)) continue;
+    const node = candidate as Record<string, unknown>;
+    const rawPages = node.paramPages;
+    let nodeSpan = 0;
+    if (Array.isArray(rawPages)) {
+      nodeSpan = Math.max(nodeSpan, rawPages.length);
+      for (let page = MAX_PARAM_PAGES; page < rawPages.length; page++) {
+        const grid = rawPages[page];
+        if (!Array.isArray(grid)) continue;
+        const hasAssignment = grid.some(
+          (slot) => typeof slot === "number" && Number.isInteger(slot) && slot >= 0,
+        );
+        if (!hasAssignment) continue;
+        overflowPages += 1;
+        for (const slot of grid) {
+          if (typeof slot === "number" && Number.isInteger(slot) && slot >= 0) {
+            overflowParamIds.add(slot);
+          }
+        }
+      }
+    }
+    const rawCount = node.pageCount;
+    if (typeof rawCount === "number" && Number.isFinite(rawCount) && rawCount >= 1) {
+      nodeSpan = Math.max(nodeSpan, Math.floor(rawCount));
+    }
+    declaredPages = Math.max(declaredPages, nodeSpan);
+  }
+
+  return {
+    declaredPages,
+    overflowPages,
+    overflowParamIds: Array.from(overflowParamIds).sort((left, right) => left - right),
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -466,7 +576,11 @@ export function serializeGraph(
         // Write page-aware form only; omit legacy flat paramGrid on new saves.
         ...(paramPages ? { paramPages } : {}),
         ...(pageCount != null ? { pageCount } : {}),
-        currentPage: node.data.currentPage,
+        // Hard five-page model: never persist currentPage >= MAX_PARAM_PAGES.
+        currentPage:
+          node.data.currentPage == null
+            ? undefined
+            : clampParamPage(node.data.currentPage, MAX_PARAM_PAGES),
         collapsed: node.data.collapsed,
         configureMode: node.data.configureMode,
       };
@@ -597,7 +711,11 @@ export function presetFingerprint(
     })(),
     paramPages: normalizeParamPages(node.data.paramPages, node.data.paramGrid),
     pageCount: normalizePageCount(node.data.pageCount),
-    currentPage: node.data.currentPage,
+    // Must mirror serializeGraph so the fingerprint tracks exactly what saves.
+    currentPage:
+      node.data.currentPage == null
+        ? undefined
+        : clampParamPage(node.data.currentPage, MAX_PARAM_PAGES),
     collapsed: node.data.collapsed,
     configureMode: node.data.configureMode,
   }));
@@ -764,7 +882,11 @@ export function graphToFlow(
           },
           ...(paramPages ? { paramPages } : {}),
           ...(pageCount != null ? { pageCount } : {}),
-          currentPage: node.currentPage,
+          // Hard five-page model: clamp legacy currentPage into 0..4.
+          currentPage:
+            node.currentPage == null
+              ? undefined
+              : clampParamPage(node.currentPage, MAX_PARAM_PAGES),
           collapsed: node.collapsed,
           configureMode: node.configureMode,
           ...(isPlugin ? { midiCapabilities: { status: "pending" as const } } : {}),

@@ -146,6 +146,50 @@ test("exact identity, status/activity text, capability port, and MIDI edge treat
   await expect(midi.getByText("overflow: 2")).toBeVisible();
 });
 
+test("MIDI out port centers on the card edge, tracks its label, and anchors the edge at its right tip", async ({ page }) => {
+  await emitMockEvent(page, "engine-event", {
+    kind: 22,
+    code: 0,
+    message: JSON.stringify({ node_id: "plugin", accepts_midi: true, produces_midi: false }),
+  });
+  await resetZoomToEdit(page);
+
+  const card = page.locator('.react-flow__node[data-id="midi"] .node-card');
+  const outHandle = card.locator("[data-midi-output-port]");
+  const outVisual = outHandle.locator("[data-midi-port-visual]");
+  await expect(outVisual).toBeVisible();
+  await expect(outHandle).toHaveCSS("width", "0px");
+
+  const alignment = await card.evaluate((element) => {
+    const cardRect = element.getBoundingClientRect();
+    const label = element.querySelector("[data-midi-output-label]") as HTMLElement;
+    const visual = element.querySelector("[data-midi-output-port] [data-midi-port-visual]") as HTMLElement;
+    const labelRect = label.getBoundingClientRect();
+    const visualRect = visual.getBoundingClientRect();
+    return {
+      centerOffsetX: Math.abs((visualRect.left + visualRect.width / 2) - cardRect.right),
+      centerOffsetY: Math.abs(
+        (visualRect.top + visualRect.height / 2) - (labelRect.top + labelRect.height / 2),
+      ),
+    };
+  });
+  expect(alignment.centerOffsetX).toBeLessThan(1);
+  expect(alignment.centerOffsetY).toBeLessThan(1);
+
+  const midiEdgePath = page.locator(
+    '.react-flow__edge[data-id="preset-midi-edge-4"] .react-flow__edge-path',
+  );
+  await expect(midiEdgePath).toHaveCount(1);
+  await expect.poll(async () => {
+    const start = await edgeEndpoint(midiEdgePath, "start");
+    const portRightTip = await outVisual.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return { x: rect.right, y: rect.top + rect.height / 2 };
+    });
+    return Math.max(Math.abs(start.x - portRightTip.x), Math.abs(start.y - portRightTip.y));
+  }).toBeLessThan(1);
+});
+
 test("semantic plugin MIDI input stays centered on the body left edge", async ({ page }) => {
   await emitMockEvent(page, "engine-event", {
     kind: 22,

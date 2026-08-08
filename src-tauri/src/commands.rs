@@ -719,13 +719,20 @@ pub fn set_plugin_state(
 
 /// Requests the parameters for a specific plugin node. The payload is emitted
 /// asynchronously as EVENT_PLUGIN_PARAMS (kind 13).
+///
+/// `hydrate_param_ids` is optional: when provided, those parameter IDs receive
+/// expensive detail work (discrete options, taper probes, plain text) in
+/// addition to the curated top-N. Tauri JS callers pass `hydrateParamIds`
+/// (camelCase is mapped to the snake_case argument automatically).
 #[tauri::command]
 pub fn get_plugin_params(
     node_id: String,
+    hydrate_param_ids: Option<Vec<u32>>,
     state: tauri::State<'_, EngineState>,
 ) -> Result<(), String> {
     let payload = serde_json::json!({
-        "node_id": node_id
+        "node_id": node_id,
+        "hydrate_param_ids": hydrate_param_ids.unwrap_or_default(),
     })
     .to_string();
     state::enqueue_engine_command(&state, cmd_kind::GET_PLUGIN_PARAMS, payload)

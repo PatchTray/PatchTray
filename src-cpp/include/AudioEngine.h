@@ -108,6 +108,7 @@ enum EventKind : std::uint32_t {
     EVENT_MIDI_SOURCE_STATE = 20,   // required source connection states (JSON)
     EVENT_MIDI_ACTIVITY = 21,       // replaceable per-source activity counters (JSON)
     EVENT_PLUGIN_CAPABILITIES = 22, // runtime MIDI capability facts (JSON)
+    EVENT_PLUGIN_PARAM_DISCOVERY = 23, // async parameter discovery job status (JSON)
 };
 
 // ---------------------------------------------------------------------------

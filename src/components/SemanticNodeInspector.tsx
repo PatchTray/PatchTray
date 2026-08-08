@@ -12,6 +12,8 @@ import {
   resolveTotalParamPages,
 } from "../utils/graphUtils";
 import { parameterStore } from "../stores/parameterStore";
+import { usePluginParamDiscoveryState } from "../stores/pluginParamDiscoveryStore";
+import { requestPluginParams } from "../app/pluginParamRequests";
 import { ParamWidget } from "./controls/ParamWidget";
 import {
   describeNodeStatus,
@@ -204,12 +206,25 @@ export function SemanticNodeInspector({
     return selected.length === 1 ? selected[0] : null;
   }, [nodes]);
 
-  const page = useMemo(
-    () => selectedNode?.data.type === "plugin"
-      ? inspectorParameterPage(selectedNode.data)
-      : null,
-    [selectedNode],
-  );
+  // Stable semantic inputs for the page computation. Dragging recreates the
+  // selected node object every pointer move (position changes), but `id` and
+  // the `data` reference only change on meaningful state changes — so the
+  // catalog-scaled sort/search below never runs per move. Switching nodes or
+  // any data change still recomputes.
+  const selectedNodeId = selectedNode?.id ?? null;
+  const selectedNodeData = selectedNode?.data ?? null;
+
+  // Discovery lifecycle for the selected node (idle when there is none);
+  // consulted only for plugins without a descriptor catalog below.
+  const paramDiscovery = usePluginParamDiscoveryState(selectedNodeId ?? "");
+
+  const page = useMemo(() => {
+    // The inspector renders nothing in the edit tier; skip the work entirely.
+    if (tier === "edit") return null;
+    return selectedNodeData?.type === "plugin"
+      ? inspectorParameterPage(selectedNodeData)
+      : null;
+  }, [tier, selectedNodeId, selectedNodeData]);
 
   if (tier === "edit" || !selectedNode) return null;
 
@@ -224,6 +239,23 @@ export function SemanticNodeInspector({
   const commitParameter = (paramId: number, value: number) => {
     parameterStore.update(`${id}:${paramId}`, value);
     data.onSetParam?.(id, paramId, value);
+  };
+
+  // Discovery messaging mirrors the node grid: shown only while the catalog
+  // is absent entirely; any landed descriptors render the normal page below.
+  const inspectorNoCatalog = isPlugin && (!data.params || data.params.length === 0);
+  const discoveryPresentation = !inspectorNoCatalog
+    ? null
+    : paramDiscovery.status === "error"
+      ? "error"
+      : paramDiscovery.status === "pending"
+        ? "pending"
+        : paramDiscovery.status === "ready" || data.params
+          ? "empty"
+          : "idle";
+
+  const retryParamDiscovery = () => {
+    void requestPluginParams(id).catch(() => {});
   };
 
   return (
@@ -339,18 +371,23 @@ export function SemanticNodeInspector({
                   <button
                     type="button"
                     disabled={page.currentPage === 0}
+                    title="Previous Page"
                     aria-label={`previous parameter page for ${data.label}`}
                     onClick={() => data.onPageChange?.(id, page.currentPage - 1)}
                     className="min-h-6 min-w-6 text-[#b2b2b2] outline-none hover:text-white disabled:opacity-30 focus-visible:ring-2 focus-visible:ring-[#ff6600]"
                   >
                     ◀
                   </button>
-                  <span aria-label={`parameter page ${page.currentPage + 1} of ${page.totalPages}`}>
+                  <span
+                    role="status"
+                    aria-label={`parameter page ${page.currentPage + 1} of ${page.totalPages}`}
+                  >
                     {page.currentPage + 1}/{page.totalPages}
                   </span>
                   <button
                     type="button"
                     disabled={page.currentPage >= page.totalPages - 1}
+                    title="Next Page"
                     aria-label={`next parameter page for ${data.label}`}
                     onClick={() => data.onPageChange?.(id, page.currentPage + 1)}
                     className="min-h-6 min-w-6 text-[#b2b2b2] outline-none hover:text-white disabled:opacity-30 focus-visible:ring-2 focus-visible:ring-[#ff6600]"
@@ -361,7 +398,47 @@ export function SemanticNodeInspector({
               )}
             </div>
 
-            {page.params.length > 0 ? (
+            {discoveryPresentation ? (
+              <div
+                className="flex min-h-[84px] items-center justify-center border border-[#e5e5e5]/10 bg-[#0f0e12] p-2"
+                data-param-discovery={discoveryPresentation}
+                role={discoveryPresentation === "error" ? "alert" : "status"}
+              >
+                {discoveryPresentation === "pending" && (
+                  <span className="flex items-center gap-2 font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]">
+                    <span className="te-discovery-pulse h-1.5 w-1.5 rounded-none bg-[#ff6600]" aria-hidden="true" />
+                    discovering parameters…
+                  </span>
+                )}
+                {discoveryPresentation === "error" && (
+                  <span className="flex items-center gap-2 font-mono text-[10px] lowercase tracking-[0.08em]">
+                    <span className="text-[#ef4444]" title={paramDiscovery.error}>parameter discovery failed</span>
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        retryParamDiscovery();
+                      }}
+                      className="cursor-pointer text-[#ff9f43] transition-colors hover:text-[#f5f5f5] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                      title="Retry parameter discovery"
+                      aria-label={`retry parameter discovery for ${data.label}`}
+                    >
+                      [ retry ]
+                    </button>
+                  </span>
+                )}
+                {discoveryPresentation === "empty" && (
+                  <span className="font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]">
+                    no parameters discovered
+                  </span>
+                )}
+                {discoveryPresentation === "idle" && (
+                  <span className="font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]">
+                    no parameters yet
+                  </span>
+                )}
+              </div>
+            ) : page.params.length > 0 ? (
               <div className="grid grid-cols-2 gap-x-4 gap-y-4">
                 {page.params.map((param) => (
                   <div
@@ -370,11 +447,20 @@ export function SemanticNodeInspector({
                     aria-label={`${data.label}: ${param.title}`}
                     className="flex min-h-[84px] items-center justify-center border border-[#e5e5e5]/10 bg-[#0f0e12] p-2"
                   >
-                    <ParamWidget
-                      nodeId={id}
-                      param={param}
-                      onCommit={(value) => commitParameter(param.id, value)}
-                    />
+                    {param.isHydrated ? (
+                      <ParamWidget
+                        nodeId={id}
+                        param={param}
+                        onCommit={(value) => commitParameter(param.id, value)}
+                      />
+                    ) : (
+                      // Partial descriptor (id/title only): never mount a widget
+                      // on incomplete metadata; show the same grounded placeholder
+                      // the node grid uses while deep hydration is pending.
+                      <span className="font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]">
+                        loading parameter…
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>

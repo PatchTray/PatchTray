@@ -20,6 +20,14 @@ const EVENT_PLUGIN_METERS: u32 = 15;
 const EVENT_IO_METERS: u32 = 18;
 const EVENT_MIDI_INPUT_CATALOG: u32 = 19;
 const EVENT_MIDI_ACTIVITY: u32 = 21;
+/// EVENT_PLUGIN_PARAM_DISCOVERY (kind 23, pinned with AudioEngine.cpp Lane
+/// C3): per-plugin-node async discovery lifecycle. Its message is
+/// `{"node_id": "...", "status": "discovering"}` or
+/// `{"node_id": "...", "status": "error", "error": "..."}` — there are no
+/// partial/progress events, and the full descriptor catalog still arrives
+/// via the typed kind-13 "plugin-params" channel as the sole completion
+/// event.
+const EVENT_PLUGIN_PARAM_DISCOVERY: u32 = 23;
 
 /// Presentation-only frames (telemetry, plugin meters, IO meters) are
 /// forwarded to the frontend at most once per interval. Intermediate frames
@@ -33,7 +41,7 @@ const FRONTEND_FORWARD_INTERVAL: Duration = Duration::from_millis(30);
 /// was particularly expensive for meter frames, and the generic React listener
 /// used to log every duplicate frame to Chromium's production console.
 fn needs_generic_frontend_event(kind: u32) -> bool {
-    !matches!(kind, 9 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18)
+    !matches!(kind, 9 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 23)
 }
 
 /// Meter and telemetry frames are presentation-only. The audio engine keeps
@@ -439,6 +447,14 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                 }
                 if payload.kind == 14 {
                     let _ = app.emit_to("main", "parameter-changed", payload);
+                    continue;
+                }
+                if payload.kind == EVENT_PLUGIN_PARAM_DISCOVERY {
+                    // Discovery lifecycle is forwarded verbatim to its typed
+                    // channel; needs_generic_frontend_event excludes it from
+                    // the generic engine-event delivery so the React listener
+                    // never sees a duplicate.
+                    let _ = app.emit_to("main", "plugin-param-discovery", payload);
                     continue;
                 }
                 if payload.kind == EVENT_PLUGIN_METERS {
@@ -873,7 +889,7 @@ mod tests {
 
     #[test]
     fn typed_and_native_only_events_are_not_delivered_twice() {
-        for kind in [9, 11, 12, 13, 14, 15, 16, 17, 18] {
+        for kind in [9, 11, 12, 13, 14, 15, 16, 17, 18, 23] {
             assert!(!needs_generic_frontend_event(kind), "event kind {kind}");
         }
         for kind in [1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22] {
@@ -892,7 +908,7 @@ mod tests {
             assert!(!should_forward_to_frontend(kind, true), "event kind {kind}");
             assert!(should_forward_to_frontend(kind, false), "event kind {kind}");
         }
-        for kind in [1, 2, 4, 5, 7, 9, 11, 13, 14, 16, 17, 19, 20, 22] {
+        for kind in [1, 2, 4, 5, 7, 9, 11, 13, 14, 16, 17, 19, 20, 22, 23] {
             assert!(should_forward_to_frontend(kind, true), "event kind {kind}");
         }
     }

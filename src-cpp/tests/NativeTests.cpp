@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -229,6 +230,9 @@ public:
     juce::String getLabel() const override { return {}; }
     float getValueForText(const juce::String& text) const override {
         return text.getFloatValue();
+    }
+    juce::String getText(float value, int) const override {
+        return juce::String(value, 3);
     }
     juce::String getParameterID() const override { return juce::String(id_); }
 
@@ -448,7 +452,7 @@ std::string plugin_graph(const std::string& path, bool with_state) {
 // Minimal VST3 objects used to verify that ParameterDiscovery releases the
 // exact queryInterface reference.  Stack ownership keeps deletion out of the
 // fake COM refcount path while still making every add/release observable.
-class FakeEditController final : public Steinberg::Vst::IEditController {
+class FakeEditController : public Steinberg::Vst::IEditController {
 public:
     Steinberg::tresult PLUGIN_API queryInterface(const Steinberg::TUID iid,
                                                   void** object) override {
@@ -604,6 +608,66 @@ private:
     FakeComponent& component_;
 };
 
+// A controller with real parameter metadata, used to verify the two-stage
+// discovery split: the basic catalog pass must NOT enumerate discrete options
+// while hydration must. Discrete options render as "opt:<id>:<step value>";
+// continuous parameters render a high-precision value string so the
+// lying-discrete probe observes >20 unique strings and stays continuous.
+class FakeCatalogController final : public FakeEditController {
+public:
+    struct Info {
+        std::uint32_t id{};
+        std::uint32_t flags{};
+        std::int32_t stepCount{};
+        std::uint32_t unitId{};
+        juce::String title;
+        juce::String shortTitle;
+        juce::String units;
+    };
+
+    void add_parameter(Info info) { params_.push_back(std::move(info)); }
+
+    Steinberg::int32 PLUGIN_API getParameterCount() override {
+        return static_cast<Steinberg::int32>(params_.size());
+    }
+    Steinberg::tresult PLUGIN_API getParameterInfo(
+        Steinberg::int32 index, Steinberg::Vst::ParameterInfo& info) override {
+        if (index < 0 || index >= static_cast<Steinberg::int32>(params_.size())) {
+            return Steinberg::kResultFalse;
+        }
+        const auto& p = params_[static_cast<std::size_t>(index)];
+        info.id = static_cast<Steinberg::Vst::ParamID>(p.id);
+        info.flags = static_cast<Steinberg::int32>(p.flags);
+        info.stepCount = p.stepCount;
+        info.unitId = static_cast<Steinberg::Vst::UnitID>(p.unitId);
+        info.defaultNormalizedValue = 0.5;
+        fill128(info.title, p.title);
+        fill128(info.shortTitle, p.shortTitle);
+        fill128(info.units, p.units);
+        return Steinberg::kResultOk;
+    }
+    Steinberg::tresult PLUGIN_API getParamStringByValue(
+        Steinberg::Vst::ParamID id, Steinberg::Vst::ParamValue value,
+        Steinberg::Vst::String128 text) override {
+        fill128(text, "opt:" + juce::String(static_cast<juce::int64>(id)) +
+                          ":" + juce::String(value, 6));
+        return Steinberg::kResultOk;
+    }
+
+private:
+    static void fill128(Steinberg::Vst::TChar* out, const juce::String& value) {
+        for (int i = 0; i < 128; ++i) {
+            out[i] = Steinberg::Vst::TChar(0);
+        }
+        auto utf16 = value.getCharPointer();
+        for (int i = 0; i < 127 && !utf16.isEmpty(); ++i) {
+            out[i] = static_cast<Steinberg::Vst::TChar>(utf16.getAndAdvance());
+        }
+    }
+
+    std::vector<Info> params_;
+};
+
 void test_01_transactional_graph_failure() {
     AudioEngine engine;
     auto& impl = *engine.impl_;
@@ -724,14 +788,22 @@ void test_03_delayed_discovery_keeps_old_owner() {
     old.reset();
     PT_REQUIRE(!old_weak.expired());
 
+    // The async discovery job self-suppresses on the next pumped slice:
+    // get_plugin_params returned immediately (worker_done), so completion is
+    // observed as the job aborting and releasing its retained owner.
     const bool completed = pump_messages_until(
-        [&] { return worker_done.load(std::memory_order_acquire); });
+        [&] { return old_weak.expired(); });
     if (worker.joinable()) worker.join();
     PT_REQUIRE(completed);
+    PT_REQUIRE(worker_done.load(std::memory_order_acquire));
     PT_REQUIRE(old_weak.expired());
     PT_REQUIRE(replacement->param_descriptors.isEmpty());
+    PT_REQUIRE(impl.param_discovery_jobs.find("p") ==
+               impl.param_discovery_jobs.end());
     const auto events = drain_events(engine);
     PT_REQUIRE(!contains_event(events, patchtray::EVENT_PLUGIN_PARAMS));
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                               "error"));
 }
 
 void test_04_delayed_editor_close_is_identity_safe() {
@@ -3176,10 +3248,771 @@ void test_30_midi_graph_rejects_capabilities_and_invalid_filters() {
     PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, "[MIDI-04]"));
 }
 
+void test_31_curation_is_deterministic_and_bounded() {
+    using namespace patchtray::vst3_param_flags;
+    juce::Array<ParamDescriptor> descriptors;
+    const auto add = [&](std::uint32_t id, const juce::String& title,
+                         std::uint32_t flags, std::uint32_t unit_id) {
+        ParamDescriptor descriptor;
+        descriptor.id = id;
+        descriptor.title = title;
+        descriptor.flags = flags;
+        descriptor.unitId = unit_id;
+        descriptor.widgetType = patchtray::widgetTypeFromMetadata(flags, 0, {});
+        descriptors.add(std::move(descriptor));
+    };
+
+    // Excluded categories: flags-based and title-based.
+    add(1, "Hidden Param", kIsHidden, 1);
+    add(2, "Meter Out", kIsReadOnly, 1);
+    add(3, "Bypass", kIsBypass, 1);
+    add(4, "Program Select", kIsProgramChange, 1);
+    add(5, "Master Bypass", 0, 1);  // bypass-by-title
+    add(6, "MIDI CC 74", 0, 1);     // MIDI/CC helper title
+    add(7, "CC#10", 0, 1);          // MIDI/CC helper title
+    add(8, "MIDI Learn", 0, 1);     // MIDI/CC helper title
+
+    // 16 boosted common names across units 1..8.
+    static const char* const kBoosted[] = {
+        "macro", "gain", "output", "mix", "drive", "cutoff", "frequency",
+        "resonance", "threshold", "ratio", "attack", "decay", "sustain",
+        "release", "volume", "pan"};
+    std::uint32_t id = 100;
+    int index = 0;
+    for (const char* name : kBoosted) {
+        add(id++, name, kCanAutomate, static_cast<std::uint32_t>(index % 8 + 1));
+        ++index;
+    }
+    // 26 plain automatable params, units 1..8 round-robin → 42 eligible.
+    for (int i = 0; i < 26; ++i) {
+        add(id++, "Plain " + juce::String(i), kCanAutomate,
+            static_cast<std::uint32_t>(i % 8 + 1));
+    }
+    PT_REQUIRE(descriptors.size() == 50);
+
+    std::vector<std::uint32_t> original_ids;
+    original_ids.reserve(static_cast<std::size_t>(descriptors.size()));
+    for (int i = 0; i < descriptors.size(); ++i) {
+        original_ids.push_back(descriptors[i].id);
+    }
+
+    patchtray::curateParameterDescriptors(descriptors);
+
+    // The descriptor array is never reordered.
+    for (int i = 0; i < descriptors.size(); ++i) {
+        PT_REQUIRE(descriptors[i].id == original_ids[static_cast<std::size_t>(i)]);
+    }
+
+    // Exactly 30 curated from 42 eligible.
+    int curated = 0;
+    std::unordered_set<std::uint32_t> curated_ids;
+    for (const auto& d : descriptors) {
+        if (d.isCurated) {
+            ++curated;
+            curated_ids.insert(d.id);
+        }
+    }
+    PT_REQUIRE(curated == patchtray::kMaxCuratedParameters);
+
+    // Excluded categories never appear among the curated ids.
+    for (std::uint32_t excluded = 1; excluded <= 8; ++excluded) {
+        PT_REQUIRE(curated_ids.find(excluded) == curated_ids.end());
+    }
+    // Every boosted common name is curated (ids 100..115).
+    for (std::uint32_t boosted = 100; boosted < 116; ++boosted) {
+        PT_REQUIRE(curated_ids.find(boosted) != curated_ids.end());
+    }
+    // Unit diversity: each of units 1..8 contributes at least one curated item.
+    for (std::uint32_t unit = 1; unit <= 8; ++unit) {
+        const bool has_unit = std::any_of(
+            descriptors.begin(), descriptors.end(),
+            [unit](const ParamDescriptor& d) {
+                return d.isCurated && d.unitId == unit;
+            });
+        PT_REQUIRE(has_unit);
+    }
+
+    // Deterministic: a fresh copy produces the identical curated set.
+    auto copy = descriptors;
+    patchtray::curateParameterDescriptors(copy);
+    std::unordered_set<std::uint32_t> copy_curated;
+    for (const auto& d : copy) {
+        if (d.isCurated) copy_curated.insert(d.id);
+    }
+    PT_REQUIRE(copy_curated == curated_ids);
+}
+
+void test_32_hydration_budget_and_manual_request() {
+    using namespace patchtray::vst3_param_flags;
+
+    // Part 1: JUCE fallback path (no VST3 controller) — the hydration budget
+    // is the curated top-N plus manually requested IDs, never everything.
+    TestPlugin plugin;
+    for (std::uint32_t i = 1; i <= 40; ++i) {
+        plugin.add_test_parameter(i, 0.5f);
+    }
+    const auto descriptors = patchtray::discoverParameters(&plugin, {36});
+    PT_REQUIRE(descriptors.size() == 40);
+    // Stable IDs and exact parameter order preserved.
+    for (int i = 0; i < 40; ++i) {
+        PT_REQUIRE(descriptors[i].id == static_cast<std::uint32_t>(i + 1));
+    }
+    int curated = 0;
+    int hydrated = 0;
+    for (const auto& d : descriptors) {
+        if (d.isCurated) ++curated;
+        if (d.isHydrated) ++hydrated;
+    }
+    PT_REQUIRE(curated == patchtray::kMaxCuratedParameters);
+    // All descriptors tie on score, so the lowest 30 indices are curated...
+    for (int i = 0; i < 30; ++i) PT_REQUIRE(descriptors[i].isCurated);
+    for (int i = 30; i < 40; ++i) PT_REQUIRE(!descriptors[i].isCurated);
+    // ...and exactly 30 auto-hydrated plus the one manual id (36, index 35).
+    PT_REQUIRE(hydrated == patchtray::kMaxCuratedParameters + 1);
+    PT_REQUIRE(!descriptors[35].isCurated);
+    PT_REQUIRE(descriptors[35].isHydrated);
+    PT_REQUIRE(!descriptors[33].isHydrated);
+    // Non-selected descriptors keep safe basic defaults: empty plain text.
+    PT_REQUIRE(descriptors[33].currentValuePlain.isEmpty());
+
+    // The basic catalog alone never hydrates anything.
+    const auto basic = patchtray::discoverParameterCatalog(&plugin);
+    PT_REQUIRE(basic.size() == 40);
+    PT_REQUIRE(std::none_of(basic.begin(), basic.end(), [](const ParamDescriptor& d) {
+        return d.isHydrated;
+    }));
+
+    // Part 2: already-hydrated and unknown IDs are no-ops.
+    auto mutable_copy = descriptors;
+    const auto already = patchtray::hydrateParameterDescriptors(
+        &plugin, mutable_copy, {1, 36});
+    PT_REQUIRE(already.empty());
+    const auto unknown = patchtray::hydrateParameterDescriptors(
+        &plugin, mutable_copy, {99999u});
+    PT_REQUIRE(unknown.empty());
+    int still_hydrated = 0;
+    for (const auto& d : mutable_copy) {
+        if (d.isHydrated) ++still_hydrated;
+    }
+    PT_REQUIRE(still_hydrated == patchtray::kMaxCuratedParameters + 1);
+
+    // Part 3: VST3 controller path — the basic pass must NOT enumerate
+    // options; hydration of a curated id performs the expensive detail work.
+    FakeCatalogController controller;
+    controller.add_parameter({10, kCanAutomate, 2, 3, "Gain", "Gain", "dB"});
+    controller.add_parameter({11, kCanAutomate, 0, 3, "Aux 1", "Aux 1", ""});
+    FakeComponent component(controller);
+    FakeVST3Client client(component);
+    TestPlugin vst_plugin(&client);
+    vst_plugin.add_test_parameter(10, 0.5f);
+    vst_plugin.add_test_parameter(11, 0.25f);
+
+    auto catalog = patchtray::discoverParameterCatalog(&vst_plugin);
+    PT_REQUIRE(catalog.size() == 2);
+    // Metadata-derived widget type is present...
+    PT_REQUIRE(catalog[0].widgetType == patchtray::WidgetType::Segmented);
+    // ...but no expensive detail work happened in the basic pass.
+    PT_REQUIRE(catalog[0].discreteOptions.isEmpty());
+    PT_REQUIRE(catalog[0].currentValuePlain.isEmpty());
+    PT_REQUIRE(!catalog[0].isHydrated);
+    PT_REQUIRE(!catalog[1].isHydrated);
+
+    patchtray::curateParameterDescriptors(catalog);
+    PT_REQUIRE(catalog[0].isCurated);  // boosted "Gain"
+    PT_REQUIRE(catalog[1].isCurated);  // only 2 eligible → both curated
+
+    const auto hydrated_ids = patchtray::hydrateParameterDescriptors(
+        &vst_plugin, catalog, {catalog[0].id});
+    PT_REQUIRE(hydrated_ids == (std::vector<std::uint32_t>{10}));
+    PT_REQUIRE(catalog[0].isHydrated);
+    PT_REQUIRE(!catalog[1].isHydrated);
+    // Discrete options were enumerated for the hydrated descriptor only.
+    PT_REQUIRE(catalog[0].discreteOptions.size() == 3);
+    PT_REQUIRE(catalog[1].discreteOptions.isEmpty());
+    PT_REQUIRE(catalog[0].currentValuePlain.isNotEmpty());
+    PT_REQUIRE(catalog[1].currentValuePlain.isEmpty());
+}
+
+void test_33_cached_catalog_and_hydrate_request_parser() {
+    // --- request parser: validation, dedupe, malformed tolerance ---
+    {
+        const auto parsed = juce::JSON::parse("[1,2,2,3,4294967295,\"x\",-5,4.5]");
+        const auto ids = patchtray::parseHydrateParamIds(parsed);
+        PT_REQUIRE(ids == (std::vector<std::uint32_t>{1, 2, 3, 4294967295u}));
+        PT_REQUIRE(patchtray::parseHydrateParamIds(juce::var(7)).empty());
+        PT_REQUIRE(patchtray::parseHydrateParamIds(juce::var()).empty());
+        const auto strings = juce::JSON::parse(R"(["a","b"])");
+        PT_REQUIRE(patchtray::parseHydrateParamIds(strings).empty());
+        const auto negative_only = juce::JSON::parse("[-1,-2]");
+        PT_REQUIRE(patchtray::parseHydrateParamIds(negative_only).empty());
+    }
+
+    // --- engine: cached catalog with exact call counts (async pipeline) ---
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+    TestPlugin* raw = nullptr;
+    auto plugin = make_plugin_handle("test://catalog", raw);
+    std::vector<TestParameter*> parameters;
+    for (std::uint32_t i = 1; i <= 40; ++i) {
+        parameters.push_back(raw->add_test_parameter(i, 0.5f));
+    }
+    impl.plugin_cache.emplace("p", PluginCacheEntry{plugin});
+
+    const auto total_reads = [&] {
+        int count = 0;
+        for (const auto* parameter : parameters) count += parameter->reads.load();
+        return count;
+    };
+    // Issue a request from a worker thread (the control-thread role).
+    // wait_until sleeps WITHOUT pumping the message loop, so no discovery
+    // slice can run: an async job cannot have committed yet — the exact proof
+    // that get_plugin_params returns before completion.
+    const auto request = [&](const char* payload) {
+        std::atomic<bool> done{false};
+        std::thread worker([&] {
+            impl.get_plugin_params(payload);
+            done.store(true, std::memory_order_release);
+        });
+        PT_REQUIRE(wait_until([&] { return done.load(std::memory_order_acquire); }));
+        worker.join();
+    };
+    // Pump the message loop until the terminal EVENT_PLUGIN_PARAMS arrives.
+    const auto pump_until_params = [&]() -> Event {
+        Event result;
+        PT_REQUIRE(pump_messages_until([&] {
+            const auto events = drain_events(engine);
+            const auto found = std::find_if(
+                events.begin(), events.end(), [](const Event& event) {
+                    return event.kind == patchtray::EVENT_PLUGIN_PARAMS;
+                });
+            if (found != events.end()) result = *found;
+            return found != events.end();
+        }));
+        return result;
+    };
+    const auto count_flag = [](const Event& event, bool curated) {
+        const auto parsed = juce::JSON::parse(juce::String::fromUTF8(
+            event.message.data(), static_cast<int>(event.message.size())));
+        auto* root = parsed.getDynamicObject();
+        if (root == nullptr) return -1;
+        auto* params = root->getProperty("params").getArray();
+        if (params == nullptr) return -1;
+        int count = 0;
+        for (const auto& item : *params) {
+            auto* object = item.getDynamicObject();
+            if (object == nullptr) continue;
+            const auto flag =
+                curated ? object->getProperty("isCurated")
+                        : object->getProperty("isHydrated");
+            if (flag.isBool() && static_cast<bool>(flag)) ++count;
+        }
+        return count;
+    };
+
+    // Call 1: full two-stage discovery, asynchronous. The request returns
+    // before the job completes; a discovering event appears; the params event
+    // arrives only after message pumping. Work: 40 basic reads + 30 hydration
+    // reads.
+    request(R"({"node_id":"p"})");
+    PT_REQUIRE(!plugin->parameter_catalog_ready);
+    auto early = drain_events(engine);
+    PT_REQUIRE(contains_event(early, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                              "discovering"));
+    PT_REQUIRE(!contains_event(early, patchtray::EVENT_PLUGIN_PARAMS));
+    auto event = pump_until_params();
+    PT_REQUIRE(total_reads() == 70);
+    PT_REQUIRE(plugin->parameter_catalog_ready);
+    PT_REQUIRE(plugin->param_descriptors.size() == 40);
+    PT_REQUIRE(plugin->last_param_values.size() == 40);
+    PT_REQUIRE(plugin->non_meter_parameter_indices.size() == 40);
+    PT_REQUIRE(event.kind == patchtray::EVENT_PLUGIN_PARAMS);
+    PT_REQUIRE(count_flag(event, true) == patchtray::kMaxCuratedParameters);
+    PT_REQUIRE(count_flag(event, false) == patchtray::kMaxCuratedParameters);
+
+    // Call 2: cached catalog, no IDs — immediate emit, zero reads, and no
+    // discovering event (no async job was accepted).
+    request(R"({"node_id":"p"})");
+    early = drain_events(engine);
+    PT_REQUIRE(contains_event(early, patchtray::EVENT_PLUGIN_PARAMS));
+    PT_REQUIRE(!contains_event(early, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                               "discovering"));
+    PT_REQUIRE(total_reads() == 70);
+    const auto cached_it = std::find_if(
+        early.begin(), early.end(), [](const Event& event) {
+            return event.kind == patchtray::EVENT_PLUGIN_PARAMS;
+        });
+    PT_REQUIRE(cached_it != early.end());
+    PT_REQUIRE(count_flag(*cached_it, true) == patchtray::kMaxCuratedParameters);
+    PT_REQUIRE(count_flag(*cached_it, false) == patchtray::kMaxCuratedParameters);
+
+    // Call 3: manual hydration of id 37 (index 36, not curated) — a cached
+    // hydration job: exactly one additional read, baseline refreshed, payload
+    // now shows 31 hydrated.
+    request(R"({"node_id":"p","hydrate_param_ids":[37]})");
+    PT_REQUIRE(!plugin->param_descriptors[36].isHydrated);
+    early = drain_events(engine);
+    PT_REQUIRE(contains_event(early, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                              "discovering"));
+    event = pump_until_params();
+    PT_REQUIRE(total_reads() == 71);
+    PT_REQUIRE(plugin->param_descriptors[36].isHydrated);
+    PT_REQUIRE(!plugin->param_descriptors[36].isCurated);
+    PT_REQUIRE(plugin->param_descriptors[36].currentValuePlain.isNotEmpty());
+    PT_REQUIRE(plugin->last_param_values[36] == 0.5);
+    PT_REQUIRE(event.kind == patchtray::EVENT_PLUGIN_PARAMS);
+    PT_REQUIRE(count_flag(event, true) == patchtray::kMaxCuratedParameters);
+    PT_REQUIRE(count_flag(event, false) == patchtray::kMaxCuratedParameters + 1);
+
+    // Call 4: malformed hydrate entries are ignored safely — parsed to empty,
+    // so the cached immediate path runs again; nothing re-read.
+    request(R"({"node_id":"p","hydrate_param_ids":["x",-1,7.5,99999999999]})");
+    early = drain_events(engine);
+    PT_REQUIRE(contains_event(early, patchtray::EVENT_PLUGIN_PARAMS));
+    PT_REQUIRE(!contains_event(early, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY));
+    PT_REQUIRE(total_reads() == 71);
+    const auto malformed_it = std::find_if(
+        early.begin(), early.end(), [](const Event& event) {
+            return event.kind == patchtray::EVENT_PLUGIN_PARAMS;
+        });
+    PT_REQUIRE(malformed_it != early.end());
+    PT_REQUIRE(count_flag(*malformed_it, false) ==
+               patchtray::kMaxCuratedParameters + 1);
+}
+
+void test_34_async_discovery_pipeline_interleaves_and_coalesces() {
+    using namespace patchtray::vst3_param_flags;
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+
+    // --- Part A: a large synthetic catalog interleaves unrelated message-loop
+    // sentinels before completion ---
+    {
+        FakeCatalogController controller;
+        for (std::uint32_t i = 1; i <= 600; ++i) {
+            controller.add_parameter(
+                {i, kCanAutomate, 0, 1, "Param " + juce::String(i), "", ""});
+        }
+        FakeComponent component(controller);
+        FakeVST3Client client(component);
+        TestPlugin* raw = nullptr;
+        PluginHandle plugin;
+        {
+            auto hosted = std::make_shared<HostedPlugin>();
+            hosted->path = "test://large";
+            auto instance = std::make_unique<TestPlugin>(&client);
+            raw = instance.get();
+            hosted->instance = std::move(instance);
+            plugin = std::move(hosted);
+        }
+        impl.plugin_cache.emplace("p", PluginCacheEntry{plugin});
+
+        std::atomic<bool> done{false};
+        std::thread worker([&] {
+            impl.get_plugin_params(R"({"node_id":"p"})");
+            done.store(true, std::memory_order_release);
+        });
+        PT_REQUIRE(wait_until([&] { return done.load(std::memory_order_acquire); }));
+        worker.join();
+        PT_REQUIRE(!plugin->parameter_catalog_ready);
+
+        // A sentinel queued behind the job's first slice must run while the
+        // job is still mid-flight (600 parameters need many slices) and
+        // before the params event: proof that unrelated message-loop work
+        // interleaves before completion.
+        std::atomic<bool> sentinel_ran{false};
+        bool sentinel_saw_incomplete_catalog = false;
+        auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+        PT_REQUIRE(mm != nullptr);
+        PT_REQUIRE(mm->callAsync([&, plugin] {
+            sentinel_ran.store(true, std::memory_order_release);
+            sentinel_saw_incomplete_catalog = !plugin->parameter_catalog_ready;
+        }));
+
+        Event params_event;
+        std::vector<Event> pumped;
+        PT_REQUIRE(pump_messages_until([&] {
+            const auto events = drain_events(engine);
+            const auto found = std::find_if(
+                events.begin(), events.end(), [](const Event& event) {
+                    return event.kind == patchtray::EVENT_PLUGIN_PARAMS;
+                });
+            if (found != events.end()) params_event = *found;
+            const bool complete = found != events.end();
+            pumped.insert(pumped.end(), events.begin(), events.end());
+            return complete;
+        }));
+        PT_REQUIRE(sentinel_ran.load(std::memory_order_acquire));
+        PT_REQUIRE(sentinel_saw_incomplete_catalog);
+        PT_REQUIRE(plugin->parameter_catalog_ready);
+        PT_REQUIRE(plugin->param_descriptors.size() == 600);
+        int hydrated = 0;
+        for (const auto& d : plugin->param_descriptors) {
+            if (d.isHydrated) ++hydrated;
+        }
+        PT_REQUIRE(hydrated == patchtray::kMaxCuratedParameters);
+        const auto discovery_count = std::count_if(
+            pumped.begin(), pumped.end(), [](const Event& event) {
+                return event.kind == patchtray::EVENT_PLUGIN_PARAM_DISCOVERY;
+            });
+        PT_REQUIRE(discovery_count == 1);
+    }
+
+    // --- Part B: concurrent requests coalesce; late hydration ids are not
+    // lost; duplicate ids hydrate exactly once ---
+    {
+        TestPlugin* raw = nullptr;
+        auto plugin = make_plugin_handle("test://coalesce", raw);
+        std::vector<TestParameter*> parameters;
+        for (std::uint32_t i = 1; i <= 40; ++i) {
+            parameters.push_back(raw->add_test_parameter(i, 0.5f));
+        }
+        impl.plugin_cache.emplace("q", PluginCacheEntry{plugin});
+        const auto total_reads = [&] {
+            int count = 0;
+            for (const auto* parameter : parameters) count += parameter->reads.load();
+            return count;
+        };
+
+        // Request 1 starts a catalog job with manual id 37.
+        std::atomic<bool> first_done{false};
+        std::thread first([&] {
+            impl.get_plugin_params(R"({"node_id":"q","hydrate_param_ids":[37]})");
+            first_done.store(true, std::memory_order_release);
+        });
+        PT_REQUIRE(wait_until([&] { return first_done.load(std::memory_order_acquire); }));
+        first.join();
+
+        // Request 2 arrives while the job is still in flight (nothing has
+        // been pumped): it must coalesce into the same job — no second
+        // discovering event — and the late id 38 must not be lost. 37 is a
+        // duplicate and must not hydrate twice.
+        std::atomic<bool> second_done{false};
+        std::thread second([&] {
+            impl.get_plugin_params(R"({"node_id":"q","hydrate_param_ids":[38,37]})");
+            second_done.store(true, std::memory_order_release);
+        });
+        PT_REQUIRE(wait_until([&] { return second_done.load(std::memory_order_acquire); }));
+        second.join();
+
+        std::vector<Event> pumped;
+        PT_REQUIRE(pump_messages_until([&] {
+            const auto events = drain_events(engine);
+            const bool found = contains_event(events, patchtray::EVENT_PLUGIN_PARAMS);
+            pumped.insert(pumped.end(), events.begin(), events.end());
+            return found;
+        }));
+        PT_REQUIRE(plugin->parameter_catalog_ready);
+        PT_REQUIRE(plugin->param_descriptors[36].isHydrated);
+        PT_REQUIRE(plugin->param_descriptors[37].isHydrated);
+        // 40 catalog reads + 30 curated + ids 37 and 38 = 72 reads.
+        PT_REQUIRE(total_reads() == 72);
+        const auto discovery_count = std::count_if(
+            pumped.begin(), pumped.end(), [](const Event& event) {
+                return event.kind == patchtray::EVENT_PLUGIN_PARAM_DISCOVERY;
+            });
+        PT_REQUIRE(discovery_count == 1);
+        const auto params_count = std::count_if(
+            pumped.begin(), pumped.end(), [](const Event& event) {
+                return event.kind == patchtray::EVENT_PLUGIN_PARAMS;
+            });
+        PT_REQUIRE(params_count == 1);
+        // The committed job's registry entry was erased atomically with its
+        // commit (single plugin_mutex critical section): a later request sees
+        // an empty registry + ready catalog coherently.
+        PT_REQUIRE(impl.param_discovery_jobs.find("q") ==
+                   impl.param_discovery_jobs.end());
+
+        // Part C: a duplicate request for an already-hydrated id starts a
+        // cached hydration job that filters it out — no additional reads.
+        std::atomic<bool> third_done{false};
+        std::thread third([&] {
+            impl.get_plugin_params(R"({"node_id":"q","hydrate_param_ids":[37]})");
+            third_done.store(true, std::memory_order_release);
+        });
+        PT_REQUIRE(wait_until([&] { return third_done.load(std::memory_order_acquire); }));
+        third.join();
+        std::vector<Event> pumped2;
+        PT_REQUIRE(pump_messages_until([&] {
+            const auto events = drain_events(engine);
+            const bool found = contains_event(events, patchtray::EVENT_PLUGIN_PARAMS);
+            pumped2.insert(pumped2.end(), events.begin(), events.end());
+            return found;
+        }));
+        PT_REQUIRE(total_reads() == 72);
+        // Exactly one new job was accepted — a hydration-mode job, never a
+        // second full catalog job (the catalog_ready flag and the registry
+        // were decided under one lock).
+        const auto third_discovery_count = std::count_if(
+            pumped2.begin(), pumped2.end(), [](const Event& event) {
+                return event.kind == patchtray::EVENT_PLUGIN_PARAM_DISCOVERY;
+            });
+        PT_REQUIRE(third_discovery_count == 1);
+    }
+
+    // --- Part D: a stale job (plugin replaced while in flight) suppresses
+    // itself: no old params, no error, no leftover registry entry ---
+    {
+        TestPlugin* old_raw = nullptr;
+        auto old = make_plugin_handle("test://stale", old_raw);
+        old_raw->add_test_parameter(1, 0.5f);
+        std::weak_ptr<HostedPlugin> old_weak = old;
+        impl.plugin_cache.emplace("r", PluginCacheEntry{old});
+
+        std::atomic<bool> done{false};
+        std::thread worker([&] {
+            impl.get_plugin_params(R"({"node_id":"r"})");
+            done.store(true, std::memory_order_release);
+        });
+        PT_REQUIRE(wait_until([&] { return done.load(std::memory_order_acquire); }));
+        worker.join();
+
+        TestPlugin* replacement_raw = nullptr;
+        auto replacement = make_plugin_handle("test://stale-new", replacement_raw);
+        {
+            std::lock_guard<std::mutex> lock(impl.plugin_mutex);
+            impl.plugin_cache["r"] = PluginCacheEntry{replacement};
+        }
+        old.reset();
+        PT_REQUIRE(!old_weak.expired());
+
+        // The job's next pumped slice sees the replaced handle and aborts,
+        // releasing the old owner.
+        PT_REQUIRE(pump_messages_until([&] { return old_weak.expired(); }));
+        PT_REQUIRE(!replacement->parameter_catalog_ready);
+        PT_REQUIRE(impl.param_discovery_jobs.find("r") ==
+                   impl.param_discovery_jobs.end());
+        const auto events = drain_events(engine);
+        PT_REQUIRE(!contains_event(events, patchtray::EVENT_PLUGIN_PARAMS));
+        PT_REQUIRE(!contains_event(events, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                                   "error"));
+    }
+
+    // --- Part E: unit-level — a late hydrate id appended inside the terminal
+    // commit turn is deferred (not lost) and hydrated before the final commit
+    // ---
+    {
+        TestPlugin* raw = nullptr;
+        auto handle = make_plugin_handle("test://defer", raw);
+        for (std::uint32_t i = 1; i <= 10; ++i) {
+            raw->add_test_parameter(i, 0.5f);
+        }
+        const auto cached = patchtray::discoverParameterCatalog(raw);
+
+        std::shared_ptr<patchtray::ParameterDiscoveryJob> job;
+        int commit_attempts = 0;
+        bool deferred_observed = false;
+        bool committed_once = false;
+        bool finished = false;
+        std::string error_seen;
+        juce::Array<ParamDescriptor> final_descriptors;
+        auto is_current = []() { return true; };
+        auto commit = [&](patchtray::ParameterDiscoveryJob* self,
+                          const juce::Array<ParamDescriptor>& descriptors,
+                          const std::vector<std::uint32_t>&, bool, bool* deferred) {
+            *deferred = false;
+            ++commit_attempts;
+            if (commit_attempts == 1) {
+                // The first terminal attempt races a late request: it lands
+                // while the engine holds the plugin mutex, so the commit must
+                // defer and let the job hydrate id 5 first.
+                self->appendHydrateIds({5});
+                if (self->deferCommitForPendingIds()) {
+                    *deferred = true;
+                    deferred_observed = true;
+                    return false;
+                }
+            }
+            committed_once = true;
+            final_descriptors = descriptors;
+            return true;
+        };
+        auto on_finished = [&](patchtray::ParameterDiscoveryJob*) { finished = true; };
+        auto on_error = [&](const std::string& error) { error_seen = error; };
+        job = std::make_shared<patchtray::ParameterDiscoveryJob>(
+            "defer", handle, raw, patchtray::ParameterDiscoveryJob::Mode::HydrateCached,
+            std::vector<std::uint32_t>{1, 2, 3}, cached,
+            patchtray::ParameterDiscoveryJob::Callbacks{std::move(is_current),
+                                                        std::move(commit),
+                                                        std::move(on_finished),
+                                                        std::move(on_error)});
+        job->start();
+        PT_REQUIRE(pump_messages_until([&] { return finished; }));
+        PT_REQUIRE(deferred_observed);
+        PT_REQUIRE(committed_once);
+        PT_REQUIRE(commit_attempts == 2);
+        PT_REQUIRE(error_seen.empty());
+        PT_REQUIRE(final_descriptors.size() == 10);
+        PT_REQUIRE(final_descriptors[0].isHydrated);   // id 1
+        PT_REQUIRE(final_descriptors[2].isHydrated);   // id 3
+        PT_REQUIRE(final_descriptors[4].isHydrated);   // id 5 (late)
+        PT_REQUIRE(!final_descriptors[5].isHydrated);  // id 6 untouched
+    }
+
+    // --- Part F: terminal-race harness — a coalesced-request append that
+    // lands while the terminal commit is in progress must be seen by the
+    // commit's deferral drain (which, in the engine, is atomic with the
+    // exact-handle commit and the registry erase under plugin_mutex) and
+    // hydrated before the final commit. It can never be silently lost. The
+    // flags force the racer's append to occur strictly before the drain —
+    // the interleaving that must defer the commit. No production test hooks.
+    {
+        TestPlugin* raw = nullptr;
+        auto handle = make_plugin_handle("test://race", raw);
+        for (std::uint32_t i = 1; i <= 10; ++i) {
+            raw->add_test_parameter(i, 0.5f);
+        }
+        const auto cached = patchtray::discoverParameterCatalog(raw);
+
+        std::shared_ptr<patchtray::ParameterDiscoveryJob> job;
+        std::atomic<bool> commit_in_section{false};
+        std::atomic<bool> racer_done{false};
+        int commit_attempts = 0;
+        bool deferred_observed = false;
+        bool committed_once = false;
+        bool finished = false;
+        std::string error_seen;
+        juce::Array<ParamDescriptor> final_descriptors;
+        auto is_current = []() { return true; };
+        auto commit = [&](patchtray::ParameterDiscoveryJob* self,
+                          const juce::Array<ParamDescriptor>& descriptors,
+                          const std::vector<std::uint32_t>&, bool, bool* deferred) {
+            *deferred = false;
+            ++commit_attempts;
+            if (commit_attempts == 1) {
+                // Simulate the engine commit critical section: announce it is
+                // in progress, wait for the racer's append to land, then run
+                // the deferral drain. The append is thereby forced to occur
+                // strictly before the drain — the exact interleaving the
+                // engine's single plugin_mutex section makes atomic.
+                commit_in_section.store(true, std::memory_order_release);
+                while (!racer_done.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                if (self->deferCommitForPendingIds()) {
+                    *deferred = true;
+                    deferred_observed = true;
+                    return false;
+                }
+            }
+            committed_once = true;
+            final_descriptors = descriptors;
+            return true;
+        };
+        auto on_finished = [&](patchtray::ParameterDiscoveryJob*) { finished = true; };
+        auto on_error = [&](const std::string& error) { error_seen = error; };
+        job = std::make_shared<patchtray::ParameterDiscoveryJob>(
+            "race", handle, raw, patchtray::ParameterDiscoveryJob::Mode::HydrateCached,
+            std::vector<std::uint32_t>{1, 2, 3}, cached,
+            patchtray::ParameterDiscoveryJob::Callbacks{std::move(is_current),
+                                                        std::move(commit),
+                                                        std::move(on_finished),
+                                                        std::move(on_error)});
+
+        // The racer appends a late id as soon as the commit section starts —
+        // exactly the coalesced-request interleaving (appendHydrateIds takes
+        // only the job's ids mutex, which is free until the drain runs).
+        std::thread racer([&] {
+            while (!commit_in_section.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            job->appendHydrateIds({5});
+            racer_done.store(true, std::memory_order_release);
+        });
+
+        job->start();
+        PT_REQUIRE(pump_messages_until([&] { return finished; }));
+        racer.join();
+        PT_REQUIRE(deferred_observed);
+        PT_REQUIRE(committed_once);
+        PT_REQUIRE(commit_attempts == 2);
+        PT_REQUIRE(error_seen.empty());
+        PT_REQUIRE(final_descriptors.size() == 10);
+        // id 5 was appended concurrently with the terminal commit and is
+        // hydrated by the deferred final commit, never lost.
+        PT_REQUIRE(final_descriptors[4].isHydrated);
+        PT_REQUIRE(!final_descriptors[5].isHydrated);
+    }
+}
+
+void test_35_discovery_typed_errors_and_commit_exception_cleanup() {
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+
+    // --- Part 1: a valid node_id with no hosted plugin must emit the typed
+    // kind-23 {status:"error"} (plus the generic EVENT_ERROR for existing
+    // consumers) so the frontend clears pending coordinator state and can
+    // offer retry; no discovering event, no job, no params.
+    {
+        std::atomic<bool> done{false};
+        std::thread worker([&] {
+            impl.get_plugin_params(R"({"node_id":"ghost"})");
+            done.store(true, std::memory_order_release);
+        });
+        PT_REQUIRE(wait_until([&] { return done.load(std::memory_order_acquire); }));
+        worker.join();
+        const auto events = drain_events(engine);
+        PT_REQUIRE(contains_event(events, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                                  "\"ghost\""));
+        PT_REQUIRE(contains_event(events, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                                  "node not in cache"));
+        PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR,
+                                  "node not in cache"));
+        PT_REQUIRE(!contains_event(events, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                                   "discovering"));
+        PT_REQUIRE(!contains_event(events, patchtray::EVENT_PLUGIN_PARAMS));
+        PT_REQUIRE(impl.param_discovery_jobs.empty());
+    }
+
+    // --- Part 2: a terminal commit callback that throws must surface the
+    // job's typed error and still clean up: on_error is invoked with the
+    // commit exception detail, on_finished runs once, the job finishes
+    // (no params, no infinite reposting).
+    {
+        TestPlugin* raw = nullptr;
+        auto handle = make_plugin_handle("test://commit-exception", raw);
+        for (std::uint32_t i = 1; i <= 4; ++i) {
+            raw->add_test_parameter(i, 0.5f);
+        }
+        const auto cached = patchtray::discoverParameterCatalog(raw);
+
+        int commit_attempts = 0;
+        bool finished = false;
+        std::string error_seen;
+        auto is_current = []() { return true; };
+        auto commit = [&](patchtray::ParameterDiscoveryJob*,
+                          const juce::Array<ParamDescriptor>&,
+                          const std::vector<std::uint32_t>&, bool, bool* deferred) {
+            *deferred = false;
+            ++commit_attempts;
+            throw std::runtime_error("boom");
+            return false;  // unreachable; pins the required bool return type
+        };
+        auto on_finished = [&](patchtray::ParameterDiscoveryJob*) { finished = true; };
+        auto on_error = [&](const std::string& error) { error_seen = error; };
+        auto job = std::make_shared<patchtray::ParameterDiscoveryJob>(
+            "boom", handle, raw, patchtray::ParameterDiscoveryJob::Mode::HydrateCached,
+            std::vector<std::uint32_t>{1}, cached,
+            patchtray::ParameterDiscoveryJob::Callbacks{std::move(is_current),
+                                                        std::move(commit),
+                                                        std::move(on_finished),
+                                                        std::move(on_error)});
+        job->start();
+        PT_REQUIRE(pump_messages_until([&] { return finished; }));
+        PT_REQUIRE(commit_attempts == 1);
+        PT_REQUIRE(error_seen.find("commit exception") != std::string::npos);
+        PT_REQUIRE(error_seen.find("boom") != std::string::npos);
+        // The job finished and never reposted: nothing further to pump or
+        // drain, and the registry (engine side) stays empty.
+        const auto leftover = drain_events(engine);
+        PT_REQUIRE(leftover.empty());
+        PT_REQUIRE(impl.param_discovery_jobs.empty());
+    }
+}
+
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 30> tests{{
+    const std::array<NamedTest, 35> tests{{
         {"01 graph-build failure preserves old graph and reusable owners",
          test_01_transactional_graph_failure},
         {"02 graph and standalone state restoration use fresh unpublished instances",
@@ -3240,6 +4073,16 @@ int patchtray_run_native_tests() {
          test_29_midi_callback_routing_and_bounded_recovery},
         {"30 MIDI graph rejects incompatible plugins and invalid filters",
          test_30_midi_graph_rejects_capabilities_and_invalid_filters},
+        {"31 parameter curation is deterministic, bounded, and preserves order",
+         test_31_curation_is_deterministic_and_bounded},
+        {"32 hydration honors the curated budget plus manual IDs",
+         test_32_hydration_budget_and_manual_request},
+        {"33 cached catalog avoids rediscovery and parses hydrate requests safely",
+         test_33_cached_catalog_and_hydrate_request_parser},
+        {"34 async discovery interleaves, coalesces, defers late ids, and suppresses stale jobs",
+         test_34_async_discovery_pipeline_interleaves_and_coalesces},
+        {"35 discovery typed errors and commit exception cleanup",
+         test_35_discovery_typed_errors_and_commit_exception_cleanup},
     }};
 
     int passed = 0;

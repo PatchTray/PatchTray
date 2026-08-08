@@ -13,7 +13,7 @@ import {
 import type { ToastOptions } from "../../components/AppToast";
 import { meterStore } from "../../stores/meterStore";
 import { parameterStore } from "../../stores/parameterStore";
-import type { PatchNodeData } from "../../types";
+import type { ParamPageGrid, PatchNodeData } from "../../types";
 import {
   appendEmptyParamPage,
   clampParamPage,
@@ -30,6 +30,7 @@ import {
   type GraphSnapshot,
 } from "../graphCommands";
 import { createInitialNodes } from "../graphModel";
+import { resetPluginParamRequestState } from "../pluginParamRequests";
 import { useParameterControls } from "./useParameterControls";
 
 export type DeleteGraphElementsRequest = {
@@ -200,8 +201,10 @@ export function useGraphEditor(showToast: ShowToast) {
    * best-effort via the existing runCommand pattern.
    */
   const cleanupRemovedPluginNodes = useCallback((removedNodes: readonly Node<PatchNodeData>[]) => {
+    const removedPluginIds: string[] = [];
     for (const node of removedNodes) {
       if (node.data.type !== "plugin") continue;
+      removedPluginIds.push(node.id);
       cancelPendingParamsForNodes([node.id]);
       for (const parameter of node.data.params ?? []) {
         const key = `${node.id}:${parameter.id}`;
@@ -213,6 +216,12 @@ export function useGraphEditor(showToast: ShowToast) {
           await invoke("close_plugin_editor", { nodeId: node.id });
         });
       }
+    }
+    // Removed plugins must forget any pending catalog/hydration requests and
+    // hydrated knowledge so a reused/restored node ID can request metadata
+    // again from scratch.
+    if (removedPluginIds.length > 0) {
+      resetPluginParamRequestState(removedPluginIds);
     }
   }, [cancelPendingParamsForNodes, runCommand]);
 
@@ -461,13 +470,32 @@ export function useGraphEditor(showToast: ShowToast) {
     ));
   }, [setNodes]);
 
-  const updateParamGrid = useCallback((id: string, page: number, grid: number[]) => {
+  /**
+   * Write one page's 6-slot grid. `null` clears that page back to
+   * auto-population (per-page reset), which is distinct from an all-`-1`
+   * grid that keeps the page explicitly empty.
+   */
+  const updateParamGrid = useCallback((id: string, page: number, grid: ParamPageGrid | null) => {
     setNodes((current) => current.map((node) => {
       if (node.id !== id) return node;
       const existing = normalizeParamPages(node.data.paramPages, node.data.paramGrid);
       const paramPages = setParamPageGrid(existing, page, grid);
       const { paramGrid: _legacy, ...data } = node.data;
       return { ...node, data: { ...data, paramPages } };
+    }));
+  }, [setNodes]);
+
+  /**
+   * Reset every page customization for a node: drop the page-aware grids and
+   * the legacy flat grid, clear the user page floor, and return to page 0.
+   * The node falls back to pure derived pagination over its curated params;
+   * all other node data is preserved.
+   */
+  const resetParamPages = useCallback((id: string) => {
+    setNodes((current) => current.map((node) => {
+      if (node.id !== id) return node;
+      const { paramGrid: _legacy, paramPages: _pages, pageCount: _floor, ...data } = node.data;
+      return { ...node, data: { ...data, currentPage: 0 } };
     }));
   }, [setNodes]);
 
@@ -576,6 +604,7 @@ export function useGraphEditor(showToast: ShowToast) {
         node.data.onToggleConfigure === toggleConfigure &&
         node.data.onUpdateParamGrid === updateParamGrid &&
         node.data.onAddParamPage === addParamPage &&
+        node.data.onResetParamPages === resetParamPages &&
         node.data.onSetParam === handleSetParam;
       if (callbacksAttached) return node;
 
@@ -595,6 +624,7 @@ export function useGraphEditor(showToast: ShowToast) {
           onToggleConfigure: toggleConfigure,
           onUpdateParamGrid: updateParamGrid,
           onAddParamPage: addParamPage,
+          onResetParamPages: resetParamPages,
           onSetParam: handleSetParam,
         },
       };
@@ -609,6 +639,7 @@ export function useGraphEditor(showToast: ShowToast) {
     openEditor,
     pageChange,
     renameNode,
+    resetParamPages,
     toggleBypass,
     toggleCollapse,
     toggleConfigure,
@@ -745,6 +776,7 @@ export function useGraphEditor(showToast: ShowToast) {
     toggleConfigure,
     updateParamGrid,
     addParamPage,
+    resetParamPages,
     attachPluginCallbacks,
     onConnect,
     onReconnectStart,
