@@ -585,6 +585,15 @@ void AudioEngine::Impl::publish_telemetry() {
     const auto aggregate_xruns = dsp_xruns + supported_device_xruns;
     const bool device_xrun_edge = cadence.device_xrun_delta > 0;
     const auto cb_count = audio_callback.callback_count();
+    // --- Advisory callback-arrival + MMCSS experiment snapshots. -----------
+    // Purely additive telemetry: these values feed no health/reconnect/
+    // cadence decision and have no effect on the session state machine.
+    const auto arrival_latest_gap_us = audio_callback.arrival_latest_gap_us();
+    const auto arrival_max_gap_us = audio_callback.arrival_max_gap_us();
+    const auto arrival_late_count = audio_callback.arrival_late_count();
+    const bool rt_boost_requested = audio_callback.rt_boost_requested();
+    const auto rt_boost_status = audio_callback.rt_boost_status();
+    const auto rt_boost_error = audio_callback.rt_boost_error();
 
     try {
         // Reject every non-finite numeric field up front — the same rejection
@@ -646,6 +655,24 @@ void AudioEngine::Impl::publish_telemetry() {
         out += saw_xrun ? "true" : "false";
         out += ",\"device_xrun\":";
         out += device_xrun_edge ? "true" : "false";
+        // --- Advisory callback-arrival diagnostics (additive keys). --------
+        // Microsecond start-to-start arrival gaps and the session late count
+        // (>1.5x expected period). Advisory only; no policy consumes them.
+        out += ",\"arrival_latest_gap_us\":";
+        out += std::to_string(arrival_latest_gap_us);
+        out += ",\"arrival_max_gap_us\":";
+        out += std::to_string(arrival_max_gap_us);
+        out += ",\"arrival_late_count\":";
+        out += std::to_string(arrival_late_count);
+        // --- Opt-in MMCSS experiment status (additive keys, default off). --
+        // rt_boost_status is the latched one-shot per-thread registration
+        // outcome; rt_boost_error is the latched GetLastError (0 = none).
+        out += ",\"rt_boost_requested\":";
+        out += rt_boost_requested ? "true" : "false";
+        out += ",\"rt_boost_status\":\"";
+        out += rt_boost_status_string(rt_boost_status);
+        out += "\",\"rt_boost_error\":";
+        out += std::to_string(rt_boost_error);
         out += '}';
 
         push_event(Event{EVENT_TELEMETRY,
@@ -671,13 +698,19 @@ void AudioEngine::Impl::publish_telemetry() {
         static std::atomic<std::uint64_t> telemetry_log_counter{0};
         const auto log_n = telemetry_log_counter.fetch_add(1, std::memory_order_relaxed) + 1;
         if (log_n % 30 == 0) {  // ~1s at 30Hz
-            dbg_logf("telemetry OK: count=%d cb=%llu cpu_avg=%.3f peak=%.3f headroom_us=%.1f dsp_xruns=%llu device_xruns=%d batch_dsp_xrun=%d device_xrun_edge=%d in_peak[L=%.6f R=%.6f] out_peak[L=%.6f R=%.6f]",
+            dbg_logf("telemetry OK: count=%d cb=%llu cpu_avg=%.3f peak=%.3f headroom_us=%.1f dsp_xruns=%llu device_xruns=%d batch_dsp_xrun=%d device_xrun_edge=%d in_peak[L=%.6f R=%.6f] out_peak[L=%.6f R=%.6f] arrival_us[max=%lld latest=%lld] late=%llu rt_boost{req=%d status=%s err=%lu}",
                      count, static_cast<unsigned long long>(cb_count),
                      cpu_avg, peak_load, headroom_avg,
                      static_cast<unsigned long long>(dsp_xruns), device_xruns,
                      saw_xrun ? 1 : 0, device_xrun_edge ? 1 : 0,
                      last_record.in_peak_l, last_record.in_peak_r,
-                     last_record.out_peak_l, last_record.out_peak_r);
+                     last_record.out_peak_l, last_record.out_peak_r,
+                     static_cast<long long>(arrival_max_gap_us),
+                     static_cast<long long>(arrival_latest_gap_us),
+                     static_cast<unsigned long long>(arrival_late_count),
+                     rt_boost_requested ? 1 : 0,
+                     rt_boost_status_string(rt_boost_status),
+                     static_cast<unsigned long>(rt_boost_error));
         }
     }
 }

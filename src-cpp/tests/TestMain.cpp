@@ -4,6 +4,7 @@ extern int patchtray_run_split_duplex_session_tests();
 extern int patchtray_run_device_catalog_tests();
 extern int patchtray_run_exclusive_cadence_probe_tests();
 extern int patchtray_run_apply_result_tests();
+extern int patchtray_run_arrival_diagnostics_tests();
 
 int main() {
     // Run every suite even when an earlier one fails so one CTest invocation
@@ -15,9 +16,10 @@ int main() {
     const int exclusive_cadence_probe =
         patchtray_run_exclusive_cadence_probe_tests();
     const int apply_result = patchtray_run_apply_result_tests();
+    const int arrival_diagnostics = patchtray_run_arrival_diagnostics_tests();
     return (native == 0 && endpoint_identity == 0 && split_duplex_session == 0 &&
             device_catalog == 0 && exclusive_cadence_probe == 0 &&
-            apply_result == 0)
+            apply_result == 0 && arrival_diagnostics == 0)
                ? 0
                : 1;
 }

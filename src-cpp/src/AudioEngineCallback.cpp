@@ -7,6 +7,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <thread>
 
@@ -253,6 +254,40 @@ void AudioEngineCallback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
              static_cast<unsigned long long>(prev_cb),
              static_cast<unsigned long long>(start_generation));
     pg_count_.store(0, std::memory_order_relaxed);
+
+    // --- Advisory callback-arrival diagnostics: re-arm per device start. ---
+    // The first callback after a start has no predecessor (undefined gap) and
+    // is excluded by reset(); the expected period anchors the >1.5x late
+    // classification for the whole session. Non-RT lifecycle point.
+    const auto ticks_per_second = juce::Time::getHighResolutionTicksPerSecond();
+    const std::int64_t expected_period_ticks =
+        sr > 0.0 && bs > 0
+            ? static_cast<std::int64_t>(std::llround(
+                  (static_cast<double>(bs) / sr) *
+                  static_cast<double>(ticks_per_second)))
+            : 0;
+    arrival_.set_expected_period(expected_period_ticks);
+    arrival_.reset();
+
+    // --- Opt-in MMCSS experiment (DEFAULT OFF). ----------------------------
+    // The environment is parsed HERE — a non-RT lifecycle point, never in the
+    // callback — exactly once, and gated to ASIO devices only. The published
+    // status/error are reset coherently so the session reports disabled/0
+    // until the first requested callback latches a real outcome. The callback
+    // consumes only the latched requested flag and touches the thread_local
+    // gate only when it is true.
+    const char* const rt_boost_env = std::getenv("PATCHTRAY_RT_MMCSS");
+    const bool rt_boost_env_on = rt_boost_env_enabled(rt_boost_env);
+    const bool rt_boost_asio =
+        device != nullptr &&
+        rt_boost_applies_to_type(device->getTypeName().toRawUTF8());
+    const bool rt_boost_wanted = rt_boost_env_on && rt_boost_asio;
+    rt_boost_requested_.store(rt_boost_wanted, std::memory_order_release);
+    rt_boost_status_.store(RtBoostStatus::disabled, std::memory_order_release);
+    rt_boost_error_.store(0, std::memory_order_release);
+    dbg_logf("rt_boost: requested=%d (env affirmative=%d asio_type=%d)",
+             rt_boost_wanted ? 1 : 0, rt_boost_env_on ? 1 : 0,
+             rt_boost_asio ? 1 : 0);
 }
 
 void AudioEngineCallback::audioDeviceStopped() {
@@ -309,6 +344,31 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     // though direct Input -> Output routing stays clean.
     const juce::ScopedNoDenormals no_denormals;
     const auto start = juce::Time::getHighResolutionTicks();
+
+    // --- Advisory callback-arrival diagnostics (behavior-neutral). ---------
+    // Start-to-start arrival gap measured immediately after the entry tick,
+    // BEFORE the session_ready early return so muted windows are measured
+    // too. The first callback of a session has no predecessor (reset() re-
+    // armed at audioDeviceAboutToStart) and is excluded. Relaxed atomics
+    // only — no locks, allocations, logging, or OS calls. Advisory: feeds NO
+    // health/reconnect/cadence decision.
+    arrival_.observe_entry(static_cast<CallbackArrivalTracker::Tick>(start));
+
+    // --- Opt-in MMCSS registration (experiment, DEFAULT OFF). --------------
+    // Baseline (default-off) sessions never touch the thread_local gate:
+    // this is a single relaxed load of the requested flag and nothing else —
+    // no TLS initialization, no latching. When requested, the first callback
+    // on this OS thread performs at most one registration via the thread_local
+    // RtBoostGate; failures latch a status and never retry or log.
+    // Bit-identical audio behavior either way.
+    if (rt_boost_requested_.load(std::memory_order_relaxed)) {
+        const auto rt_boost_status = rt_boost_callback_entry(true);
+        if (rt_boost_status_.load(std::memory_order_relaxed) != rt_boost_status) {
+            rt_boost_status_.store(rt_boost_status, std::memory_order_relaxed);
+            rt_boost_error_.store(rt_boost_last_error(),
+                                  std::memory_order_relaxed);
+        }
+    }
     // RISK 2: acq_rel (not relaxed) so the two-phase quiesce in set_graph has a
     // formal happens-before relationship on non-TSO targets (e.g. ARM64 Windows).
     //   * release: the graph_snapshot_ acquire-load performed later in this
@@ -563,6 +623,38 @@ bool AudioEngineCallback::consume_device_error() noexcept {
 
 std::uint64_t AudioEngineCallback::last_callback_time_ms() const noexcept {
     return last_callback_time_ms_.load(std::memory_order_acquire);
+}
+
+// --- Advisory callback-arrival diagnostics (telemetry only) ---------------
+// High-resolution ticks are converted to microseconds on this non-RT
+// consumer side. These values feed no health/reconnect/cadence decision.
+std::int64_t AudioEngineCallback::arrival_latest_gap_us() const noexcept {
+    const auto ticks = arrival_.latest_gap();
+    return static_cast<std::int64_t>(std::llround(
+        juce::Time::highResolutionTicksToSeconds(ticks) * 1'000'000.0));
+}
+
+std::int64_t AudioEngineCallback::arrival_max_gap_us() const noexcept {
+    const auto ticks = arrival_.max_gap();
+    return static_cast<std::int64_t>(std::llround(
+        juce::Time::highResolutionTicksToSeconds(ticks) * 1'000'000.0));
+}
+
+std::uint64_t AudioEngineCallback::arrival_late_count() const noexcept {
+    return arrival_.late_count();
+}
+
+// --- Opt-in MMCSS experiment (default off; telemetry only) ----------------
+bool AudioEngineCallback::rt_boost_requested() const noexcept {
+    return rt_boost_requested_.load(std::memory_order_acquire);
+}
+
+RtBoostStatus AudioEngineCallback::rt_boost_status() const noexcept {
+    return rt_boost_status_.load(std::memory_order_acquire);
+}
+
+unsigned long AudioEngineCallback::rt_boost_error() const noexcept {
+    return rt_boost_error_.load(std::memory_order_acquire);
 }
 
 double AudioEngineCallback::sample_rate() const noexcept {

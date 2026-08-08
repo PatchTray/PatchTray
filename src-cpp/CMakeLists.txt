@@ -75,6 +75,7 @@ add_library(patchtray_engine STATIC
   src/engine/Diagnostics.cpp
   src/engine/MidiDeviceRegistry.cpp
   src/engine/WindowsEndpointIdentity.cpp
+  src/engine/WindowsRtBoost.cpp
   src/JsonUtils.cpp
   src/ParameterDiscovery.cpp
   src/PluginEditorWindow.cpp
@@ -100,8 +101,11 @@ target_link_libraries(patchtray_engine
 # parent-devnode walk in WindowsEndpointIdentity.cpp (device_parent). Linked
 # PUBLIC so the test runner, which links only this static archive, inherits it
 # as well; the source also carries a #pragma comment(lib) for standalone TUs.
+# avrt resolves the MMCSS AvSetMmThreadCharacteristicsW / AvRevertMmThread-
+# Characteristics calls in WindowsRtBoost.cpp (opt-in real-time boost
+# experiment, default off). Same PUBLIC inheritance for the test runner.
 if(WIN32)
-  target_link_libraries(patchtray_engine PUBLIC cfgmgr32)
+  target_link_libraries(patchtray_engine PUBLIC cfgmgr32 avrt)
 endif()
 
 target_compile_definitions(patchtray_engine
@@ -143,6 +147,7 @@ if(PATCHTRAY_BUILD_TESTS)
     tests/DeviceCatalogTests.cpp
     tests/ExclusiveCadenceProbeTests.cpp
     tests/ApplyResultTests.cpp
+    tests/ArrivalDiagnosticsTests.cpp
     tests/FakeAudioDevice.h
   )
   target_compile_definitions(patchtray_engine PRIVATE

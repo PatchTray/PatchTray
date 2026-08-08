@@ -14,6 +14,9 @@ document or automated test.
   acceptance record and automated verification results.
 - [`wasapi-exclusive-advisory-cadence-policy.md`](wasapi-exclusive-advisory-cadence-policy.md)
   — current authority for WASAPI Exclusive buffer and instability behavior.
+- [`claude-main-monitor-audio-crackle-investigation.md`](claude-main-monitor-audio-crackle-investigation.md)
+  — instrumented VoiceMeeter Insert ASIO callback-starvation investigation for
+  native-maximized windows on the primary NVIDIA display path.
 - [`voicemeeter-audio-pipeline.html`](voicemeeter-audio-pipeline.html) — visual
   VoiceMeeter/PatchTray signal-flow guide.
 - [`midi-support-architecture-spec.html`](midi-support-architecture-spec.html) —

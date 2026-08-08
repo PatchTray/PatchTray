@@ -8,9 +8,11 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include "CallbackArrivalTracker.h"
 #include "GraphTypes.h"
 #include "IOMeterFIFO.h"
 #include "TelemetryFIFO.h"
+#include "WindowsRtBoost.h"
 
 namespace patchtray {
 
@@ -58,6 +60,27 @@ public:
     std::uint64_t start_generation() const noexcept;
     std::uint64_t last_callback_time_ms() const noexcept;
     bool consume_device_error() noexcept;
+
+    // --- Advisory callback-arrival diagnostics (telemetry only) ------------
+    // Start-to-start arrival gap statistics for the current device session,
+    // converted to microseconds for the ~1 Hz telemetry/stderr reporting.
+    // These values are advisory ONLY: they feed no health, reconnect, or
+    // cadence decision.
+    std::int64_t arrival_latest_gap_us() const noexcept;
+    std::int64_t arrival_max_gap_us() const noexcept;
+    std::uint64_t arrival_late_count() const noexcept;
+
+    // --- Opt-in MMCSS experiment (default off) -----------------------------
+    // rt_boost_requested reflects the last audioDeviceAboutToStart decision
+    // (env PATCHTRAY_RT_MMCSS affirmative AND ASIO device). The status is the
+    // latched per-OS-thread one-shot registration outcome; error is the
+    // latched GetLastError (0 when none). While the experiment is not
+    // requested, status/error are reset to disabled/0 at every device start
+    // and the callback never touches the thread-local gate. Advisory
+    // telemetry only.
+    bool rt_boost_requested() const noexcept;
+    RtBoostStatus rt_boost_status() const noexcept;
+    unsigned long rt_boost_error() const noexcept;
 
 #if PATCHTRAY_NATIVE_TESTS
     void process_graph_for_test(GraphSnapshot& graph,
@@ -107,6 +130,17 @@ private:
     int input_absolute_count_{};
     int output_absolute_count_{};
     std::size_t midi_source_drain_cursor_{};
+
+    // --- Advisory callback-arrival diagnostics (relaxed atomics only) ------
+    CallbackArrivalTracker arrival_;
+    // --- Opt-in MMCSS experiment (default off; telemetry only) -------------
+    // requested is decided in audioDeviceAboutToStart (non-RT) and status/
+    // error are reset to disabled/0 there; the status is latched by the first
+    // requested callback on each OS thread, and default-off sessions never
+    // touch the gate (see WindowsRtBoost.h).
+    std::atomic<bool> rt_boost_requested_{false};
+    std::atomic<RtBoostStatus> rt_boost_status_{RtBoostStatus::disabled};
+    std::atomic<unsigned long> rt_boost_error_{0};
 };
 
 }  // namespace patchtray
