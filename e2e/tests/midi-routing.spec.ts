@@ -153,6 +153,53 @@ test("exact identity, status/activity text, capability port, and MIDI edge treat
   await expect(midi.getByText("dropped 2 messages")).toBeVisible();
 });
 
+test("MIDI edge channel dialog traps focus, owns shortcuts, closes on Escape, and restores focus", async ({ page }) => {
+  await emitMockEvent(page, "engine-event", {
+    kind: 22,
+    code: 0,
+    message: JSON.stringify({ node_id: "plugin", accepts_midi: true, produces_midi: false }),
+  });
+  await resetZoomToEdit(page);
+
+  const midi = page.locator('.react-flow__node[data-id="midi"]');
+  const panicButton = midi.getByRole("button", { name: "[ panic ]" });
+
+  // Select a copyable node so Control+D would have an observable background
+  // effect if the modal did not own keyboard input. Keep a persistent control
+  // focused before opening the edge context menu as the restoration target.
+  await midi.click({ position: { x: 100, y: 120 } });
+  await panicButton.focus();
+  await expect(panicButton).toBeFocused();
+
+  const midiEdge = page.locator(
+    '.react-flow__edge[data-id="preset-midi-edge-4"] .react-flow__edge-path',
+  );
+  // Dispatch directly to the path: React Flow's visible label can overlap the
+  // curve and legitimately intercept a coordinate-based Playwright click.
+  await midiEdge.dispatchEvent("contextmenu", { button: 2 });
+  await page.getByRole("button", { name: "configure midi channels" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "midi route channels" });
+  await expect(dialog).toBeVisible();
+  const allChannels = dialog.getByRole("checkbox", { name: "all channels" });
+  const apply = dialog.getByRole("button", { name: "apply" });
+  await expect(allChannels).toBeFocused();
+
+  // The first and last controls wrap in both directions.
+  await page.keyboard.press("Shift+Tab");
+  await expect(apply).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(allChannels).toBeFocused();
+
+  const midiCount = await page.locator('[data-node-kind="midi_input"]').count();
+  await page.keyboard.press("Control+D");
+  await expect(page.locator('[data-node-kind="midi_input"]')).toHaveCount(midiCount);
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(panicButton).toBeFocused();
+});
+
 test("the receive lamp stays lit through a stream that reports an unchanging per-poll delta", async ({ page }) => {
   const midi = page.locator('.react-flow__node[data-id="midi"]');
   await emitMockEvent(page, "engine-event", {

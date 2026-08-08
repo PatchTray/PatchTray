@@ -156,7 +156,8 @@ bool midi_buffer_fits_short_message_budget(const juce::MidiBuffer& buffer,
             metadata.numBytes > 3) {
             return false;
         }
-        const auto event_bytes = static_cast<std::size_t>(metadata.numBytes) + 6u;
+        const auto event_bytes = static_cast<std::size_t>(metadata.numBytes) +
+                                 safety_limits::kMidiBufferMetadataBytes;
         if (total > maximum_bytes || event_bytes > maximum_bytes - total) {
             return false;
         }
@@ -184,7 +185,10 @@ AudioEngineCallback::AudioEngineCallback(TelemetryFIFOBase& telemetry_fifo,
     : telemetry_fifo_(telemetry_fifo),
       io_meter_fifo_(io_meter_fifo),
       input_gain_(input_gain),
-      output_gain_(output_gain) {}
+      output_gain_(output_gain) {
+    standalone_midi_buffer_.ensureSize(
+        safety_limits::kMidiStandalonePluginBufferBytes);
+}
 
 void AudioEngineCallback::set_active_plugin(juce::AudioPluginInstance* plugin) noexcept {
     active_plugin_.store(plugin, std::memory_order_release);
@@ -504,15 +508,23 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
                         buffer.getWritePointer(ch), inputChannelData[ch], input_gain, numSamples);
                 }
             }
-            juce::MidiBuffer midi_messages;
+            auto& midi_messages = standalone_midi_buffer_;
+            midi_messages.clear();
             try {
                 plugin->processBlock(buffer, midi_messages);
+                if (!midi_buffer_fits_short_message_budget(
+                        midi_messages,
+                        safety_limits::kMidiPluginOutputEventsPerBlock *
+                            safety_limits::kMidiBufferBytesPerShortEvent)) {
+                    active_plugin_.store(nullptr, std::memory_order_release);
+                    buffer.clear();
+                }
             } catch (...) {
                 active_plugin_.store(nullptr, std::memory_order_release);
                 buffer.clear();
-                midi_messages.clear();
                 RT_DBG_LOGF("audioDeviceIOCallback: active plugin threw exception - disabling plugin");
             }
+            midi_messages.clear();
         }
     }
 
@@ -934,6 +946,12 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                             node.failed.store(true, std::memory_order_release);
                             out_buf.clear();
                         } else {
+                            // Graph compilation reserved the accepted output
+                            // budget plus one maximum-sized rejection guard.
+                            // JUCE cannot make MidiBuffer itself fixed-capacity;
+                            // this ensures the first over-budget short event or
+                            // any legal-sized SysEx can be rejected here without
+                            // a callback-time host-buffer growth.
                             node.plugin->processBlock(out_buf, midi);
                             const auto maximum_returned_bytes =
                                 input_midi_bytes +

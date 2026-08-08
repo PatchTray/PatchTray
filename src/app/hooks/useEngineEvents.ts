@@ -22,6 +22,7 @@ import { telemetryStore } from "../../stores/telemetryStore";
 import {
   flushStagedPresetParamRequests,
   markPluginParamApplyComplete,
+  markPluginParamsInvalidated,
   markPluginParamsNativeFailed,
   markPluginParamsReceived,
   requestPluginParams,
@@ -497,11 +498,16 @@ export function useEngineEvents({
       const parsed = parseJson<{ node_id: string; params: ParamDescriptor[] }>(event.payload.message);
       if (!parsed) return;
       const { node_id: nodeId, params } = parsed;
+      // A terminal event may already be queued when its node is deleted or
+      // its ID is reused by a non-plugin node. Ignore it before touching the
+      // coordinator, React state, or the parameter value store.
+      const target = nodesRef.current.find((node) => node.id === nodeId);
+      if (!target || target.data.type !== "plugin") return;
       markPluginParamsReceived(nodeId, params);
       setNodes((nodes) => {
         let changed = false;
         const next = nodes.map((node) => {
-          if (node.id !== nodeId) return node;
+          if (node.id !== nodeId || node.data.type !== "plugin") return node;
           const current = node.data.params;
           // Identical metadata payloads (e.g. a re-emitted catalog) must not
           // replace the node array; live values live in parameterStore anyway.
@@ -520,25 +526,54 @@ export function useEngineEvents({
       }
     });
     const unlistenParamDiscovery = listen<EngineEvent>("plugin-param-discovery", (event) => {
-      // Kind-23 lifecycle: {"node_id": "...", "status": "discovering"} or
-      // {"node_id": "...", "status": "error", "error": "..."}. Kind-13
-      // plugin-params remains the sole completion event (markPluginParamsReceived
-      // above transitions the store to ready). Unknown statuses and malformed
-      // payloads are ignored safely.
+      // Kind-23 lifecycle: discovering, terminal error, or identity
+      // invalidation. Kind-13 plugin-params remains the sole successful
+      // completion event. Unknown statuses/malformed payloads are ignored.
       const parsed = parseJson<{ node_id?: string; status?: string; error?: string }>(
         event.payload.message,
       );
       const nodeId = parsed?.node_id;
       if (!parsed || typeof nodeId !== "string" || nodeId.length === 0) return;
+      const target = nodesRef.current.find((node) => node.id === nodeId);
       if (parsed.status === "discovering") {
+        if (!target || target.data.type !== "plugin") return;
         setPluginParamDiscoveryPending(nodeId);
       } else if (parsed.status === "error") {
+        if (!target || target.data.type !== "plugin") return;
         markPluginParamsNativeFailed(
           nodeId,
           typeof parsed.error === "string" && parsed.error.length > 0
             ? parsed.error
             : "plugin parameter discovery failed",
         );
+      } else if (parsed.status === "invalidated") {
+        // Every descriptor and hydrated-ID marker belongs to the old hosted
+        // instance. Clear them before requesting the replacement catalog so
+        // stale controls cannot remain visible or suppress deep hydration.
+        const replacementRequestIsStaged = markPluginParamsInvalidated(nodeId);
+        // A removal also invalidates its native job. Release bookkeeping but
+        // do not recreate a request/error entry for a node that no longer
+        // exists (or whose id was reused by a non-plugin node).
+        if (!target || target.data.type !== "plugin") return;
+        for (const parameter of target.data.params ?? []) {
+          parameterStore.remove(`${nodeId}:${parameter.id}`);
+        }
+        setNodes((nodes) => {
+          let changed = false;
+          const next = nodes.map((node) => {
+            if (node.id !== nodeId || node.data.type !== "plugin" || !node.data.params) {
+              return node;
+            }
+            changed = true;
+            return { ...node, data: { ...node.data, params: undefined } };
+          });
+          return changed ? next : nodes;
+        });
+        if (!replacementRequestIsStaged) {
+          void requestPluginParams(nodeId).catch((error) => {
+            console.error("Replacement param discovery failed:", error);
+          });
+        }
       }
     });
     const unlistenParameterChanged = listen<EngineEvent>("parameter-changed", (event) => {

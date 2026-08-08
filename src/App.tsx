@@ -310,6 +310,7 @@ function App() {
   const setupInProgressRef = useRef(false);
   const [portConfigNodeId, setPortConfigNodeId] = useState<string | null>(null);
   const [midiEdgeConfigId, setMidiEdgeConfigId] = useState<string | null>(null);
+  const midiEdgeConfigReturnFocusRef = useRef<HTMLElement | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTab>("audio");
   const [tutorialState, setTutorialState] = useState<TutorialState>(DEFAULT_TUTORIAL_STATE);
   const [showMiniMap, setShowMiniMap] = useState(false);
@@ -521,12 +522,21 @@ function App() {
   const {
     contextMenu,
     setContextMenu,
-    handleEdgeContextMenu: onEdgeContextMenu,
+    handleEdgeContextMenu,
     handleNodeContextMenu,
     handlePaneContextMenu,
     handlePointerDownCapture,
     handleSidebarPluginContextMenu,
   } = useGraphContextMenu({ flowContainerRef, reactFlowInstance });
+
+  const onEdgeContextMenu = useCallback<typeof handleEdgeContextMenu>((event, edge) => {
+    const activeElement = document.activeElement;
+    midiEdgeConfigReturnFocusRef.current =
+      activeElement instanceof HTMLElement && activeElement !== document.body
+        ? activeElement
+        : null;
+    handleEdgeContextMenu(event, edge);
+  }, [handleEdgeContextMenu]);
 
   /**
    * Adopt bindings the device picker rebound during a switch. Called only
@@ -1311,6 +1321,7 @@ function App() {
     settingsOpen ||
     contextMenu !== null ||
     portConfigNodeId !== null ||
+    midiEdgeConfigId !== null ||
     showSetupWizard === true ||
     showSetupIntro ||
     startupStatus?.recovery_mode === true ||
@@ -1371,6 +1382,12 @@ function App() {
   const configuredMidiEdge = midiEdgeConfigId
     ? edges.find((edge) => edge.id === midiEdgeConfigId) ?? null
     : null;
+
+  useEffect(() => {
+    if (midiEdgeConfigId && !configuredMidiEdge) {
+      setMidiEdgeConfigId(null);
+    }
+  }, [configuredMidiEdge, midiEdgeConfigId]);
 
   const saveMidiEdgeFilter = useCallback((filter?: MidiChannelFilter) => {
     if (!midiEdgeConfigId) return;
@@ -1664,6 +1681,7 @@ function App() {
           filter={(configuredMidiEdge.data as GraphEdgeData | undefined)?.kind === "midi"
             ? (configuredMidiEdge.data as Extract<GraphEdgeData, { kind: "midi" }>).filter
             : undefined}
+          returnFocusTo={midiEdgeConfigReturnFocusRef.current}
           onClose={() => setMidiEdgeConfigId(null)}
           onSave={saveMidiEdgeFilter}
         />

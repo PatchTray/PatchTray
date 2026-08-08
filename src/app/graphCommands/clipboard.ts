@@ -28,6 +28,9 @@ export const GRAPH_CLIPBOARD_MAX_TEXT_BYTES = 32 * 1024 * 1024;
  */
 export const GRAPH_CLIPBOARD_MAX_PARAM_PAGES = MAX_PARAM_PAGES;
 export const GRAPH_CLIPBOARD_MAX_PARAM_PAGE_SLOTS = 64;
+/** Backend graph-policy limits, measured over the original UTF-8 strings. */
+export const GRAPH_CLIPBOARD_MAX_MIDI_IDENTIFIER_BYTES = 1024;
+export const GRAPH_CLIPBOARD_MAX_MIDI_NAME_BYTES = 256;
 
 interface GraphClipboardNodeBase {
   /**
@@ -92,7 +95,10 @@ export function createGraphClipboardPayload(
   edges: Edge[],
   stateOverrides?: Record<string, string>,
 ): GraphClipboardPayload {
-  const copyableNodes = nodes.filter((node) => node.data.type === "plugin" || node.data.type === "midi_input");
+  const copyableNodes = nodes.filter((node) =>
+    node.data.type === "plugin" ||
+    (node.data.type === "midi_input" && decodeMidiBinding(node.data.midi_binding) !== null),
+  );
   const bounds = getMinCorner(copyableNodes);
   const nodeIds = new Set(copyableNodes.map((node) => node.id));
   const internalEdges = edges.filter(
@@ -107,11 +113,15 @@ export function createGraphClipboardPayload(
         y: bounds ? node.position.y - bounds.minY : node.position.y,
       };
       if (node.data.type === "midi_input") {
+        // The filter above guarantees this binding is valid. Rebuild the
+        // object field-by-field so stray runtime properties never enter the
+        // clipboard format.
+        const midiBinding = decodeMidiBinding(node.data.midi_binding)!;
         return {
           key: node.id,
           type: "midi_input",
           label: node.data.label,
-          midi_binding: node.data.midi_binding ?? { identifier: "", name: "Unassigned", protocol: "midi1" },
+          midi_binding: midiBinding,
           ...position,
         };
       }
@@ -170,6 +180,7 @@ export function decodeGraphClipboardPayload(text: string): GraphClipboardPayload
 
   if (!isRecord(parsed) || parsed.kind !== GRAPH_CLIPBOARD_KIND) return null;
   if (!Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) return null;
+  if (parsed.nodes.length === 0) return null;
   if (parsed.nodes.length > GRAPH_CLIPBOARD_MAX_NODES) return null;
   if (parsed.edges.length > GRAPH_CLIPBOARD_MAX_EDGES) return null;
 
@@ -181,10 +192,11 @@ export function decodeGraphClipboardPayload(text: string): GraphClipboardPayload
     nodes.push(node);
   }
 
-  const keys = new Set(nodes.map((node) => node.key));
+  const nodeTypes = new Map(nodes.map((node) => [node.key, node.type] as const));
+  const seenRoutes = new Set<string>();
   const edges: GraphClipboardEdge[] = [];
   for (const rawEdge of parsed.edges) {
-    const edge = decodeEdge(rawEdge, keys);
+    const edge = decodeEdge(rawEdge, nodeTypes, seenRoutes);
     if (!edge) return null;
     edges.push(edge);
   }
@@ -210,13 +222,21 @@ export function materializeGraphClipboardPayload(
 ): { nodes: Node<PatchNodeData>[]; edges: Edge[] } {
   const keyToId = new Map<string, string>();
 
-  const nodes: Node<PatchNodeData>[] = payload.nodes.map((node) => {
+  const nodes: Node<PatchNodeData>[] = [];
+  for (const node of payload.nodes) {
+    // Defense in depth for callers that construct the exported payload type
+    // directly instead of going through decodeGraphClipboardPayload.
+    const midiBinding = node.type === "midi_input"
+      ? decodeMidiBinding(node.midi_binding)
+      : null;
+    if (node.type === "midi_input" && !midiBinding) continue;
+
     const id = node.type === "midi_input"
       ? (idFactory.midiNodeId?.(node.key) ?? createMidiNodeId())
       : idFactory.nodeId(node.key);
     keyToId.set(node.key, id);
     if (node.type === "midi_input") {
-      return {
+      nodes.push({
         id,
         type: "patch",
         position: { x: anchor.x + node.x, y: anchor.y + node.y },
@@ -227,10 +247,11 @@ export function materializeGraphClipboardPayload(
           label: node.label,
           type: "midi_input",
           channels: 0,
-          midi_binding: { ...node.midi_binding },
+          midi_binding: midiBinding!,
           midiStatus: "missing",
         },
-      };
+      });
+      continue;
     }
     const data: PatchNodeData = {
       label: node.label,
@@ -247,7 +268,7 @@ export function materializeGraphClipboardPayload(
       collapsed: node.collapsed,
       configureMode: node.configureMode,
     };
-    return {
+    nodes.push({
       id,
       type: "patch",
       position: { x: anchor.x + node.x, y: anchor.y + node.y },
@@ -255,11 +276,14 @@ export function materializeGraphClipboardPayload(
       deletable: true,
       selected: true,
       data,
-    };
-  });
+    });
+  }
 
   const edges: Edge[] = [];
+  const nodeTypes = new Map(payload.nodes.map((node) => [node.key, node.type] as const));
+  const seenRoutes = new Set<string>();
   for (const entry of payload.edges) {
+    if (!clipboardEdgeTopologyValid(entry, nodeTypes, seenRoutes)) continue;
     const source = keyToId.get(entry.source);
     const target = keyToId.get(entry.target);
     if (!source || !target) continue;
@@ -324,6 +348,22 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
+/**
+ * Validate and canonicalize a MIDI binding against the native graph policy.
+ * Whitespace around a valid identifier/name is significant and is preserved;
+ * only the emptiness check is performed on the trimmed value.
+ */
+function decodeMidiBinding(value: unknown): MidiBinding | null {
+  if (!isRecord(value)) return null;
+  const { identifier, name, protocol } = value;
+  if (typeof identifier !== "string" || identifier.trim().length === 0) return null;
+  if (typeof name !== "string" || name.trim().length === 0) return null;
+  if (utf8ByteLength(identifier) > GRAPH_CLIPBOARD_MAX_MIDI_IDENTIFIER_BYTES) return null;
+  if (utf8ByteLength(name) > GRAPH_CLIPBOARD_MAX_MIDI_NAME_BYTES) return null;
+  if (protocol !== "midi1") return null;
+  return { identifier, name, protocol: "midi1" };
+}
+
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
@@ -344,9 +384,8 @@ function decodeNode(raw: unknown, seenKeys: Set<string>): GraphClipboardNode | n
   if (!isFiniteNumber(x) || !isFiniteNumber(y)) return null;
   const type = raw.type === undefined ? "plugin" : raw.type;
   if (type === "midi_input") {
-    if (!isRecord(raw.midi_binding)) return null;
-    const { identifier, name, protocol } = raw.midi_binding;
-    if (typeof identifier !== "string" || !isNonEmptyString(name) || !isNonEmptyString(protocol)) return null;
+    const midiBinding = decodeMidiBinding(raw.midi_binding);
+    if (!midiBinding) return null;
     seenKeys.add(key);
     return {
       key,
@@ -354,7 +393,7 @@ function decodeNode(raw: unknown, seenKeys: Set<string>): GraphClipboardNode | n
       label,
       x,
       y,
-      midi_binding: { identifier, name, protocol },
+      midi_binding: midiBinding,
     };
   }
   if (type !== "plugin") return null;
@@ -422,12 +461,33 @@ function decodeNode(raw: unknown, seenKeys: Set<string>): GraphClipboardNode | n
   };
 }
 
-function decodeEdge(raw: unknown, keys: ReadonlySet<string>): GraphClipboardEdge | null {
+function clipboardEdgeTopologyValid(
+  edge: Pick<GraphClipboardEdge, "source" | "target" | "kind">,
+  nodeTypes: ReadonlyMap<string, GraphClipboardNode["type"]>,
+  seenRoutes: Set<string>,
+): boolean {
+  const sourceType = nodeTypes.get(edge.source);
+  const targetType = nodeTypes.get(edge.target);
+  if (!sourceType || !targetType || edge.source === edge.target) return false;
+  if (edge.kind === "midi") {
+    if (sourceType !== "midi_input" || targetType !== "plugin") return false;
+  } else if (sourceType !== "plugin" || targetType !== "plugin") {
+    return false;
+  }
+  const routeKey = JSON.stringify([edge.kind, edge.source, edge.target]);
+  if (seenRoutes.has(routeKey)) return false;
+  seenRoutes.add(routeKey);
+  return true;
+}
+
+function decodeEdge(
+  raw: unknown,
+  nodeTypes: ReadonlyMap<string, GraphClipboardNode["type"]>,
+  seenRoutes: Set<string>,
+): GraphClipboardEdge | null {
   if (!isRecord(raw)) return null;
   const { source, target } = raw;
   if (!isNonEmptyString(source) || !isNonEmptyString(target)) return null;
-  if (source === target) return null;
-  if (!keys.has(source) || !keys.has(target)) return null;
   const kind = raw.kind === undefined ? "audio" : raw.kind;
   if (kind !== "audio" && kind !== "midi") return null;
   let filter: MidiChannelFilter | undefined;
@@ -437,5 +497,11 @@ function decodeEdge(raw: unknown, keys: ReadonlySet<string>): GraphClipboardEdge
     if (!channels.every((channel) => Number.isInteger(channel) && channel >= 1 && channel <= 16)) return null;
     filter = normalizeMidiFilter({ channels });
   }
-  return { source, target, kind, ...(filter ? { filter } : {}) };
+  const edge: GraphClipboardEdge = {
+    source,
+    target,
+    kind,
+    ...(filter ? { filter } : {}),
+  };
+  return clipboardEdgeTopologyValid(edge, nodeTypes, seenRoutes) ? edge : null;
 }

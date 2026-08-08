@@ -7,7 +7,11 @@ import {
   createGraphClipboardPayload,
   decodeGraphClipboardPayload,
   encodeGraphClipboardPayload,
+  GRAPH_CLIPBOARD_MAX_MIDI_IDENTIFIER_BYTES,
+  GRAPH_CLIPBOARD_MAX_MIDI_NAME_BYTES,
   materializeGraphClipboardPayload,
+  type GraphClipboardMidiNode,
+  type GraphClipboardPayload,
   type GraphClipboardPluginNode,
 } from "./clipboard";
 import { GRAPH_CLIPBOARD_KIND } from "./clipboard";
@@ -57,6 +61,172 @@ test("MIDI input copy/paste preserves exact binding and one typed filtered edge"
   assert.equal(pasted.edges[0].sourceHandle, "out-midi");
   assert.equal(pasted.edges[0].targetHandle, "in-midi");
   assert.deepEqual(pasted.edges[0].data, { kind: "midi", filter: { channels: [2, 8] } });
+});
+
+function midiPayload(midiBinding: unknown): Record<string, unknown> {
+  return {
+    kind: GRAPH_CLIPBOARD_KIND,
+    nodes: [{
+      key: "midi",
+      type: "midi_input",
+      label: "Keys",
+      x: 0,
+      y: 0,
+      midi_binding: midiBinding,
+    }],
+    edges: [],
+  };
+}
+
+test("crafted MIDI clipboard bindings must satisfy native trim, UTF-8 byte, and protocol constraints", () => {
+  const invalidBindings: unknown[] = [
+    { identifier: "", name: "Keys", protocol: "midi1" },
+    { identifier: " \t\n ", name: "Keys", protocol: "midi1" },
+    { identifier: "exact-id", name: "\u00a0 \t", protocol: "midi1" },
+    { identifier: "x".repeat(GRAPH_CLIPBOARD_MAX_MIDI_IDENTIFIER_BYTES + 1), name: "Keys", protocol: "midi1" },
+    // Character count is below the identifier limit, but UTF-8 byte count is not.
+    { identifier: "é".repeat((GRAPH_CLIPBOARD_MAX_MIDI_IDENTIFIER_BYTES / 2) + 1), name: "Keys", protocol: "midi1" },
+    { identifier: "exact-id", name: "x".repeat(GRAPH_CLIPBOARD_MAX_MIDI_NAME_BYTES + 1), protocol: "midi1" },
+    { identifier: "exact-id", name: "é".repeat((GRAPH_CLIPBOARD_MAX_MIDI_NAME_BYTES / 2) + 1), protocol: "midi1" },
+    { identifier: "exact-id", name: "Keys", protocol: "MIDI1" },
+    { identifier: "exact-id", name: "Keys", protocol: "midi2" },
+    { identifier: "exact-id", name: "Keys", protocol: 1 },
+  ];
+
+  for (const binding of invalidBindings) {
+    assert.equal(decodeGraphClipboardPayload(JSON.stringify(midiPayload(binding))), null);
+  }
+
+  const atLimits = {
+    identifier: "x".repeat(GRAPH_CLIPBOARD_MAX_MIDI_IDENTIFIER_BYTES),
+    name: "y".repeat(GRAPH_CLIPBOARD_MAX_MIDI_NAME_BYTES),
+    protocol: "midi1",
+  };
+  assert.ok(decodeGraphClipboardPayload(JSON.stringify(midiPayload(atLimits))));
+
+  const padded = { identifier: " exact-id ", name: " Keys ", protocol: "midi1", device_index: 7 };
+  const decoded = decodeGraphClipboardPayload(JSON.stringify(midiPayload(padded)));
+  assert.ok(decoded);
+  // Valid surrounding whitespace is preserved, while unsupported fields are
+  // discarded before the binding can reach a native graph command.
+  assert.deepEqual((decoded.nodes[0] as GraphClipboardMidiNode).midi_binding, {
+    identifier: " exact-id ",
+    name: " Keys ",
+    protocol: "midi1",
+  });
+});
+
+test("clipboard rejects empty payloads and invalid or duplicate MIDI route topology", () => {
+  assert.equal(decodeGraphClipboardPayload(JSON.stringify({
+    kind: GRAPH_CLIPBOARD_KIND,
+    nodes: [],
+    edges: [],
+  })), null);
+
+  const nodes = [
+    {
+      key: "midi",
+      type: "midi_input",
+      label: "Keys",
+      x: 0,
+      y: 0,
+      midi_binding: { identifier: "keys", name: "Keys", protocol: "midi1" },
+    },
+    {
+      key: "a",
+      type: "plugin",
+      label: "A",
+      path: "A.vst3",
+      state: "",
+      bypassed: false,
+      muted: false,
+      channels: 2,
+      x: 100,
+      y: 0,
+    },
+    {
+      key: "b",
+      type: "plugin",
+      label: "B",
+      path: "B.vst3",
+      state: "",
+      bypassed: false,
+      muted: false,
+      channels: 2,
+      x: 200,
+      y: 0,
+    },
+  ];
+  const decodeWithEdges = (edges: unknown[]) => decodeGraphClipboardPayload(JSON.stringify({
+    kind: GRAPH_CLIPBOARD_KIND,
+    nodes,
+    edges,
+  }));
+
+  assert.equal(decodeWithEdges([{ source: "a", target: "b", kind: "midi" }]), null);
+  assert.equal(decodeWithEdges([{ source: "a", target: "midi", kind: "midi" }]), null);
+  assert.equal(decodeWithEdges([{ source: "midi", target: "midi", kind: "midi" }]), null);
+  assert.equal(decodeWithEdges([
+    { source: "midi", target: "a", kind: "midi" },
+    { source: "midi", target: "a", kind: "midi" },
+  ]), null);
+  assert.ok(decodeWithEdges([
+    { source: "midi", target: "a", kind: "midi" },
+    { source: "a", target: "b", kind: "audio" },
+  ]));
+});
+
+test("clipboard creation omits MIDI nodes without a valid binding and their internal edges", () => {
+  const nodes: Node<PatchNodeData>[] = [
+    {
+      id: "invalid-midi",
+      type: "patch",
+      position: { x: 0, y: 0 },
+      data: { label: "Unassigned", type: "midi_input", channels: 0 },
+    },
+    {
+      id: "plugin",
+      type: "patch",
+      position: { x: 200, y: 0 },
+      data: { label: "Effect", type: "plugin", path: "Effect.vst3", state: "", channels: 2 },
+    },
+  ];
+  const payload = createGraphClipboardPayload(nodes, [{
+    id: "route",
+    source: "invalid-midi",
+    target: "plugin",
+    data: { kind: "midi" },
+  }]);
+
+  assert.deepEqual(payload.nodes.map((node) => node.key), ["plugin"]);
+  assert.deepEqual(payload.edges, []);
+});
+
+test("materialization rejects a directly crafted invalid binding and canonicalizes a valid one", () => {
+  const invalid = midiPayload({ identifier: " ", name: "Keys", protocol: "midi1" }) as unknown as GraphClipboardPayload;
+  const invalidResult = materializeGraphClipboardPayload(invalid, { x: 0, y: 0 }, {
+    nodeId: () => "plugin-copy",
+    midiNodeId: () => "midi-copy",
+    edgeId: () => "edge-copy",
+  });
+  assert.deepEqual(invalidResult, { nodes: [], edges: [] });
+
+  const valid = midiPayload({
+    identifier: "exact-id",
+    name: "Keys",
+    protocol: "midi1",
+    device_index: 7,
+  }) as unknown as GraphClipboardPayload;
+  const validResult = materializeGraphClipboardPayload(valid, { x: 0, y: 0 }, {
+    nodeId: () => "plugin-copy",
+    midiNodeId: () => "midi-copy",
+    edgeId: () => "edge-copy",
+  });
+  assert.deepEqual(validResult.nodes[0].data.midi_binding, {
+    identifier: "exact-id",
+    name: "Keys",
+    protocol: "midi1",
+  });
 });
 
 test("legacy clipboard payloads with more than five param pages clamp on decode", () => {

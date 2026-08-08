@@ -104,6 +104,9 @@ private:
     IOMeterFIFOBase& io_meter_fifo_;
     std::atomic<double>& input_gain_;
     std::atomic<double>& output_gain_;
+    // Constructed and fully reserved on the control thread. The legacy
+    // standalone path must never construct a MidiBuffer in the callback.
+    juce::MidiBuffer standalone_midi_buffer_;
     std::atomic<juce::AudioPluginInstance*> active_plugin_{nullptr};
     std::atomic<GraphSnapshot*> graph_snapshot_{nullptr};
     std::atomic<bool> session_ready_{false};

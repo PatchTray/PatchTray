@@ -26,7 +26,18 @@ inline constexpr std::size_t kMidiPanicEventsPerSource = kMidiChannels * 3;
 inline constexpr std::size_t kMidiPluginOutputEventsPerBlock = 1024;
 // JUCE MidiBuffer stores six bytes of metadata in addition to the short MIDI
 // message payload. Reserve all callback storage before graph publication.
+inline constexpr std::size_t kMidiBufferMetadataBytes = 6;
 inline constexpr std::size_t kMidiBufferBytesPerShortEvent = 9;
+// MidiBuffer::addEvent accepts at most a uint16-sized message. JUCE does not
+// expose a fixed-capacity mode, so reserve one maximum-sized rejected event in
+// addition to the accepted short-message budget. This lets the host inspect
+// and fail a native plug-in at the first over-budget/SysEx boundary without
+// growing the host buffer on the audio callback. Native plug-ins remain trusted
+// executable code; no in-process container can constrain an implementation
+// that deliberately emits an unbounded number of events in one processBlock.
+inline constexpr std::size_t kMidiMaximumMessageBytes = 65'535;
+inline constexpr std::size_t kMidiPluginRejectionGuardBytes =
+    kMidiMaximumMessageBytes + kMidiBufferMetadataBytes;
 inline constexpr std::size_t kMidiSourceBufferBytes =
     (kMidiEventsPerSourcePerBlock + kMidiPanicEventsPerSource) *
     kMidiBufferBytesPerShortEvent;
@@ -35,16 +46,26 @@ inline constexpr std::size_t midi_plugin_buffer_bytes(
     const auto bounded_routes = source_route_count < kMidiInputNodes
                                     ? source_route_count
                                     : kMidiInputNodes;
+    // The callback drains at most kMidiEventsPerBlock across physical
+    // sources, but the graph intentionally permits several MIDI nodes to
+    // share one identifier. Each compiled route fans that shared source
+    // buffer out independently, so duplicate-ID routes can replay the same
+    // per-source block up to bounded_routes times.
     const auto routed_events = bounded_routes * kMidiEventsPerSourcePerBlock;
-    const auto bounded_events = routed_events < kMidiEventsPerBlock
-                                    ? routed_events
-                                    : kMidiEventsPerBlock;
-    return (bounded_events + bounded_routes * kMidiPanicEventsPerSource +
+    return (routed_events + bounded_routes * kMidiPanicEventsPerSource +
             kMidiPanicEventsPerSource + kMidiPluginOutputEventsPerBlock) *
-           kMidiBufferBytesPerShortEvent;
+               kMidiBufferBytesPerShortEvent +
+           kMidiPluginRejectionGuardBytes;
 }
 inline constexpr std::size_t kMidiPluginBufferBytes =
     midi_plugin_buffer_bytes(kMidiInputNodes);
+inline constexpr std::size_t kMidiStandalonePluginBufferBytes =
+    kMidiPluginOutputEventsPerBlock * kMidiBufferBytesPerShortEvent +
+    kMidiPluginRejectionGuardBytes;
+// A deliberately loose upper bound (every graph node is a plug-in with the
+// maximum MIDI fan-in) keeps the rejection guards' graph-wide cost explicit.
+inline constexpr std::size_t kMidiPluginBuffersPerGraphBytes =
+    kGraphNodes * kMidiPluginBufferBytes;
 inline constexpr int kChannelsPerNode = 64;
 // Separate DEVICE ceiling (general-device-io plan section 4.1 item 6): the
 // maximum channels a device may report or activate per direction. Deliberately
@@ -66,6 +87,7 @@ inline bool device_channel_index_valid(int index) noexcept {
 }
 inline constexpr std::size_t kPluginStateBytes = 8u * kMiB;
 inline constexpr std::size_t kGraphStateBytes = 32u * kMiB;
+static_assert(kMidiPluginBuffersPerGraphBytes <= kGraphStateBytes);
 inline constexpr std::size_t kRetiredGraphs = 8;
 
 inline constexpr std::size_t kQueuedCommands = 128;

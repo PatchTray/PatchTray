@@ -221,26 +221,26 @@ export async function requestPluginParams(nodeId: string, hydrateParamIds?: numb
 /**
  * Record a `plugin-params` engine event for a node.
  *
- * Satisfies every outstanding catalog-bearing request (a single event carries
- * the full catalog), clears the pending markers for every received ID, and
- * records IDs the engine confirmed as hydrated (isHydrated=true) so later
- * hydration requests do not re-send them.
+ * Satisfies every outstanding catalog-bearing and hydration request (a single
+ * event carries the full catalog), and replaces the node's hydrated-ID set
+ * with exactly the IDs the engine confirmed as hydrated (isHydrated=true).
  */
 export function markPluginParamsReceived(nodeId: string, params: ParamDescriptor[]): void {
   catalogRequestsInFlight.delete(nodeId);
-  const pending = pendingHydrationIds.get(nodeId);
+  // Kind-13 always carries the full catalog, so it terminates every targeted
+  // hydration request for this node, including an unknown/removed ParamID
+  // that cannot appear in the payload. Rebuild (rather than append to) the
+  // hydrated set so a replacement plugin cannot inherit stale knowledge from
+  // the previous handle under the same node id.
+  pendingHydrationIds.delete(nodeId);
+  const hydrated = new Set<number>();
   for (const parameter of params) {
     if (parameter.isHydrated) {
-      let hydrated = hydratedIds.get(nodeId);
-      if (!hydrated) {
-        hydrated = new Set<number>();
-        hydratedIds.set(nodeId, hydrated);
-      }
       hydrated.add(parameter.id);
     }
-    pending?.delete(parameter.id);
   }
-  if (pending && pending.size === 0) pendingHydrationIds.delete(nodeId);
+  if (hydrated.size > 0) hydratedIds.set(nodeId, hydrated);
+  else hydratedIds.delete(nodeId);
   // Kind-13 plugin-params is the sole successful completion event: the node
   // is ready even when the descriptor metadata is identical to a re-emitted
   // catalog (the store's equal-state guard makes that a no-op notify).
@@ -260,6 +260,26 @@ export function markPluginParamsNativeFailed(nodeId: string, error: string): voi
   catalogRequestsInFlight.delete(nodeId);
   pendingHydrationIds.delete(nodeId);
   setPluginParamDiscoveryError(nodeId, error);
+}
+
+/**
+ * Record that the hosted plugin identity for a node changed while metadata
+ * was cached or in flight. Unlike an ordinary discovery failure, every piece
+ * of coordinator knowledge is handle-specific and must be discarded before a
+ * request for the replacement can be accepted.
+ */
+export function markPluginParamsInvalidated(nodeId: string): boolean {
+  const hasStagedReplacementRequest = stagedPresetRequests.has(nodeId);
+  catalogRequestsInFlight.delete(nodeId);
+  pendingHydrationIds.delete(nodeId);
+  hydratedIds.delete(nodeId);
+  resetPluginParamDiscoveryState([nodeId]);
+  // A preset replacement stages its manual ParamIDs before the native graph
+  // apply. Invalidation belongs to the outgoing handle; it must clear all
+  // handle-specific knowledge without deleting the incoming preset's staged
+  // hydration request. The caller uses the return value to avoid issuing an
+  // un-targeted request before the apply-complete flush.
+  return hasStagedReplacementRequest;
 }
 
 /**

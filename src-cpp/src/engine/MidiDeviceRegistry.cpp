@@ -50,7 +50,12 @@ MidiDeviceRegistry::~MidiDeviceRegistry() {
     close_all();
 }
 
-std::vector<MidiInputDescriptor> MidiDeviceRegistry::enumerate_inputs() {
+std::vector<MidiInputDescriptor> MidiDeviceRegistry::enumerate_inputs() const {
+#if PATCHTRAY_NATIVE_TESTS
+    if (test_backend_.enumerate_inputs) {
+        return test_backend_.enumerate_inputs();
+    }
+#endif
     std::vector<MidiInputDescriptor> result;
     for (const auto& info : juce::MidiInput::getAvailableDevices()) {
         if (result.size() >= safety_limits::kMidiCatalogEntries) break;
@@ -74,6 +79,7 @@ void MidiDeviceRegistry::close_input(Entry& entry) {
         entry.input->stop();
         entry.input.reset();
     }
+    entry.connection_active = false;
 }
 
 void MidiDeviceRegistry::set_required_sources(
@@ -143,39 +149,65 @@ bool MidiDeviceRegistry::refresh_locked(bool force_retry) {
     available.reserve(catalog_.size());
     for (const auto& descriptor : catalog_) available.insert(descriptor.identifier);
 
+    bool source_state_changed = false;
     for (auto& [identifier, entry] : entries_) {
+        const auto previous_state = entry.handle->state();
+        const auto previous_error = entry.handle->error_code;
         if (!available.contains(identifier)) {
             close_input(entry);
             entry.handle->set_state(MidiSourceState::Missing, "MIDI-01");
             entry.last_attempt_revision = catalog_revision_;
-            continue;
-        }
-        if (entry.input && entry.handle->state() == MidiSourceState::Connected) {
-            continue;
-        }
-        if (!force_retry && entry.last_attempt_revision == catalog_revision_) {
-            continue;
+        } else if (entry.connection_active &&
+                   entry.handle->state() == MidiSourceState::Connected) {
+            // A connected input is stable until JUCE/device enumeration tells
+            // us otherwise; force_retry is only for unresolved sources.
+        } else if (!force_retry &&
+                   entry.handle->state() != MidiSourceState::Error &&
+                   entry.last_attempt_revision == catalog_revision_) {
+            // Missing sources remain revision-gated. Error sources are
+            // transient open/start failures and get one attempt per refresh;
+            // the control loop bounds this to its one-second polling cadence.
+        } else {
+            close_input(entry);
+            entry.last_attempt_revision = catalog_revision_;
+            entry.handle->set_state(MidiSourceState::Opening);
+            try {
+#if PATCHTRAY_NATIVE_TESTS
+                if (test_backend_.open_and_start) {
+                    if (!test_backend_.open_and_start(identifier,
+                                                      *entry.handle)) {
+                        entry.handle->set_state(MidiSourceState::Error,
+                                                "MIDI-02");
+                    } else {
+                        entry.connection_active = true;
+                        entry.handle->set_state(MidiSourceState::Connected);
+                    }
+                } else
+#endif
+                {
+                    auto input = juce::MidiInput::openDevice(
+                        jstr(identifier), entry.handle.get());
+                    if (!input) {
+                        entry.handle->set_state(MidiSourceState::Error,
+                                                "MIDI-02");
+                    } else {
+                        input->start();
+                        entry.input = std::move(input);
+                        entry.connection_active = true;
+                        entry.handle->set_state(MidiSourceState::Connected);
+                    }
+                }
+            } catch (...) {
+                close_input(entry);
+                entry.handle->set_state(MidiSourceState::Error, "MIDI-02");
+            }
         }
 
-        close_input(entry);
-        entry.last_attempt_revision = catalog_revision_;
-        entry.handle->set_state(MidiSourceState::Opening);
-        try {
-            auto input = juce::MidiInput::openDevice(jstr(identifier),
-                                                     entry.handle.get());
-            if (!input) {
-                entry.handle->set_state(MidiSourceState::Error, "MIDI-02");
-                continue;
-            }
-            input->start();
-            entry.input = std::move(input);
-            entry.handle->set_state(MidiSourceState::Connected);
-        } catch (...) {
-            close_input(entry);
-            entry.handle->set_state(MidiSourceState::Error, "MIDI-02");
-        }
+        source_state_changed = source_state_changed ||
+            entry.handle->state() != previous_state ||
+            entry.handle->error_code != previous_error;
     }
-    return catalog_changed;
+    return catalog_changed || source_state_changed;
 }
 
 void MidiDeviceRegistry::close_all() {

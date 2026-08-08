@@ -961,6 +961,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
     if (missing.length === 0) return;
     for (const paramId of missing) hydrationRequestedRef.current.add(paramId);
     void requestPluginParams(id, missing).catch(() => {
+      for (const paramId of missing) hydrationRequestedRef.current.delete(paramId);
       setFailedParamIds((current) => {
         const next = new Set(current);
         for (const paramId of missing) next.add(paramId);
@@ -968,6 +969,41 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
       });
     });
   }, [id, currentGrid, paramsById]);
+
+  // Native discovery runs after the accepting invoke has resolved. Its typed
+  // async failure therefore arrives through the lifecycle store, not the
+  // Promise catch above. Convert every partial slot owned by that failed job
+  // into a retry state and release local in-flight markers.
+  useEffect(() => {
+    if (paramDiscovery.status !== "error" || hydrationRequestedRef.current.size === 0) return;
+    const failed: number[] = [];
+    for (const paramId of Array.from(hydrationRequestedRef.current)) {
+      const descriptor = paramsById.get(paramId);
+      if (assignedParamIds.has(paramId) && descriptor && !descriptor.isHydrated) {
+        failed.push(paramId);
+      }
+      hydrationRequestedRef.current.delete(paramId);
+    }
+    if (failed.length === 0) return;
+    setFailedParamIds((current) => {
+      const next = new Set(current);
+      for (const paramId of failed) next.add(paramId);
+      return next;
+    });
+  }, [paramDiscovery.status, assignedParamIds, paramsById]);
+
+  // Local request markers are scoped to an assignment and its current
+  // descriptor. Successful hydration, removal, and catalog invalidation all
+  // make that bookkeeping obsolete; clearing it permits a replacement plugin
+  // that reuses the same partial ParamID to issue a fresh request.
+  useEffect(() => {
+    for (const paramId of Array.from(hydrationRequestedRef.current)) {
+      const descriptor = paramsById.get(paramId);
+      if (!assignedParamIds.has(paramId) || !descriptor || descriptor.isHydrated) {
+        hydrationRequestedRef.current.delete(paramId);
+      }
+    }
+  }, [assignedParamIds, paramsById]);
 
   // Drop failure markers once the slot is emptied, the id leaves the node, or
   // a retry lands (descriptor becomes hydrated).
@@ -978,7 +1014,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
     for (const paramId of failedParamIds) {
       const descriptor = paramsById.get(paramId);
       const stillFailed =
-        assignedParamIds.has(paramId) && (!descriptor || !descriptor.isHydrated);
+        assignedParamIds.has(paramId) && descriptor != null && !descriptor.isHydrated;
       if (stillFailed) next.add(paramId);
       else changed = true;
     }
@@ -1298,7 +1334,9 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
       next.delete(paramId);
       return next;
     });
+    hydrationRequestedRef.current.add(paramId);
     void requestPluginParams(id, [paramId]).catch(() => {
+      hydrationRequestedRef.current.delete(paramId);
       setFailedParamIds((current) => {
         const next = new Set(current);
         next.add(paramId);

@@ -427,6 +427,9 @@ struct HostedPlugin {
     std::size_t meter_poll_cursor{};
     std::size_t non_meter_poll_cursor{};
     bool parameter_catalog_ready{};
+    // Serialized by plugin_mutex. Once an old handle's invalidation has been
+    // published, every later stale terminal path for that handle is a no-op.
+    bool parameter_invalidation_emitted{};
 
     ~HostedPlugin() noexcept;
 };
@@ -1098,6 +1101,14 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
 
     void reload_plugin(const juce::String& node_id,
                        bool run_inline_for_test = false);
+    // Cancel stale parameter work, notify the frontend to discard metadata
+    // for the old handle, then start discovery against the current handle.
+    void refresh_plugin_params_after_replacement(
+        const juce::String& node_id, const PluginHandle& replaced_plugin);
+    bool publish_plugin_param_invalidation_locked(
+        const juce::String& node_id, const PluginHandle& stale_plugin);
+    bool publish_plugin_param_invalidation(
+        const juce::String& node_id, const PluginHandle& stale_plugin);
 
     PluginHandle create_plugin_instance(const juce::String& path,
                                         int num_inputs,

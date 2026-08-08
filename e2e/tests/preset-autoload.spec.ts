@@ -178,6 +178,16 @@ test("startup autoload stages manual param hydration until the graph apply compl
   // the applied graph: zero parameter scans so far.
   expect(await countMockInvokes(page, "get_plugin_params")).toBe(0);
 
+  // Replacing a same-ID hosted plugin invalidates the outgoing handle before
+  // the graph-applied ACK. That lifecycle event must preserve the incoming
+  // preset's staged manual IDs and must not launch an untargeted base scan.
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({ node_id: "manual-plugin", status: "invalidated" }),
+  });
+  expect(await countMockInvokes(page, "get_plugin_params")).toBe(0);
+
   await emitMockEvent(page, "engine-event", {
     kind: 2,
     code: 0,

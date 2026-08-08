@@ -31,6 +31,7 @@ const {
   flushStagedPresetParamRequests,
   getPluginParamApplyEpoch,
   markPluginParamApplyComplete,
+  markPluginParamsInvalidated,
   markPluginParamsNativeFailed,
   markPluginParamsReceived,
   requestPluginParams,
@@ -380,6 +381,53 @@ test("native failure never re-requests already-hydrated ids", async () => {
   await requestPluginParams("dA", [1]); // 1 known hydrated → no invoke at all
   assert.equal(invokeMock.mock.callCount(), 1);
   assert.equal(getPluginParamDiscoveryState("dA").status, "error");
+});
+
+test("a full catalog replaces hydrated knowledge and clears every targeted request", async () => {
+  await requestPluginParams("dB", [1, 99]);
+  markPluginParamsReceived("dB", [descriptor(1, true)]);
+
+  // The next full catalog is authoritative for this handle: id 1 is partial
+  // now, and missing id 99 cannot remain pending merely because it was absent.
+  markPluginParamsReceived("dB", [descriptor(1, false)]);
+  await requestPluginParams("dB", [1, 99]);
+  assert.equal(invokeMock.mock.callCount(), 2);
+  assert.deepEqual(lastInvokeArgs(), [
+    "get_plugin_params",
+    { nodeId: "dB", hydrateParamIds: [1, 99] },
+  ]);
+});
+
+test("identity invalidation clears pending and hydrated knowledge for a reused node id", async () => {
+  await requestPluginParams("dC", [7]);
+  markPluginParamsReceived("dC", [descriptor(7, true)]);
+  await requestPluginParams("dC", [7]); // old handle says hydrated: no-op
+  assert.equal(invokeMock.mock.callCount(), 1);
+
+  assert.equal(markPluginParamsInvalidated("dC"), false);
+  assert.equal(getPluginParamDiscoveryState("dC").status, "idle");
+  await requestPluginParams("dC", [7]);
+  assert.equal(invokeMock.mock.callCount(), 2);
+  assert.deepEqual(lastInvokeArgs(), [
+    "get_plugin_params",
+    { nodeId: "dC", hydrateParamIds: [7] },
+  ]);
+});
+
+test("identity invalidation preserves the incoming preset's staged hydration ids", async () => {
+  await requestPluginParams("dD", [7]);
+  markPluginParamsReceived("dD", [descriptor(7, true)]);
+  stagePresetParamRequests([{ nodeId: "dD", hydrateParamIds: [7, 9] }]);
+
+  assert.equal(markPluginParamsInvalidated("dD"), true);
+  assert.equal(getPluginParamDiscoveryState("dD").status, "idle");
+
+  await flushStagedPresetParamRequests();
+  assert.equal(invokeMock.mock.callCount(), 2);
+  assert.deepEqual(lastInvokeArgs(), [
+    "get_plugin_params",
+    { nodeId: "dD", hydrateParamIds: [7, 9] },
+  ]);
 });
 
 test("reset clears discovery lifecycle globally and per node", async () => {

@@ -138,6 +138,57 @@ std::string plugin_capabilities_json(const std::string& node_id,
 
 }  // namespace
 
+bool AudioEngine::Impl::publish_plugin_param_invalidation_locked(
+    const juce::String& node_id, const PluginHandle& stale_plugin) {
+    if (stale_plugin && stale_plugin->parameter_invalidation_emitted) {
+        return false;
+    }
+
+    const auto key = node_id.toStdString();
+    const auto current_entry = plugin_cache.find(key);
+    const auto current = current_entry == plugin_cache.end()
+                             ? PluginHandle{}
+                             : current_entry->second.plugin;
+    if (stale_plugin && current && current != stale_plugin) {
+        const auto current_job = param_discovery_jobs.find(key);
+        const bool replacement_discovery_active =
+            current_job != param_discovery_jobs.end() &&
+            !current_job->second->cancelled() &&
+            current_job->second->plugin_handle() == current;
+        // A completed replacement catalog owns the newer lifecycle. A late
+        // terminal callback for the old handle must not clear fresh metadata.
+        if (current->parameter_catalog_ready) {
+            stale_plugin->parameter_invalidation_emitted = true;
+            return false;
+        }
+        // Do not publish behind a replacement job that is already active,
+        // but also do not consume the old handle's one-shot invalidation. The
+        // authoritative replacement helper may still need to cancel that job
+        // and clear the old catalog before it starts the canonical request.
+        if (replacement_discovery_active) return false;
+    }
+
+    // Callers hold plugin_mutex through the queue insertion. This serializes
+    // invalidation before any replacement job registration or final params
+    // emission (the established lock order is plugin_mutex -> evt_mutex).
+    const bool queued = push_event(Event{
+        EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+        discovery_status_json(node_id, "invalidated")});
+    // Queue pressure must not consume the old handle's one-shot marker: a
+    // later stale callback or replacement pass can retry the authoritative
+    // invalidation instead of treating a dropped event as delivered.
+    if (queued && stale_plugin) {
+        stale_plugin->parameter_invalidation_emitted = true;
+    }
+    return queued;
+}
+
+bool AudioEngine::Impl::publish_plugin_param_invalidation(
+    const juce::String& node_id, const PluginHandle& stale_plugin) {
+    std::lock_guard<std::mutex> lock(plugin_mutex);
+    return publish_plugin_param_invalidation_locked(node_id, stale_plugin);
+}
+
 void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
     const auto parsed = juce::JSON::parse(juce::String::fromUTF8(
         payload.data(), static_cast<int>(payload.size())));
@@ -164,10 +215,26 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
     const auto emit_params = [this, node_id, key](
                                  const PluginHandle& current,
                                  const juce::Array<ParamDescriptor>& descriptors) {
+        // Build payloads before taking plugin_mutex: capability getters may
+        // touch the hosted instance, while the mutex is reserved strictly for
+        // ownership/identity serialization.
+        auto capabilities = plugin_capabilities_json(key, *current);
+        auto parameters =
+            serializeParamDescriptors(node_id, descriptors).toStdString();
+        // Keep the final exact-handle check and both authoritative emissions
+        // in one plugin-mutex section. A reload/replacement can otherwise
+        // land after commit but before push_event and enqueue stale metadata
+        // after the replacement's invalidation event.
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        const auto entry = plugin_cache.find(key);
+        if (entry == plugin_cache.end() || entry->second.plugin != current) {
+            return false;
+        }
         push_event(Event{EVENT_PLUGIN_CAPABILITIES, 0,
-                         plugin_capabilities_json(key, *current)});
+                         std::move(capabilities)});
         push_event(Event{EVENT_PLUGIN_PARAMS, 0,
-                         serializeParamDescriptors(node_id, descriptors).toStdString()});
+                         std::move(parameters)});
+        return true;
     };
 
     // ONE coherent plugin_mutex critical section decides everything a request
@@ -201,9 +268,14 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
                     return;  // coalesced: no second discovering event, no new job
                 }
                 // Stale job (the plugin was replaced since it was posted):
-                // cancel it and start a fresh job for the current handle.
+                // cancel it and start a fresh job for the current handle. Its
+                // queued cancellation is silent, so emit invalidation here
+                // before the replacement job's discovering status.
+                const auto stale_plugin = job->plugin_handle();
                 job->cancel();
                 param_discovery_jobs.erase(existing);
+                publish_plugin_param_invalidation_locked(node_id,
+                                                          stale_plugin);
             }
             const bool catalog_ready = plugin->parameter_catalog_ready;
             if (catalog_ready && hydrate_ids.empty()) {
@@ -232,7 +304,9 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
         return;
     }
     if (immediate) {
-        emit_params(plugin, cached_descriptors);
+        if (!emit_params(plugin, cached_descriptors)) {
+            publish_plugin_param_invalidation(node_id, plugin);
+        }
         return;
     }
 
@@ -334,8 +408,7 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
                 }
             }
             if (!still_current) return false;
-            emit_params(plugin, descriptors);
-            return true;
+            return emit_params(plugin, descriptors);
         };
     const auto on_finished = [alive, this, key](ParameterDiscoveryJob* self) {
         if (!alive->load(std::memory_order_acquire)) return;
@@ -345,10 +418,25 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
             param_discovery_jobs.erase(it);
         }
     };
-    const auto on_error = [alive, this, node_id](const std::string& error) {
+    const auto on_error = [alive, this, node_id, key, plugin](
+                              const std::string& error) {
         if (!alive->load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        const auto entry = plugin_cache.find(key);
+        if (entry == plugin_cache.end() || entry->second.plugin != plugin) {
+            // A controller/plugin failure can race replacement after the
+            // slice's initial identity check. Do not attach the old job's
+            // error to the replacement node; release the old lifecycle
+            // through the same ordered invalidation path instead.
+            publish_plugin_param_invalidation_locked(node_id, plugin);
+            return;
+        }
         push_event(Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
                          discovery_status_json(node_id, "error", error)});
+    };
+    const auto on_invalidated = [alive, this, node_id, plugin]() {
+        if (!alive->load(std::memory_order_acquire)) return;
+        publish_plugin_param_invalidation(node_id, plugin);
     };
 
     auto job = std::make_shared<ParameterDiscoveryJob>(
@@ -359,15 +447,73 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
         ParameterDiscoveryJob::Callbacks{std::move(is_current),
                                          std::move(commit),
                                          std::move(on_finished),
-                                         std::move(on_error)});
+                                         std::move(on_error),
+                                         std::move(on_invalidated)});
+    bool registered = false;
+    bool coalesced = false;
+    {
+        // Revalidate the exact handle and registry after allocating the job.
+        // Reload runs on the message thread while GET_PARAMS is accepted on
+        // the control thread, so the earlier snapshot cannot authorize this
+        // insertion by itself.
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        const auto current_entry = plugin_cache.find(key);
+        if (current_entry == plugin_cache.end() ||
+            current_entry->second.plugin != plugin) {
+            publish_plugin_param_invalidation_locked(node_id, plugin);
+        } else {
+            const auto existing = param_discovery_jobs.find(key);
+            if (existing != param_discovery_jobs.end()) {
+                auto& current_job = existing->second;
+                if (!current_job->cancelled() &&
+                    current_job->plugin_handle() == plugin) {
+                    current_job->appendHydrateIds(hydrate_ids);
+                    coalesced = true;
+                } else {
+                    const auto stale_plugin = current_job->plugin_handle();
+                    current_job->cancel();
+                    param_discovery_jobs.erase(existing);
+                    publish_plugin_param_invalidation_locked(node_id,
+                                                              stale_plugin);
+                }
+            }
+            if (!coalesced) {
+                registered = param_discovery_jobs.emplace(key, job).second;
+                if (registered) {
+                    // Publish acceptance while replacement/cancellation is
+                    // excluded. A reload can now only enqueue invalidated
+                    // after discovering, never strand the frontend with an
+                    // invalidated -> discovering sequence for a cancelled job.
+                    push_event(Event{
+                        EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+                        discovery_status_json(node_id, "discovering")});
+                }
+            }
+        }
+    }
+    if (coalesced || !registered) return;
+    job->start();
+}
+
+void AudioEngine::Impl::refresh_plugin_params_after_replacement(
+    const juce::String& node_id, const PluginHandle& replaced_plugin) {
+    const auto key = node_id.toStdString();
     {
         std::lock_guard<std::mutex> lock(plugin_mutex);
-        param_discovery_jobs.emplace(key, job);
+        const auto existing = param_discovery_jobs.find(key);
+        if (existing != param_discovery_jobs.end()) {
+            existing->second->cancel();
+            param_discovery_jobs.erase(existing);
+        }
+        // Queue the old-handle invalidation while registration/commit is
+        // excluded. Any concurrent GET_PARAMS job for the replacement must
+        // therefore publish discovering/params after this event.
+        publish_plugin_param_invalidation_locked(node_id, replaced_plugin);
     }
-    // Emit the accepting status exactly once per accepted async job.
-    push_event(Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
-                     discovery_status_json(node_id, "discovering")});
-    job->start();
+
+    auto request = make_object();
+    request.getDynamicObject()->setProperty("node_id", node_id);
+    get_plugin_params(json_to_string(request));
 }
 
 void AudioEngine::Impl::set_param(const std::string& payload) {

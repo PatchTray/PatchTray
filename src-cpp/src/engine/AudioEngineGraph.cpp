@@ -1284,6 +1284,38 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
         // being built; the comparison below suppresses an unchanged event.
         latency_dirty.store(true, std::memory_order_release);
 
+        // `candidate_cache` now owns the pre-publication handles. A same-ID
+        // graph replacement (preset/undo/path change) must invalidate the old
+        // catalog just like an explicit reload; otherwise the frontend can
+        // retain descriptors and hydrated-ID knowledge for a different
+        // processor indefinitely. Reused handles keep their cached catalog.
+        for (const auto& [key, old_entry] : candidate_cache) {
+            if (!old_entry.plugin) continue;
+            PluginHandle current;
+            {
+                std::lock_guard<std::mutex> lock(plugin_mutex);
+                const auto replacement = plugin_cache.find(key);
+                if (replacement != plugin_cache.end()) {
+                    current = replacement->second.plugin;
+                }
+            }
+            const auto node_id = juce::String::fromUTF8(
+                key.data(), static_cast<int>(key.size()));
+            if (!current) {
+                std::lock_guard<std::mutex> lock(plugin_mutex);
+                const auto job = param_discovery_jobs.find(key);
+                if (job != param_discovery_jobs.end()) {
+                    job->second->cancel();
+                    param_discovery_jobs.erase(job);
+                }
+                publish_plugin_param_invalidation_locked(node_id,
+                                                          old_entry.plugin);
+            } else if (current != old_entry.plugin) {
+                refresh_plugin_params_after_replacement(node_id,
+                                                        old_entry.plugin);
+            }
+        }
+
         try {
             close_editors_for_nodes(std::move(editor_closes));
         } catch (...) {

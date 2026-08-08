@@ -5,6 +5,7 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -27,6 +28,16 @@ struct MidiSourceRequest {
 class MidiDeviceRegistry {
 public:
     MidiDeviceRegistry() = default;
+#if PATCHTRAY_NATIVE_TESTS
+    struct TestBackend {
+        std::function<std::vector<MidiInputDescriptor>()> enumerate_inputs;
+        std::function<bool(const std::string&, MidiSourceHandle&)>
+            open_and_start;
+    };
+
+    explicit MidiDeviceRegistry(TestBackend backend)
+        : test_backend_(std::move(backend)) {}
+#endif
     ~MidiDeviceRegistry();
 
     MidiDeviceRegistry(const MidiDeviceRegistry&) = delete;
@@ -54,12 +65,13 @@ private:
         std::unique_ptr<juce::MidiInput> input;
         std::string requested_name;
         std::vector<std::string> node_ids;
+        bool connection_active{false};
         std::uint64_t last_attempt_revision{0};
         std::uint64_t last_reported_message_count{0};
         std::uint64_t last_reported_overflow_count{0};
     };
 
-    static std::vector<MidiInputDescriptor> enumerate_inputs();
+    std::vector<MidiInputDescriptor> enumerate_inputs() const;
     static void close_input(Entry& entry);
     bool refresh_locked(bool force_retry);
 
@@ -67,6 +79,9 @@ private:
     std::unordered_map<std::string, Entry> entries_;
     std::vector<MidiInputDescriptor> catalog_;
     std::uint64_t catalog_revision_{0};
+#if PATCHTRAY_NATIVE_TESTS
+    TestBackend test_backend_;
+#endif
 };
 
 }  // namespace patchtray

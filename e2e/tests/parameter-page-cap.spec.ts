@@ -229,6 +229,81 @@ test("search finds a descriptor beyond the curated 30 and requests its hydration
     .toBe(1);
 });
 
+test("a native async hydration failure turns the partial slot into a retry", async ({ page }) => {
+  await bootWithPreset(page);
+  await emitCatalog(page, catalog40());
+  await configureButton(page).click();
+  await replaceSlot(page, "knob 01").click();
+  await searchInput(page).fill("knob 31");
+  await page.getByRole("option", { name: "knob 31" }).click();
+
+  await expect(card(page).locator('[data-param-slot-status="loading"]')).toBeVisible();
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin",
+      status: "error",
+      error: "native hydration exploded",
+    }),
+  });
+
+  const unavailable = card(page).locator('[data-param-slot-status="unavailable"]');
+  await expect(unavailable).toContainText("parameter unavailable");
+  const retry = unavailable.getByRole("button", { name: "retry loading knob 31" });
+  await retry.click();
+  await expect(card(page).locator('[data-param-slot-status="loading"]')).toBeVisible();
+  await expect
+    .poll(async () => {
+      const log = await getMockInvokeLog(page);
+      return log.filter(
+        (entry) =>
+          entry.cmd === "get_plugin_params" &&
+          entry.args?.nodeId === "preset-plugin" &&
+          JSON.stringify(entry.args?.hydrateParamIds) === "[31]",
+      ).length;
+    })
+    .toBe(2);
+
+  const hydrated = catalog40();
+  hydrated[30] = knobParam(31, true);
+  await emitCatalog(page, hydrated);
+  await expect(card(page).locator('[data-param-slot-status]')).toHaveCount(0);
+  await expect(card(page).locator('[aria-label="knob 31"]')).toBeVisible();
+});
+
+test("plugin invalidation rehydrates a reused partial parameter id", async ({ page }) => {
+  await bootWithPreset(page);
+  await emitCatalog(page, catalog40());
+  await configureButton(page).click();
+  await replaceSlot(page, "knob 01").click();
+  await searchInput(page).fill("knob 31");
+  await page.getByRole("option", { name: "knob 31" }).click();
+
+  const targetedRequestCount = async () => {
+    const log = await getMockInvokeLog(page);
+    return log.filter(
+      (entry) =>
+        entry.cmd === "get_plugin_params" &&
+        entry.args?.nodeId === "preset-plugin" &&
+        JSON.stringify(entry.args?.hydrateParamIds) === "[31]",
+    ).length;
+  };
+  await expect.poll(targetedRequestCount).toBe(1);
+
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({ node_id: "preset-plugin", status: "invalidated" }),
+  });
+  await expect(replaceSlot(page, "knob 31")).toHaveCount(0);
+  // The replacement catalog may legally reuse the same ParamID while still
+  // requiring deep hydration. Its old component-local request marker must not
+  // suppress a fresh targeted request.
+  await emitCatalog(page, catalog40());
+  await expect.poll(targetedRequestCount).toBe(2);
+});
+
 test("per-page reset and context-menu reset both restore auto layout", async ({ page }) => {
   await bootWithPreset(page);
   await emitCatalog(page, catalog40());

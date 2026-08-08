@@ -122,9 +122,10 @@ juce::String serializeParamDescriptors(const juce::String& nodeId,
 // hydration mode; concurrent requests coalesce via appendHydrateIds and late
 // IDs are never lost (the terminal commit defers while late IDs arrive).
 // Stale jobs (their exact node_id + PluginHandle no longer current) suppress
-// themselves on the next slice, so plugin replacement/reload/shutdown need no
-// cross-thread teardown and no shared_ptr cycles are formed (callbacks capture
-// the engine's alive flag, never the job; queued slices keep themselves alive).
+// their descriptors on the next slice and report a terminal invalidation, so
+// frontend request bookkeeping cannot remain pending after replacement/reload.
+// No shared_ptr cycles are formed (callbacks capture the engine's alive flag,
+// never the job; queued slices keep themselves alive).
 // ---------------------------------------------------------------------------
 inline constexpr int kDiscoverySliceOpsCap = 64;
 inline constexpr int kDiscoverySliceBudgetMs = 8;
@@ -155,7 +156,7 @@ public:
         // the job resumes hydration, so late IDs are never lost. Returns true
         // when committed (identity still current; the caller emitted the
         // events). Returning false without deferral means the identity went
-        // stale and the result was suppressed (silent abort).
+        // stale; the result is suppressed and on_invalidated is invoked.
         std::function<bool(ParameterDiscoveryJob* self,
                            const juce::Array<ParamDescriptor>& descriptors,
                            const std::vector<std::uint32_t>& hydrated_ids,
@@ -165,6 +166,10 @@ public:
         std::function<void(ParameterDiscoveryJob* self)> on_finished;
         // Terminal failure with a human-readable message.
         std::function<void(const std::string& error)> on_error;
+        // Terminal identity invalidation (plugin removed/replaced/reloaded).
+        // This is distinct from a discovery failure: callers may immediately
+        // request a fresh catalog for the replacement handle.
+        std::function<void()> on_invalidated;
     };
 
     ParameterDiscoveryJob(std::string node_id, PluginHandle plugin,
@@ -229,7 +234,7 @@ private:
     bool add_to_queue(const std::vector<std::uint32_t>& ids);
     void finish_commit();
     void finish_error(const std::string& error);
-    void abort();
+    void abort(bool notify_invalidated = false);
     void release_controller() noexcept;
 
     std::string node_id_;

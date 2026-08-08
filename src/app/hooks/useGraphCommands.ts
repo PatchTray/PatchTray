@@ -267,6 +267,7 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     const targets = resolveTargetNodes(nodeIds);
     if (targets.length === 0) return; // silent no-op
     const payload = await buildClipboardPayload(targets);
+    if (payload.nodes.length === 0) return;
     await storeClipboard(encodeGraphClipboardPayload(payload), payload);
   }, [buildClipboardPayload, resolveTargetNodes, storeClipboard]);
 
@@ -277,6 +278,7 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     const pluginIds = targets.filter((node) => node.data.type === "plugin").map((node) => node.id);
     const states = await capturePluginStates(pluginIds);
     const payload = createGraphClipboardPayload(targets, edgesRef.current, states);
+    if (payload.nodes.length === 0) return;
     const text = encodeGraphClipboardPayload(payload);
     clipboardRef.current = { text, payload };
     setHasInMemoryClipboard(true);
@@ -287,7 +289,7 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
       clipboardWriteFailed = true;
     }
     await deleteGraphElementsWithHistory(
-      { nodeIds: targets.map((node) => node.id) },
+      { nodeIds: payload.nodes.map((node) => node.key) },
       { preCapturedStates: states },
     );
     if (clipboardWriteFailed) {
@@ -303,6 +305,7 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     const states = await capturePluginStates(pluginIds);
     // Transient payload: never touches the OS or in-memory clipboard.
     const payload = createGraphClipboardPayload(targets, edgesRef.current, states);
+    if (payload.nodes.length === 0) return;
     const bounds = getNodeBounds(targets);
     const anchor = bounds
       ? { x: bounds.minX + PASTE_CASCADE_STEP, y: bounds.minY + PASTE_CASCADE_STEP }
@@ -340,6 +343,8 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
       }
       payload = memory.payload;
     }
+
+    if (payload.nodes.length === 0) return;
 
     if (!validatePayloadPaths(payload)) return;
     if (!(await enforcePluginCapacity(payload.nodes.filter((node) => node.type === "plugin").length))) return;

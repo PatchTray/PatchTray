@@ -579,7 +579,7 @@ void ParameterDiscoveryJob::run_slice() noexcept {
             return;
         }
         if (plugin_ == nullptr || instance_ == nullptr) {
-            abort();
+            abort(true);
             return;
         }
         // Exact node_id + PluginHandle identity check on every turn: a
@@ -587,7 +587,7 @@ void ParameterDiscoveryJob::run_slice() noexcept {
         // pumped slice, and the engine's shutdown sets alive=false so this
         // callback returns false before touching engine members.
         if (callbacks_.is_current && !callbacks_.is_current()) {
-            abort();
+            abort(true);
             return;
         }
         // Acquire the scoped IEditController reference on the message thread
@@ -898,10 +898,11 @@ bool ParameterDiscoveryJob::deferCommitForPendingIds() {
 void ParameterDiscoveryJob::finish_commit() {
     if (finished_) return;
     bool deferred = false;
+    bool committed = true;
     if (callbacks_.commit) {
         try {
-            callbacks_.commit(this, descriptors_, hydrated_ids_,
-                              mode_ == Mode::Catalog, &deferred);
+            committed = callbacks_.commit(this, descriptors_, hydrated_ids_,
+                                          mode_ == Mode::Catalog, &deferred);
         } catch (const std::exception& e) {
             // A throwing terminal commit must surface as the job's typed
             // error (and still clean up) rather than silently finishing with
@@ -920,6 +921,13 @@ void ParameterDiscoveryJob::finish_commit() {
         // erase: resume hydration instead of finishing, so a late request can
         // never be lost.
         post_next_slice();
+        return;
+    }
+    if (!committed) {
+        // Identity can change after the slice's initial is_current check but
+        // before the atomic engine commit/final emission. Surface that stale
+        // terminal path so accepted frontend requests are always released.
+        abort(true);
         return;
     }
     finished_ = true;
@@ -947,10 +955,16 @@ void ParameterDiscoveryJob::finish_error(const std::string& error) {
     }
 }
 
-void ParameterDiscoveryJob::abort() {
+void ParameterDiscoveryJob::abort(bool notify_invalidated) {
     if (finished_) return;
     finished_ = true;
     release_controller();
+    if (notify_invalidated) {
+        try {
+            if (callbacks_.on_invalidated) callbacks_.on_invalidated();
+        } catch (...) {
+        }
+    }
     try {
         if (callbacks_.on_finished) callbacks_.on_finished(this);
     } catch (...) {

@@ -773,6 +773,11 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
                          "plugin reloaded: " + node_id.toStdString()});
         push_event(Event{EVENT_PLUGIN_CAPABILITIES, 0,
                          plugin_capability_event_json(node_id, replacement)});
+        // The replacement owns a fresh, not-ready catalog. Invalidate every
+        // old request/cache marker and discover metadata from the restored
+        // replacement instead of leaving the UI on the prior instance's
+        // descriptors indefinitely.
+        refresh_plugin_params_after_replacement(node_id, expected);
     };
 
     if (run_inline_for_test) {

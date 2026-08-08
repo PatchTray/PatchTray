@@ -264,6 +264,11 @@ public:
                       juce::MidiBuffer& midi) override {
         ++process_calls;
         last_midi_events.store(midi.getNumEvents(), std::memory_order_release);
+        const auto storage_before = midi.isEmpty()
+            ? std::uintptr_t{0}
+            : reinterpret_cast<std::uintptr_t>((*midi.cbegin()).data);
+        last_midi_storage_before.store(storage_before,
+                                       std::memory_order_release);
         {
             std::unique_lock<std::mutex> lock(process_gate_mutex_);
             if (process_gate_enabled_) {
@@ -279,6 +284,15 @@ public:
                     1, 60, static_cast<juce::uint8>(100)),
                 0);
         }
+        if (!output_midi_sysex.empty()) {
+            midi.addEvent(output_midi_sysex.data(),
+                          static_cast<int>(output_midi_sysex.size()), 0);
+        }
+        const auto storage_after = midi.isEmpty()
+            ? std::uintptr_t{0}
+            : reinterpret_cast<std::uintptr_t>((*midi.cbegin()).data);
+        last_midi_storage_after.store(storage_after,
+                                      std::memory_order_release);
     }
     double getTailLengthSeconds() const override { return 0.0; }
     bool acceptsMidi() const override { return accepts_midi; }
@@ -344,12 +358,15 @@ public:
     std::atomic<int> reset_calls{0};
     std::atomic<int> process_calls{0};
     std::atomic<int> last_midi_events{0};
+    std::atomic<std::uintptr_t> last_midi_storage_before{0};
+    std::atomic<std::uintptr_t> last_midi_storage_after{0};
     std::atomic<int> set_state_calls{0};
     std::atomic<int> get_state_calls{0};
     float process_gain{1.0f};
     bool accepts_midi{false};
     bool produces_midi{false};
     int output_midi_events{0};
+    std::vector<std::uint8_t> output_midi_sysex;
     std::vector<std::uint8_t> state;
     std::function<void(TestPlugin&)> on_set_state;
 
@@ -3163,7 +3180,8 @@ void test_29_midi_callback_routing_and_bounded_recovery() {
         graph.output_buffers.push_back(
             std::make_unique<juce::AudioBuffer<float>>(2, 64));
         auto work = std::make_unique<juce::MidiBuffer>();
-        work->ensureSize(static_cast<int>(limits::kMidiPluginBufferBytes));
+        work->ensureSize(limits::midi_plugin_buffer_bytes(
+            graph.incoming_midi_routes[static_cast<std::size_t>(index)].size()));
         graph.midi_work_buffers.push_back(std::move(work));
     }
 
@@ -3205,13 +3223,111 @@ void test_29_midi_callback_routing_and_bounded_recovery() {
     PT_REQUIRE(source->sysex_drop_count() == 1);
 
     // Native plug-ins are trusted executable code, but their returned MIDI is
-    // still bounded at the host boundary. One event beyond the preallocated
-    // output headroom fails the slot so it cannot grow again every callback.
+    // still bounded at the host boundary. The buffer includes one rejection
+    // guard beyond the accepted budget, so the first invalid boundary can be
+    // observed without reallocating the host's callback storage.
     plugin.produces_midi = true;
     plugin.output_midi_events = static_cast<int>(
         limits::kMidiPluginOutputEventsPerBlock + 1);
+    source->handleIncomingMidiMessage(
+        nullptr, juce::MidiMessage::noteOn(
+                     1, 61, static_cast<juce::uint8>(100)));
     process();
     PT_REQUIRE(graph.nodes[1].failed.load(std::memory_order_acquire));
+    PT_REQUIRE(plugin.last_midi_storage_before.load(std::memory_order_acquire) !=
+               0);
+    PT_REQUIRE(plugin.last_midi_storage_before.load(std::memory_order_acquire) ==
+               plugin.last_midi_storage_after.load(std::memory_order_acquire));
+
+    // A maximum legal JUCE MIDI event is much larger than the normal short-
+    // message budget. It must also fit in the rejection guard long enough to
+    // be classified as unsupported SysEx, without moving MidiBuffer storage.
+    graph.nodes[1].failed.store(false, std::memory_order_release);
+    plugin.output_midi_events = 0;
+    plugin.output_midi_sysex.assign(limits::kMidiMaximumMessageBytes, 0x01u);
+    plugin.output_midi_sysex.front() = 0xf0u;
+    plugin.output_midi_sysex.back() = 0xf7u;
+    source->handleIncomingMidiMessage(
+        nullptr, juce::MidiMessage::noteOn(
+                     1, 62, static_cast<juce::uint8>(100)));
+    process();
+    PT_REQUIRE(graph.nodes[1].failed.load(std::memory_order_acquire));
+    PT_REQUIRE(plugin.last_midi_storage_before.load(std::memory_order_acquire) !=
+               0);
+    PT_REQUIRE(plugin.last_midi_storage_before.load(std::memory_order_acquire) ==
+               plugin.last_midi_storage_after.load(std::memory_order_acquire));
+
+    // Several graph nodes may intentionally share one physical source. Each
+    // route fans the shared buffer out independently, so reserve for the full
+    // 32-route replay rather than only the global physical-source drain cap.
+    graph.nodes[1].failed.store(false, std::memory_order_release);
+    graph.incoming_midi_routes[1].resize(
+        limits::kMidiInputNodes, CompiledMidiRoute{0, 0, 0x0001u});
+    graph.midi_work_buffers[1]->ensureSize(
+        limits::midi_plugin_buffer_bytes(limits::kMidiInputNodes));
+    plugin.output_midi_events = static_cast<int>(
+        limits::kMidiPluginOutputEventsPerBlock);
+    for (std::size_t index = 0;
+         index < limits::kMidiEventsPerSourcePerBlock; ++index) {
+        source->handleIncomingMidiMessage(
+            nullptr, juce::MidiMessage::noteOn(
+                         1, 63, static_cast<juce::uint8>(100)));
+    }
+    process();
+    PT_REQUIRE(graph.nodes[1].failed.load(std::memory_order_acquire));
+    PT_REQUIRE(plugin.last_midi_events.load(std::memory_order_acquire) ==
+               static_cast<int>(limits::kMidiInputNodes *
+                                limits::kMidiEventsPerSourcePerBlock));
+    PT_REQUIRE(plugin.last_midi_storage_before.load(std::memory_order_acquire) ==
+               plugin.last_midi_storage_after.load(std::memory_order_acquire));
+}
+
+void test_midi_registry_retries_transient_errors() {
+    int attempts = 0;
+    patchtray::MidiDeviceRegistry registry(
+        patchtray::MidiDeviceRegistry::TestBackend{
+            [] {
+                return std::vector<patchtray::MidiInputDescriptor>{
+                    {"retry-device", "Retry Device"}};
+            },
+            [&](const std::string& identifier, MidiSourceHandle&) {
+                PT_REQUIRE(identifier == "retry-device");
+                ++attempts;
+                if (attempts == 1) {
+                    throw std::runtime_error("transient start failure");
+                }
+                return attempts >= 3;
+            }});
+
+    registry.set_required_sources(
+        {{"retry-device", "Retry Device", {"midi-node"}}});
+    const auto revision = registry.catalog_revision();
+    const auto source = registry.source_for("retry-device");
+    PT_REQUIRE(source != nullptr);
+    PT_REQUIRE(revision == 1);
+    PT_REQUIRE(attempts == 1);
+    PT_REQUIRE(source->state() == patchtray::MidiSourceState::Error);
+
+    // The unchanged catalog no longer suppresses a transient open/start
+    // retry. Each refresh performs at most one attempt; an Error->Error retry
+    // does not request redundant state publication.
+    PT_REQUIRE(!registry.refresh());
+    PT_REQUIRE(registry.catalog_revision() == revision);
+    PT_REQUIRE(attempts == 2);
+    PT_REQUIRE(source->state() == patchtray::MidiSourceState::Error);
+
+    // Recovery is a source-state change even though catalog identity and
+    // revision stayed fixed, so the control loop receives true and publishes
+    // EVENT_MIDI_SOURCE_STATE.
+    PT_REQUIRE(registry.refresh());
+    PT_REQUIRE(registry.catalog_revision() == revision);
+    PT_REQUIRE(attempts == 3);
+    PT_REQUIRE(source->state() == patchtray::MidiSourceState::Connected);
+    PT_REQUIRE(registry.source_states_json().find("\"state\": \"connected\"") !=
+               std::string::npos);
+
+    PT_REQUIRE(!registry.refresh());
+    PT_REQUIRE(attempts == 3);
 }
 
 void test_30_midi_graph_rejects_capabilities_and_invalid_filters() {
@@ -3749,8 +3865,9 @@ void test_34_async_discovery_pipeline_interleaves_and_coalesces() {
         PT_REQUIRE(third_discovery_count == 1);
     }
 
-    // --- Part D: a stale job (plugin replaced while in flight) suppresses
-    // itself: no old params, no error, no leftover registry entry ---
+    // --- Part D: a stale job (plugin replaced while in flight) is cancelled,
+    // emits one ordered invalidation, and coexists with exactly one fresh job
+    // for the replacement handle ---
     {
         TestPlugin* old_raw = nullptr;
         auto old = make_plugin_handle("test://stale", old_raw);
@@ -3768,6 +3885,7 @@ void test_34_async_discovery_pipeline_interleaves_and_coalesces() {
 
         TestPlugin* replacement_raw = nullptr;
         auto replacement = make_plugin_handle("test://stale-new", replacement_raw);
+        replacement_raw->add_test_parameter(2, 0.5f);
         {
             std::lock_guard<std::mutex> lock(impl.plugin_mutex);
             impl.plugin_cache["r"] = PluginCacheEntry{replacement};
@@ -3775,16 +3893,55 @@ void test_34_async_discovery_pipeline_interleaves_and_coalesces() {
         old.reset();
         PT_REQUIRE(!old_weak.expired());
 
-        // The job's next pumped slice sees the replaced handle and aborts,
-        // releasing the old owner.
-        PT_REQUIRE(pump_messages_until([&] { return old_weak.expired(); }));
-        PT_REQUIRE(!replacement->parameter_catalog_ready);
+        std::atomic<bool> replacement_request_done{false};
+        std::thread replacement_request([&] {
+            impl.get_plugin_params(R"({"node_id":"r"})");
+            replacement_request_done.store(true, std::memory_order_release);
+        });
+        PT_REQUIRE(wait_until([&] {
+            return replacement_request_done.load(std::memory_order_acquire);
+        }));
+        replacement_request.join();
+
+        std::vector<Event> events;
+        bool replacement_params_seen = false;
+        PT_REQUIRE(pump_messages_until([&] {
+            const auto batch = drain_events(engine);
+            replacement_params_seen = replacement_params_seen ||
+                contains_event(batch, patchtray::EVENT_PLUGIN_PARAMS);
+            events.insert(events.end(), batch.begin(), batch.end());
+            return old_weak.expired() && replacement_params_seen;
+        }));
+        PT_REQUIRE(replacement->parameter_catalog_ready);
         PT_REQUIRE(impl.param_discovery_jobs.find("r") ==
                    impl.param_discovery_jobs.end());
-        const auto events = drain_events(engine);
-        PT_REQUIRE(!contains_event(events, patchtray::EVENT_PLUGIN_PARAMS));
         PT_REQUIRE(!contains_event(events, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
                                    "error"));
+        const auto invalidated = std::find_if(
+            events.begin(), events.end(), [](const Event& event) {
+                return event.kind == patchtray::EVENT_PLUGIN_PARAM_DISCOVERY &&
+                       event.message.find("invalidated") != std::string::npos;
+            });
+        const auto discovering = invalidated == events.end()
+            ? events.end()
+            : std::find_if(invalidated + 1, events.end(), [](const Event& event) {
+                return event.kind == patchtray::EVENT_PLUGIN_PARAM_DISCOVERY &&
+                       event.message.find("discovering") != std::string::npos;
+            });
+        const auto params = std::find_if(
+            events.begin(), events.end(), [](const Event& event) {
+                return event.kind == patchtray::EVENT_PLUGIN_PARAMS;
+            });
+        PT_REQUIRE(invalidated != events.end());
+        PT_REQUIRE(discovering != events.end());
+        PT_REQUIRE(params != events.end());
+        PT_REQUIRE(invalidated < discovering);
+        PT_REQUIRE(discovering < params);
+        PT_REQUIRE(std::count_if(
+            events.begin(), events.end(), [](const Event& event) {
+                return event.kind == patchtray::EVENT_PLUGIN_PARAM_DISCOVERY &&
+                       event.message.find("invalidated") != std::string::npos;
+            }) == 1);
     }
 
     // --- Part E: unit-level — a late hydrate id appended inside the terminal
@@ -4012,7 +4169,7 @@ void test_35_discovery_typed_errors_and_commit_exception_cleanup() {
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 35> tests{{
+    const std::array<NamedTest, 36> tests{{
         {"01 graph-build failure preserves old graph and reusable owners",
          test_01_transactional_graph_failure},
         {"02 graph and standalone state restoration use fresh unpublished instances",
@@ -4071,17 +4228,19 @@ int patchtray_run_native_tests() {
          test_28_device_default_xrun_bursts_stay_advisory},
         {"29 MIDI callback routes filters and recovers bounded overflow",
          test_29_midi_callback_routing_and_bounded_recovery},
-        {"30 MIDI graph rejects incompatible plugins and invalid filters",
+        {"30 MIDI registry retries transient open failures without a catalog change",
+         test_midi_registry_retries_transient_errors},
+        {"31 MIDI graph rejects incompatible plugins and invalid filters",
          test_30_midi_graph_rejects_capabilities_and_invalid_filters},
-        {"31 parameter curation is deterministic, bounded, and preserves order",
+        {"32 parameter curation is deterministic, bounded, and preserves order",
          test_31_curation_is_deterministic_and_bounded},
-        {"32 hydration honors the curated budget plus manual IDs",
+        {"33 hydration honors the curated budget plus manual IDs",
          test_32_hydration_budget_and_manual_request},
-        {"33 cached catalog avoids rediscovery and parses hydrate requests safely",
+        {"34 cached catalog avoids rediscovery and parses hydrate requests safely",
          test_33_cached_catalog_and_hydrate_request_parser},
-        {"34 async discovery interleaves, coalesces, defers late ids, and suppresses stale jobs",
+        {"35 async discovery interleaves, coalesces, defers late ids, and suppresses stale jobs",
          test_34_async_discovery_pipeline_interleaves_and_coalesces},
-        {"35 discovery typed errors and commit exception cleanup",
+        {"36 discovery typed errors and commit exception cleanup",
          test_35_discovery_typed_errors_and_commit_exception_cleanup},
     }};
 
