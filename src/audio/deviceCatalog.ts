@@ -353,6 +353,15 @@ export interface IpcErrorInfo {
   code: string | null;
   /** Exact spec copy — surface verbatim. */
   message: string;
+  /** Stable plug-in probe context, present only for hosting preflight errors. */
+  node_id?: string;
+  path?: string;
+  fingerprint?: string;
+  probe_status?: string;
+  stage?: string;
+  retryable?: boolean;
+  /** True only when backend persistence made this path unavailable to future loads. */
+  quarantined?: boolean;
 }
 
 /**
@@ -368,11 +377,18 @@ export function parseIpcError(error: unknown): IpcErrorInfo {
         ? error.message
         : String(error);
   try {
-    const parsed = JSON.parse(raw) as { code?: unknown; message?: unknown };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (parsed && typeof parsed.message === "string") {
       return {
         code: typeof parsed.code === "string" ? parsed.code : null,
         message: parsed.message,
+        ...(typeof parsed.node_id === "string" ? { node_id: parsed.node_id } : {}),
+        ...(typeof parsed.path === "string" ? { path: parsed.path } : {}),
+        ...(typeof parsed.fingerprint === "string" ? { fingerprint: parsed.fingerprint } : {}),
+        ...(typeof parsed.probe_status === "string" ? { probe_status: parsed.probe_status } : {}),
+        ...(typeof parsed.stage === "string" ? { stage: parsed.stage } : {}),
+        ...(typeof parsed.retryable === "boolean" ? { retryable: parsed.retryable } : {}),
+        ...(typeof parsed.quarantined === "boolean" ? { quarantined: parsed.quarantined } : {}),
       };
     }
   } catch {

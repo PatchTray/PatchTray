@@ -63,7 +63,7 @@ test("startup restores the active preset canvas before any device is opened", as
     overrides.load_preset = () => {
       (window as any).__PRESET_AUTOLOAD_COUNT__ =
         ((window as any).__PRESET_AUTOLOAD_COUNT__ ?? 0) + 1;
-      return preset;
+      return { graph: preset, apply_error: null };
     };
     overrides.get_plugin_params = () => {
       (window as any).__PRESET_PARAM_SCAN_COUNT__ =
@@ -164,7 +164,7 @@ test("startup autoload stages manual param hydration until the graph apply compl
       active_preset: "Manual",
     });
     overrides.list_presets = () => ["Manual"];
-    overrides.load_preset = () => preset;
+    overrides.load_preset = () => ({ graph: preset, apply_error: null });
   });
 
   await page.reload();

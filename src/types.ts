@@ -55,6 +55,16 @@ export interface PluginMidiCapabilities {
   error?: string;
 }
 
+/** Runtime-only result of VST3 safety preflight/hosting for one canvas node. */
+export interface PluginLoadFailure {
+  status: "error" | "quarantined";
+  code?: string;
+  message: string;
+  probe_status?: string;
+  stage?: string;
+  retryable?: boolean;
+}
+
 export interface MidiChannelFilter {
   /** User-facing MIDI channel numbers. Empty/absent means all channels. */
   channels?: number[];
@@ -648,6 +658,8 @@ export type PatchNodeData = {
   midiActivity?: MidiSourceActivity;
   /** Runtime processor facts. These are never persisted as routing authority. */
   midiCapabilities?: PluginMidiCapabilities;
+  /** Runtime-only hosting failure. Never serialized into a preset graph. */
+  pluginLoadFailure?: PluginLoadFailure;
   /** Commits a user-defined node display name. */
   onRename?: (id: string, label: string) => void;
   onToggleBypass?: (id: string) => void;

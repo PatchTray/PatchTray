@@ -6,6 +6,12 @@ import type { Page } from '@playwright/test';
  */
 export const setupTauriMocks = `(function setupTauriMocks() {
   let mainWindowBackgrounded = false;
+  let pluginQuarantine = [];
+  const pluginPathKey = (path) => String(path || "")
+    .trim()
+    .replaceAll("/", "\\\\")
+    .replace(/\\\\+$/, "")
+    .toLowerCase();
   const setMainWindowBackgrounded = (backgrounded) => {
     mainWindowBackgrounded = backgrounded;
     if (typeof window.__TAURI_MOCK_EMIT__ === "function") {
@@ -149,6 +155,28 @@ export const setupTauriMocks = `(function setupTauriMocks() {
       return null;
     },
     apply_audio_session: () => null,
+    list_plugin_quarantine: () => pluginQuarantine.map((record) => ({ ...record })),
+    set_plugin_quarantine: (args) => {
+      const path = String(args?.path || "").trim();
+      if (!path) return null;
+      const key = pluginPathKey(path);
+      pluginQuarantine = pluginQuarantine.filter((record) => pluginPathKey(record.path) !== key);
+      pluginQuarantine.push({
+        path,
+        fingerprint: "",
+        probe_status: "manual",
+        stage: "",
+        reason: "plugin quarantined for future loads by user",
+        updated_at_ms: Date.now(),
+        manual: true,
+      });
+      return null;
+    },
+    clear_plugin_quarantine: (args) => {
+      const key = pluginPathKey(args?.path);
+      pluginQuarantine = pluginQuarantine.filter((record) => pluginPathKey(record.path) !== key);
+      return null;
+    },
     list_midi_inputs: () => ({
       revision: 1,
       inputs: [
@@ -177,7 +205,7 @@ export const setupTauriMocks = `(function setupTauriMocks() {
       }, 0);
       return null;
     },
-    load_preset: () => '{"nodes":[],"connections":[]}',
+    load_preset: () => ({ graph: '{"nodes":[],"connections":[]}', apply_error: null }),
     list_presets: () => ["Default", "Vocal Chain", "Guitar Rig"],
     delete_preset: () => null,
     rename_preset: () => null,

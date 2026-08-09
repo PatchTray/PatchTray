@@ -58,6 +58,59 @@ void dbg_logf(const char* fmt, ...) {
     dbg_log(buf);
 }
 
+// PatchTray is a continuously-running live host rather than a DAW with a
+// user-controlled transport. VST3 processors still need a real playhead:
+// without one JUCE sends a process context whose project position remains at
+// zero and whose kPlaying flag is never set. Analysis-driven plug-ins can then
+// keep reporting "start playback" even while processBlock receives audio.
+//
+// This callback-scoped shape mirrors JUCE's AudioProcessorPlayer. The pointer
+// exists only while processBlock is running, requires no allocation or lock,
+// and leaves any playhead already installed by a future host path untouched.
+class ScopedLivePlayHead final : private juce::AudioPlayHead {
+public:
+    ScopedLivePlayHead(juce::AudioProcessor& processor,
+                       std::uint64_t block_start_ns,
+                       std::int64_t block_start_samples,
+                       double sample_rate)
+        : processor_(processor),
+          block_start_ns_(block_start_ns),
+          block_start_samples_(block_start_samples),
+          sample_rate_(std::isfinite(sample_rate) && sample_rate > 0.0
+                           ? sample_rate
+                           : 48'000.0),
+          attached_(processor_.getPlayHead() == nullptr) {
+        if (attached_) {
+            processor_.setPlayHead(this);
+        }
+    }
+
+    ~ScopedLivePlayHead() override {
+        if (attached_ && processor_.getPlayHead() == this) {
+            processor_.setPlayHead(nullptr);
+        }
+    }
+
+private:
+    juce::Optional<PositionInfo> getPosition() const override {
+        PositionInfo position;
+        position.setTimeInSamples(block_start_samples_);
+        position.setTimeInSeconds(
+            static_cast<double>(block_start_samples_) / sample_rate_);
+        if (block_start_ns_ != 0) {
+            position.setHostTimeNs(block_start_ns_);
+        }
+        position.setIsPlaying(true);
+        return position;
+    }
+
+    juce::AudioProcessor& processor_;
+    std::uint64_t block_start_ns_{};
+    std::int64_t block_start_samples_{};
+    double sample_rate_{};
+    bool attached_{};
+};
+
 void copy_with_gain(float* dest, const float* source, int numSamples, float gain) noexcept {
     if (dest == nullptr || source == nullptr) {
         return;
@@ -273,6 +326,7 @@ void AudioEngineCallback::set_device_layout(const DeviceIoLayout& layout) noexce
 
 void AudioEngineCallback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
     reset_midi_timing(graph_snapshot_.load(std::memory_order_acquire));
+    transport_sample_position_ = 0;
     const double sr = device != nullptr ? device->getCurrentSampleRate() : 0.0;
     const int bs = device != nullptr ? device->getCurrentBufferSizeSamples() : 0;
     sample_rate_.store(sr, std::memory_order_release);
@@ -433,6 +487,18 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     last_callback_time_ms_.store(static_cast<std::uint64_t>(juce::Time::currentTimeMillis()),
                                  std::memory_order_relaxed);
 
+    // Keep one continuous live-host timeline across graph publications and
+    // transaction-muted blocks. Reset only at the authoritative device-start
+    // lifecycle point above. Saturation is unreachable in practice (millions
+    // of years at audio rates), but avoid signed overflow on hostile input.
+    const auto callback_samples = static_cast<std::int64_t>(std::max(numSamples, 0));
+    if (transport_sample_position_ >
+        std::numeric_limits<std::int64_t>::max() - callback_samples) {
+        transport_sample_position_ = 0;
+    }
+    const auto block_start_samples = transport_sample_position_;
+    transport_sample_position_ += callback_samples;
+
     // --- Diagnostic: log first 10 callbacks, then every 1000th. ---
     // If only #1 logs and then audioDeviceStopped fires, the stream was torn
     // down after a single callback (H4). If callbacks keep flowing past #10,
@@ -506,6 +572,20 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     auto* graph = graph_snapshot_.load(std::memory_order_acquire);
     const bool has_graph = graph != nullptr;
     const bool has_plugin = plugin != nullptr && !plugin->isSuspended();
+    const auto process_sample_rate =
+        sample_rate_.load(std::memory_order_relaxed);
+    std::uint64_t block_start_ns = 0;
+    if (has_graph || has_plugin) {
+        const auto monotonic_now = midi_monotonic_time_ns();
+        block_start_ns = monotonic_now;
+        if (context.hostTimeNs != nullptr) {
+            const auto host_ns = *context.hostTimeNs;
+            const auto distance = host_ns > monotonic_now
+                                      ? host_ns - monotonic_now
+                                      : monotonic_now - host_ns;
+            if (distance <= 60'000'000'000ULL) block_start_ns = host_ns;
+        }
+    }
 
     if (!has_graph && !has_plugin) {
         // Pure bypass mode: copy input to output with input gain applied.
@@ -557,6 +637,9 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
             auto& midi_messages = standalone_midi_buffer_;
             midi_messages.clear();
             try {
+                const ScopedLivePlayHead playhead{
+                    *plugin, block_start_ns, block_start_samples,
+                    process_sample_rate};
                 plugin->processBlock(buffer, midi_messages);
                 if (!midi_buffer_fits_short_message_budget(
                         midi_messages,
@@ -576,18 +659,10 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
 
     if (has_graph) {
         const auto graph_generation = graph->generation;
-        const auto monotonic_now = midi_monotonic_time_ns();
-        std::uint64_t block_start_ns = monotonic_now;
-        if (context.hostTimeNs != nullptr) {
-            const auto host_ns = *context.hostTimeNs;
-            const auto distance = host_ns > monotonic_now ? host_ns - monotonic_now
-                                                          : monotonic_now - host_ns;
-            if (distance <= 60'000'000'000ULL) block_start_ns = host_ns;
-        }
         process_graph(*graph, inputChannelData, numInputChannels,
                       outputChannelData, numOutputChannels, numSamples, input_gain,
-                      block_start_ns,
-                      sample_rate_.load(std::memory_order_relaxed));
+                      block_start_ns, block_start_samples,
+                      process_sample_rate);
         // This is deliberately the final access associated with this graph.
         // A release store proves that this non-reentrant callback has finished
         // every use of this and all older published generations.
@@ -743,9 +818,10 @@ std::uint64_t AudioEngineCallback::completed_callback_count() const noexcept {
 void AudioEngineCallback::process_graph_for_test(GraphSnapshot& graph,
                                                  int numSamples,
                                                  std::uint64_t blockStartNs,
+                                                 std::int64_t blockStartSamples,
                                                  double sampleRate) noexcept {
     process_graph(graph, nullptr, 0, nullptr, 0, numSamples, 1.0f,
-                  blockStartNs, sampleRate);
+                  blockStartNs, blockStartSamples, sampleRate);
 }
 #endif
 
@@ -757,6 +833,7 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                                         int numSamples,
                                         float input_gain,
                                         std::uint64_t block_start_ns,
+                                        std::int64_t block_start_samples,
                                         double sample_rate) noexcept {
     // Graph buffers are allocated off the audio thread. A later device switch
     // may report a larger block than the snapshot was built for; do not let
@@ -1027,6 +1104,9 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                             // the host cannot intercept that native-code misuse
                             // without a JUCE/API fork, so the check below fails
                             // the node at the first observable boundary.
+                            const ScopedLivePlayHead playhead{
+                                *node.plugin, block_start_ns,
+                                block_start_samples, sample_rate};
                             node.plugin->processBlock(out_buf, midi);
                             const auto maximum_returned_bytes =
                                 input_midi_bytes +

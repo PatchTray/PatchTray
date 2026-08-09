@@ -36,8 +36,11 @@ function cloneNode(node: Node<PatchNodeData>): Node<PatchNodeData> {
 }
 
 function cloneNodeData(data: PatchNodeData): PatchNodeData {
+  // Backend quarantine is authoritative runtime state, not user-editable
+  // graph history. Undo/redo must never resurrect a failure after retry.
+  const { pluginLoadFailure: _pluginLoadFailure, ...snapshotData } = data;
   return {
-    ...data,
+    ...snapshotData,
     // Undefined entries keep their identity; grids are copied so later grid
     // edits cannot leak back into an already-stored snapshot.
     paramPages: data.paramPages?.map((page) => (page ? [...page] : page)),

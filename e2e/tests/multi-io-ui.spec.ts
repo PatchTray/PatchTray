@@ -193,7 +193,7 @@ test("an extra input restored from a preset can be deleted", async ({ page }) =>
     connections: [],
   });
   await page.evaluate((preset) => {
-    (window as any).__TAURI_MOCK_OVERRIDE__.load_preset = () => preset;
+    (window as any).__TAURI_MOCK_OVERRIDE__.load_preset = () => ({ graph: preset, apply_error: null });
   }, multiInputPreset);
 
   await page.locator("header select").selectOption("Default");
@@ -237,7 +237,7 @@ test("an out-of-range loaded binding remains visible and blocks Start", async ({
     connections: [],
   });
   await page.evaluate((preset) => {
-    (window as any).__TAURI_MOCK_OVERRIDE__.load_preset = () => preset;
+    (window as any).__TAURI_MOCK_OVERRIDE__.load_preset = () => ({ graph: preset, apply_error: null });
   }, invalidPreset);
 
   await page.locator("header select").selectOption("Default");

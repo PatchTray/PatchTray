@@ -100,7 +100,7 @@ async function bootWithPreset(
       active_preset: "Test",
     });
     overrides.list_presets = () => ["Test"];
-    overrides.load_preset = () => preset;
+    overrides.load_preset = () => ({ graph: preset, apply_error: null });
   }, { preset: pluginPreset(nodes, connections), keybindings: options?.keybindings ?? {}, audioDevice: options?.audioDevice ?? null });
   await page.reload();
   await page.locator("header").waitFor({ state: "visible" });

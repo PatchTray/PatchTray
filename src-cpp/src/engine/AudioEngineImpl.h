@@ -609,6 +609,11 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     // matches session_generation and it no-ops (stale lambda). This makes the
     // non-blocking (fire-and-forget) open/close safe against reuse of the engine.
     std::atomic<std::uint64_t> session_generation{0};
+    // Serializes generation allocation with the graph publication commit
+    // point. Without this lock, a newer control-thread apply can supersede an
+    // older message-thread apply between its final generation load and the
+    // active_graph swap.
+    std::mutex session_generation_mutex;
     // While GET_GRAPH is capturing plugin state, skip 30Hz param polling so the
     // message thread is not flooded with callAsync work that can stall capture.
     std::atomic<bool> graph_capture_pending{false};
@@ -857,6 +862,7 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     std::vector<RetiredGraph> retired_graphs;
     std::uint64_t next_graph_generation{1};
     bool last_graph_apply_succeeded{false};
+    bool last_graph_apply_superseded{false};
     std::string last_graph_error_code;
     std::string last_graph_error_message;
     bool preserve_existing_plugin_instances_for_apply{false};
@@ -1194,7 +1200,9 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     // `max_plugin_nodes` is the entitlement decision made by the licensing
     // layer and revalidated here. It is deliberately required rather than
     // defaulted: a caller that cannot state a limit has not authorized a graph.
-    void set_graph(const std::string& graph_json, std::uint32_t max_plugin_nodes);
+    void set_graph(
+        const std::string& graph_json, std::uint32_t max_plugin_nodes,
+        std::optional<std::uint64_t> expected_session_generation = std::nullopt);
 
     void get_graph();
 
@@ -1229,6 +1237,10 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     // hook's outcome, exactly as the production open applies them.
     std::function<DeviceOpenOutcome(const DeviceOpenParams&, std::uint64_t)>
         test_open_hook;
+    // Runs after candidate construction but immediately before the
+    // generation/publication guard. This deterministically models a newer
+    // control-thread apply arriving at the final commit boundary.
+    std::function<void()> before_graph_publication_for_test;
 #endif
 };
 

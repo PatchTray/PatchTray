@@ -195,6 +195,7 @@ const APPLY_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tauri state managing the C++ AudioEngine instance and background threads.
 pub struct EngineState {
     pub engine: Mutex<cxx::UniquePtr<ffi::AudioEngine>>,
+    pub plugin_probe: crate::plugin_probe::PluginProbeState,
     pub presets_dir: PathBuf,
     /// Single in-flight GET_GRAPH slot: a pending preset save OR a pending
     /// plugin-state capture, never both. Never overwritten — a new request
@@ -226,6 +227,13 @@ pub struct EngineState {
     /// Monotonic source of nonzero correlation IDs for apply commands
     /// (WIN-11). Zero is reserved for legacy/non-correlated commands.
     pub next_command_id: AtomicU64,
+    /// Latest authorized apply intent, reserved before asynchronous VST3
+    /// preflight. An older probe may not enqueue after a newer request starts.
+    pub latest_apply_intent: AtomicU64,
+    /// Makes reserving an intent and the final epoch-check-plus-enqueue linear.
+    /// It is held only for those short synchronous sections, never while a
+    /// plug-in child or native apply is running.
+    pub apply_intent_gate: Mutex<()>,
     /// Monotonic source of nonzero tokens for GET_GRAPH capture waiters.
     /// Zero is reserved (the slot is empty when a capture starts).
     pub next_capture_token: AtomicU64,
@@ -316,6 +324,10 @@ pub struct EngineEventPayload {
 pub struct PendingSave {
     pub name: String,
     pub ui_graph: String,
+    /// Authorized UI plug-in ids whose most recent apply never published.
+    /// Merge must retain their UI state rather than overlaying an older live
+    /// instance captured under the same id and compatible identity.
+    pub unavailable_node_ids: Vec<String>,
 }
 
 /// The single in-flight GET_GRAPH consumer. The engine captures the graph
@@ -510,6 +522,54 @@ pub async fn apply_authorized_session(
         has_pro_license(license),
         capabilities,
     )?;
+    let previous_graph = state
+        .session_request
+        .read()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .map(|request| request.graph.clone());
+    let probes = crate::plugin_probe::required_graph_probes(
+        &request,
+        previous_graph.as_ref(),
+        preserve_plugin_instances,
+        capabilities,
+    )?;
+
+    // Reserve the native request/correlation ID before awaiting the child.
+    // A newer authorized request replaces this intent immediately; the older
+    // child may finish, but it is forbidden from enqueueing stale work.
+    let request_id = allocate_command_id(state);
+    {
+        let _intent = state
+            .apply_intent_gate
+            .lock()
+            .map_err(|error| error.to_string())?;
+        state
+            .latest_apply_intent
+            .store(request_id, Ordering::Release);
+    }
+    // Probe one package at a time so a superseded multi-plug-in preset stops
+    // between children instead of holding the serialized probe gate for the
+    // remainder of a stale N × timeout batch.
+    for probe in probes {
+        let probe_result = state.plugin_probe.preflight(vec![probe]).await;
+        if state.latest_apply_intent.load(Ordering::Acquire) != request_id {
+            return Err(serde_json::json!({
+                "code": "apply_superseded",
+                "message": "a newer apply request superseded this plug-in preflight"
+            })
+            .to_string());
+        }
+        probe_result?;
+    }
+    if state.latest_apply_intent.load(Ordering::Acquire) != request_id {
+        return Err(serde_json::json!({
+            "code": "apply_superseded",
+            "message": "a newer apply request superseded this plug-in preflight"
+        })
+        .to_string());
+    }
+
     let mut payload_value = serde_json::to_value(&request).map_err(|e| e.to_string())?;
     payload_value["preserve_plugin_instances"] = serde_json::Value::Bool(preserve_plugin_instances);
     let payload = serde_json::to_string(&payload_value).map_err(|e| e.to_string())?;
@@ -517,33 +577,48 @@ pub async fn apply_authorized_session(
     // Register BEFORE enqueue so a very fast native completion cannot outrun
     // the waiter (§B1). The capacity-1 channel makes the pump's send
     // non-blocking even if the IPC future was already dropped.
-    let request_id = allocate_command_id(state);
     let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<NativeApplyResult, String>>(1);
-    state
-        .pending_applies
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(
-            request_id,
-            PendingApply {
-                request: Arc::new(request),
-                sender,
-            },
-        );
-
-    if let Err(error) = enqueue_with_id(
-        state,
-        cmd_kind::APPLY_AUDIO_SESSION,
-        request_id,
-        payload,
-        max_plugin_nodes,
-    ) {
-        // Never accepted: remove the waiter so a stray result carrying this
-        // ID cannot resolve it later, and report the enqueue failure now.
-        if let Ok(mut pending) = state.pending_applies.lock() {
-            pending.remove(&request_id);
+    {
+        // Pair the final epoch check with registration/enqueue. A newer apply
+        // either reserves its intent before this section (and supersedes us),
+        // or waits until this request has already been enqueued in order.
+        let _intent = state
+            .apply_intent_gate
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if state.latest_apply_intent.load(Ordering::Acquire) != request_id {
+            return Err(serde_json::json!({
+                "code": "apply_superseded",
+                "message": "a newer apply request superseded this plug-in preflight"
+            })
+            .to_string());
         }
-        return Err(error);
+        state
+            .pending_applies
+            .lock()
+            .map_err(|e| e.to_string())?
+            .insert(
+                request_id,
+                PendingApply {
+                    request: Arc::new(request),
+                    sender,
+                },
+            );
+
+        if let Err(error) = enqueue_with_id(
+            state,
+            cmd_kind::APPLY_AUDIO_SESSION,
+            request_id,
+            payload,
+            max_plugin_nodes,
+        ) {
+            // Never accepted: remove the waiter so a stray result carrying
+            // this ID cannot resolve it later, and report the failure now.
+            if let Ok(mut pending) = state.pending_applies.lock() {
+                pending.remove(&request_id);
+            }
+            return Err(error);
+        }
     }
 
     // No engine, pending-map, settings, or session_request lock is held
@@ -812,6 +887,7 @@ mod tests {
     fn detached_state() -> EngineState {
         EngineState {
             engine: Mutex::new(cxx::UniquePtr::null()),
+            plugin_probe: crate::plugin_probe::PluginProbeState::allow_all_for_tests(),
             presets_dir: PathBuf::new(),
             pending_graph_request: Mutex::new(None),
             event_pump: Mutex::new(None),
@@ -823,6 +899,8 @@ mod tests {
             voicemeeter_observation: RwLock::new(None),
             session_request: RwLock::new(None),
             next_command_id: AtomicU64::new(1),
+            latest_apply_intent: AtomicU64::new(0),
+            apply_intent_gate: Mutex::new(()),
             next_capture_token: AtomicU64::new(1),
             pending_applies: Mutex::new(HashMap::new()),
         }
@@ -1344,6 +1422,7 @@ mod tests {
             .get_or_insert(PendingGraphRequest::Save(PendingSave {
                 name: "orphaned".to_string(),
                 ui_graph: "{}".to_string(),
+                unavailable_node_ids: Vec::new(),
             }));
 
         fail_pending_graph_request(&state);

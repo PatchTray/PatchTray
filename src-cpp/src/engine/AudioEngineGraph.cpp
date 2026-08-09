@@ -39,6 +39,13 @@ struct ValidatedNode {
     juce::MemoryBlock decoded_state;
 };
 
+class GraphApplySuperseded final : public std::exception {
+public:
+    const char* what() const noexcept override {
+        return "a newer apply transaction owns the final session state";
+    }
+};
+
 class AtomicFlagReset final {
 public:
     explicit AtomicFlagReset(std::atomic<bool>& flag) noexcept : flag_(flag) {}
@@ -458,14 +465,24 @@ PluginHandle AudioEngine::Impl::create_plugin_instance(const juce::String& path,
     return hosted;
 }
 
-void AudioEngine::Impl::set_graph(const std::string& graph_json,
-                                  std::uint32_t max_plugin_nodes) {
+void AudioEngine::Impl::set_graph(
+    const std::string& graph_json, std::uint32_t max_plugin_nodes,
+    std::optional<std::uint64_t> expected_session_generation) {
     last_graph_apply_succeeded = false;
+    last_graph_apply_superseded = false;
     last_graph_error_code.clear();
     last_graph_error_message.clear();
     bool graph_published = false;
     bool midi_registry_reconciled = false;
     const auto previous_midi_requests = midi_registry.required_sources();
+    const auto require_current_session_generation = [
+        this, &expected_session_generation] {
+        if (expected_session_generation &&
+            session_generation.load(std::memory_order_acquire) !=
+                *expected_session_generation) {
+            throw GraphApplySuperseded{};
+        }
+    };
     try {
         if (graph_json.size() > safety_limits::kGraphJsonBytes) {
             throw std::runtime_error("graph JSON exceeds 16 MiB");
@@ -990,6 +1007,11 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
                 }
 
                 if (!handle) {
+                    // A newer apply can arrive on the control thread while an
+                    // older candidate is being compiled on the message thread.
+                    // Avoid entering any additional third-party code once this
+                    // candidate has lost publication authority.
+                    require_current_session_generation();
                     juce::String error;
                     handle = create_plugin_instance(node.path, node.num_inputs, node.num_outputs,
                                                     sample_rate, callback_block_size, error);
@@ -998,6 +1020,7 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
                             "plugin node failed: " + key + " - " + error.toStdString());
                     }
                     if (validated.has_state) {
+                        require_current_session_generation();
                         restore_unpublished_plugin_state(
                             handle, validated.decoded_state);
                     }
@@ -1009,6 +1032,7 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
                 // graph still bypasses this instance, so reset it before the
                 // enabled replacement snapshot is published.
                 if (reset_after_bypass) {
+                    require_current_session_generation();
                     dbg_logf("set_graph: resetting re-enabled plugin path=%s",
                              handle->path.toStdString().c_str());
                     handle->instance->reset();
@@ -1167,6 +1191,9 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
             }
         }
         std::vector<EditorCloseRequest> editor_closes;
+        // The block below may reset processors owned by the live graph. Do not
+        // perform those side effects after a newer apply has taken authority.
+        require_current_session_generation();
         {
             std::lock_guard<std::mutex> lock(plugin_mutex);
             if (active_graph) {
@@ -1235,8 +1262,24 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
         const auto generation = next_graph_generation;
         candidate->generation = generation;
 
+#if PATCHTRAY_NATIVE_TESTS
+        if (before_graph_publication_for_test) {
+            before_graph_publication_for_test();
+        }
+#endif
+
         std::unique_ptr<GraphSnapshot> immediately_safe_graph;
         {
+            // This is the authoritative cancellation/publication boundary.
+            // Generation allocation takes the same mutex, so a newer apply can
+            // linearize either before this check (candidate is discarded) or
+            // after the complete active_graph swap, never between them.
+            std::unique_lock<std::mutex> generation_lock(
+                session_generation_mutex, std::defer_lock);
+            if (expected_session_generation) {
+                generation_lock.lock();
+                require_current_session_generation();
+            }
             // Lock order is callback-registration -> plugin ownership (the
             // same order used by standalone publication).  A false callback
             // flag is proof of quiescence only while an asynchronous device
@@ -1353,6 +1396,18 @@ void AudioEngine::Impl::set_graph(const std::string& graph_json,
         }
         midi_registry.set_required_sources(candidate_midi_requests);
         publish_midi_catalog_and_states();
+    } catch (const GraphApplySuperseded& error) {
+        last_graph_apply_superseded = true;
+        last_graph_error_code = apply_result_code::kApplySuperseded;
+        last_graph_error_message = error.what();
+        if (midi_registry_reconciled) {
+            try {
+                midi_registry.set_required_sources(previous_midi_requests);
+            } catch (...) {
+            }
+        }
+        dbg_logf("set_graph: candidate superseded before publication: %s",
+                 error.what());
     } catch (const std::exception& error) {
         const std::string message = error.what();
         if (!graph_published) {

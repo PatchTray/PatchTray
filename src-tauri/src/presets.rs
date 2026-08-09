@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Windows-illegal filename characters. Display names may include these (e.g. `|`
@@ -216,7 +217,29 @@ pub fn vst3_node_count(graph_json: &str) -> Result<usize, String> {
         .unwrap_or_default())
 }
 
-pub fn merge_ui_graph(engine_graph: &str, ui_graph: &str) -> Result<String, String> {
+/// True only when native capture and the authorized UI graph describe the
+/// same audio processor slot. A matching id alone is insufficient: reusing an
+/// id for another plug-in or channel profile must never transplant the prior
+/// processor's opaque state into the replacement.
+fn compatible_audio_node_identity(
+    engine_node: &serde_json::Value,
+    ui_node: &serde_json::Value,
+) -> bool {
+    let engine_kind = engine_node.get("type").and_then(serde_json::Value::as_str);
+    let ui_kind = ui_node.get("type").and_then(serde_json::Value::as_str);
+    engine_node.get("id") == ui_node.get("id")
+        && engine_kind == ui_kind
+        && matches!(ui_kind, Some("input" | "plugin" | "output"))
+        && engine_node.get("num_inputs") == ui_node.get("num_inputs")
+        && engine_node.get("num_outputs") == ui_node.get("num_outputs")
+        && (ui_kind != Some("plugin") || engine_node.get("path") == ui_node.get("path"))
+}
+
+pub fn merge_ui_graph(
+    engine_graph: &str,
+    ui_graph: &str,
+    unavailable_node_ids: &[String],
+) -> Result<String, String> {
     let mut engine: serde_json::Value =
         serde_json::from_str(engine_graph).map_err(|e| e.to_string())?;
     let mut ui: serde_json::Value = serde_json::from_str(ui_graph).map_err(|e| e.to_string())?;
@@ -228,113 +251,54 @@ pub fn merge_ui_graph(engine_graph: &str, ui_graph: &str) -> Result<String, Stri
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let engine_nodes = engine
+        .get("nodes")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let unavailable_node_ids = unavailable_node_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
 
     if let Some(affinity) = ui.get("device_affinity").cloned() {
         engine["device_affinity"] = affinity;
     }
 
-    if let Some(nodes) = engine.get_mut("nodes").and_then(|v| v.as_array_mut()) {
-        for node in nodes.iter_mut() {
-            let id = node.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-            if let Some(ui_node) = ui_nodes
+    // UI membership and identity are authoritative. Build the saved node list
+    // from the authorized UI graph so an engine-only node cannot be resurrected
+    // after deletion. The only native field overlaid is freshly captured
+    // opaque plug-in state, and only for an exact compatible live identity.
+    // Explicitly unavailable nodes retain the UI state verbatim because native
+    // still represents an older committed instance with the same id/path.
+    let mut merged_nodes = ui_nodes.clone();
+    for ui_node in &mut merged_nodes {
+        let id = ui_node
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if ui_node.get("type").and_then(serde_json::Value::as_str) == Some("plugin")
+            && !unavailable_node_ids.contains(id)
+        {
+            if let Some(engine_node) = engine_nodes
                 .iter()
-                .find(|candidate| candidate.get("id").and_then(|v| v.as_str()) == Some(id))
+                .find(|engine_node| compatible_audio_node_identity(engine_node, ui_node))
             {
-                if let Some(x) = ui_node.get("x").cloned() {
-                    node["x"] = x;
-                }
-                if let Some(y) = ui_node.get("y").cloned() {
-                    node["y"] = y;
-                }
-                if let Some(port_type) = ui_node.get("portType").cloned() {
-                    node["portType"] = port_type;
-                }
-                if let Some(selected_channels) = ui_node.get("selectedChannels").cloned() {
-                    node["selectedChannels"] = selected_channels;
-                }
-                if let Some(device_binding) = ui_node.get("device_binding").cloned() {
-                    node["device_binding"] = device_binding;
-                }
-                if let Some(param_pages) = ui_node.get("paramPages").cloned() {
-                    node["paramPages"] = param_pages;
-                }
-                if let Some(param_grid) = ui_node.get("paramGrid").cloned() {
-                    node["paramGrid"] = param_grid;
-                }
-                if let Some(page_count) = ui_node.get("pageCount").cloned() {
-                    node["pageCount"] = page_count;
-                }
-                if let Some(plugin_label) = ui_node.get("pluginLabel").cloned() {
-                    node["pluginLabel"] = plugin_label;
-                }
-                if let Some(label) = ui_node.get("label").cloned() {
-                    node["label"] = label;
-                }
-                if node.get("type").and_then(|v| v.as_str()) == Some("midi_input") {
-                    if let Some(midi_binding) = ui_node.get("midi_binding").cloned() {
-                        node["midi_binding"] = midi_binding;
-                    }
-                }
-                if let Some(current_page) = ui_node.get("currentPage").cloned() {
-                    node["currentPage"] = current_page;
-                }
-                if let Some(collapsed) = ui_node.get("collapsed").cloned() {
-                    node["collapsed"] = collapsed;
-                }
-                if let Some(configure_mode) = ui_node.get("configureMode").cloned() {
-                    node["configureMode"] = configure_mode;
+                if let Some(state) = engine_node.get("state").and_then(serde_json::Value::as_str) {
+                    ui_node["state"] = serde_json::Value::String(state.to_string());
                 }
             }
-            // Hard five-page model applied to every merged node (UI-sourced or
-            // stale engine-captured fields alike).
-            clamp_param_page_fields(node);
         }
-
-        // Native capture may omit MIDI source nodes because their binding and
-        // layout are UI/preset state. Retain those nodes verbatim unless native
-        // already returned the same id.
-        let engine_ids = nodes
-            .iter()
-            .filter_map(|node| node.get("id").and_then(|value| value.as_str()))
-            .map(str::to_owned)
-            .collect::<std::collections::HashSet<_>>();
-        nodes.extend(
-            ui_nodes
-                .iter()
-                .filter(|node| {
-                    node.get("type").and_then(|value| value.as_str()) == Some("midi_input")
-                })
-                .filter(|node| {
-                    node.get("id")
-                        .and_then(|value| value.as_str())
-                        .is_some_and(|id| !engine_ids.contains(id))
-                })
-                .cloned(),
-        );
+        clamp_param_page_fields(ui_node);
     }
+    engine["nodes"] = serde_json::Value::Array(merged_nodes);
 
-    // Engine capture remains authoritative for audio topology. MIDI routes are
-    // UI-owned persisted intent, so replace the captured MIDI subset with the
-    // current typed UI routes (including filters).
-    let ui_midi_connections = ui
-        .get("connections")
-        .and_then(|value| value.as_array())
-        .into_iter()
-        .flatten()
-        .filter(|connection| {
-            connection.get("kind").and_then(|value| value.as_str()) == Some("midi")
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if let Some(connections) = engine
-        .get_mut("connections")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        connections.retain(|connection| {
-            connection.get("kind").and_then(|value| value.as_str()) != Some("midi")
-        });
-        connections.extend(ui_midi_connections);
-    }
+    // Connections are desired UI intent, not processor state. Keeping native
+    // capture here creates a race with the frontend's debounced live apply: a
+    // save can otherwise resurrect the previous route. The UI graph has
+    // already crossed the complete authorization gate, so persist its typed
+    // audio and MIDI topology as a unit.
+    engine["connections"] = ui["connections"].clone();
 
     format_preset_json(engine)
 }
@@ -347,7 +311,7 @@ mod tests {
     fn merge_injects_schema_url() {
         let engine = r#"{"nodes":[{"id":"asio-input","type":"input"}],"connections":[],"latency_samples":64}"#;
         let ui = r#"{"nodes":[{"id":"asio-input","type":"input","x":10,"y":20}],"connections":[]}"#;
-        let out = merge_ui_graph(engine, ui).expect("merge");
+        let out = merge_ui_graph(engine, ui, &[]).expect("merge");
         assert!(out.contains(PRESET_SCHEMA_URL));
         assert!(out.contains("\"$schema\""));
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -359,8 +323,8 @@ mod tests {
     #[test]
     fn merge_ui_graph_merges_plugin_label() {
         let engine = r#"{"nodes":[{"id":"plugin-1","type":"plugin","path":"C:/x/MyPlugin.vst3"}],"connections":[],"latency_samples":0}"#;
-        let ui = r#"{"nodes":[{"id":"plugin-1","type":"plugin","x":10,"y":20,"pluginLabel":"My Cool Plugin"}],"connections":[]}"#;
-        let out = merge_ui_graph(engine, ui).expect("merge");
+        let ui = r#"{"nodes":[{"id":"plugin-1","type":"plugin","path":"C:/x/MyPlugin.vst3","x":10,"y":20,"pluginLabel":"My Cool Plugin"}],"connections":[]}"#;
+        let out = merge_ui_graph(engine, ui, &[]).expect("merge");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["nodes"][0]["pluginLabel"], "My Cool Plugin");
         assert_eq!(v["nodes"][0]["x"], 10.0);
@@ -370,8 +334,8 @@ mod tests {
     #[test]
     fn merge_ui_graph_merges_io_node_label() {
         let engine = r#"{"nodes":[{"id":"asio-input","type":"input","num_inputs":0,"num_outputs":2}],"connections":[],"latency_samples":64}"#;
-        let ui = r#"{"nodes":[{"id":"asio-input","type":"input","x":10,"y":20,"label":"Main Interface In"}],"connections":[]}"#;
-        let out = merge_ui_graph(engine, ui).expect("merge");
+        let ui = r#"{"nodes":[{"id":"asio-input","type":"input","num_inputs":0,"num_outputs":2,"x":10,"y":20,"label":"Main Interface In"}],"connections":[]}"#;
+        let out = merge_ui_graph(engine, ui, &[]).expect("merge");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["nodes"][0]["label"], "Main Interface In");
         assert_eq!(v["nodes"][0]["x"], 10.0);
@@ -396,7 +360,7 @@ mod tests {
             "nodes": [],
             "connections": []
         }"#;
-        let out = merge_ui_graph(engine, ui).expect("merge");
+        let out = merge_ui_graph(engine, ui, &[]).expect("merge");
         let value: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(value["schema_version"], PRESET_SCHEMA_VERSION);
         assert_eq!(value["device_affinity"]["layout_fingerprint"], "layout-a");
@@ -480,7 +444,7 @@ mod tests {
         .to_string();
 
         let merged: serde_json::Value =
-            serde_json::from_str(&merge_ui_graph(engine, &ui).expect("merge")).unwrap();
+            serde_json::from_str(&merge_ui_graph(engine, &ui, &[]).expect("merge")).unwrap();
         let node = &merged["nodes"][0];
         let merged_pages = node["paramPages"].as_array().unwrap();
         assert_eq!(merged_pages.len(), MAX_PARAM_PAGES as usize);
@@ -506,7 +470,7 @@ mod tests {
         .to_string();
 
         let merged: serde_json::Value =
-            serde_json::from_str(&merge_ui_graph(engine, &ui).expect("merge")).unwrap();
+            serde_json::from_str(&merge_ui_graph(engine, &ui, &[]).expect("merge")).unwrap();
         let node = &merged["nodes"][0];
         assert!(node["paramPages"][0].is_null());
         assert_eq!(
@@ -532,7 +496,7 @@ mod tests {
         .to_string();
 
         let merged: serde_json::Value =
-            serde_json::from_str(&merge_ui_graph(engine, &ui).expect("merge")).unwrap();
+            serde_json::from_str(&merge_ui_graph(engine, &ui, &[]).expect("merge")).unwrap();
         assert_eq!(merged["nodes"][0]["pageCount"], 1);
         assert_eq!(merged["nodes"][0]["currentPage"], 0);
     }
@@ -542,6 +506,7 @@ mod tests {
         let engine = serde_json::json!({
             "nodes": [{
                 "id": "plugin-1", "type": "plugin", "path": "C:/Real.vst3",
+                "num_inputs": 2, "num_outputs": 2,
                 "state": "native-state", "accepts_midi": true
             }],
             "connections": []
@@ -556,7 +521,8 @@ mod tests {
                     }
                 },
                 {
-                    "id": "plugin-1", "type": "plugin", "path": "C:/Fake.vst3",
+                    "id": "plugin-1", "type": "plugin", "path": "C:/Real.vst3",
+                    "num_inputs": 2, "num_outputs": 2,
                     "state": "ui-state", "x": 90, "y": 91
                 }
             ],
@@ -568,7 +534,7 @@ mod tests {
         .to_string();
 
         let merged: serde_json::Value =
-            serde_json::from_str(&merge_ui_graph(&engine, &ui).expect("merge")).unwrap();
+            serde_json::from_str(&merge_ui_graph(&engine, &ui, &[]).expect("merge")).unwrap();
         let plugin = merged["nodes"]
             .as_array()
             .unwrap()
@@ -593,5 +559,187 @@ mod tests {
             merged["connections"][0]["filter"]["channels"],
             serde_json::json!([1, 16])
         );
+    }
+
+    #[test]
+    fn merge_preserves_ui_only_failed_plugin_and_its_audio_topology() {
+        let engine = serde_json::json!({
+            "nodes": [
+                {"id":"in","type":"input","num_inputs":0,"num_outputs":2},
+                {"id":"out","type":"output","num_inputs":2,"num_outputs":0}
+            ],
+            "connections": [
+                {"kind":"audio","source":"in","source_channel":0,
+                 "target":"out","target_channel":0}
+            ],
+            "latency_samples": 0
+        })
+        .to_string();
+        let ui = serde_json::json!({
+            "nodes": [
+                {"id":"in","type":"input","num_inputs":0,"num_outputs":2},
+                {"id":"failed","type":"plugin","path":"C:/Unsafe.vst3",
+                 "state":"saved-state","num_inputs":2,"num_outputs":2,"x":300,"y":100},
+                {"id":"out","type":"output","num_inputs":2,"num_outputs":0}
+            ],
+            "connections": [
+                {"kind":"audio","source":"in","source_channel":0,
+                 "target":"failed","target_channel":0},
+                {"kind":"audio","source":"failed","source_channel":0,
+                 "target":"out","target_channel":0}
+            ]
+        })
+        .to_string();
+
+        let merged: serde_json::Value =
+            serde_json::from_str(&merge_ui_graph(&engine, &ui, &[]).expect("merge")).unwrap();
+        let nodes = merged["nodes"].as_array().unwrap();
+        let failed = nodes
+            .iter()
+            .find(|node| node["id"] == "failed")
+            .expect("failed node retained");
+        assert_eq!(failed["path"], "C:/Unsafe.vst3");
+        assert_eq!(failed["state"], "saved-state");
+        assert_eq!(failed["x"], 300);
+        assert_eq!(merged["connections"].as_array().unwrap().len(), 2);
+        assert!(merged["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|connection| connection["target"] != "out" || connection["source"] == "failed"));
+    }
+
+    #[test]
+    fn merge_same_id_changed_path_keeps_ui_state_and_audio_topology() {
+        let engine = serde_json::json!({
+            "nodes": [
+                {"id":"in","type":"input","num_inputs":0,"num_outputs":2},
+                {"id":"slot","type":"plugin","path":"C:/Old.vst3",
+                 "state":"old-native-state","num_inputs":2,"num_outputs":2},
+                {"id":"out","type":"output","num_inputs":2,"num_outputs":0}
+            ],
+            "connections": [{"kind":"audio","source":"in","source_channel":0,
+                              "target":"out","target_channel":0}]
+        })
+        .to_string();
+        let ui = serde_json::json!({
+            "nodes": [
+                {"id":"in","type":"input","num_inputs":0,"num_outputs":2},
+                {"id":"slot","type":"plugin","path":"C:/Replacement.vst3",
+                 "state":"replacement-ui-state","num_inputs":2,"num_outputs":2},
+                {"id":"out","type":"output","num_inputs":2,"num_outputs":0}
+            ],
+            "connections": [
+                {"kind":"audio","source":"in","source_channel":0,
+                 "target":"slot","target_channel":0},
+                {"kind":"audio","source":"slot","source_channel":0,
+                 "target":"out","target_channel":0}
+            ]
+        })
+        .to_string();
+
+        let merged: serde_json::Value =
+            serde_json::from_str(&merge_ui_graph(&engine, &ui, &[]).expect("merge")).unwrap();
+        let slot = merged["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == "slot")
+            .unwrap();
+        assert_eq!(slot["path"], "C:/Replacement.vst3");
+        assert_eq!(slot["state"], "replacement-ui-state");
+        assert_eq!(merged["connections"].as_array().unwrap().len(), 2);
+        assert!(merged["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|connection| connection["target"] == "slot"));
+    }
+
+    #[test]
+    fn merge_same_identity_unavailable_keeps_ui_state_and_audio_topology() {
+        let engine = serde_json::json!({
+            "nodes": [
+                {"id":"in","type":"input","num_inputs":0,"num_outputs":2},
+                {"id":"slot","type":"plugin","path":"C:/Unsafe.vst3",
+                 "state":"old-native-state","num_inputs":2,"num_outputs":2},
+                {"id":"out","type":"output","num_inputs":2,"num_outputs":0}
+            ],
+            "connections": [{"kind":"audio","source":"in","source_channel":0,
+                              "target":"out","target_channel":0}]
+        })
+        .to_string();
+        let ui = serde_json::json!({
+            "nodes": [
+                {"id":"in","type":"input","num_inputs":0,"num_outputs":2},
+                {"id":"slot","type":"plugin","path":"C:/Unsafe.vst3",
+                 "state":"desired-ui-state","num_inputs":2,"num_outputs":2},
+                {"id":"out","type":"output","num_inputs":2,"num_outputs":0}
+            ],
+            "connections": [
+                {"kind":"audio","source":"in","source_channel":0,
+                 "target":"slot","target_channel":0},
+                {"kind":"audio","source":"slot","source_channel":0,
+                 "target":"out","target_channel":0}
+            ]
+        })
+        .to_string();
+        let unavailable = vec!["slot".to_string()];
+
+        let merged: serde_json::Value =
+            serde_json::from_str(&merge_ui_graph(&engine, &ui, &unavailable).expect("merge"))
+                .unwrap();
+        let slot = merged["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == "slot")
+            .unwrap();
+        assert_eq!(slot["state"], "desired-ui-state");
+        assert_eq!(merged["connections"].as_array().unwrap().len(), 2);
+        assert!(merged["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|connection| connection["target"] == "slot"));
+    }
+
+    #[test]
+    fn merge_drops_engine_only_stale_node() {
+        let engine = serde_json::json!({
+            "nodes": [
+                {"id":"in","type":"input","num_inputs":0,"num_outputs":2},
+                {"id":"stale","type":"plugin","path":"C:/Stale.vst3",
+                 "state":"native-state","num_inputs":2,"num_outputs":2},
+                {"id":"out","type":"output","num_inputs":2,"num_outputs":0}
+            ],
+            "connections": [
+                {"kind":"audio","source":"in","source_channel":0,
+                 "target":"stale","target_channel":0},
+                {"kind":"audio","source":"stale","source_channel":0,
+                 "target":"out","target_channel":0}
+            ]
+        })
+        .to_string();
+        let ui = serde_json::json!({
+            "nodes": [
+                {"id":"in","type":"input","num_inputs":0,"num_outputs":2},
+                {"id":"out","type":"output","num_inputs":2,"num_outputs":0}
+            ],
+            "connections": [{"kind":"audio","source":"in","source_channel":0,
+                              "target":"out","target_channel":0}]
+        })
+        .to_string();
+
+        let merged: serde_json::Value =
+            serde_json::from_str(&merge_ui_graph(&engine, &ui, &[]).expect("merge")).unwrap();
+        assert!(merged["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| node["id"] != "stale"));
+        assert_eq!(merged["connections"].as_array().unwrap().len(), 1);
+        assert_eq!(merged["connections"][0]["source"], "in");
+        assert_eq!(merged["connections"][0]["target"], "out");
     }
 }
