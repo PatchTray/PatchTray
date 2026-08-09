@@ -110,6 +110,8 @@ function midiCapabilitiesEqual(a: PluginMidiCapabilities, b: PluginMidiCapabilit
   );
 }
 
+const PENDING_PLUGIN_MIDI_CAPABILITIES: PluginMidiCapabilities = { status: "pending" };
+
 function midiInputDescriptorsEqual(a: MidiInputDescriptor[], b: MidiInputDescriptor[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -458,6 +460,17 @@ export function useEngineEvents({
           error?: string;
         }>(message);
         if (parsed?.node_id) {
+          // Kind-22 is asynchronous and can arrive after deletion or node-ID
+          // reuse. Snapshot the currently hosted plugin identity before the
+          // React state update, then re-check both type and path inside the
+          // functional updater. The native payload has no generation token,
+          // so path is the strongest identity discriminator available for a
+          // replacement that deliberately retains its graph node ID.
+          const currentPlugin = nodesRef.current.find(
+            (node) => node.id === parsed.node_id && node.data.type === "plugin",
+          );
+          if (!currentPlugin) return;
+          const expectedPluginPath = currentPlugin.data.path;
           const nextCapabilities: PluginMidiCapabilities = {
             status: parsed.error ? "error" : "ready",
             accepts_midi: parsed.accepts_midi === true,
@@ -469,7 +482,11 @@ export function useEngineEvents({
           setNodes((nodes) => {
             let changed = false;
             const next = nodes.map((node) => {
-              if (node.id !== parsed.node_id) return node;
+              if (
+                node.id !== parsed.node_id ||
+                node.data.type !== "plugin" ||
+                node.data.path !== expectedPluginPath
+              ) return node;
               const current = node.data.midiCapabilities;
               if (current && midiCapabilitiesEqual(current, nextCapabilities)) return node;
               changed = true;
@@ -555,17 +572,34 @@ export function useEngineEvents({
         // do not recreate a request/error entry for a node that no longer
         // exists (or whose id was reused by a non-plugin node).
         if (!target || target.data.type !== "plugin") return;
+        const invalidatedPluginPath = target.data.path;
         for (const parameter of target.data.params ?? []) {
           parameterStore.remove(`${nodeId}:${parameter.id}`);
         }
         setNodes((nodes) => {
           let changed = false;
           const next = nodes.map((node) => {
-            if (node.id !== nodeId || node.data.type !== "plugin" || !node.data.params) {
+            if (
+              node.id !== nodeId ||
+              node.data.type !== "plugin" ||
+              node.data.path !== invalidatedPluginPath
+            ) {
               return node;
             }
+            const paramsAlreadyClear = node.data.params === undefined;
+            const capabilitiesAlreadyPending =
+              node.data.midiCapabilities !== undefined &&
+              midiCapabilitiesEqual(node.data.midiCapabilities, PENDING_PLUGIN_MIDI_CAPABILITIES);
+            if (paramsAlreadyClear && capabilitiesAlreadyPending) return node;
             changed = true;
-            return { ...node, data: { ...node.data, params: undefined } };
+            return {
+              ...node,
+              data: {
+                ...node.data,
+                params: undefined,
+                midiCapabilities: PENDING_PLUGIN_MIDI_CAPABILITIES,
+              },
+            };
           });
           return changed ? next : nodes;
         });

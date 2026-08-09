@@ -13,6 +13,7 @@
  */
 
 import { emitMockEvent, expect, test } from "../fixtures/browser.fixture";
+import { getMockInvokeLog } from "../mocks/tauri-ipc";
 import type { Locator, Page } from "@playwright/test";
 
 const REAEQ_PATH = "C:\\VST3\\ReaEQ.vst3";
@@ -94,6 +95,29 @@ const pluginNode = (page: Page) => page.locator('.react-flow__node[data-id="pres
 const pluginSummary = (page: Page) => pluginNode(page).locator("[data-node-summary]");
 const pluginPrimary = (page: Page) => pluginSummary(page).locator("[data-semantic-node-primary]");
 const viewport = (page: Page) => page.locator(".react-flow__viewport");
+
+function overviewKnob(isHydrated: boolean) {
+  return {
+    id: 41,
+    title: "overview gain",
+    shortTitle: "gain",
+    units: "dB",
+    defaultValueNormalized: 0.5,
+    currentValueNormalized: 0.5,
+    stepCount: 0,
+    unitId: 0,
+    unitName: "dB",
+    flags: 0,
+    widgetType: "Knob",
+    taper: "Linear",
+    discreteOptions: [],
+    currentValuePlain: "0.0",
+    isModulated: false,
+    modDepth: 0,
+    isCurated: true,
+    isHydrated,
+  };
+}
 
 async function viewportScale(page: Page): Promise<number | null> {
   return viewport(page).evaluate((el) => {
@@ -513,6 +537,62 @@ test("selecting an overview summary opens a readable inspector with one action r
     };
   });
   expect(actionLayout).toEqual({ fits: true, flexWrap: "nowrap", centerSpread: 0 });
+});
+
+test("overview inspector surfaces targeted hydration failure and retries the partial parameter", async ({ page }) => {
+  await bootWithPreset(page);
+  await settleViewport(page);
+  await zoomToOverview(page);
+  await pluginPrimary(page).click();
+
+  const inspector = page.locator('[data-node-inspector][data-node-id="preset-plugin-a"]');
+  await expect(inspector).toBeVisible();
+  await emitMockEvent(page, "plugin-params", {
+    kind: 13,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin-a",
+      params: [overviewKnob(false)],
+    }),
+  });
+
+  const targetedRequestCount = async () => {
+    const log = await getMockInvokeLog(page);
+    return log.filter((entry) =>
+      entry.cmd === "get_plugin_params" &&
+      entry.args?.nodeId === "preset-plugin-a" &&
+      JSON.stringify(entry.args?.hydrateParamIds) === "[41]"
+    ).length;
+  };
+  await expect(inspector.locator('[data-param-slot-status="loading"]')).toBeVisible();
+  await expect.poll(targetedRequestCount).toBe(1);
+
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin-a",
+      status: "error",
+      error: "targeted hydration failed",
+    }),
+  });
+
+  const unavailable = inspector.locator('[data-param-slot-status="unavailable"]');
+  await expect(unavailable).toContainText("parameter unavailable");
+  await unavailable.getByRole("button", { name: "retry loading overview gain in inspector" }).click();
+  await expect(inspector.locator('[data-param-slot-status="loading"]')).toBeVisible();
+  await expect.poll(targetedRequestCount).toBe(2);
+
+  await emitMockEvent(page, "plugin-params", {
+    kind: 13,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin-a",
+      params: [overviewKnob(true)],
+    }),
+  });
+  await expect(inspector.locator('[data-param-slot-status]')).toHaveCount(0);
+  await expect(inspector.getByRole("slider", { name: "overview gain" })).toBeVisible();
 });
 
 test("returning above 60% restores inline detail semantics and clears stale inspector state", async ({ page }) => {

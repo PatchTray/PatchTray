@@ -47,6 +47,44 @@ const pendingHydrationIds = new Map<string, Set<number>>();
 const hydratedIds = new Map<string, Set<number>>();
 
 /**
+ * Identity token for invoke promises that may settle after a node has been
+ * removed or replaced under the same graph ID. Only nodes with an unresolved
+ * transport promise retain a token, so delete/undo churn cannot grow these
+ * maps for the lifetime of the application.
+ */
+let nextInvokeGeneration = 1;
+const invokeGenerations = new Map<string, number>();
+const activeInvokeCounts = new Map<string, number>();
+
+function beginInvokeGeneration(nodeId: string): number {
+  const generation = invokeGenerations.get(nodeId) ?? 0;
+  activeInvokeCounts.set(nodeId, (activeInvokeCounts.get(nodeId) ?? 0) + 1);
+  return generation;
+}
+
+function invokeGenerationIsCurrent(nodeId: string, generation: number): boolean {
+  return (invokeGenerations.get(nodeId) ?? 0) === generation;
+}
+
+function finishInvokeGeneration(nodeId: string): void {
+  const count = activeInvokeCounts.get(nodeId) ?? 0;
+  if (count > 1) {
+    activeInvokeCounts.set(nodeId, count - 1);
+    return;
+  }
+  activeInvokeCounts.delete(nodeId);
+  invokeGenerations.delete(nodeId);
+}
+
+function invalidateActiveInvokeGeneration(nodeId: string): void {
+  if ((activeInvokeCounts.get(nodeId) ?? 0) > 0) {
+    invokeGenerations.set(nodeId, nextInvokeGeneration++);
+  } else {
+    invokeGenerations.delete(nodeId);
+  }
+}
+
+/**
  * Staged per-node parameter requests for a preset load that has not yet been
  * applied by the engine. Preset loads must issue ZERO `get_plugin_params`
  * invokes before the `audio session transaction applied:` (kind-2) signal,
@@ -190,12 +228,18 @@ export async function requestPluginParams(nodeId: string, hydrateParamIds?: numb
     // Discovery lifecycle flips to pending synchronously with the real
     // invoke; deduped no-op calls return above without a transition.
     setPluginParamDiscoveryPending(nodeId);
+    const invokeGeneration = beginInvokeGeneration(nodeId);
     try {
       await invoke("get_plugin_params", { nodeId });
     } catch (error) {
-      endCatalogRequest(nodeId);
-      setPluginParamDiscoveryError(nodeId, errorMessage(error));
+      if (invokeGenerationIsCurrent(nodeId, invokeGeneration)) {
+        endCatalogRequest(nodeId);
+        if (hasCatalogRequest(nodeId)) setPluginParamDiscoveryPending(nodeId);
+        else setPluginParamDiscoveryError(nodeId, errorMessage(error));
+      }
       throw error;
+    } finally {
+      finishInvokeGeneration(nodeId);
     }
     return;
   }
@@ -208,13 +252,19 @@ export async function requestPluginParams(nodeId: string, hydrateParamIds?: numb
   addPendingHydration(nodeId, missing);
   beginCatalogRequest(nodeId);
   setPluginParamDiscoveryPending(nodeId);
+  const invokeGeneration = beginInvokeGeneration(nodeId);
   try {
     await invoke("get_plugin_params", { nodeId, hydrateParamIds: missing });
   } catch (error) {
-    removePendingHydration(nodeId, missing);
-    endCatalogRequest(nodeId);
-    setPluginParamDiscoveryError(nodeId, errorMessage(error));
+    if (invokeGenerationIsCurrent(nodeId, invokeGeneration)) {
+      removePendingHydration(nodeId, missing);
+      endCatalogRequest(nodeId);
+      if (hasCatalogRequest(nodeId)) setPluginParamDiscoveryPending(nodeId);
+      else setPluginParamDiscoveryError(nodeId, errorMessage(error));
+    }
     throw error;
+  } finally {
+    finishInvokeGeneration(nodeId);
   }
 }
 
@@ -226,6 +276,7 @@ export async function requestPluginParams(nodeId: string, hydrateParamIds?: numb
  * with exactly the IDs the engine confirmed as hydrated (isHydrated=true).
  */
 export function markPluginParamsReceived(nodeId: string, params: ParamDescriptor[]): void {
+  invalidateActiveInvokeGeneration(nodeId);
   catalogRequestsInFlight.delete(nodeId);
   // Kind-13 always carries the full catalog, so it terminates every targeted
   // hydration request for this node, including an unknown/removed ParamID
@@ -257,6 +308,7 @@ export function markPluginParamsReceived(nodeId: string, params: ParamDescriptor
  * need not be re-requested.
  */
 export function markPluginParamsNativeFailed(nodeId: string, error: string): void {
+  invalidateActiveInvokeGeneration(nodeId);
   catalogRequestsInFlight.delete(nodeId);
   pendingHydrationIds.delete(nodeId);
   setPluginParamDiscoveryError(nodeId, error);
@@ -270,6 +322,7 @@ export function markPluginParamsNativeFailed(nodeId: string, error: string): voi
  */
 export function markPluginParamsInvalidated(nodeId: string): boolean {
   const hasStagedReplacementRequest = stagedPresetRequests.has(nodeId);
+  invalidateActiveInvokeGeneration(nodeId);
   catalogRequestsInFlight.delete(nodeId);
   pendingHydrationIds.delete(nodeId);
   hydratedIds.delete(nodeId);
@@ -293,6 +346,9 @@ export function markPluginParamsInvalidated(nodeId: string): boolean {
  */
 export function resetPluginParamRequestState(nodeIds?: Iterable<string>): void {
   if (nodeIds === undefined) {
+    for (const nodeId of activeInvokeCounts.keys()) {
+      invalidateActiveInvokeGeneration(nodeId);
+    }
     catalogRequestsInFlight.clear();
     pendingHydrationIds.clear();
     hydratedIds.clear();
@@ -302,6 +358,7 @@ export function resetPluginParamRequestState(nodeIds?: Iterable<string>): void {
   }
   const ids = Array.from(nodeIds);
   for (const nodeId of ids) {
+    invalidateActiveInvokeGeneration(nodeId);
     catalogRequestsInFlight.delete(nodeId);
     pendingHydrationIds.delete(nodeId);
     hydratedIds.delete(nodeId);

@@ -153,6 +153,35 @@ test("exact identity, status/activity text, capability port, and MIDI edge treat
   await expect(midi.getByText("dropped 2 messages")).toBeVisible();
 });
 
+test("plugin invalidation clears stale MIDI capabilities before replacement discovery", async ({ page }) => {
+  await resetZoomToEdit(page);
+  const plugin = page.locator('.react-flow__node[data-id="plugin"]');
+  const midiPort = plugin.locator('[data-edit-plugin-midi-port] [data-midi-port-visual]');
+  await expect(midiPort).toHaveCount(0);
+
+  await emitMockEvent(page, "engine-event", {
+    kind: 22,
+    code: 0,
+    message: JSON.stringify({ node_id: "plugin", accepts_midi: true, produces_midi: false }),
+  });
+  await expect(midiPort).toBeVisible();
+
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({ node_id: "plugin", status: "invalidated" }),
+  });
+  await expect(midiPort).toHaveCount(0);
+
+  // A capability result for the replacement reconciles the pending state.
+  await emitMockEvent(page, "engine-event", {
+    kind: 22,
+    code: 0,
+    message: JSON.stringify({ node_id: "plugin", accepts_midi: true, produces_midi: false }),
+  });
+  await expect(midiPort).toBeVisible();
+});
+
 test("MIDI edge channel dialog traps focus, owns shortcuts, closes on Escape, and restores focus", async ({ page }) => {
   await emitMockEvent(page, "engine-event", {
     kind: 22,

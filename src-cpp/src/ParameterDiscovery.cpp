@@ -1,5 +1,6 @@
 #include "ParameterDiscovery.h"
 #include "JsonUtils.h"
+#include "SafetyLimits.h"
 
 #include <algorithm>
 #include <cctype>
@@ -10,6 +11,7 @@
 #include <utility>
 
 #include <juce_core/juce_core.h>
+#include <juce_events/juce_events.h>
 
 // Raw VST3 SDK headers (the JUCE headless module adds the VST3_SDK
 // pluginterfaces directory to the include path).
@@ -42,6 +44,54 @@ juce::String fromString128(const Steinberg::Vst::String128& s) {
 }
 
 using EditControllerPtr = Steinberg::OPtr<Steinberg::Vst::IEditController>;
+
+constexpr std::int32_t kMaximumSafeStepCount =
+    static_cast<std::int32_t>(safety_limits::kPluginDiscreteOptions - 1u);
+
+std::int32_t normalizeStepCount(std::int32_t step_count) noexcept {
+    // VST3 defines option count as stepCount + 1. Negative values are invalid,
+    // and an excessive value is safer as a continuous control than as a
+    // partially enumerated dropdown with misleading normalization.
+    return step_count >= 0 && step_count <= kMaximumSafeStepCount
+               ? step_count
+               : 0;
+}
+
+std::size_t discreteOptionCount(std::int32_t step_count) noexcept {
+    const auto normalized = normalizeStepCount(step_count);
+    return normalized > 1 ? static_cast<std::size_t>(normalized) + 1u : 0u;
+}
+
+void normalizeDescriptorMetadata(ParamDescriptor& descriptor) {
+    const auto normalized = normalizeStepCount(descriptor.stepCount);
+    if (normalized != descriptor.stepCount) {
+        descriptor.stepCount = normalized;
+        descriptor.discreteOptions.clear();
+        descriptor.widgetType = widgetTypeFromMetadata(
+            descriptor.flags, normalized, descriptor.units);
+        descriptor.taper = taperTypeFromMetadata(
+            descriptor.units, normalized, descriptor.flags);
+    }
+    const auto option_limit =
+        static_cast<int>(safety_limits::kPluginDiscreteOptions);
+    if (descriptor.discreteOptions.size() > option_limit) {
+        descriptor.discreteOptions.removeRange(
+            option_limit, descriptor.discreteOptions.size() - option_limit);
+    }
+}
+
+std::vector<std::uint32_t> boundedUniqueParamIds(
+    const std::vector<std::uint32_t>& ids, std::size_t limit) {
+    std::vector<std::uint32_t> bounded;
+    bounded.reserve(std::min(ids.size(), limit));
+    std::unordered_set<std::uint32_t> seen;
+    seen.reserve(std::min(ids.size(), limit));
+    for (const auto id : ids) {
+        if (seen.insert(id).second) bounded.push_back(id);
+        if (bounded.size() >= limit) break;
+    }
+    return bounded;
+}
 
 // Returns a scoped IEditController reference for a hosted VST3 plugin. VST3's
 // queryInterface increments the reference count, so OPtr adopts that exact
@@ -279,7 +329,7 @@ void buildCatalogEntry(juce::AudioPluginInstance* plugin,
         if (controller->getParameterInfo(index, info) == Steinberg::kResultOk) {
             d.id = static_cast<std::uint32_t>(info.id);
             d.flags = static_cast<std::uint32_t>(info.flags);
-            d.stepCount = info.stepCount;
+            d.stepCount = normalizeStepCount(info.stepCount);
             d.unitId = static_cast<std::uint32_t>(info.unitId);
             d.defaultValueNormalized = static_cast<double>(info.defaultNormalizedValue);
             const auto titleStr = fromString128(info.title);
@@ -296,7 +346,11 @@ void buildCatalogEntry(juce::AudioPluginInstance* plugin,
         }
         if (param->isDiscrete()) {
             const auto steps = param->getNumSteps();
-            d.stepCount = steps > 0 ? steps - 1 : 0;
+            d.stepCount = steps > 0 &&
+                                  static_cast<std::size_t>(steps) <=
+                                      safety_limits::kPluginDiscreteOptions
+                              ? steps - 1
+                              : 0;
         } else {
             d.stepCount = 0;
         }
@@ -352,7 +406,14 @@ juce::Array<ParamDescriptor> buildCatalog(juce::AudioPluginInstance* plugin,
     }
 
     auto& params = plugin->getParameters();
-    const int paramCount = controller != nullptr ? controller->getParameterCount() : params.size();
+    const int reported_count =
+        controller != nullptr ? controller->getParameterCount() : params.size();
+    if (reported_count <= 0) return result;
+    // This compatibility helper has no error channel. Production async
+    // discovery rejects the same condition with a typed terminal error; keep
+    // direct callers bounded by truncating to the first stable indices.
+    const int paramCount = std::min(
+        reported_count, static_cast<int>(safety_limits::kPluginParameters));
 
     result.ensureStorageAllocated(paramCount);
     for (int index = 0; index < paramCount; ++index) {
@@ -381,25 +442,33 @@ void hydrateWithController(juce::AudioPluginInstance* plugin,
     // Map ParamID -> descriptor index for fast matching. Duplicate IDs in the
     // request only ever match the first descriptor, like the original lookup.
     std::unordered_map<std::uint32_t, int> idToIndex;
-    idToIndex.reserve(static_cast<std::size_t>(descriptors.size()));
-    for (int i = 0; i < descriptors.size(); ++i) {
+    const int descriptor_count = std::min(
+        descriptors.size(), static_cast<int>(safety_limits::kPluginParameters));
+    idToIndex.reserve(static_cast<std::size_t>(descriptor_count));
+    for (int i = 0; i < descriptor_count; ++i) {
         const auto& descriptor = descriptors.getReference(i);
         if (idToIndex.find(descriptor.id) == idToIndex.end()) {
             idToIndex.emplace(descriptor.id, i);
         }
     }
 
-    hydrated_out.reserve(hydrated_out.size() + param_ids.size());
-    for (const auto id : param_ids) {
+    const auto id_count = std::min(
+        param_ids.size(), safety_limits::kPluginHydrateParamIds +
+                              static_cast<std::size_t>(kMaxCuratedParameters));
+    hydrated_out.reserve(hydrated_out.size() + id_count);
+    for (std::size_t id_position = 0; id_position < id_count; ++id_position) {
+        const auto id = param_ids[id_position];
         const auto found = idToIndex.find(id);
         if (found == idToIndex.end()) {
             continue;  // unknown IDs are tolerated
         }
         const int index = found->second;
         auto& descriptor = descriptors.getReference(index);
+        normalizeDescriptorMetadata(descriptor);
         if (descriptor.isHydrated) {
             continue;
         }
+        descriptor.discreteOptions.clear();
 
         auto* param = (index < params.size()) ? params[index] : nullptr;
         const auto vst3Id = static_cast<Steinberg::Vst::ParamID>(id);
@@ -414,15 +483,17 @@ void hydrateWithController(juce::AudioPluginInstance* plugin,
         }
 
         // --- Discrete option enumeration (hydration-only) ---
-        if (controller != nullptr && descriptor.stepCount > 1) {
-            const auto steps = static_cast<int>(descriptor.stepCount);
-            for (int i = 0; i <= steps; ++i) {
-                const double v = static_cast<double>(i) / static_cast<double>(steps);
+        const auto option_count = discreteOptionCount(descriptor.stepCount);
+        if (controller != nullptr && option_count != 0u) {
+            const auto steps = static_cast<double>(descriptor.stepCount);
+            for (std::size_t option = 0; option < option_count; ++option) {
+                const double v = static_cast<double>(option) / steps;
                 Steinberg::Vst::String128 buf{};
                 if (controller->getParamStringByValue(vst3Id, v, buf) == Steinberg::kResultOk) {
                     descriptor.discreteOptions.add(fromString128(buf));
                 } else {
-                    descriptor.discreteOptions.add(juce::String(i));
+                    descriptor.discreteOptions.add(
+                        juce::String(static_cast<juce::int64>(option)));
                 }
             }
         } else if (controller != nullptr && descriptor.stepCount == 0 &&
@@ -515,6 +586,16 @@ ParameterDiscoveryJob::ParameterDiscoveryJob(
       mode_(mode),
       callbacks_(std::move(callbacks)),
       descriptors_(std::move(cached_descriptors)) {
+    if (descriptors_.size() >
+        static_cast<int>(safety_limits::kPluginParameters)) {
+        descriptors_.removeRange(
+            static_cast<int>(safety_limits::kPluginParameters),
+            descriptors_.size() -
+                static_cast<int>(safety_limits::kPluginParameters));
+    }
+    for (auto& descriptor : descriptors_) {
+        normalizeDescriptorMetadata(descriptor);
+    }
     if (mode_ == Mode::HydrateCached) {
         phase_ = Phase::Hydrate;
     }
@@ -523,15 +604,22 @@ ParameterDiscoveryJob::ParameterDiscoveryJob(
 
 ParameterDiscoveryJob::~ParameterDiscoveryJob() = default;
 
-void ParameterDiscoveryJob::appendHydrateIds(std::vector<std::uint32_t> ids) {
-    if (ids.empty()) return;
+bool ParameterDiscoveryJob::appendHydrateIds(std::vector<std::uint32_t> ids) {
     std::lock_guard<std::mutex> lock(ids_mutex_);
+    if (finished_.load(std::memory_order_acquire)) return false;
     for (const auto id : ids) {
-        if (std::find(pending_ids_.begin(), pending_ids_.end(), id) ==
-            pending_ids_.end()) {
+        if (admitted_manual_ids_.find(id) != admitted_manual_ids_.end()) {
+            continue;
+        }
+        if (admitted_manual_ids_.size() >=
+            safety_limits::kPluginHydrateParamIds) {
+            break;
+        }
+        if (admitted_manual_ids_.insert(id).second) {
             pending_ids_.push_back(id);
         }
     }
+    return true;
 }
 
 void ParameterDiscoveryJob::cancel() noexcept {
@@ -540,6 +628,10 @@ void ParameterDiscoveryJob::cancel() noexcept {
 
 bool ParameterDiscoveryJob::cancelled() const noexcept {
     return cancelled_.load(std::memory_order_acquire);
+}
+
+bool ParameterDiscoveryJob::finished() const noexcept {
+    return finished_.load(std::memory_order_acquire);
 }
 
 const PluginHandle& ParameterDiscoveryJob::plugin_handle() const noexcept {
@@ -569,6 +661,18 @@ void ParameterDiscoveryJob::post_next_slice() {
     if (!mm->callAsync([self]() mutable { self->run_slice(); })) {
         finish_error("failed to post a parameter discovery slice to the message thread");
     }
+}
+
+void ParameterDiscoveryJob::post_delivery_retry() {
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr) {
+        finish_error("message manager unavailable while retrying parameter result delivery");
+        return;
+    }
+    auto self = shared_from_this();
+    juce::Timer::callAfterDelay(
+        kDiscoveryDeliveryRetryDelayMs,
+        [self]() mutable { self->run_slice(); });
 }
 
 void ParameterDiscoveryJob::run_slice() noexcept {
@@ -609,6 +713,7 @@ void ParameterDiscoveryJob::run_slice() noexcept {
                 if (drain_pending_ids()) phase_ = Phase::Hydrate;
                 break;
         }
+        if (finished_.load(std::memory_order_acquire)) return;
         if (phase_ == Phase::Done) {
             finish_commit();
             return;
@@ -628,6 +733,16 @@ void ParameterDiscoveryJob::run_catalog_slice() {
         catalog_count_ = controller != nullptr
                              ? controller->getParameterCount()
                              : plugin->getParameters().size();
+        if (catalog_count_ < 0) {
+            finish_error("plugin reported a negative parameter count");
+            return;
+        }
+        if (static_cast<std::size_t>(catalog_count_) >
+            safety_limits::kPluginParameters) {
+            finish_error("plugin parameter count exceeds safety limit of " +
+                         std::to_string(safety_limits::kPluginParameters));
+            return;
+        }
     }
     // One catalog entry costs ~4 plugin/controller calls (getParameterInfo +
     // getValue/getDefaultValue/getName); account for all of them so the op
@@ -684,7 +799,9 @@ void ParameterDiscoveryJob::run_hydration_slice() {
                 const auto found = id_to_index_.find(id);
                 if (found == id_to_index_.end()) continue;  // unknown IDs tolerated
                 auto& descriptor = descriptors_.getReference(found->second);
+                normalizeDescriptorMetadata(descriptor);
                 if (descriptor.isHydrated) continue;  // already hydrated
+                descriptor.discreteOptions.clear();
                 // Refresh the current value first so the poll baseline stays
                 // current and the first poll after hydration never emits a
                 // phantom change.
@@ -702,7 +819,8 @@ void ParameterDiscoveryJob::run_hydration_slice() {
                 current_ = HydrationCursor{};
                 current_.id = id;
                 current_.descriptor_index = found->second;
-                if (controller != nullptr && descriptor.stepCount > 1) {
+                if (controller != nullptr &&
+                    discreteOptionCount(descriptor.stepCount) != 0u) {
                     current_.step = Step::Options;
                 } else if (controller != nullptr && descriptor.stepCount == 0 &&
                            descriptor.widgetType == WidgetType::Knob) {
@@ -746,11 +864,13 @@ bool ParameterDiscoveryJob::advance_current(
     switch (current_.step) {
         case Step::Options: {
             // Discrete option enumeration, resumable across slices.
-            const auto steps = static_cast<int>(descriptor.stepCount);
-            while (current_.sub_index <= steps) {
+            const auto option_count = discreteOptionCount(descriptor.stepCount);
+            const auto steps = static_cast<double>(descriptor.stepCount);
+            while (static_cast<std::size_t>(current_.sub_index) <
+                   option_count) {
                 if (over_budget()) return false;
                 const double v = static_cast<double>(current_.sub_index) /
-                                 static_cast<double>(steps);
+                                 steps;
                 Steinberg::Vst::String128 buf{};
                 if (controller->getParamStringByValue(vst3Id, v, buf) ==
                     Steinberg::kResultOk) {
@@ -897,12 +1017,11 @@ bool ParameterDiscoveryJob::deferCommitForPendingIds() {
 
 void ParameterDiscoveryJob::finish_commit() {
     if (finished_) return;
-    bool deferred = false;
-    bool committed = true;
+    CommitResult result;
     if (callbacks_.commit) {
         try {
-            committed = callbacks_.commit(this, descriptors_, hydrated_ids_,
-                                          mode_ == Mode::Catalog, &deferred);
+            result = callbacks_.commit(this, descriptors_, hydrated_ids_,
+                                       mode_ == Mode::Catalog);
         } catch (const std::exception& e) {
             // A throwing terminal commit must surface as the job's typed
             // error (and still clean up) rather than silently finishing with
@@ -915,22 +1034,36 @@ void ParameterDiscoveryJob::finish_commit() {
             return;
         }
     }
-    if (deferred) {
-        // The commit callback moved late ids into the hydration queue inside
-        // its plugin-mutex critical section, atomically with the registry
-        // erase: resume hydration instead of finishing, so a late request can
-        // never be lost.
-        post_next_slice();
-        return;
+    switch (result.outcome) {
+        case CommitOutcome::DeferredWork:
+            // The commit callback moved late ids into the hydration queue
+            // inside its plugin-mutex critical section, atomically with the
+            // registry erase. Resume hydration so the request is not lost.
+            delivery_retry_count_ = 0;
+            post_next_slice();
+            return;
+        case CommitOutcome::RetryDelivery:
+            if (++delivery_retry_count_ <= kDiscoveryDeliveryRetryLimit) {
+                post_delivery_retry();
+                return;
+            }
+            finish_error(
+                "parameter result delivery remained blocked by event queue pressure");
+            return;
+        case CommitOutcome::Invalidated:
+            // Identity can change after the slice's initial is_current check
+            // but before the atomic engine commit/final emission.
+            abort(true);
+            return;
+        case CommitOutcome::Failed:
+            finish_error(result.error.empty()
+                             ? "parameter result delivery failed"
+                             : result.error);
+            return;
+        case CommitOutcome::Committed:
+            break;
     }
-    if (!committed) {
-        // Identity can change after the slice's initial is_current check but
-        // before the atomic engine commit/final emission. Surface that stale
-        // terminal path so accepted frontend requests are always released.
-        abort(true);
-        return;
-    }
-    finished_ = true;
+    if (!mark_finished()) return;
     // Release the IEditController reference before any terminal callback
     // (on_error in finish_error releases first; here the release precedes
     // on_finished).
@@ -943,10 +1076,10 @@ void ParameterDiscoveryJob::finish_commit() {
 
 void ParameterDiscoveryJob::finish_error(const std::string& error) {
     if (finished_) return;
-    finished_ = true;
+    if (!mark_finished()) return;
     release_controller();
     try {
-        if (callbacks_.on_error) callbacks_.on_error(error);
+        if (callbacks_.on_error) callbacks_.on_error(this, error);
     } catch (...) {
     }
     try {
@@ -957,7 +1090,7 @@ void ParameterDiscoveryJob::finish_error(const std::string& error) {
 
 void ParameterDiscoveryJob::abort(bool notify_invalidated) {
     if (finished_) return;
-    finished_ = true;
+    if (!mark_finished()) return;
     release_controller();
     if (notify_invalidated) {
         try {
@@ -969,6 +1102,13 @@ void ParameterDiscoveryJob::abort(bool notify_invalidated) {
         if (callbacks_.on_finished) callbacks_.on_finished(this);
     } catch (...) {
     }
+}
+
+bool ParameterDiscoveryJob::mark_finished() noexcept {
+    std::lock_guard<std::mutex> lock(ids_mutex_);
+    if (finished_.load(std::memory_order_relaxed)) return false;
+    finished_.store(true, std::memory_order_release);
+    return true;
 }
 
 void ParameterDiscoveryJob::release_controller() noexcept {
@@ -990,9 +1130,9 @@ WidgetType widgetTypeFromMetadata(std::uint32_t flags,
     if (stepCount == 1)                  return WidgetType::Toggle;
     if (stepCount > 1) {
         // Discrete: segmented for small option counts, dropdown for large.
-        // stepCount is the number of steps (max-min); option count is stepCount+1.
-        const auto optionCount = static_cast<int>(stepCount) + 1;
-        if (optionCount >= 2 && optionCount <= 7) return WidgetType::Segmented;
+        // Avoid stepCount + 1 here: callers may pass hostile INT_MAX metadata
+        // directly even though discovery normalizes it before storage.
+        if (stepCount <= 6) return WidgetType::Segmented;
         return WidgetType::Dropdown;
     }
     if ((flags & kIsWrapAround) != 0)    return WidgetType::Knob;  // bipolar knob
@@ -1135,7 +1275,10 @@ std::vector<std::uint32_t> hydrateParameterDescriptors(
         return hydrated;
     }
     auto controller = getEditController(plugin);
-    hydrateWithController(plugin, controller.get(), descriptors, param_ids, hydrated);
+    const auto bounded_ids = boundedUniqueParamIds(
+        param_ids, safety_limits::kPluginHydrateParamIds);
+    hydrateWithController(
+        plugin, controller.get(), descriptors, bounded_ids, hydrated);
     return hydrated;
 }
 
@@ -1152,9 +1295,12 @@ juce::Array<ParamDescriptor> discoverParameters(
     curateParameterDescriptors(result);
 
     // Hydrate the union of curated IDs and the manually requested IDs.
-    std::vector<std::uint32_t> toHydrate = hydrate_ids;
+    std::vector<std::uint32_t> toHydrate = boundedUniqueParamIds(
+        hydrate_ids, safety_limits::kPluginHydrateParamIds);
+    std::unordered_set<std::uint32_t> queued(
+        toHydrate.begin(), toHydrate.end());
     for (const auto& descriptor : result) {
-        if (descriptor.isCurated) {
+        if (descriptor.isCurated && queued.insert(descriptor.id).second) {
             toHydrate.push_back(descriptor.id);
         }
     }
@@ -1184,6 +1330,7 @@ std::vector<std::uint32_t> parseHydrateParamIds(const juce::var& value) {
         const auto id = static_cast<std::uint32_t>(number);
         if (seen.insert(id).second) {
             ids.push_back(id);
+            if (ids.size() >= safety_limits::kPluginHydrateParamIds) break;
         }
     }
     return ids;
@@ -1196,9 +1343,11 @@ juce::String serializeParamDescriptors(const juce::String& nodeId,
     root_object->setProperty("node_id", nodeId);
 
     juce::Array<juce::var> serialized_descriptors;
-    serialized_descriptors.ensureStorageAllocated(descriptors.size());
+    const int descriptor_count = std::min(
+        descriptors.size(), static_cast<int>(safety_limits::kPluginParameters));
+    serialized_descriptors.ensureStorageAllocated(descriptor_count);
 
-    for (int i = 0; i < descriptors.size(); ++i) {
+    for (int i = 0; i < descriptor_count; ++i) {
         const auto& d = descriptors[i];
         juce::var serialized(new juce::DynamicObject());
         auto* object = serialized.getDynamicObject();
@@ -1216,8 +1365,11 @@ juce::String serializeParamDescriptors(const juce::String& nodeId,
         object->setProperty("taper", taperTypeToString(d.taper));
 
         juce::Array<juce::var> discrete_options;
-        discrete_options.ensureStorageAllocated(d.discreteOptions.size());
-        for (int j = 0; j < d.discreteOptions.size(); ++j) {
+        const int option_count = std::min(
+            d.discreteOptions.size(),
+            static_cast<int>(safety_limits::kPluginDiscreteOptions));
+        discrete_options.ensureStorageAllocated(option_count);
+        for (int j = 0; j < option_count; ++j) {
             discrete_options.add(d.discreteOptions[j]);
         }
         object->setProperty("discreteOptions", juce::var(std::move(discrete_options)));

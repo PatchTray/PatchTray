@@ -850,7 +850,7 @@ test("a rebound command updates the graph runtime and the context-menu hint", as
   // The pane menu hint reflects the changed binding (item says "hide minimap"
   // now that the minimap is on, but its shortcut must be the rebound one).
   await page.locator(".react-flow__pane").click({ button: "right", position: { x: 400, y: 560 } });
-  const minimapItem = page.getByRole("button", { name: /minimap/i });
+  const minimapItem = page.locator(".te-menu-enter").getByRole("button", { name: /minimap/i });
   await expect(minimapItem).toBeVisible();
   await expect(minimapItem).toContainText(/ctrl\+shift\+m/i);
   await expect(minimapItem).not.toContainText(/ctrl\+m/i);

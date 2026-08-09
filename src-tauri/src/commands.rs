@@ -724,12 +724,35 @@ pub fn set_plugin_state(
 /// expensive detail work (discrete options, taper probes, plain text) in
 /// addition to the curated top-N. Tauri JS callers pass `hydrateParamIds`
 /// (camelCase is mapped to the snake_case argument automatically).
+const MAX_PLUGIN_PARAM_NODE_ID_BYTES: usize = 128;
+const MAX_PLUGIN_PARAM_HYDRATE_IDS: usize = 128;
+
+fn validate_plugin_param_node_id(node_id: &str) -> Result<(), String> {
+    if node_id.is_empty() {
+        return Err("get_plugin_params: node_id must not be empty".to_string());
+    }
+    // String::len is the UTF-8 byte length, matching native kNodeIdBytes.
+    if node_id.len() > MAX_PLUGIN_PARAM_NODE_ID_BYTES {
+        return Err("get_plugin_params: node_id exceeds 128 UTF-8 bytes".to_string());
+    }
+    Ok(())
+}
+
+fn validate_plugin_param_hydrate_ids(ids: Option<&[u32]>) -> Result<(), String> {
+    if ids.is_some_and(|values| values.len() > MAX_PLUGIN_PARAM_HYDRATE_IDS) {
+        return Err("get_plugin_params: hydrate_param_ids exceeds 128 entries".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn get_plugin_params(
     node_id: String,
     hydrate_param_ids: Option<Vec<u32>>,
     state: tauri::State<'_, EngineState>,
 ) -> Result<(), String> {
+    validate_plugin_param_node_id(&node_id)?;
+    validate_plugin_param_hydrate_ids(hydrate_param_ids.as_deref())?;
     let payload = serde_json::json!({
         "node_id": node_id,
         "hydrate_param_ids": hydrate_param_ids.unwrap_or_default(),
@@ -2953,6 +2976,27 @@ mod tests {
 
     fn request_ids(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn plugin_param_node_id_limit_is_utf8_bytes() {
+        validate_plugin_param_node_id(&"x".repeat(128)).expect("128 ASCII bytes accepted");
+        validate_plugin_param_node_id(&"é".repeat(64)).expect("128 multibyte UTF-8 bytes accepted");
+        let error =
+            validate_plugin_param_node_id(&"é".repeat(65)).expect_err("130 UTF-8 bytes rejected");
+        assert!(error.contains("128 UTF-8 bytes"));
+        assert!(validate_plugin_param_node_id("").is_err());
+    }
+
+    #[test]
+    fn plugin_param_hydrate_id_limit_is_bounded_before_serialization() {
+        let accepted = vec![0; MAX_PLUGIN_PARAM_HYDRATE_IDS];
+        validate_plugin_param_hydrate_ids(Some(&accepted)).expect("128 IDs accepted");
+        let rejected = vec![0; MAX_PLUGIN_PARAM_HYDRATE_IDS + 1];
+        let error =
+            validate_plugin_param_hydrate_ids(Some(&rejected)).expect_err("129 IDs rejected");
+        assert!(error.contains("128 entries"));
+        validate_plugin_param_hydrate_ids(None).expect("omitted IDs accepted");
     }
 
     #[test]

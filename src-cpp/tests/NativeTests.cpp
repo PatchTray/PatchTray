@@ -91,11 +91,19 @@ constexpr std::uint32_t kUnlimitedPlugins =
 static_assert(limits::kGraphJsonBytes == 16u * limits::kMiB);
 static_assert(limits::kGraphNodes == 128);
 static_assert(limits::kGraphConnections == 512);
+static_assert(limits::kPluginParameters == 4096);
+static_assert(limits::kPluginHydrateParamIds == 128);
+static_assert(limits::kPluginDiscreteOptions == 128);
 static_assert(limits::kMidiInputNodes == 32);
 static_assert(limits::kMidiConnections == 256);
 static_assert(limits::kQueuedMidiPacketsPerSource == 4096);
 static_assert(limits::kMidiEventsPerSourcePerBlock == 256);
 static_assert(limits::kMidiEventsPerBlock == 1024);
+static_assert(limits::kMidiMaximumMessageBytes == 65'529);
+static_assert(limits::kMidiPluginRejectionGuardBytes == 65'535);
+static_assert(limits::kMidiMaximumFanInEventsPerPluginBlock == 8'192);
+static_assert(limits::kMidiMaximumFanInCursorInspectionsPerPluginBlock ==
+              262'176);
 static_assert(limits::kNodeIdBytes == 128);
 static_assert(limits::kPluginPathBytes == 4096);
 static_assert(limits::kChannelsPerNode == 64);
@@ -287,6 +295,12 @@ public:
         if (!output_midi_sysex.empty()) {
             midi.addEvent(output_midi_sysex.data(),
                           static_cast<int>(output_midi_sysex.size()), 0);
+            if (output_midi_event_after_sysex) {
+                midi.addEvent(
+                    juce::MidiMessage::noteOn(
+                        1, 61, static_cast<juce::uint8>(100)),
+                    1);
+            }
         }
         const auto storage_after = midi.isEmpty()
             ? std::uintptr_t{0}
@@ -366,6 +380,7 @@ public:
     bool accepts_midi{false};
     bool produces_midi{false};
     int output_midi_events{0};
+    bool output_midi_event_after_sysex{false};
     std::vector<std::uint8_t> output_midi_sysex;
     std::vector<std::uint8_t> state;
     std::function<void(TestPlugin&)> on_set_state;
@@ -644,11 +659,18 @@ public:
 
     void add_parameter(Info info) { params_.push_back(std::move(info)); }
 
+    void report_parameter_count(Steinberg::int32 count) {
+        has_reported_parameter_count_ = true;
+        reported_parameter_count_ = count;
+    }
+
     Steinberg::int32 PLUGIN_API getParameterCount() override {
+        if (has_reported_parameter_count_) return reported_parameter_count_;
         return static_cast<Steinberg::int32>(params_.size());
     }
     Steinberg::tresult PLUGIN_API getParameterInfo(
         Steinberg::int32 index, Steinberg::Vst::ParameterInfo& info) override {
+        ++parameter_info_calls;
         if (index < 0 || index >= static_cast<Steinberg::int32>(params_.size())) {
             return Steinberg::kResultFalse;
         }
@@ -666,10 +688,14 @@ public:
     Steinberg::tresult PLUGIN_API getParamStringByValue(
         Steinberg::Vst::ParamID id, Steinberg::Vst::ParamValue value,
         Steinberg::Vst::String128 text) override {
+        ++parameter_string_calls;
         fill128(text, "opt:" + juce::String(static_cast<juce::int64>(id)) +
                           ":" + juce::String(value, 6));
         return Steinberg::kResultOk;
     }
+
+    std::atomic<int> parameter_info_calls{0};
+    std::atomic<int> parameter_string_calls{0};
 
 private:
     static void fill128(Steinberg::Vst::TChar* out, const juce::String& value) {
@@ -683,6 +709,8 @@ private:
     }
 
     std::vector<Info> params_;
+    bool has_reported_parameter_count_{};
+    Steinberg::int32 reported_parameter_count_{};
 };
 
 void test_01_transactional_graph_failure() {
@@ -3239,11 +3267,15 @@ void test_29_midi_callback_routing_and_bounded_recovery() {
     PT_REQUIRE(plugin.last_midi_storage_before.load(std::memory_order_acquire) ==
                plugin.last_midi_storage_after.load(std::memory_order_acquire));
 
-    // A maximum legal JUCE MIDI event is much larger than the normal short-
-    // message budget. It must also fit in the rejection guard long enough to
-    // be classified as unsupported SysEx, without moving MidiBuffer storage.
+    // The host's maximum representation-safe JUCE event is much larger than
+    // the normal short-message budget. Its payload plus six-byte record header
+    // is exactly UINT16_MAX, so JUCE can step to a following event without its
+    // stored stride wrapping. Both events must fit in the rejection guard and
+    // normal output headroom without moving callback storage; host validation
+    // then classifies the SysEx as unsupported.
     graph.nodes[1].failed.store(false, std::memory_order_release);
     plugin.output_midi_events = 0;
+    plugin.output_midi_event_after_sysex = true;
     plugin.output_midi_sysex.assign(limits::kMidiMaximumMessageBytes, 0x01u);
     plugin.output_midi_sysex.front() = 0xf0u;
     plugin.output_midi_sysex.back() = 0xf7u;
@@ -3258,15 +3290,18 @@ void test_29_midi_callback_routing_and_bounded_recovery() {
                plugin.last_midi_storage_after.load(std::memory_order_acquire));
 
     // Several graph nodes may intentionally share one physical source. Each
-    // route fans the shared buffer out independently, so reserve for the full
-    // 32-route replay rather than only the global physical-source drain cap.
+    // route fans the shared buffer out independently. Preserve that full
+    // 32-route replay, pin its exact fixed-stream work ceiling, and prove the
+    // direct raw append stayed inside the graph's control-thread reservation.
     graph.nodes[1].failed.store(false, std::memory_order_release);
     graph.incoming_midi_routes[1].resize(
         limits::kMidiInputNodes, CompiledMidiRoute{0, 0, 0x0001u});
     graph.midi_work_buffers[1]->ensureSize(
         limits::midi_plugin_buffer_bytes(limits::kMidiInputNodes));
-    plugin.output_midi_events = static_cast<int>(
-        limits::kMidiPluginOutputEventsPerBlock);
+    const auto reserved_work_storage = reinterpret_cast<std::uintptr_t>(
+        graph.midi_work_buffers[1]->data.begin());
+    plugin.output_midi_event_after_sysex = false;
+    plugin.output_midi_sysex.clear();
     for (std::size_t index = 0;
          index < limits::kMidiEventsPerSourcePerBlock; ++index) {
         source->handleIncomingMidiMessage(
@@ -3274,12 +3309,63 @@ void test_29_midi_callback_routing_and_bounded_recovery() {
                          1, 63, static_cast<juce::uint8>(100)));
     }
     process();
-    PT_REQUIRE(graph.nodes[1].failed.load(std::memory_order_acquire));
+    PT_REQUIRE(!graph.nodes[1].failed.load(std::memory_order_acquire));
     PT_REQUIRE(plugin.last_midi_events.load(std::memory_order_acquire) ==
-               static_cast<int>(limits::kMidiInputNodes *
-                                limits::kMidiEventsPerSourcePerBlock));
+               static_cast<int>(limits::kMidiMaximumFanInEventsPerPluginBlock));
+    PT_REQUIRE(callback.midi_fan_in_events_for_test_ ==
+               limits::kMidiMaximumFanInEventsPerPluginBlock);
+    PT_REQUIRE(callback.midi_fan_in_cursor_inspections_for_test_ ==
+               limits::kMidiMaximumFanInCursorInspectionsPerPluginBlock);
+    PT_REQUIRE(reinterpret_cast<std::uintptr_t>(
+                   graph.midi_work_buffers[1]->data.begin()) ==
+               reserved_work_storage);
+    PT_REQUIRE(plugin.last_midi_storage_before.load(std::memory_order_acquire) ==
+               reserved_work_storage + limits::kMidiBufferMetadataBytes);
     PT_REQUIRE(plugin.last_midi_storage_before.load(std::memory_order_acquire) ==
                plugin.last_midi_storage_after.load(std::memory_order_acquire));
+
+    // Build a raw source sequence that JUCE can iterate but must never copy
+    // into another MidiBuffer: 65,535 payload bytes would make JUCE's stored
+    // payload+header stride wrap before the following short event. The host
+    // rejects the first record before insertion and fails the target plug-in.
+    graph.nodes[1].failed.store(false, std::memory_order_release);
+    graph.incoming_midi_routes[1].assign(1,
+        CompiledMidiRoute{0, 0, 0xffffu});
+    graph.midi_sources.clear();  // retain the hand-built source buffer below
+    auto& malformed_source = *graph.midi_source_buffers[0];
+    malformed_source.clear();
+    const auto append_raw_record = [](juce::MidiBuffer& buffer,
+                                      const std::uint8_t* data,
+                                      std::uint16_t size,
+                                      int sample_position) {
+        const auto old_size = buffer.data.size();
+        const auto record_size = static_cast<int>(size) +
+                                 static_cast<int>(limits::kMidiBufferMetadataBytes);
+        buffer.data.insertMultiple(old_size, 0, record_size);
+        auto* destination = buffer.data.begin() + old_size;
+        juce::writeUnaligned<std::int32_t>(destination, sample_position);
+        destination += sizeof(std::int32_t);
+        juce::writeUnaligned<std::uint16_t>(destination, size);
+        destination += sizeof(std::uint16_t);
+        std::memcpy(destination, data, size);
+    };
+    std::vector<std::uint8_t> oversized_sysex(
+        std::numeric_limits<std::uint16_t>::max(), 0x01u);
+    oversized_sysex.front() = 0xf0u;
+    oversized_sysex.back() = 0xf7u;
+    append_raw_record(malformed_source, oversized_sysex.data(),
+                      std::numeric_limits<std::uint16_t>::max(), 0);
+    const std::uint8_t following_note[]{0x90u, 64u, 100u};
+    append_raw_record(malformed_source, following_note,
+                      static_cast<std::uint16_t>(sizeof(following_note)), 1);
+    const auto calls_before_malformed =
+        plugin.process_calls.load(std::memory_order_acquire);
+    process();
+    PT_REQUIRE(graph.nodes[1].failed.load(std::memory_order_acquire));
+    PT_REQUIRE(plugin.process_calls.load(std::memory_order_acquire) ==
+               calls_before_malformed);
+    PT_REQUIRE(callback.midi_fan_in_events_for_test_ == 0);
+    PT_REQUIRE(graph.midi_work_buffers[1]->isEmpty());
 }
 
 void test_midi_registry_retries_transient_errors() {
@@ -3547,6 +3633,64 @@ void test_32_hydration_budget_and_manual_request() {
     PT_REQUIRE(catalog[1].discreteOptions.isEmpty());
     PT_REQUIRE(catalog[0].currentValuePlain.isNotEmpty());
     PT_REQUIRE(catalog[1].currentValuePlain.isEmpty());
+
+    // Part 4: the largest accepted discrete domain enumerates exactly the
+    // bounded option count. INT_MAX and negative hostile stepCount metadata
+    // normalize to continuous controls, so stepCount + 1 cannot overflow and
+    // hydration performs only the fixed lying-discrete probe.
+    FakeCatalogController hostile_steps;
+    hostile_steps.add_parameter(
+        {20, kCanAutomate,
+         static_cast<std::int32_t>(limits::kPluginDiscreteOptions - 1u),
+         1, "Boundary", "Boundary", ""});
+    hostile_steps.add_parameter(
+        {21, kCanAutomate, std::numeric_limits<std::int32_t>::max(),
+         1, "Overflow", "Overflow", ""});
+    hostile_steps.add_parameter(
+        {22, kCanAutomate, -1, 1, "Negative", "Negative", ""});
+    FakeComponent hostile_component(hostile_steps);
+    FakeVST3Client hostile_client(hostile_component);
+    TestPlugin hostile_plugin(&hostile_client);
+    hostile_plugin.add_test_parameter(20, 0.25f);
+    hostile_plugin.add_test_parameter(21, 0.5f);
+    hostile_plugin.add_test_parameter(22, 0.75f);
+    auto hostile_catalog =
+        patchtray::discoverParameterCatalog(&hostile_plugin);
+    PT_REQUIRE(hostile_catalog.size() == 3);
+    PT_REQUIRE(hostile_catalog[0].stepCount ==
+               static_cast<std::int32_t>(
+                   limits::kPluginDiscreteOptions - 1u));
+    PT_REQUIRE(hostile_catalog[1].stepCount == 0);
+    PT_REQUIRE(hostile_catalog[2].stepCount == 0);
+    PT_REQUIRE(patchtray::widgetTypeFromMetadata(
+                   0, std::numeric_limits<std::int32_t>::max(), {}) ==
+               patchtray::WidgetType::Dropdown);
+    const auto bounded_hydration = patchtray::hydrateParameterDescriptors(
+        &hostile_plugin, hostile_catalog, {20, 21, 22});
+    PT_REQUIRE(bounded_hydration ==
+               (std::vector<std::uint32_t>{20, 21, 22}));
+    PT_REQUIRE(hostile_catalog[0].discreteOptions.size() ==
+               static_cast<int>(limits::kPluginDiscreteOptions));
+    PT_REQUIRE(hostile_catalog[1].discreteOptions.isEmpty());
+    PT_REQUIRE(hostile_catalog[2].discreteOptions.isEmpty());
+    PT_REQUIRE(hostile_steps.parameter_string_calls.load() <=
+               static_cast<int>(limits::kPluginDiscreteOptions + 202u));
+
+    // Part 5: direct synchronous compatibility discovery has no typed error
+    // channel, so an excessive controller count is truncated before reserve
+    // or iteration. Async production coverage below rejects the same count.
+    FakeCatalogController excessive_count;
+    excessive_count.report_parameter_count(
+        static_cast<Steinberg::int32>(limits::kPluginParameters + 1u));
+    FakeComponent excessive_component(excessive_count);
+    FakeVST3Client excessive_client(excessive_component);
+    TestPlugin excessive_plugin(&excessive_client);
+    const auto truncated_catalog =
+        patchtray::discoverParameterCatalog(&excessive_plugin);
+    PT_REQUIRE(truncated_catalog.size() ==
+               static_cast<int>(limits::kPluginParameters));
+    PT_REQUIRE(excessive_count.parameter_info_calls.load() ==
+               static_cast<int>(limits::kPluginParameters));
 }
 
 void test_33_cached_catalog_and_hydrate_request_parser() {
@@ -3561,6 +3705,18 @@ void test_33_cached_catalog_and_hydrate_request_parser() {
         PT_REQUIRE(patchtray::parseHydrateParamIds(strings).empty());
         const auto negative_only = juce::JSON::parse("[-1,-2]");
         PT_REQUIRE(patchtray::parseHydrateParamIds(negative_only).empty());
+
+        juce::Array<juce::var> excessive;
+        for (std::size_t i = 0;
+             i < limits::kPluginHydrateParamIds + 64u; ++i) {
+            excessive.add(static_cast<juce::int64>(i));
+        }
+        const auto bounded = patchtray::parseHydrateParamIds(
+            juce::var(std::move(excessive)));
+        PT_REQUIRE(bounded.size() == limits::kPluginHydrateParamIds);
+        PT_REQUIRE(bounded.front() == 0u);
+        PT_REQUIRE(bounded.back() ==
+                   limits::kPluginHydrateParamIds - 1u);
     }
 
     // --- engine: cached catalog with exact call counts (async pipeline) ---
@@ -3965,8 +4121,9 @@ void test_34_async_discovery_pipeline_interleaves_and_coalesces() {
         auto is_current = []() { return true; };
         auto commit = [&](patchtray::ParameterDiscoveryJob* self,
                           const juce::Array<ParamDescriptor>& descriptors,
-                          const std::vector<std::uint32_t>&, bool, bool* deferred) {
-            *deferred = false;
+                          const std::vector<std::uint32_t>&, bool)
+            -> patchtray::ParameterDiscoveryJob::CommitResult {
+            using Outcome = patchtray::ParameterDiscoveryJob::CommitOutcome;
             ++commit_attempts;
             if (commit_attempts == 1) {
                 // The first terminal attempt races a late request: it lands
@@ -3974,17 +4131,17 @@ void test_34_async_discovery_pipeline_interleaves_and_coalesces() {
                 // defer and let the job hydrate id 5 first.
                 self->appendHydrateIds({5});
                 if (self->deferCommitForPendingIds()) {
-                    *deferred = true;
                     deferred_observed = true;
-                    return false;
+                    return {Outcome::DeferredWork, {}};
                 }
             }
             committed_once = true;
             final_descriptors = descriptors;
-            return true;
+            return {Outcome::Committed, {}};
         };
         auto on_finished = [&](patchtray::ParameterDiscoveryJob*) { finished = true; };
-        auto on_error = [&](const std::string& error) { error_seen = error; };
+        auto on_error = [&](patchtray::ParameterDiscoveryJob*,
+                            const std::string& error) { error_seen = error; };
         job = std::make_shared<patchtray::ParameterDiscoveryJob>(
             "defer", handle, raw, patchtray::ParameterDiscoveryJob::Mode::HydrateCached,
             std::vector<std::uint32_t>{1, 2, 3}, cached,
@@ -4032,8 +4189,9 @@ void test_34_async_discovery_pipeline_interleaves_and_coalesces() {
         auto is_current = []() { return true; };
         auto commit = [&](patchtray::ParameterDiscoveryJob* self,
                           const juce::Array<ParamDescriptor>& descriptors,
-                          const std::vector<std::uint32_t>&, bool, bool* deferred) {
-            *deferred = false;
+                          const std::vector<std::uint32_t>&, bool)
+            -> patchtray::ParameterDiscoveryJob::CommitResult {
+            using Outcome = patchtray::ParameterDiscoveryJob::CommitOutcome;
             ++commit_attempts;
             if (commit_attempts == 1) {
                 // Simulate the engine commit critical section: announce it is
@@ -4046,17 +4204,17 @@ void test_34_async_discovery_pipeline_interleaves_and_coalesces() {
                     std::this_thread::yield();
                 }
                 if (self->deferCommitForPendingIds()) {
-                    *deferred = true;
                     deferred_observed = true;
-                    return false;
+                    return {Outcome::DeferredWork, {}};
                 }
             }
             committed_once = true;
             final_descriptors = descriptors;
-            return true;
+            return {Outcome::Committed, {}};
         };
         auto on_finished = [&](patchtray::ParameterDiscoveryJob*) { finished = true; };
-        auto on_error = [&](const std::string& error) { error_seen = error; };
+        auto on_error = [&](patchtray::ParameterDiscoveryJob*,
+                            const std::string& error) { error_seen = error; };
         job = std::make_shared<patchtray::ParameterDiscoveryJob>(
             "race", handle, raw, patchtray::ParameterDiscoveryJob::Mode::HydrateCached,
             std::vector<std::uint32_t>{1, 2, 3}, cached,
@@ -4138,14 +4296,15 @@ void test_35_discovery_typed_errors_and_commit_exception_cleanup() {
         auto is_current = []() { return true; };
         auto commit = [&](patchtray::ParameterDiscoveryJob*,
                           const juce::Array<ParamDescriptor>&,
-                          const std::vector<std::uint32_t>&, bool, bool* deferred) {
-            *deferred = false;
+                          const std::vector<std::uint32_t>&, bool)
+            -> patchtray::ParameterDiscoveryJob::CommitResult {
             ++commit_attempts;
             throw std::runtime_error("boom");
-            return false;  // unreachable; pins the required bool return type
+            return {};  // unreachable; pins the required return type
         };
         auto on_finished = [&](patchtray::ParameterDiscoveryJob*) { finished = true; };
-        auto on_error = [&](const std::string& error) { error_seen = error; };
+        auto on_error = [&](patchtray::ParameterDiscoveryJob*,
+                            const std::string& error) { error_seen = error; };
         auto job = std::make_shared<patchtray::ParameterDiscoveryJob>(
             "boom", handle, raw, patchtray::ParameterDiscoveryJob::Mode::HydrateCached,
             std::vector<std::uint32_t>{1}, cached,
@@ -4163,6 +4322,355 @@ void test_35_discovery_typed_errors_and_commit_exception_cleanup() {
         const auto leftover = drain_events(engine);
         PT_REQUIRE(leftover.empty());
         PT_REQUIRE(impl.param_discovery_jobs.empty());
+    }
+
+    // The native boundary independently enforces the same 128 UTF-8 byte
+    // node-ID ceiling as Rust, before hydrate parsing or typed fallback JSON
+    // can retain the untrusted identity.
+    {
+        std::string oversized_id;
+        for (int i = 0; i < 65; ++i) oversized_id += "\xC3\xA9";
+        impl.get_plugin_params(
+            "{\"node_id\":\"" + oversized_id +
+            "\",\"hydrate_param_ids\":[1,2,3]}");
+        const auto events = drain_events(engine);
+        PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR,
+                                  "exceeds 128 UTF-8 bytes"));
+        PT_REQUIRE(!contains_event(events,
+                                   patchtray::EVENT_PLUGIN_PARAM_DISCOVERY));
+        PT_REQUIRE(impl.param_discovery_jobs.empty());
+        PT_REQUIRE(impl.deferred_plugin_param_failures.empty());
+    }
+
+    // --- Part 3: saturating the main queue with authoritative events rejects
+    // the terminal pair atomically. The exact-handle job stays registered,
+    // no lone capabilities event is inserted, and draining the queue lets a
+    // delayed retry deliver capabilities -> params and finish normally.
+    {
+        TestPlugin* raw = nullptr;
+        auto plugin = make_plugin_handle("test://delivery-retry", raw);
+        for (std::uint32_t i = 1; i <= 4; ++i) {
+            raw->add_test_parameter(i, 0.5f);
+        }
+        impl.plugin_cache.emplace("queue-retry", PluginCacheEntry{plugin});
+        for (std::size_t i = 0; i < limits::kQueuedEvents; ++i) {
+            PT_REQUIRE(impl.push_event(
+                Event{patchtray::EVENT_ACK, 0, std::to_string(i)}));
+        }
+
+        std::atomic<bool> request_done{false};
+        std::thread worker([&] {
+            impl.get_plugin_params(R"({"node_id":"queue-retry"})");
+            request_done.store(true, std::memory_order_release);
+        });
+        PT_REQUIRE(wait_until(
+            [&] { return request_done.load(std::memory_order_acquire); }));
+        worker.join();
+        PT_REQUIRE(pump_messages_until([&] {
+            return plugin->parameter_catalog_ready;
+        }));
+        PT_REQUIRE(impl.param_discovery_jobs.find("queue-retry") !=
+                   impl.param_discovery_jobs.end());
+        {
+            std::lock_guard<std::mutex> lock(impl.evt_mutex);
+            PT_REQUIRE(std::none_of(
+                impl.evt_queue.begin(), impl.evt_queue.end(),
+                [](const Event& event) {
+                    return event.kind == patchtray::EVENT_PLUGIN_CAPABILITIES ||
+                           event.kind == patchtray::EVENT_PLUGIN_PARAMS;
+                }));
+        }
+
+        // No message-loop dispatch occurs while polling, so the delayed retry
+        // cannot race this drain. Once space exists, the next timer turn
+        // succeeds and removes the retained registry entry.
+        const auto saturated = drain_events(engine);
+        PT_REQUIRE(!contains_event(saturated,
+                                   patchtray::EVENT_PLUGIN_CAPABILITIES));
+        PT_REQUIRE(!contains_event(saturated, patchtray::EVENT_PLUGIN_PARAMS));
+
+        std::vector<Event> recovered;
+        PT_REQUIRE(pump_messages_until([&] {
+            const auto batch = drain_events(engine);
+            recovered.insert(recovered.end(), batch.begin(), batch.end());
+            return contains_event(recovered, patchtray::EVENT_PLUGIN_PARAMS,
+                                  "queue-retry");
+        }));
+        const auto capabilities = std::find_if(
+            recovered.begin(), recovered.end(), [](const Event& event) {
+                return event.kind == patchtray::EVENT_PLUGIN_CAPABILITIES;
+            });
+        const auto params = std::find_if(
+            recovered.begin(), recovered.end(), [](const Event& event) {
+                return event.kind == patchtray::EVENT_PLUGIN_PARAMS;
+            });
+        PT_REQUIRE(capabilities != recovered.end());
+        PT_REQUIRE(params != recovered.end());
+        PT_REQUIRE(capabilities < params);
+        PT_REQUIRE(!contains_event(
+            recovered, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY, "error"));
+        PT_REQUIRE(impl.param_discovery_jobs.find("queue-retry") ==
+                   impl.param_discovery_jobs.end());
+    }
+
+    // --- Part 4: a cached catalog whose serialized payload is permanently
+    // oversized produces neither half of the atomic pair. The small deferred
+    // kind-23 error is still observable with the exact node ID, which is the
+    // terminal transition the frontend uses to clear pending and allow retry.
+    {
+        TestPlugin* raw = nullptr;
+        auto plugin = make_plugin_handle("test://delivery-oversize", raw);
+        ParamDescriptor descriptor;
+        descriptor.id = 1;
+        const std::string oversized_title(512u, 'x');
+        descriptor.title = juce::String::fromUTF8(
+            oversized_title.data(), static_cast<int>(oversized_title.size()));
+        plugin->param_descriptors.add(std::move(descriptor));
+        plugin->parameter_catalog_ready = true;
+        impl.plugin_cache.emplace("oversize", PluginCacheEntry{plugin});
+        impl.authoritative_batch_payload_limit_for_test = 256u;
+
+        std::atomic<bool> request_done{false};
+        std::thread worker([&] {
+            impl.get_plugin_params(R"({"node_id":"oversize"})");
+            request_done.store(true, std::memory_order_release);
+        });
+        PT_REQUIRE(wait_until(
+            [&] { return request_done.load(std::memory_order_acquire); }));
+        worker.join();
+        impl.authoritative_batch_payload_limit_for_test =
+            limits::kEventPayloadBytes;
+        const auto events = drain_events(engine);
+        PT_REQUIRE(!contains_event(events,
+                                   patchtray::EVENT_PLUGIN_CAPABILITIES));
+        PT_REQUIRE(!contains_event(events, patchtray::EVENT_PLUGIN_PARAMS));
+        PT_REQUIRE(contains_event(events,
+                                  patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                                  "oversize"));
+        PT_REQUIRE(contains_event(events,
+                                  patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                                  "exceeds the event payload limit"));
+        PT_REQUIRE(impl.deferred_plugin_param_failures.empty());
+    }
+
+    // --- Part 5: the exact-identity fallback is hard-bounded without silent
+    // eviction. Oversized identities/payloads are refused, and a saturated
+    // arbitrary cache miss cannot consume or replace any retained result.
+    {
+        AudioEngine bounded_engine;
+        auto& bounded = *bounded_engine.impl_;
+        TestPlugin* raw = nullptr;
+        auto plugin = make_plugin_handle("test://fallback-bound", raw);
+        const auto failure = [](const std::string& node_id) {
+            return Event{
+                patchtray::EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+                "{\"node_id\":\"" + node_id +
+                    "\",\"status\":\"error\"}"};
+        };
+        for (std::size_t i = 0; i < limits::kGraphNodes; ++i) {
+            const auto node = "fallback-" + std::to_string(i);
+            bounded.plugin_cache[node] = PluginCacheEntry{plugin};
+            PT_REQUIRE(bounded.defer_plugin_param_failure(
+                node, plugin, failure(node)));
+        }
+        PT_REQUIRE(bounded.deferred_plugin_param_failures.size() ==
+                   limits::kGraphNodes);
+        PT_REQUIRE(!bounded.defer_plugin_param_failure(
+            "fallback-overflow", plugin, failure("fallback-overflow")));
+        PT_REQUIRE(bounded.deferred_plugin_param_failures.size() ==
+                   limits::kGraphNodes);
+        PT_REQUIRE(bounded.deferred_plugin_param_failures.front().node_id ==
+                   "fallback-0");
+        PT_REQUIRE(!bounded.defer_plugin_param_failure(
+            std::string(limits::kNodeIdBytes + 1u, 'n'), plugin,
+            failure("oversized-node")));
+        PT_REQUIRE(!bounded.defer_plugin_param_failure(
+            "oversized-payload", plugin,
+            Event{patchtray::EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+                  std::string(4097u, 'x')}));
+
+        // A changed graph ID can still claim a slot: only the fallback for a
+        // node no longer present in the authoritative cache is reclaimed.
+        bounded.plugin_cache.erase("fallback-0");
+        bounded.plugin_cache["fallback-new"] = PluginCacheEntry{plugin};
+        PT_REQUIRE(bounded.defer_plugin_param_failure(
+            "fallback-new", plugin, failure("fallback-new")));
+        PT_REQUIRE(bounded.deferred_plugin_param_failures.size() ==
+                   limits::kGraphNodes);
+        PT_REQUIRE(std::none_of(
+            bounded.deferred_plugin_param_failures.begin(),
+            bounded.deferred_plugin_param_failures.end(),
+            [](const auto& pending) {
+                return pending.node_id == "fallback-0";
+            }));
+
+        for (std::size_t i = 0; i < limits::kQueuedEvents; ++i) {
+            PT_REQUIRE(bounded.push_event(
+                Event{patchtray::EVENT_ACK, 0, std::to_string(i)}));
+        }
+        bounded.get_plugin_params(R"({"node_id":"arbitrary-cache-miss"})");
+        PT_REQUIRE(bounded.deferred_plugin_param_failures.size() ==
+                   limits::kGraphNodes);
+        PT_REQUIRE(std::any_of(
+            bounded.deferred_plugin_param_failures.begin(),
+            bounded.deferred_plugin_param_failures.end(),
+            [](const auto& pending) {
+                return pending.node_id == "fallback-new";
+            }));
+        // Test-only direct inspection/cleanup; production drains through
+        // poll_event and never exceeds one entry per graph node.
+        {
+            std::lock_guard<std::mutex> lock(bounded.evt_mutex);
+            bounded.deferred_plugin_param_failures.clear();
+        }
+        drain_events(bounded_engine);
+    }
+
+    // --- Part 6: invalidation atomically removes only the stale handle's
+    // deferred error when enqueue succeeds. Under queue rejection the old
+    // fallback and its one-shot marker remain intact for recovery.
+    {
+        TestPlugin* old_raw = nullptr;
+        auto old_plugin = make_plugin_handle("test://cleanup-old", old_raw);
+        TestPlugin* replacement_raw = nullptr;
+        auto replacement =
+            make_plugin_handle("test://cleanup-replacement", replacement_raw);
+        impl.plugin_cache["cleanup"] = PluginCacheEntry{replacement};
+        PT_REQUIRE(impl.defer_plugin_param_failure(
+            "cleanup", old_plugin,
+            Event{patchtray::EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+                  R"({"node_id":"cleanup","status":"error"})"}));
+        PT_REQUIRE(impl.publish_plugin_param_invalidation(
+            "cleanup", old_plugin));
+        PT_REQUIRE(old_plugin->parameter_invalidation_emitted);
+        PT_REQUIRE(impl.deferred_plugin_param_failures.empty());
+        PT_REQUIRE(contains_event(drain_events(engine),
+                                  patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                                  "invalidated"));
+
+        TestPlugin* blocked_old_raw = nullptr;
+        auto blocked_old =
+            make_plugin_handle("test://cleanup-blocked-old", blocked_old_raw);
+        TestPlugin* blocked_new_raw = nullptr;
+        auto blocked_new =
+            make_plugin_handle("test://cleanup-blocked-new", blocked_new_raw);
+        impl.plugin_cache["cleanup-blocked"] = PluginCacheEntry{blocked_new};
+        PT_REQUIRE(impl.defer_plugin_param_failure(
+            "cleanup-blocked", blocked_old,
+            Event{patchtray::EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+                  R"({"node_id":"cleanup-blocked","status":"error"})"}));
+        for (std::size_t i = 0; i < limits::kQueuedEvents; ++i) {
+            PT_REQUIRE(impl.push_event(
+                Event{patchtray::EVENT_ACK, 0, std::to_string(i)}));
+        }
+        PT_REQUIRE(!impl.publish_plugin_param_invalidation(
+            "cleanup-blocked", blocked_old));
+        PT_REQUIRE(!blocked_old->parameter_invalidation_emitted);
+        PT_REQUIRE(std::any_of(
+            impl.deferred_plugin_param_failures.begin(),
+            impl.deferred_plugin_param_failures.end(),
+            [&](const auto& pending) {
+                return pending.node_id == "cleanup-blocked" &&
+                       !pending.plugin.owner_before(blocked_old) &&
+                       !blocked_old.owner_before(pending.plugin);
+            }));
+        drain_events(engine);
+    }
+
+    // --- Part 7: terminal state closes hydration admission before on_error,
+    // and the old callback cannot poison a fresh same-handle lifecycle. Force
+    // the old job's authoritative batch to fail permanently, block its real
+    // engine on_error before plugin_mutex, then request the now-cached catalog.
+    {
+        TestPlugin* raw = nullptr;
+        auto plugin = make_plugin_handle("test://terminal-race", raw);
+        raw->add_test_parameter(1, 0.5f);
+        impl.plugin_cache["terminal-race"] = PluginCacheEntry{plugin};
+
+        std::atomic<bool> error_entered{false};
+        std::atomic<bool> replacement_request_done{false};
+        std::shared_ptr<patchtray::ParameterDiscoveryJob> terminal_job;
+        impl.authoritative_batch_payload_limit_for_test = 1u;
+        impl.parameter_discovery_on_error_before_lock_for_test =
+            [&](patchtray::ParameterDiscoveryJob* self) {
+                {
+                    std::lock_guard<std::mutex> lock(impl.plugin_mutex);
+                    const auto registered =
+                        impl.param_discovery_jobs.find("terminal-race");
+                    if (registered != impl.param_discovery_jobs.end() &&
+                        registered->second.get() == self) {
+                        terminal_job = registered->second;
+                    }
+                }
+                // The old job has already committed its cache. Let the fresh
+                // request publish that authoritative cached pair successfully.
+                impl.authoritative_batch_payload_limit_for_test =
+                    limits::kEventPayloadBytes;
+                error_entered.store(true, std::memory_order_release);
+                while (!replacement_request_done.load(
+                    std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+            };
+        std::thread requester([&] {
+            while (!error_entered.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            impl.get_plugin_params(R"({"node_id":"terminal-race"})");
+            replacement_request_done.store(true, std::memory_order_release);
+        });
+        impl.get_plugin_params(R"({"node_id":"terminal-race"})");
+        PT_REQUIRE(pump_messages_until([&] {
+            return replacement_request_done.load(std::memory_order_acquire);
+        }));
+        requester.join();
+        impl.parameter_discovery_on_error_before_lock_for_test = {};
+        impl.authoritative_batch_payload_limit_for_test =
+            limits::kEventPayloadBytes;
+        PT_REQUIRE(terminal_job != nullptr);
+        PT_REQUIRE(terminal_job->finished());
+        PT_REQUIRE(!terminal_job->appendHydrateIds({1}));
+        PT_REQUIRE(impl.param_discovery_jobs.find("terminal-race") ==
+                   impl.param_discovery_jobs.end());
+        const auto race_events = drain_events(engine);
+        PT_REQUIRE(contains_event(race_events, patchtray::EVENT_PLUGIN_PARAMS,
+                                  "terminal-race"));
+        PT_REQUIRE(!contains_event(race_events,
+                                   patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+                                   "\"status\":\"error\""));
+    }
+
+    // --- Part 8: an excessive VST3 parameter count fails before descriptor
+    // reserve/getParameterInfo work and reaches the typed terminal channel.
+    {
+        FakeCatalogController excessive_controller;
+        excessive_controller.report_parameter_count(
+            static_cast<Steinberg::int32>(limits::kPluginParameters + 1u));
+        FakeComponent excessive_component(excessive_controller);
+        FakeVST3Client excessive_client(excessive_component);
+        auto instance = std::make_unique<TestPlugin>(&excessive_client);
+        auto plugin = std::make_shared<HostedPlugin>();
+        plugin->path = "test://excessive-parameter-count";
+        plugin->instance = std::move(instance);
+        impl.plugin_cache["excessive-parameter-count"] =
+            PluginCacheEntry{plugin};
+
+        impl.get_plugin_params(
+            R"({"node_id":"excessive-parameter-count"})");
+        PT_REQUIRE(pump_messages_until([&] {
+            std::lock_guard<std::mutex> lock(impl.plugin_mutex);
+            return impl.param_discovery_jobs.find(
+                       "excessive-parameter-count") ==
+                   impl.param_discovery_jobs.end();
+        }));
+        const auto count_events = drain_events(engine);
+        PT_REQUIRE(excessive_controller.parameter_info_calls.load() == 0);
+        PT_REQUIRE(contains_event(
+            count_events, patchtray::EVENT_PLUGIN_PARAM_DISCOVERY,
+            "parameter count exceeds safety limit of 4096"));
+        PT_REQUIRE(!contains_event(count_events,
+                                   patchtray::EVENT_PLUGIN_PARAMS,
+                                   "excessive-parameter-count"));
     }
 }
 
@@ -4240,7 +4748,7 @@ int patchtray_run_native_tests() {
          test_33_cached_catalog_and_hydrate_request_parser},
         {"35 async discovery interleaves, coalesces, defers late ids, and suppresses stale jobs",
          test_34_async_discovery_pipeline_interleaves_and_coalesces},
-        {"36 discovery typed errors and commit exception cleanup",
+        {"36 discovery terminal delivery retries queue pressure and reports oversize",
          test_35_discovery_typed_errors_and_commit_exception_cleanup},
     }};
 

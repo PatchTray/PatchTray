@@ -139,6 +139,28 @@ test("rejected hydration clears pending so a retry re-invokes", async () => {
   assert.deepEqual(lastInvokeArgs(), ["get_plugin_params", { nodeId: "n6", hydrateParamIds: [10] }]);
 });
 
+test("a late rejection from an invalidated identity cannot poison its replacement", async () => {
+  let rejectOldRequest: ((reason: Error) => void) | undefined;
+  invokeMock.mock.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => {
+    rejectOldRequest = reject;
+  }));
+
+  const oldRequest = requestPluginParams("reused-node", [41]);
+  markPluginParamsInvalidated("reused-node");
+  await requestPluginParams("reused-node", [41]);
+  assert.equal(invokeMock.mock.callCount(), 2);
+  assert.equal(getPluginParamDiscoveryState("reused-node").status, "pending");
+
+  rejectOldRequest?.(new Error("outgoing transport failed"));
+  await assert.rejects(oldRequest, /outgoing transport failed/);
+
+  // The outgoing promise must not clear the replacement's pending ID or turn
+  // its discovery state into an error. A duplicate request stays deduped.
+  assert.equal(getPluginParamDiscoveryState("reused-node").status, "pending");
+  await requestPluginParams("reused-node", [41]);
+  assert.equal(invokeMock.mock.callCount(), 2);
+});
+
 test("rejected base request clears pending so a retry re-invokes", async () => {
   invokeMock.mock.mockImplementationOnce(async () => {
     throw new Error("boom");
@@ -184,6 +206,7 @@ test("rejected hydration never suppresses a legitimate in-flight base request", 
   });
   await assert.rejects(() => requestPluginParams("nD", [9]));
   assert.equal(invokeMock.mock.callCount(), 2);
+  assert.equal(getPluginParamDiscoveryState("nD").status, "pending");
 
   await requestPluginParams("nD"); // base still pending → deduped
   assert.equal(invokeMock.mock.callCount(), 2);

@@ -438,6 +438,12 @@ struct PluginCacheEntry {
     PluginHandle plugin;
 };
 
+enum class AuthoritativeBatchResult {
+    Queued,
+    QueuePressure,
+    PayloadTooLarge,
+};
+
 struct EditorEntry {
     // Member order is intentional: destruction is reverse declaration order,
     // so the native window/editor is destroyed before the processor handle.
@@ -624,6 +630,34 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     std::uint64_t dropped_replaceable_events{};
     std::uint64_t authoritative_overflow_events{};
     bool overflow_error_pending{};
+#if defined(PATCHTRAY_NATIVE_TESTS)
+    // Deterministic permanent-rejection seam. Production always uses the
+    // fixed safety limit; native tests may lower only the atomic batch limit
+    // without allocating a 16 MiB plug-in metadata string.
+    std::size_t authoritative_batch_payload_limit_for_test{
+        safety_limits::kEventPayloadBytes};
+    // Runs after a job has entered terminal state but before its engine
+    // on_error callback acquires plugin_mutex. Used to deterministically prove
+    // that a fresh same-handle request cannot be poisoned by the old callback.
+    std::function<void(ParameterDiscoveryJob*)>
+        parameter_discovery_on_error_before_lock_for_test;
+#endif
+
+    // Small, typed terminal failures for parameter requests whose normal
+    // authoritative delivery could not be completed. This channel is
+    // independent of evt_queue's byte/count pressure, coalesces per node, and
+    // is exposed by poll_event after the normal events that preceded it. A
+    // graph can contain at most kGraphNodes node IDs, so normal operation keeps
+    // this bounded without retaining large catalog payloads.
+    struct DeferredPluginParamFailure {
+        std::string node_id;
+        // Identity token only: retaining a failure must not retain/destroy the
+        // hosted processor on the control thread or poll thread.
+        std::weak_ptr<HostedPlugin> plugin;
+        Event event;
+        std::size_t preceding_events{};
+    };
+    std::deque<DeferredPluginParamFailure> deferred_plugin_param_failures;
 
     // --- WIN-11: dedicated non-droppable apply-result channel (spec A3) -----
     // Deliberately independent of evt_queue, queued_event_bytes, and the
@@ -838,6 +872,40 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     ~Impl();
 
     bool push_event(Event ev);
+    // evt_mutex must already be held.
+    bool push_event_locked(Event ev);
+
+    // Atomically queues capabilities followed by the matching parameter
+    // catalog. Neither event is inserted unless both fit, so queue pressure
+    // cannot self-starve a retry with duplicate capabilities. PayloadTooLarge
+    // is permanent; QueuePressure may be retried after the consumer drains.
+    AuthoritativeBatchResult push_authoritative_event_pair(
+        Event first, Event second, const std::string& node_id,
+        const PluginHandle& plugin);
+
+    // Atomically inserts an invalidation and removes any older deferred
+    // failure for the exact stale handle. If insertion fails the fallback is
+    // untouched, so poll_event can never observe a gap or stale-before-
+    // invalidation race.
+    bool push_plugin_param_invalidation(Event invalidation,
+                                        const std::string& node_id,
+                                        const PluginHandle& stale_plugin);
+
+    // Guaranteed-small fallback used only for typed kind-23 terminal errors.
+    // Same-node failures coalesce; a newer hosted identity supersedes the
+    // obsolete failure and receives a fresh FIFO barrier. The caller must
+    // hold plugin_mutex: admission prunes only IDs absent from plugin_cache,
+    // and the established lock order is plugin_mutex -> evt_mutex.
+    bool defer_plugin_param_failure(std::string node_id,
+                                    PluginHandle plugin,
+                                    Event failure);
+
+    // Removes only the deferred terminal failure belonging to this exact
+    // hosted identity. Callers hold plugin_mutex, preserving plugin -> event
+    // lock order. Used after a successful params pair, invalidation, or
+    // completed replacement makes an older failure obsolete.
+    void erase_deferred_plugin_param_failure(const std::string& node_id,
+                                             const PluginHandle& plugin);
 
     // --- WIN-11 apply-result channel (spec A3/A6) ---------------------------
     // Enqueues one terminal apply result. Never silently drops: the queue has

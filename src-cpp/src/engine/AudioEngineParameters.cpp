@@ -117,6 +117,14 @@ std::string meter_change_json(const std::string& node_id,
     return json_to_string(root);
 }
 
+std::string bounded_discovery_error(const std::string& error) {
+    // Plug-in/controller exception text is untrusted. Keep the typed fallback
+    // comfortably below its 4 KiB retention ceiling even after JSON escaping.
+    constexpr std::size_t kMaxRawErrorBytes = 512u;
+    if (error.size() <= kMaxRawErrorBytes) return error;
+    return "plugin parameter discovery failed (error detail exceeded limit)";
+}
+
 std::string plugin_capabilities_json(const std::string& node_id,
                                      const HostedPlugin& plugin) {
     auto root = make_object();
@@ -154,10 +162,12 @@ bool AudioEngine::Impl::publish_plugin_param_invalidation_locked(
         const bool replacement_discovery_active =
             current_job != param_discovery_jobs.end() &&
             !current_job->second->cancelled() &&
+            !current_job->second->finished() &&
             current_job->second->plugin_handle() == current;
         // A completed replacement catalog owns the newer lifecycle. A late
         // terminal callback for the old handle must not clear fresh metadata.
         if (current->parameter_catalog_ready) {
+            erase_deferred_plugin_param_failure(key, stale_plugin);
             stale_plugin->parameter_invalidation_emitted = true;
             return false;
         }
@@ -171,9 +181,10 @@ bool AudioEngine::Impl::publish_plugin_param_invalidation_locked(
     // Callers hold plugin_mutex through the queue insertion. This serializes
     // invalidation before any replacement job registration or final params
     // emission (the established lock order is plugin_mutex -> evt_mutex).
-    const bool queued = push_event(Event{
-        EVENT_PLUGIN_PARAM_DISCOVERY, 0,
-        discovery_status_json(node_id, "invalidated")});
+    const bool queued = push_plugin_param_invalidation(
+        Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+              discovery_status_json(node_id, "invalidated")},
+        key, stale_plugin);
     // Queue pressure must not consume the old handle's one-shot marker: a
     // later stale callback or replacement pass can retry the authoritative
     // invalidation instead of treating a dropped event as delivered.
@@ -204,6 +215,16 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
     }
     const auto node_id = node_id_value.toString();
     const auto key = node_id.toStdString();
+    if (key.size() > safety_limits::kNodeIdBytes) {
+        // Reject before hydrate parsing or any typed payload/fallback retains
+        // the untrusted identity. Rust applies the same UTF-8 byte ceiling at
+        // IPC admission, so a real frontend invocation rejects synchronously
+        // and releases its coordinator state.
+        push_event(Event{
+            EVENT_ERROR, 1,
+            "get_plugin_params: node_id exceeds 128 UTF-8 bytes"});
+        return;
+    }
 
     // Optional "hydrate_param_ids" array: validated, deduped, malformed
     // entries ignored. These IDs get expensive detail work on later requests
@@ -211,16 +232,35 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
     const auto hydrate_ids =
         parseHydrateParamIds(object->getProperty("hydrate_param_ids"));
 
-    // Shared terminal emission: capabilities always precede params.
-    const auto emit_params = [this, node_id, key](
-                                 const PluginHandle& current,
-                                 const juce::Array<ParamDescriptor>& descriptors) {
+    // Build the two authoritative terminal events outside plugin_mutex:
+    // capability getters may touch the hosted instance, while the mutex is
+    // reserved strictly for ownership/identity serialization. Insertion is a
+    // single atomic batch below, so a rejected params event can never leave a
+    // capabilities event behind to consume more space on every retry.
+    const auto make_param_events = [this, node_id, key](
+                                       const PluginHandle& current,
+                                       const juce::Array<ParamDescriptor>& descriptors) {
         // Build payloads before taking plugin_mutex: capability getters may
         // touch the hosted instance, while the mutex is reserved strictly for
         // ownership/identity serialization.
         auto capabilities = plugin_capabilities_json(key, *current);
         auto parameters =
             serializeParamDescriptors(node_id, descriptors).toStdString();
+        return std::pair{
+            Event{EVENT_PLUGIN_CAPABILITIES, 0, std::move(capabilities)},
+            Event{EVENT_PLUGIN_PARAMS, 0, std::move(parameters)}};
+    };
+
+    const auto terminal_delivery_error = [node_id](const char* error) {
+        return Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+                     discovery_status_json(node_id, "error", error)};
+    };
+
+    const auto emit_cached_params =
+        [this, node_id, key, make_param_events, terminal_delivery_error](
+            const PluginHandle& current,
+            const juce::Array<ParamDescriptor>& descriptors) {
+        auto events = make_param_events(current, descriptors);
         // Keep the final exact-handle check and both authoritative emissions
         // in one plugin-mutex section. A reload/replacement can otherwise
         // land after commit but before push_event and enqueue stale metadata
@@ -230,10 +270,23 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
         if (entry == plugin_cache.end() || entry->second.plugin != current) {
             return false;
         }
-        push_event(Event{EVENT_PLUGIN_CAPABILITIES, 0,
-                         std::move(capabilities)});
-        push_event(Event{EVENT_PLUGIN_PARAMS, 0,
-                         std::move(parameters)});
+        const auto result = push_authoritative_event_pair(
+            std::move(events.first), std::move(events.second), key, current);
+        if (result != AuthoritativeBatchResult::Queued) {
+            const auto* error = result == AuthoritativeBatchResult::PayloadTooLarge
+                ? "plugin parameter catalog exceeds the event payload limit"
+                : "plugin parameter result delivery was blocked by event queue pressure; retry";
+            // Cached delivery has no discovery job to retain. Publish a
+            // guaranteed-small typed terminal error so the coordinator can
+            // release the request and retry after pressure subsides.
+            if (!defer_plugin_param_failure(
+                    key, current, terminal_delivery_error(error))) {
+                push_event(Event{
+                    EVENT_ERROR, 2,
+                    "plugin parameter terminal fallback unavailable for node " +
+                        key});
+            }
+        }
         return true;
     };
 
@@ -263,19 +316,30 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
             const auto existing = param_discovery_jobs.find(key);
             if (existing != param_discovery_jobs.end()) {
                 auto& job = existing->second;
-                if (!job->cancelled() && job->plugin_handle() == plugin) {
-                    job->appendHydrateIds(hydrate_ids);
+                const bool same_plugin = job->plugin_handle() == plugin;
+                if (same_plugin && !job->cancelled() && !job->finished() &&
+                    job->appendHydrateIds(hydrate_ids)) {
                     return;  // coalesced: no second discovering event, no new job
                 }
-                // Stale job (the plugin was replaced since it was posted):
-                // cancel it and start a fresh job for the current handle. Its
-                // queued cancellation is silent, so emit invalidation here
-                // before the replacement job's discovering status.
-                const auto stale_plugin = job->plugin_handle();
-                job->cancel();
-                param_discovery_jobs.erase(existing);
-                publish_plugin_param_invalidation_locked(node_id,
-                                                          stale_plugin);
+                if (same_plugin && job->finished()) {
+                    // The terminal callback marks finished while holding the
+                    // job IDs mutex before it waits for plugin_mutex. Do not
+                    // append to that closed lifecycle; remove its registry
+                    // entry and serve this request from the committed cache
+                    // or a fresh job below. on_finished erases by pointer and
+                    // therefore cannot remove the replacement registration.
+                    param_discovery_jobs.erase(existing);
+                } else {
+                    // Stale job (the plugin was replaced since it was posted):
+                    // cancel it and start a fresh job for the current handle.
+                    // Its queued cancellation is silent, so emit invalidation
+                    // here before the replacement job's discovering status.
+                    const auto stale_plugin = job->plugin_handle();
+                    job->cancel();
+                    param_discovery_jobs.erase(existing);
+                    publish_plugin_param_invalidation_locked(node_id,
+                                                              stale_plugin);
+                }
             }
             const bool catalog_ready = plugin->parameter_catalog_ready;
             if (catalog_ready && hydrate_ids.empty()) {
@@ -298,13 +362,18 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
         // the frontend clear pending coordinator state and offer retry. The
         // generic EVENT_ERROR is kept for existing consumers.
         const auto error = "get_plugin_params: node not in cache: " + key;
-        push_event(Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
-                         discovery_status_json(node_id, "error", error)});
+        auto typed_error = Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+                                 discovery_status_json(node_id, "error", error)};
+        // A cache miss has no authoritative PluginHandle and therefore cannot
+        // consume/evict the graph-bounded exact-identity fallback. The normal
+        // typed event remains the observable terminal path; Rust-side IPC
+        // rejects malformed identities synchronously before they reach here.
+        push_event(std::move(typed_error));
         push_event(Event{EVENT_ERROR, 1, error});
         return;
     }
     if (immediate) {
-        if (!emit_params(plugin, cached_descriptors)) {
+        if (!emit_cached_params(plugin, cached_descriptors)) {
             publish_plugin_param_invalidation(node_id, plugin);
         }
         return;
@@ -315,10 +384,27 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
     // wait and no timeout here.
     auto* message_manager = juce::MessageManager::getInstanceWithoutCreating();
     if (message_manager == nullptr) {
-        push_event(Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
-                         discovery_status_json(
-                             node_id, "error",
-                             "get_plugin_params: MessageManager is null")});
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        const auto current = plugin_cache.find(key);
+        if (current == plugin_cache.end() ||
+            current->second.plugin != plugin) {
+            publish_plugin_param_invalidation_locked(node_id, plugin);
+            return;
+        }
+        auto typed_error = Event{
+            EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+            discovery_status_json(
+                node_id, "error",
+                "get_plugin_params: MessageManager is null")};
+        if (!push_event(typed_error)) {
+            if (!defer_plugin_param_failure(
+                    key, plugin, std::move(typed_error))) {
+                push_event(Event{
+                    EVENT_ERROR, 2,
+                    "plugin parameter terminal fallback unavailable for node " +
+                        key});
+            }
+        }
         return;
     }
 
@@ -330,35 +416,38 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
         return entry != plugin_cache.end() && entry->second.plugin == plugin;
     };
     const auto commit =
-        [alive, this, key, plugin, emit_params](
+        [alive, this, key, plugin, make_param_events](
             ParameterDiscoveryJob* self,
             const juce::Array<ParamDescriptor>& descriptors,
             const std::vector<std::uint32_t>& hydrated_ids,
-            bool catalog_mode, bool* deferred) {
-            *deferred = false;
-            if (!alive->load(std::memory_order_acquire)) return false;
-            bool still_current = false;
-            {
-                // ONE atomic plugin_mutex critical section covers the
-                // pending-ID deferral check, the exact node_id + PluginHandle
-                // identity check, the commit, and the registry erase. A
-                // coalesced request's appendHydrateIds runs under this same
-                // mutex (lock order plugin_mutex -> job ids_mutex), so a late
-                // ID can never fall between the deferral drain and the erase:
-                // it is either drained here (commit defers) or appended after
-                // the erase (the request starts a fresh job).
-                std::lock_guard<std::mutex> lock(plugin_mutex);
-                if (self->deferCommitForPendingIds()) {
-                    // Late ids arrived: keep the job registered and resume
-                    // hydration; the commit is retried on the next turn.
-                    *deferred = true;
-                    return false;
-                }
-                const auto entry = plugin_cache.find(key);
-                still_current = entry != plugin_cache.end() &&
-                                entry->second.plugin == plugin;
-                if (still_current) {
-                    if (catalog_mode) {
+            bool catalog_mode) -> ParameterDiscoveryJob::CommitResult {
+            using Outcome = ParameterDiscoveryJob::CommitOutcome;
+            if (!alive->load(std::memory_order_acquire)) {
+                return {Outcome::Invalidated, {}};
+            }
+            auto events = make_param_events(plugin, descriptors);
+            std::lock_guard<std::mutex> lock(plugin_mutex);
+            // ONE atomic plugin_mutex critical section covers the pending-ID
+            // deferral check, exact node_id + PluginHandle identity, cache
+            // commit, atomic delivery, and registry erase. A coalesced
+            // appendHydrateIds uses the same lock order (plugin -> job IDs).
+            if (self->deferCommitForPendingIds()) {
+                // Late ids arrived: keep the job registered and resume
+                // hydration; the commit is retried on the next turn.
+                return {Outcome::DeferredWork, {}};
+            }
+            const auto entry = plugin_cache.find(key);
+            const bool still_current = entry != plugin_cache.end() &&
+                                       entry->second.plugin == plugin;
+            if (!still_current) {
+                return {Outcome::Invalidated, {}};
+            }
+            if (still_current) {
+                if (catalog_mode) {
+                    // A transient delivery retry revisits this callback.
+                    // Commit the catalog/cache exactly once so retry turns
+                    // cannot reset live poll baselines.
+                    if (!plugin->parameter_catalog_ready) {
                         plugin->param_descriptors = descriptors;
                         plugin->last_param_values.assign(
                             static_cast<std::size_t>(descriptors.size()), 0.0);
@@ -370,7 +459,8 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
                             static_cast<std::size_t>(descriptors.size()));
                         for (int i = 0; i < descriptors.size(); ++i) {
                             const auto& descriptor = descriptors.getReference(i);
-                            plugin->last_param_values[static_cast<std::size_t>(i)] =
+                            plugin->last_param_values[
+                                static_cast<std::size_t>(i)] =
                                 descriptor.currentValueNormalized;
                             if (descriptor.widgetType == WidgetType::Meter) {
                                 plugin->meter_parameter_indices.push_back(i);
@@ -381,34 +471,46 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
                         plugin->meter_poll_cursor = 0;
                         plugin->non_meter_poll_cursor = 0;
                         plugin->parameter_catalog_ready = true;
-                    } else {
-                        // Cached catalog: swap the enriched copy back and
-                        // refresh the poll baseline for exactly the
-                        // descriptors hydrated in this job.
-                        plugin->param_descriptors = descriptors;
-                        for (const auto id : hydrated_ids) {
-                            for (int i = 0; i < descriptors.size(); ++i) {
-                                if (descriptors.getReference(i).id == id) {
-                                    if (static_cast<std::size_t>(i) <
-                                        plugin->last_param_values.size()) {
-                                        plugin->last_param_values[
-                                            static_cast<std::size_t>(i)] =
-                                            descriptors.getReference(i).currentValueNormalized;
-                                    }
-                                    break;
+                    }
+                } else {
+                    // Cached catalog: swap the enriched copy back and refresh
+                    // the poll baseline for exactly the descriptors hydrated
+                    // in this job.
+                    plugin->param_descriptors = descriptors;
+                    for (const auto id : hydrated_ids) {
+                        for (int i = 0; i < descriptors.size(); ++i) {
+                            if (descriptors.getReference(i).id == id) {
+                                if (static_cast<std::size_t>(i) <
+                                    plugin->last_param_values.size()) {
+                                    plugin->last_param_values[
+                                        static_cast<std::size_t>(i)] =
+                                        descriptors.getReference(i)
+                                            .currentValueNormalized;
                                 }
+                                break;
                             }
                         }
                     }
                 }
-                const auto it = param_discovery_jobs.find(key);
-                if (it != param_discovery_jobs.end() &&
-                    it->second.get() == self) {
-                    param_discovery_jobs.erase(it);
-                }
             }
-            if (!still_current) return false;
-            return emit_params(plugin, descriptors);
+            const auto delivery = push_authoritative_event_pair(
+                std::move(events.first), std::move(events.second), key, plugin);
+            if (delivery == AuthoritativeBatchResult::QueuePressure) {
+                // Retain the exact job/handle registration. A late coalesced
+                // hydration ID can still defer this commit, and no partial
+                // capabilities event was queued.
+                return {Outcome::RetryDelivery, {}};
+            }
+            if (delivery == AuthoritativeBatchResult::PayloadTooLarge) {
+                return {Outcome::Failed,
+                        "plugin parameter catalog exceeds the event payload limit"};
+            }
+            const auto it = param_discovery_jobs.find(key);
+            if (it != param_discovery_jobs.end() &&
+                it->second.get() == self) {
+                param_discovery_jobs.erase(it);
+            }
+            return {Outcome::Committed, {}};
         };
     const auto on_finished = [alive, this, key](ParameterDiscoveryJob* self) {
         if (!alive->load(std::memory_order_acquire)) return;
@@ -419,9 +521,23 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
         }
     };
     const auto on_error = [alive, this, node_id, key, plugin](
+                              ParameterDiscoveryJob* self,
                               const std::string& error) {
         if (!alive->load(std::memory_order_acquire)) return;
+#if defined(PATCHTRAY_NATIVE_TESTS)
+        if (parameter_discovery_on_error_before_lock_for_test) {
+            parameter_discovery_on_error_before_lock_for_test(self);
+        }
+#endif
         std::lock_guard<std::mutex> lock(plugin_mutex);
+        const auto registered = param_discovery_jobs.find(key);
+        if (registered == param_discovery_jobs.end() ||
+            registered->second.get() != self) {
+            // A fresh same-handle request may remove this terminal job and
+            // publish cached params while on_error is waiting for the plugin
+            // mutex. Only the registry owner may terminate the lifecycle.
+            return;
+        }
         const auto entry = plugin_cache.find(key);
         if (entry == plugin_cache.end() || entry->second.plugin != plugin) {
             // A controller/plugin failure can race replacement after the
@@ -431,8 +547,19 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
             publish_plugin_param_invalidation_locked(node_id, plugin);
             return;
         }
-        push_event(Event{EVENT_PLUGIN_PARAM_DISCOVERY, 0,
-                         discovery_status_json(node_id, "error", error)});
+        const auto safe_error = bounded_discovery_error(error);
+        auto typed_error = Event{
+            EVENT_PLUGIN_PARAM_DISCOVERY, 0,
+            discovery_status_json(node_id, "error", safe_error)};
+        if (!push_event(typed_error)) {
+            if (!defer_plugin_param_failure(
+                    key, plugin, std::move(typed_error))) {
+                push_event(Event{
+                    EVENT_ERROR, 2,
+                    "plugin parameter terminal fallback unavailable for node " +
+                        key});
+            }
+        }
     };
     const auto on_invalidated = [alive, this, node_id, plugin]() {
         if (!alive->load(std::memory_order_acquire)) return;
@@ -465,10 +592,14 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
             const auto existing = param_discovery_jobs.find(key);
             if (existing != param_discovery_jobs.end()) {
                 auto& current_job = existing->second;
-                if (!current_job->cancelled() &&
-                    current_job->plugin_handle() == plugin) {
-                    current_job->appendHydrateIds(hydrate_ids);
+                const bool same_plugin =
+                    current_job->plugin_handle() == plugin;
+                if (same_plugin && !current_job->cancelled() &&
+                    !current_job->finished() &&
+                    current_job->appendHydrateIds(hydrate_ids)) {
                     coalesced = true;
+                } else if (same_plugin && current_job->finished()) {
+                    param_discovery_jobs.erase(existing);
                 } else {
                     const auto stale_plugin = current_job->plugin_handle();
                     current_job->cancel();

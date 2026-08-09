@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <string_view>
 
 namespace patchtray::safety_limits {
@@ -28,14 +30,20 @@ inline constexpr std::size_t kMidiPluginOutputEventsPerBlock = 1024;
 // message payload. Reserve all callback storage before graph publication.
 inline constexpr std::size_t kMidiBufferMetadataBytes = 6;
 inline constexpr std::size_t kMidiBufferBytesPerShortEvent = 9;
-// MidiBuffer::addEvent accepts at most a uint16-sized message. JUCE does not
-// expose a fixed-capacity mode, so reserve one maximum-sized rejected event in
-// addition to the accepted short-message budget. This lets the host inspect
-// and fail a native plug-in at the first over-budget/SysEx boundary without
-// growing the host buffer on the audio callback. Native plug-ins remain trusted
-// executable code; no in-process container can constrain an implementation
-// that deliberately emits an unbounded number of events in one processBlock.
-inline constexpr std::size_t kMidiMaximumMessageBytes = 65'535;
+// JUCE stores each event's total stride as a uint16 even though the payload
+// length itself is also a uint16. Keep the declared payload maximum low enough
+// that payload + metadata cannot wrap while JUCE searches for a following
+// event. A plug-in that bypasses this host contract remains trusted in-process
+// executable code; AudioPluginInstance exposes a concrete MidiBuffer&, so the
+// host cannot intercept its internal addEvent calls.
+inline constexpr std::size_t kMidiMaximumStoredEventBytes =
+    std::numeric_limits<std::uint16_t>::max();
+inline constexpr std::size_t kMidiMaximumMessageBytes =
+    kMidiMaximumStoredEventBytes - kMidiBufferMetadataBytes;
+// JUCE does not expose a fixed-capacity mode, so reserve one maximum-sized
+// representation-safe rejected event in addition to the accepted short-message
+// budget. This lets the host inspect and fail a native plug-in at the first
+// over-budget/SysEx boundary without growing the host buffer on the callback.
 inline constexpr std::size_t kMidiPluginRejectionGuardBytes =
     kMidiMaximumMessageBytes + kMidiBufferMetadataBytes;
 inline constexpr std::size_t kMidiSourceBufferBytes =
@@ -59,6 +67,13 @@ inline constexpr std::size_t midi_plugin_buffer_bytes(
 }
 inline constexpr std::size_t kMidiPluginBufferBytes =
     midi_plugin_buffer_bytes(kMidiInputNodes);
+inline constexpr std::size_t kMidiMaximumFanInEventsPerPluginBlock =
+    kMidiInputNodes * kMidiEventsPerSourcePerBlock;
+// The fixed-stream merge examines every route once per emitted event and once
+// more to observe that all streams are exhausted. Raw destination appends are
+// O(1) per event because graph publication reserves the complete buffer.
+inline constexpr std::size_t kMidiMaximumFanInCursorInspectionsPerPluginBlock =
+    (kMidiMaximumFanInEventsPerPluginBlock + 1) * kMidiInputNodes;
 inline constexpr std::size_t kMidiStandalonePluginBufferBytes =
     kMidiPluginOutputEventsPerBlock * kMidiBufferBytesPerShortEvent +
     kMidiPluginRejectionGuardBytes;
@@ -89,6 +104,14 @@ inline constexpr std::size_t kPluginStateBytes = 8u * kMiB;
 inline constexpr std::size_t kGraphStateBytes = 32u * kMiB;
 static_assert(kMidiPluginBuffersPerGraphBytes <= kGraphStateBytes);
 inline constexpr std::size_t kRetiredGraphs = 8;
+
+// Hostile or corrupt plug-in metadata must be bounded before catalog vectors,
+// hydration queues, and discrete display strings are allocated. A VST3
+// stepCount is one less than its option count, so kPluginDiscreteOptions also
+// keeps every stepCount + 1 calculation representable.
+inline constexpr std::size_t kPluginParameters = 4096;
+inline constexpr std::size_t kPluginHydrateParamIds = 128;
+inline constexpr std::size_t kPluginDiscreteOptions = 128;
 
 inline constexpr std::size_t kQueuedCommands = 128;
 inline constexpr std::size_t kQueuedCommandBytes = 32u * kMiB;

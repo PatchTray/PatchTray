@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <thread>
 
@@ -142,6 +143,51 @@ bool midi_channel_allowed(const juce::MidiMessageMetadata& metadata,
     if (status >= 0xf0u) return true;
     const auto channel = static_cast<unsigned>(status & 0x0fu);
     return (channel_mask & static_cast<std::uint16_t>(1u << channel)) != 0;
+}
+
+// MidiBuffer::addEvent searches from the start of the destination even when
+// the new event is already sorted after every existing event. Fan-in therefore
+// becomes quadratic if it uses the public insertion API repeatedly. JUCE
+// exposes MidiBuffer::data but labels its raw format internal, so the build is
+// pinned to the exact reviewed JUCE release below. Append the already-merged
+// record directly, keep every layout assumption together, and reject a payload
+// before insertion if its total uint16 stride would wrap.
+bool append_sorted_midi_event(juce::MidiBuffer& buffer,
+                              const juce::MidiMessageMetadata& metadata) {
+    static_assert(JUCE_MAJOR_VERSION == 8 && JUCE_MINOR_VERSION == 0 &&
+                      JUCE_BUILDNUMBER == 14,
+                  "Re-audit MidiBuffer's raw record layout before updating JUCE");
+    static_assert(sizeof(std::int32_t) + sizeof(std::uint16_t) ==
+                  safety_limits::kMidiBufferMetadataBytes);
+    static_assert(safety_limits::kMidiMaximumMessageBytes +
+                      safety_limits::kMidiBufferMetadataBytes ==
+                  std::numeric_limits<std::uint16_t>::max());
+
+    if (metadata.data == nullptr || metadata.numBytes <= 0 ||
+        static_cast<std::size_t>(metadata.numBytes) >
+            safety_limits::kMidiMaximumMessageBytes) {
+        return false;
+    }
+
+    const auto record_bytes = static_cast<std::size_t>(metadata.numBytes) +
+                              safety_limits::kMidiBufferMetadataBytes;
+    const auto old_size = static_cast<std::size_t>(buffer.data.size());
+    if (record_bytes > static_cast<std::size_t>(std::numeric_limits<int>::max()) -
+                           old_size) {
+        return false;
+    }
+
+    buffer.data.insertMultiple(buffer.data.size(), 0,
+                               static_cast<int>(record_bytes));
+    auto* destination = buffer.data.begin() + old_size;
+    juce::writeUnaligned<std::int32_t>(destination, metadata.samplePosition);
+    destination += sizeof(std::int32_t);
+    juce::writeUnaligned<std::uint16_t>(
+        destination, static_cast<std::uint16_t>(metadata.numBytes));
+    destination += sizeof(std::uint16_t);
+    std::memcpy(destination, metadata.data,
+                static_cast<std::size_t>(metadata.numBytes));
+    return true;
 }
 
 bool midi_buffer_fits_short_message_budget(const juce::MidiBuffer& buffer,
@@ -880,6 +926,10 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                 std::array<std::uint16_t,
                            safety_limits::kMidiInputNodes> channel_masks{};
                 std::size_t stream_count = 0;
+#if PATCHTRAY_NATIVE_TESTS
+                std::size_t fan_in_events = 0;
+                std::size_t fan_in_cursor_inspections = 0;
+#endif
                 for (const auto& route : graph.incoming_midi_routes[i]) {
                     if (stream_count >= cursors.size() ||
                         route.source_index >= graph.midi_source_buffers.size() ||
@@ -894,13 +944,17 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                     ++stream_count;
                 }
 
-                // Each source is already ordered. This bounded k-way merge
-                // keeps MidiBuffer on its append path instead of repeatedly
-                // inserting into the middle of a large fan-in buffer.
+                // Each source is already ordered. The fixed-size k-way merge
+                // preserves timestamp and route order, and the raw destination
+                // append avoids MidiBuffer::addEvent's from-the-start scan.
+                bool fan_in_valid = true;
                 for (;;) {
                     std::size_t selected = stream_count;
                     int selected_sample = 0;
                     for (std::size_t stream = 0; stream < stream_count; ++stream) {
+#if PATCHTRAY_NATIVE_TESTS
+                        ++fan_in_cursor_inspections;
+#endif
                         while (cursors[stream] != ends[stream] &&
                                !midi_channel_allowed(*cursors[stream],
                                                      channel_masks[stream])) {
@@ -916,9 +970,25 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                     }
                     if (selected == stream_count) break;
                     const auto metadata = *cursors[selected];
-                    midi.addEvent(metadata.data, metadata.numBytes,
-                                  metadata.samplePosition);
+                    if (!append_sorted_midi_event(midi, metadata)) {
+                        fan_in_valid = false;
+                        break;
+                    }
+#if PATCHTRAY_NATIVE_TESTS
+                    ++fan_in_events;
+#endif
                     ++cursors[selected];
+                }
+#if PATCHTRAY_NATIVE_TESTS
+                midi_fan_in_events_for_test_ = fan_in_events;
+                midi_fan_in_cursor_inspections_for_test_ =
+                    fan_in_cursor_inspections;
+#endif
+                if (!fan_in_valid) {
+                    node.failed.store(true, std::memory_order_release);
+                    out_buf.clear();
+                    midi.clear();
+                    continue;
                 }
             } catch (...) {
                 node.failed.store(true, std::memory_order_release);
@@ -951,7 +1021,12 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                             // JUCE cannot make MidiBuffer itself fixed-capacity;
                             // this ensures the first over-budget short event or
                             // any legal-sized SysEx can be rejected here without
-                            // a callback-time host-buffer growth.
+                            // a callback-time host-buffer growth. An in-process
+                            // plug-in still receives JUCE's concrete MidiBuffer
+                            // and can append an unbounded burst before returning;
+                            // the host cannot intercept that native-code misuse
+                            // without a JUCE/API fork, so the check below fails
+                            // the node at the first observable boundary.
                             node.plugin->processBlock(out_buf, midi);
                             const auto maximum_returned_bytes =
                                 input_midi_bytes +

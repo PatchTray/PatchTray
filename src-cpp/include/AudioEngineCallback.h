@@ -134,6 +134,13 @@ private:
     int output_absolute_count_{};
     std::size_t midi_source_drain_cursor_{};
 
+#if PATCHTRAY_NATIVE_TESTS
+    // Exact algorithmic work from the most recently processed plug-in node.
+    // Tests use this to pin the duplicate-route fan-in ceiling without timing.
+    std::size_t midi_fan_in_events_for_test_{};
+    std::size_t midi_fan_in_cursor_inspections_for_test_{};
+#endif
+
     // --- Advisory callback-arrival diagnostics (relaxed atomics only) ------
     CallbackArrivalTracker arrival_;
     // --- Opt-in MMCSS experiment (default off; telemetry only) -------------
