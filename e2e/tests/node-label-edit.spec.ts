@@ -82,7 +82,7 @@ async function bootWithPlugin(page: Page) {
       active_preset: "Test",
     });
     overrides.list_presets = () => ["Test"];
-    overrides.load_preset = () => preset;
+    overrides.load_preset = () => ({ graph: preset, apply_error: null });
   }, { preset });
   await page.reload();
   await page.locator("header").waitFor({ state: "visible" });

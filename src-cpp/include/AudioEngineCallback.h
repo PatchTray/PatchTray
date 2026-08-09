@@ -86,6 +86,7 @@ public:
     void process_graph_for_test(GraphSnapshot& graph,
                                 int numSamples,
                                 std::uint64_t blockStartNs,
+                                std::int64_t blockStartSamples,
                                 double sampleRate) noexcept;
 #endif
 
@@ -98,6 +99,7 @@ private:
                        int numSamples,
                        float input_gain,
                        std::uint64_t block_start_ns,
+                       std::int64_t block_start_samples,
                        double sample_rate) noexcept;
 
     TelemetryFIFOBase& telemetry_fifo_;
@@ -120,6 +122,11 @@ private:
     std::atomic<std::uint64_t> xrun_count_{0};
     std::atomic<std::uint64_t> callback_count_{0};  // diagnostic: incremented each callback invocation
     std::atomic<std::uint64_t> pg_count_{0};  // process_graph call counter, resets per device session
+    // Audio-thread-owned live-host timeline. It advances for every device
+    // callback, including transaction-muted blocks, and resets when a new
+    // device stream starts. Hosted plug-ins receive the block-start value via
+    // AudioPlayHead so VST3 processors can observe a running transport.
+    std::int64_t transport_sample_position_{};
 
     // --- Diagnostic state (debug logging only) -----------------------------
     std::atomic<bool> about_to_start_called_{false};

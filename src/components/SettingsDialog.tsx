@@ -29,6 +29,7 @@ import {
   PATCHTRAY_PRICING_URL,
 } from "../constants";
 import { isHeldMutedSession } from "../audio/deviceSessionPresentation";
+import { pluginPathIsDisabled } from "../app/pluginQuarantine";
 import {
   detectGraphPlatform,
   type GraphCommandId,
@@ -85,7 +86,7 @@ type SettingsDialogProps = {
   onAddPluginDir: (dir: string) => void;
   onRemovePluginDir: (dir: string) => void;
   disabledPlugins: string[];
-  onTogglePluginDisabled: (path: string) => void;
+  onTogglePluginDisabled: (path: string) => void | Promise<void>;
   currentVersion: string;
   updateState: UpdateUiState;
   onCheckForUpdates: () => void;
@@ -1399,7 +1400,7 @@ type PluginsSettingsProps = {
   onAddPluginDir: (dir: string) => void;
   onRemovePluginDir: (dir: string) => void;
   disabledPlugins: string[];
-  onTogglePluginDisabled: (path: string) => void;
+  onTogglePluginDisabled: (path: string) => void | Promise<void>;
 };
 
 function PluginsSettings({
@@ -1456,7 +1457,7 @@ function PluginsSettings({
     <div className="flex flex-col gap-6">
       <SectionHeader
         title="plugins management"
-        description="scan vst3 plugin directories and enable or disable individual plugins. changes apply to the next graph save."
+        description="scan vst3 plugin directories and allow or quarantine plugins for future loads. quarantining does not eject a live instance."
       />
 
       <SectionCard>
@@ -1606,7 +1607,7 @@ function PluginsSettings({
           ) : (
             <ul className="divide-y divide-[#e5e5e5]/10">
               {displayedPlugins.map((plugin) => {
-                const isDisabled = disabledPlugins.includes(plugin.path);
+                const isDisabled = pluginPathIsDisabled(plugin.path, disabledPlugins);
                 return (
                   <li
                     key={plugin.path}
@@ -1631,8 +1632,8 @@ function PluginsSettings({
                       type="button"
                       role="switch"
                       aria-checked={!isDisabled}
-                      aria-label={`${isDisabled ? "enable" : "disable"} ${plugin.name}`}
-                      onClick={() => { onTogglePluginDisabled(plugin.path); }}
+                      aria-label={`${isDisabled ? "allow future loads of" : "quarantine future loads of"} ${plugin.name}`}
+                      onClick={() => { void onTogglePluginDisabled(plugin.path); }}
                       className={`shrink-0 w-9 h-4 border flex items-center px-0.5 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 bg-[#0a090d] ${
                         !isDisabled
                           ? "border-[#ff6600] justify-end"

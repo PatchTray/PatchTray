@@ -25,7 +25,8 @@ type ContextMenuActions = {
   addIoNode: (kind: "input" | "output", position: FlowPosition) => void | Promise<void>;
   addMidiInput: (position: FlowPosition) => void | Promise<void>;
   addPluginByPath: (name: string, path: string, position?: FlowPosition) => void | Promise<unknown>;
-  togglePluginDisabled: (path: string) => void;
+  togglePluginDisabled: (path: string) => void | Promise<void>;
+  retryPluginLoad: (path: string) => void | Promise<void>;
   fitView: () => void;
   resetZoom: () => void;
   toggleMiniMap: () => void;
@@ -119,6 +120,7 @@ export function useContextMenuItems({
       case "plugin-node": {
         const node = nodes.find((candidate) => candidate.id === contextMenu.targetId);
         if (!node) return [];
+        const loadFailed = node.data.pluginLoadFailure != null;
         return [
           { label: node.data.label.toLowerCase(), isHeader: true },
           {
@@ -156,7 +158,7 @@ export function useContextMenuItems({
             label: "send midi panic",
             onClick: () => { actions.sendMidiPanic({ kind: "plugin", node_id: node.id }); },
           }] : []),
-          {
+          ...(!loadFailed ? [{
             label: "reload plugin",
             onClick: async () => {
               const confirmed = await showDialogConfirm({
@@ -175,7 +177,14 @@ export function useContextMenuItems({
                 showToast(`failed to reload plugin: ${String(error)}`, { type: "error" });
               }
             },
-          },
+          }] : []),
+          ...(node.data.path ? [{
+            label: loadFailed ? "enable and retry plugin" : "quarantine future loads",
+            onClick: () => {
+              if (loadFailed) void actions.retryPluginLoad(node.data.path!);
+              else void actions.togglePluginDisabled(node.data.path!);
+            },
+          }] : []),
           { isDivider: true },
           {
             label: "cut",
@@ -360,7 +369,7 @@ export function useContextMenuItems({
           },
           {
             label: "blacklist plugin",
-            onClick: () => { actions.togglePluginDisabled(plugin.path); },
+            onClick: () => { void actions.togglePluginDisabled(plugin.path); },
           },
           { label: "reveal path in explorer", disabled: true },
         ];

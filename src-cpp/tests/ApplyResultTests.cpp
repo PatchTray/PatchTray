@@ -727,6 +727,51 @@ void test_11_shutdown_cancellation_completes_in_flight_applies() {
     require_no_more_results(h.engine, 501);
 }
 
+// --- 12: supersession at graph commit never publishes or rolls back -----------
+void test_12_prepublication_supersession_preserves_graph_without_rollback() {
+    Harness h;
+    auto& impl = h.impl;
+
+    impl.apply_audio_session(601, apply_payload("DeviceA"), kUnlimitedPlugins);
+    const auto initial = require_result(h.engine, 601);
+    PT_REQUIRE(initial.status == patchtray::ApplyResultStatus::applied);
+    auto* const graph_a = impl.active_graph.get();
+    const auto graph_a_generation = impl.active_graph->generation;
+
+    h.open_order.clear();
+    h.queue_size_on_open.clear();
+    bool superseded_at_commit = false;
+    impl.before_graph_publication_for_test = [&] {
+        PT_REQUIRE(!superseded_at_commit);
+        superseded_at_commit = true;
+        std::lock_guard<std::mutex> generation_lock(
+            impl.session_generation_mutex);
+        impl.session_generation.fetch_add(1, std::memory_order_acq_rel);
+    };
+
+    impl.apply_audio_session(602, apply_payload("DeviceB"), kUnlimitedPlugins);
+    impl.before_graph_publication_for_test = {};
+
+    const auto result = require_result(h.engine, 602);
+    PT_REQUIRE(superseded_at_commit);
+    PT_REQUIRE(result.status == patchtray::ApplyResultStatus::superseded);
+    PT_REQUIRE(result.error_code ==
+               patchtray::apply_result_code::kApplySuperseded);
+    PT_REQUIRE(!result.rollback_attempted);
+    PT_REQUIRE(!result.rollback_succeeded);
+    PT_REQUIRE(result.active_session_available);
+    // DeviceB opened before the deterministic supersession, but the stale
+    // request did not reopen DeviceA. A real newer transaction now owns the
+    // device and will finish the transition.
+    PT_REQUIRE(h.open_order.size() == 1);
+    PT_REQUIRE(h.open_order[0] == "DeviceB");
+    PT_REQUIRE(impl.active_graph.get() == graph_a);
+    PT_REQUIRE(impl.active_graph->generation == graph_a_generation);
+    PT_REQUIRE(impl.last_graph_apply_superseded);
+    PT_REQUIRE(!impl.audio_callback.session_ready());
+    require_no_more_results(h.engine, 602);
+}
+
 struct NamedTest {
     const char* name;
     void (*function)();
@@ -735,7 +780,7 @@ struct NamedTest {
 }  // namespace
 
 int patchtray_run_apply_result_tests() {
-    const std::array<NamedTest, 11> tests{{
+    const std::array<NamedTest, 12> tests{{
         {"01 failed B rolls back A before the result",
          test_01_failed_b_rolls_back_a_before_result},
         {"02 first apply failure leaves no session or reconnect target",
@@ -758,6 +803,8 @@ int patchtray_run_apply_result_tests() {
          test_10_exception_boundary_and_duplicate_suppression},
         {"11 shutdown cancellation completes every in-flight apply",
          test_11_shutdown_cancellation_completes_in_flight_applies},
+        {"12 prepublication supersession preserves graph without rollback",
+         test_12_prepublication_supersession_preserves_graph_without_rollback},
     }};
 
     int passed = 0;

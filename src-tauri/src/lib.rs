@@ -4,6 +4,7 @@ mod commands;
 mod event_pump;
 mod graph_policy;
 mod license_manager;
+mod plugin_probe;
 mod preset_policy;
 mod presets;
 mod settings;
@@ -24,6 +25,19 @@ use tauri::tray::{TrayIconBuilder, TrayIconEvent};
 use tauri::Emitter;
 use tauri::Manager;
 use tauri_plugin_autostart::ManagerExt;
+
+/// Dispatch the private, fault-contained VST3 probe mode before Tauri starts.
+/// `main.rs` is deliberately the only caller.
+pub fn maybe_run_plugin_probe_child() -> Option<i32> {
+    plugin_probe::maybe_run_child(std::env::args_os().skip(1))
+}
+
+/// Opt-in developer diagnostic. This directly supervises one sacrificial
+/// probe and deliberately does not load or update persistent quarantine.
+#[cfg(feature = "plugin-probe-diagnostic")]
+pub fn run_plugin_probe_diagnostic(args: impl IntoIterator<Item = std::ffi::OsString>) -> i32 {
+    plugin_probe::run_diagnostic_cli(args)
+}
 
 #[derive(Default)]
 struct TrayMenuAnchor(std::sync::Mutex<Option<(tauri::Rect, tauri::PhysicalPosition<f64>)>>);
@@ -350,6 +364,9 @@ pub fn run() {
             };
             app.manage(state::EngineState {
                 engine: Mutex::new(bridge::ffi::new_audio_engine()),
+                plugin_probe: plugin_probe::PluginProbeState::load(plugin_probe::quarantine_path(
+                    &app_local_data_dir,
+                )),
                 presets_dir,
                 pending_graph_request: Mutex::new(None),
                 event_pump: Mutex::new(None),
@@ -363,6 +380,8 @@ pub fn run() {
                 // WIN-11: apply correlation IDs start at one; zero is reserved
                 // for legacy/non-correlated commands.
                 next_command_id: std::sync::atomic::AtomicU64::new(1),
+                latest_apply_intent: std::sync::atomic::AtomicU64::new(0),
+                apply_intent_gate: Mutex::new(()),
                 // GET_GRAPH capture tokens start at one; zero is reserved.
                 next_capture_token: std::sync::atomic::AtomicU64::new(1),
                 pending_applies: Mutex::new(std::collections::HashMap::new()),
@@ -567,6 +586,9 @@ pub fn run() {
             commands::open_plugin_editor,
             commands::close_plugin_editor,
             commands::reload_plugin,
+            commands::list_plugin_quarantine,
+            commands::set_plugin_quarantine,
+            commands::clear_plugin_quarantine,
             commands::save_preset,
             commands::capture_plugin_states,
             commands::load_preset,

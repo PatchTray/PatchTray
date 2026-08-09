@@ -25,7 +25,7 @@ import { GraphCanvas } from "./components/GraphCanvas";
 import {
   FREE_TIER_VST3_NODE_LIMIT,
 } from "./constants";
-import type { AppSettings, DeviceBinding, GraphEdgeData, KeyBinding, MidiBinding, MidiChannelFilter, PatchNodeData, SettingsUpdate, TutorialState } from "./types";
+import type { AppSettings, DeviceBinding, GraphEdgeData, KeyBinding, MidiBinding, MidiChannelFilter, PatchNodeData, PluginLoadFailure, SettingsUpdate, TutorialState } from "./types";
 import { DEFAULT_APP_SETTINGS, DEFAULT_TUTORIAL_STATE, KEYBINDING_MOD } from "./types";
 import { TutorialChrome } from "./tutorial/TutorialChrome";
 import { useTutorialBridge } from "./tutorial/useTutorialBridge";
@@ -45,6 +45,13 @@ import { useGraphContextMenu } from "./app/hooks/useGraphContextMenu";
 import { useContextMenuItems } from "./app/hooks/useContextMenuItems";
 import { useGraphViewport } from "./app/hooks/useGraphViewport";
 import { useAudioSessionSync } from "./app/hooks/useAudioSessionSync";
+import type { IpcErrorInfo } from "./audio/deviceCatalog";
+import {
+  pluginLoadFailureFromError,
+  pluginLoadFailureFromRecord,
+  pluginPathKey,
+  samePluginPath,
+} from "./app/pluginQuarantine";
 import { usePresets } from "./app/hooks/usePresets";
 import { useIoNodes } from "./app/hooks/useIoNodes";
 import { useGraphCommands } from "./app/hooks/useGraphCommands";
@@ -177,6 +184,18 @@ function bindingIdentity(binding: GraphShortcutBinding): string {
     binding.mod ? "mod" : "",
     binding.shift ? "shift" : "",
   ].join("|");
+}
+
+function samePluginLoadFailure(
+  left: PluginLoadFailure | undefined,
+  right: PluginLoadFailure | undefined,
+): boolean {
+  return left?.status === right?.status &&
+    left?.code === right?.code &&
+    left?.message === right?.message &&
+    left?.probe_status === right?.probe_status &&
+    left?.stage === right?.stage &&
+    left?.retryable === right?.retryable;
 }
 
 /** Copy of one binding without `platforms` metadata (overrides never carry it). */
@@ -363,8 +382,13 @@ function App() {
     filteredPlugins,
     isScanning,
     disabledPlugins,
+    quarantineRecords,
+    pluginQuarantineReady,
+    pluginRetryRevision,
     scanPlugins,
     togglePluginDisabled: handleTogglePluginDisabled,
+    retryPluginLoad: handleRetryPluginLoad,
+    recordPluginPreflightFailure,
   } = usePluginLibrary(pluginDirs, searchQuery, showToast);
 
   const isProActive = licenseInfo.is_pro;
@@ -409,6 +433,73 @@ function App() {
     onReconnect,
     onReconnectEnd,
   } = useGraphEditor(showToast);
+
+  const quarantineByPath = useMemo(() => new Map(
+    quarantineRecords.map((record) => [pluginPathKey(record.path), record] as const),
+  ), [quarantineRecords]);
+
+  const applyPluginQuarantine = useCallback((
+    flowNodes: Node<PatchNodeData>[],
+    clearMissing: boolean,
+  ): Node<PatchNodeData>[] => {
+    let changed = false;
+    const next = flowNodes.map((node) => {
+      if (node.data.type !== "plugin" || !node.data.path) return node;
+      const record = quarantineByPath.get(pluginPathKey(node.data.path));
+      if (record) {
+        const failure = pluginLoadFailureFromRecord(record);
+        if (samePluginLoadFailure(node.data.pluginLoadFailure, failure)) return node;
+        changed = true;
+        return { ...node, data: { ...node.data, pluginLoadFailure: failure } };
+      }
+      if (!clearMissing || node.data.pluginLoadFailure == null) return node;
+      changed = true;
+      return {
+        ...node,
+        data: {
+          ...node.data,
+          pluginLoadFailure: undefined,
+          ...(node.data.midiCapabilities?.status === "error"
+            ? { midiCapabilities: { status: "pending" as const } }
+            : {}),
+        },
+      };
+    });
+    return changed ? next : flowNodes;
+  }, [quarantineByPath]);
+
+  const lastPluginRetryRevisionRef = useRef(pluginRetryRevision);
+  useEffect(() => {
+    const clearMissing = lastPluginRetryRevisionRef.current !== pluginRetryRevision;
+    lastPluginRetryRevisionRef.current = pluginRetryRevision;
+    const current = nodesRef.current;
+    const next = applyPluginQuarantine(current, clearMissing);
+    if (next === current) return;
+    nodesRef.current = next;
+    setNodes(next);
+  }, [applyPluginQuarantine, nodes, nodesRef, pluginRetryRevision, setNodes]);
+
+  const handlePluginApplyError = useCallback((info: IpcErrorInfo) => {
+    recordPluginPreflightFailure(info);
+    const failure = pluginLoadFailureFromError(info);
+    const current = nodesRef.current;
+    let changed = false;
+    const next = current.map((node) => {
+      if (node.data.type !== "plugin") return node;
+      const matchesNode = info.node_id != null && node.id === info.node_id;
+      const matchesPath = samePluginPath(info.path, node.data.path);
+      if ((!matchesNode && !matchesPath) || samePluginLoadFailure(node.data.pluginLoadFailure, failure)) {
+        return node;
+      }
+      changed = true;
+      return { ...node, data: { ...node.data, pluginLoadFailure: failure } };
+    });
+    if (!changed) return;
+    // Runtime status only: preserve every node, edge, state blob, and position.
+    nodesRef.current = next;
+    setNodes(next);
+  }, [nodesRef, recordPluginPreflightFailure, setNodes]);
+
   const {
     deviceState,
     probedDeviceCapabilities,
@@ -588,6 +679,9 @@ function App() {
     edgesRef,
     currentDeviceAffinityRef,
     settingsRef,
+    pluginQuarantineReady,
+    pluginRetryRevision,
+    onPluginApplyError: handlePluginApplyError,
     showToast,
   });
 
@@ -1056,8 +1150,11 @@ function App() {
   }, [deviceState.driver_name, deviceState.status, selectedDevice]);
 
   const prepareLoadedNodes = useCallback(
-    (flowNodes: Node<PatchNodeData>[]) => attachMidiRuntime(withLiveDriverName(attachPluginCallbacks(flowNodes))),
-    [attachMidiRuntime, attachPluginCallbacks, withLiveDriverName],
+    (flowNodes: Node<PatchNodeData>[]) => applyPluginQuarantine(
+      attachMidiRuntime(withLiveDriverName(attachPluginCallbacks(flowNodes))),
+      false,
+    ),
+    [applyPluginQuarantine, attachMidiRuntime, attachPluginCallbacks, withLiveDriverName],
   );
 
   const {
@@ -1073,7 +1170,7 @@ function App() {
     deletePreset,
     clearCanvasToBlank,
   } = usePresets({
-    engineRunning,
+    engineRunning: engineRunning && pluginQuarantineReady,
     isProActive,
     nodes,
     edges,
@@ -1083,6 +1180,7 @@ function App() {
     setEdges,
     currentDeviceAffinity,
     prepareLoadedNodes,
+    onPluginApplyError: handlePluginApplyError,
     flushPendingParams,
     baselineFingerprintRef,
     paramsDirtyRef,
@@ -1438,6 +1536,7 @@ function App() {
       addMidiInput: addMidiInputNode,
       addPluginByPath,
       togglePluginDisabled: handleTogglePluginDisabled,
+      retryPluginLoad: handleRetryPluginLoad,
       fitView: graphCommands.commands["fit-view"],
       resetZoom: graphCommands.commands["reset-zoom"],
       toggleMiniMap: graphCommands.commands["toggle-minimap"],

@@ -5,6 +5,7 @@ use crate::audio_config::{
 use crate::bridge::ffi;
 use crate::graph_policy;
 use crate::license_manager;
+use crate::plugin_probe::{self, PluginProbeSpec, PluginQuarantineRecord};
 use crate::preset_policy;
 use crate::presets;
 use crate::settings::{self, AppSettings};
@@ -15,6 +16,7 @@ use crate::state::{
 use crate::state::{ApplyAudioSessionRequest, DeviceCatalogCache};
 use crate::utils;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -697,7 +699,55 @@ pub fn close_device(state: tauri::State<'_, EngineState>) -> Result<(), String> 
 /// Loads a VST3 plugin from a filesystem path. Passing an empty path unloads the
 /// active plugin.
 #[tauri::command]
-pub fn load_plugin(path: String, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+pub async fn load_plugin(path: String, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+    if !path.is_empty() {
+        let device = state
+            .session_request
+            .read()
+            .map_err(|error| error.to_string())?
+            .as_ref()
+            .map(|request| request.device.clone());
+        let capabilities = state
+            .device_capabilities
+            .read()
+            .map_err(|error| error.to_string())?
+            .as_ref()
+            .filter(|value| {
+                device
+                    .as_ref()
+                    .is_some_and(|device| value.catalog_id == session_catalog_id(device))
+            })
+            .cloned();
+        let sample_rate = device
+            .as_ref()
+            .and_then(|value| value.sample_rate_hz)
+            .or_else(|| {
+                capabilities
+                    .as_ref()
+                    .and_then(|value| value.default_sample_rate_hz)
+            })
+            .unwrap_or(48_000) as f64;
+        let block_size = device
+            .as_ref()
+            .and_then(|value| value.buffer_size_samples)
+            .or_else(|| {
+                capabilities
+                    .as_ref()
+                    .and_then(|value| value.default_buffer_size_samples)
+            })
+            .unwrap_or(512) as i32;
+        state
+            .plugin_probe
+            .preflight(vec![PluginProbeSpec {
+                node_id: "legacy-active-plugin".to_string(),
+                path: path.clone(),
+                sample_rate,
+                block_size,
+                inputs: 2,
+                outputs: 2,
+            }])
+            .await?;
+    }
     state::enqueue_engine_command(&state, cmd_kind::LOAD_PLUGIN, path)
 }
 
@@ -942,12 +992,62 @@ pub fn close_plugin_editor(
 /// Explicit same-format per-slot recovery. This is the only path allowed to
 /// capture state, close an editor, and replace a hosted graph instance.
 #[tauri::command]
-pub fn reload_plugin(node_id: String, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+pub async fn reload_plugin(
+    node_id: String,
+    state: tauri::State<'_, EngineState>,
+) -> Result<(), String> {
     let node_id = node_id.trim();
     if node_id.is_empty() || node_id.len() > 128 || node_id.chars().any(char::is_control) {
         return Err("invalid plugin node id".to_string());
     }
+    let committed = state
+        .session_request
+        .read()
+        .map_err(|error| error.to_string())?
+        .clone()
+        .ok_or_else(|| "no committed audio session is available for plug-in reload".to_string())?;
+    let capabilities = state
+        .device_capabilities
+        .read()
+        .map_err(|error| error.to_string())?
+        .as_ref()
+        .filter(|value| value.catalog_id == session_catalog_id(&committed.device))
+        .cloned();
+    let spec = plugin_probe::probe_spec_for_node(&committed, node_id, capabilities.as_ref())?;
+    state.plugin_probe.preflight(vec![spec]).await?;
     state::enqueue_engine_command(&state, cmd_kind::RELOAD_PLUGIN, node_id.to_string())
+}
+
+#[tauri::command]
+pub async fn list_plugin_quarantine(
+    state: tauri::State<'_, EngineState>,
+) -> Result<Vec<PluginQuarantineRecord>, String> {
+    let probe = state.plugin_probe.clone();
+    tauri::async_runtime::spawn_blocking(move || probe.list_quarantine())
+        .await
+        .map_err(|error| format!("plug-in quarantine task failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn set_plugin_quarantine(
+    path: String,
+    state: tauri::State<'_, EngineState>,
+) -> Result<(), String> {
+    let probe = state.plugin_probe.clone();
+    tauri::async_runtime::spawn_blocking(move || probe.set_manual_quarantine(path))
+        .await
+        .map_err(|error| format!("plug-in quarantine task failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn clear_plugin_quarantine(
+    path: String,
+    state: tauri::State<'_, EngineState>,
+) -> Result<(), String> {
+    let probe = state.plugin_probe.clone();
+    tauri::async_runtime::spawn_blocking(move || probe.clear_quarantine(path))
+        .await
+        .map_err(|error| format!("plug-in quarantine task failed: {error}"))?
 }
 
 /// Scan the presets directory and return all decoded display names (sorted).
@@ -1007,6 +1107,53 @@ fn record_active_preset(settings_state: &AppSettingsState, new_active: &str) {
     }
 }
 
+/// Validate the optional save-only unavailable list at the IPC boundary and
+/// reduce it to ids of plug-ins in the already-authorized UI graph. This keeps
+/// a caller from using an arbitrary id to suppress native state capture and
+/// bounds the standalone vector independently of the graph payload.
+fn validate_unavailable_node_ids(
+    ids: Option<Vec<String>>,
+    ui_graph: &serde_json::Value,
+) -> Result<Vec<String>, String> {
+    let ids = ids.unwrap_or_default();
+    let limit = graph_policy::NATIVE_GRAPH_NODE_LIMIT as usize;
+    if ids.len() > limit {
+        return Err(format!(
+            "save_preset accepts at most {limit} unavailable node ids"
+        ));
+    }
+
+    let plugin_ids = ui_graph
+        .get("nodes")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|node| node.get("type").and_then(serde_json::Value::as_str) == Some("plugin"))
+        .filter_map(|node| node.get("id").and_then(serde_json::Value::as_str))
+        .collect::<HashSet<_>>();
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut authorized = Vec::with_capacity(ids.len().min(plugin_ids.len()));
+    for id in ids {
+        if id.is_empty() {
+            return Err("save_preset: unavailable node id must not be empty".to_string());
+        }
+        // String::len is the UTF-8 byte length, matching native kNodeIdBytes.
+        if id.len() > 128 {
+            return Err("save_preset: unavailable node id exceeds 128 UTF-8 bytes".to_string());
+        }
+        if id.chars().any(char::is_control) {
+            return Err("save_preset: unavailable node id contains control characters".to_string());
+        }
+        if !seen.insert(id.clone()) {
+            return Err(format!("save_preset: duplicate unavailable node id {id:?}"));
+        }
+        if plugin_ids.contains(id.as_str()) {
+            authorized.push(id);
+        }
+    }
+    Ok(authorized)
+}
+
 /// Starts an async preset save. Returns immediately after enqueueing GET_GRAPH.
 /// Completion is delivered via the `preset-saved` Tauri event:
 /// `{ "ok": true, "name": "..." }` or `{ "ok": false, "name": "...", "error": "..." }`.
@@ -1019,6 +1166,7 @@ fn record_active_preset(settings_state: &AppSettingsState, new_active: &str) {
 pub fn save_preset(
     name: String,
     current_ui_graph: String,
+    unavailable_node_ids: Option<Vec<String>>,
     state: tauri::State<'_, EngineState>,
     license: tauri::State<'_, AppLicenseState>,
     settings: tauri::State<'_, AppSettingsState>,
@@ -1040,6 +1188,7 @@ pub fn save_preset(
         serde_json::from_str(&current_ui_graph).map_err(|e| e.to_string())?;
     presets::migrate_preset_graph(&mut ui_graph)?;
     graph_policy::authorize_session_graph(&ui_graph, is_pro, None)?;
+    let unavailable_node_ids = validate_unavailable_node_ids(unavailable_node_ids, &ui_graph)?;
     let current_ui_graph = serde_json::to_string(&ui_graph).map_err(|e| e.to_string())?;
 
     if !is_pro {
@@ -1067,6 +1216,7 @@ pub fn save_preset(
     *pending = Some(PendingGraphRequest::Save(PendingSave {
         name: trimmed_name.clone(),
         ui_graph: current_ui_graph,
+        unavailable_node_ids,
     }));
     if let Err(error) = state::enqueue_engine_command(&state, cmd_kind::GET_GRAPH, String::new()) {
         // The slot was empty when we claimed it and we still hold the lock,
@@ -1820,13 +1970,32 @@ fn filter_plugin_states(
     Ok(states)
 }
 
+#[derive(Debug, Serialize)]
+pub struct LoadPresetResult {
+    pub graph: String,
+    pub apply_error: Option<serde_json::Value>,
+}
+
+fn plugin_apply_error(error: &str) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(error).ok()?;
+    let code = value.get("code")?.as_str()?;
+    matches!(
+        code,
+        "plugin_quarantined"
+            | "plugin_probe_timeout"
+            | "plugin_probe_crash"
+            | "plugin_probe_incompatible"
+    )
+    .then_some(value)
+}
+
 #[tauri::command]
 pub async fn load_preset(
     name: String,
     state: tauri::State<'_, EngineState>,
     license: tauri::State<'_, AppLicenseState>,
     settings: tauri::State<'_, AppSettingsState>,
-) -> Result<String, String> {
+) -> Result<LoadPresetResult, String> {
     presets::validate_preset_name(&name)?;
     let trimmed_name = name.trim().to_string();
     let is_pro = state::has_pro_license(&license);
@@ -1861,24 +2030,37 @@ pub async fn load_preset(
         .map_err(|e| e.to_string())?
         .as_ref()
         .map(|request| (**request).clone());
+    let mut apply_error = None;
     if let Some(request) = prepare_loaded_preset(graph, current_request, is_pro)? {
+        let request_catalog_id = session_catalog_id(&request.device);
         let capabilities = state
             .device_capabilities
             .read()
             .map_err(|e| e.to_string())?
-            .clone();
-        // WIN-11: await the complete native transaction. A failed apply must
-        // not mark the preset active — recording happens only after the
-        // correlated ApplyResult confirms the commit.
-        state::apply_authorized_session(&state, &license, request, capabilities.as_ref(), false)
-            .await?;
+            .as_ref()
+            .filter(|value| value.catalog_id == request_catalog_id)
+            .cloned();
+        // Await the complete native transaction. A plug-in preflight failure
+        // is the one soft failure: the preset remains selected and its graph
+        // is returned so the canvas can hydrate disabled/quarantined nodes.
+        // Device, authorization, enqueue, and native apply failures remain
+        // hard errors and do not update active_preset.
+        if let Err(error) =
+            state::apply_authorized_session(&state, &license, request, capabilities.as_ref(), false)
+                .await
+        {
+            apply_error = Some(plugin_apply_error(&error).ok_or(error)?);
+        }
     }
     // Reached only after native commit (or when no session apply was needed):
     // keep active_preset in sync on load for consistency.
     record_active_preset(&settings, &trimmed_name);
     // Return the in-memory migration to the canvas. The source file is not
     // rewritten; only the next explicit save emits schema v3.
-    Ok(migrated_content)
+    Ok(LoadPresetResult {
+        graph: migrated_content,
+        apply_error,
+    })
 }
 
 #[tauri::command]
@@ -2938,6 +3120,7 @@ mod tests {
     fn detached_engine_state() -> EngineState {
         EngineState {
             engine: Mutex::new(cxx::UniquePtr::null()),
+            plugin_probe: crate::plugin_probe::PluginProbeState::allow_all_for_tests(),
             presets_dir: PathBuf::new(),
             pending_graph_request: Mutex::new(None),
             event_pump: Mutex::new(None),
@@ -2949,6 +3132,8 @@ mod tests {
             voicemeeter_observation: RwLock::new(None),
             session_request: RwLock::new(None),
             next_command_id: std::sync::atomic::AtomicU64::new(1),
+            latest_apply_intent: std::sync::atomic::AtomicU64::new(0),
+            apply_intent_gate: Mutex::new(()),
             next_capture_token: std::sync::atomic::AtomicU64::new(1),
             pending_applies: Mutex::new(HashMap::new()),
         }
@@ -2997,6 +3182,51 @@ mod tests {
             validate_plugin_param_hydrate_ids(Some(&rejected)).expect_err("129 IDs rejected");
         assert!(error.contains("128 entries"));
         validate_plugin_param_hydrate_ids(None).expect("omitted IDs accepted");
+    }
+
+    #[test]
+    fn unavailable_save_ids_are_intersected_with_authorized_ui_plugins() {
+        let graph = serde_json::json!({
+            "nodes": [
+                {"id":"input","type":"input"},
+                {"id":"plugin-a","type":"plugin"}
+            ],
+            "connections": []
+        });
+        let ids = validate_unavailable_node_ids(
+            Some(vec![
+                "plugin-a".to_string(),
+                "input".to_string(),
+                "not-in-graph".to_string(),
+            ]),
+            &graph,
+        )
+        .expect("valid bounded ids");
+        assert_eq!(ids, vec!["plugin-a"]);
+        assert!(validate_unavailable_node_ids(None, &graph)
+            .expect("omitted list")
+            .is_empty());
+    }
+
+    #[test]
+    fn unavailable_save_ids_are_independently_bounded_and_validated() {
+        let graph = serde_json::json!({"nodes": [], "connections": []});
+        let too_many = (0..=graph_policy::NATIVE_GRAPH_NODE_LIMIT)
+            .map(|index| format!("plugin-{index}"))
+            .collect();
+        assert!(validate_unavailable_node_ids(Some(too_many), &graph)
+            .expect_err("standalone list is bounded")
+            .contains("at most 128"));
+        assert!(
+            validate_unavailable_node_ids(Some(vec!["x".repeat(129)]), &graph)
+                .expect_err("oversized id rejected")
+                .contains("128 UTF-8 bytes")
+        );
+        assert!(
+            validate_unavailable_node_ids(Some(vec!["plugin\n-a".to_string()]), &graph)
+                .expect_err("control id rejected")
+                .contains("control characters")
+        );
     }
 
     #[test]
@@ -3107,6 +3337,7 @@ mod tests {
             .get_or_insert(PendingGraphRequest::Save(PendingSave {
                 name: "in-flight".to_string(),
                 ui_graph: "{}".to_string(),
+                unavailable_node_ids: Vec::new(),
             }));
 
         let error = tauri::async_runtime::block_on(capture_plugin_states_impl(
@@ -3153,5 +3384,38 @@ mod tests {
         .expect_err("shutdown rejected");
         assert!(error.contains("shutting down"));
         assert!(state.pending_graph_request.lock().expect("lock").is_none());
+    }
+
+    #[test]
+    fn preset_load_only_softens_structured_plugin_apply_failures() {
+        for code in [
+            "plugin_quarantined",
+            "plugin_probe_timeout",
+            "plugin_probe_crash",
+            "plugin_probe_incompatible",
+        ] {
+            let raw = serde_json::json!({"code": code, "message": "fixture"}).to_string();
+            assert_eq!(
+                plugin_apply_error(&raw)
+                    .and_then(|value| value["code"].as_str().map(str::to_string)),
+                Some(code.to_string())
+            );
+        }
+        assert!(plugin_apply_error(
+            &serde_json::json!({"code":"apply_superseded","message":"fixture"}).to_string()
+        )
+        .is_none());
+        assert!(plugin_apply_error("plain native failure").is_none());
+    }
+
+    #[test]
+    fn preset_load_result_has_the_pinned_frontend_shape() {
+        let value = serde_json::to_value(LoadPresetResult {
+            graph: "{\"nodes\":[]}".to_string(),
+            apply_error: Some(serde_json::json!({"code":"plugin_quarantined"})),
+        })
+        .unwrap();
+        assert_eq!(value["graph"], "{\"nodes\":[]}");
+        assert_eq!(value["apply_error"]["code"], "plugin_quarantined");
     }
 }

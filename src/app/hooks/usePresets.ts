@@ -12,6 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { Edge, Node } from "@xyflow/react";
 import type { ChoiceDialogOptions, DialogOptions } from "../../components/AppDialog";
 import type { ToastOptions } from "../../components/AppToast";
+import type { IpcErrorInfo } from "../../audio/deviceCatalog";
 import { FREE_TIER_PRESET_UPSELL_MESSAGE } from "../../constants";
 import { meterStore } from "../../stores/meterStore";
 import { parameterStore } from "../../stores/parameterStore";
@@ -43,6 +44,11 @@ type ShowChoice = (
   options: ChoiceDialogOptions | string,
 ) => Promise<"confirm" | "secondary" | "cancel">;
 
+export interface PresetLoadResult {
+  graph: string;
+  apply_error?: IpcErrorInfo | null;
+}
+
 /**
  * Distinct nonnegative param IDs assigned in a node's normalized pages
  * (always at most MAX_PARAM_PAGES after graphToFlow). These are the preserved
@@ -69,6 +75,7 @@ type UsePresetsOptions = PresetDirtyRefs & {
   setEdges: Dispatch<SetStateAction<Edge[]>>;
   currentDeviceAffinity: DeviceAffinity | undefined;
   prepareLoadedNodes: (nodes: Node<PatchNodeData>[]) => Node<PatchNodeData>[];
+  onPluginApplyError: (info: IpcErrorInfo) => void;
   flushPendingParams: () => Promise<void>;
   showDialogAlert: ShowAlert;
   showDialogConfirm: ShowConfirm;
@@ -91,6 +98,7 @@ export function usePresets({
   setEdges,
   currentDeviceAffinity,
   prepareLoadedNodes,
+  onPluginApplyError,
   flushPendingParams,
   baselineFingerprintRef,
   paramsDirtyRef,
@@ -180,7 +188,11 @@ export function usePresets({
     // while load_preset is in flight (live session), the kind-2 handler has
     // already run and the staged flush below must happen immediately.
     const applyEpochBeforeLoad = getPluginParamApplyEpoch();
-    const preset = await invoke<string>("load_preset", { name });
+    const loaded = await invoke<PresetLoadResult>("load_preset", { name });
+    if (!loaded || typeof loaded.graph !== "string") {
+      throw new Error("preset load returned an invalid graph recovery envelope");
+    }
+    const preset = loaded.graph;
     // Inspect the RAW preset string BEFORE graphToFlow truncates it: pages
     // beyond five are dropped in memory, but the source file is never
     // rewritten on load. The report keys the migration warning to this preset
@@ -198,6 +210,15 @@ export function usePresets({
     nodesRef.current = restoredNodes;
     setNodes(restoredNodes);
     setEdges(restored.edges);
+    if (loaded.apply_error) {
+      // Hydration comes first so the shared error handler can mark the exact
+      // recovered node while every preset node and edge remains on canvas.
+      onPluginApplyError(loaded.apply_error);
+      showToast(
+        `preset "${name.toLowerCase()}" was restored to the canvas, but the unsafe plugin was not activated. ${loaded.apply_error.message}`,
+        { type: "warning" },
+      );
+    }
     // Preset loads issue ZERO get_plugin_params invokes before the engine
     // confirms the graph apply; stage the requests instead and flush them on
     // the kind-2 apply-complete signal (or right now if that signal already
@@ -235,6 +256,7 @@ export function usePresets({
     baselineFingerprintRef,
     currentDeviceAffinity,
     nodesRef,
+    onPluginApplyError,
     paramsDirtyRef,
     prepareLoadedNodes,
     setEdges,
@@ -352,7 +374,14 @@ export function usePresets({
     });
 
     try {
-      await invoke("save_preset", { name, currentUiGraph: uiGraph });
+      const unavailableNodeIds = nodes
+        .filter((node) => node.data.type === "plugin" && node.data.pluginLoadFailure != null)
+        .map((node) => node.id);
+      await invoke("save_preset", {
+        name,
+        currentUiGraph: uiGraph,
+        unavailableNodeIds,
+      });
       const result = await saved;
       if (!result.ok) throw new Error(result.error || "preset save failed");
     } catch (error) {

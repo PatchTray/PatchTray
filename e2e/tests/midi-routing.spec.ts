@@ -39,7 +39,7 @@ test.beforeEach(async ({ page }) => {
       active_preset: "MIDI Test",
     });
     overrides.list_presets = () => ["MIDI Test"];
-    overrides.load_preset = () => preset;
+    overrides.load_preset = () => ({ graph: preset, apply_error: null });
     overrides.list_midi_inputs = () => ({
       revision: 4,
       inputs: [

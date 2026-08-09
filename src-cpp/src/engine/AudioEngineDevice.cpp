@@ -1562,8 +1562,12 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
     // success, restores at successful rollback, and clears when no session
     // remains — see apply_audio_session_on_message_thread.
 
-    const auto generation =
-        session_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    std::uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> generation_lock(session_generation_mutex);
+        generation =
+            session_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    }
     transaction->session_generation = generation;
     audio_callback.set_session_ready(false);
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
@@ -1882,8 +1886,11 @@ void AudioEngine::Impl::post_device_open(DeviceOpenParams params) {
              params.input_channels.empty() ? "default" : "specified",
              params.output_channels.empty() ? "default" : "specified");
 
-    const std::uint64_t gen =
-        session_generation.fetch_add(1, std::memory_order_release) + 1;
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> generation_lock(session_generation_mutex);
+        gen = session_generation.fetch_add(1, std::memory_order_release) + 1;
+    }
 
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     if (mm != nullptr && !mm->isThisTheMessageThread()) {
@@ -2711,7 +2718,11 @@ void AudioEngine::Impl::close_device(bool emit_state) {
 
     // Bump the session generation; the captured value is what the lambda
     // compares against to detect staleness.
-    const std::uint64_t gen = session_generation.fetch_add(1, std::memory_order_release) + 1;
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> generation_lock(session_generation_mutex);
+        gen = session_generation.fetch_add(1, std::memory_order_release) + 1;
+    }
 
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     if (mm != nullptr && !mm->isThisTheMessageThread()) {

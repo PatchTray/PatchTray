@@ -216,7 +216,7 @@ fn resolve_preset_save(
             "ui-fallback".to_string()
         })
     } else {
-        match presets::merge_ui_graph(engine_graph, &save.ui_graph) {
+        match presets::merge_ui_graph(engine_graph, &save.ui_graph, &save.unavailable_node_ids) {
             Ok(final_json) => {
                 let path = presets::preset_path(&state.presets_dir, &save.name);
                 fs::write(&path, final_json)

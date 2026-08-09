@@ -26,6 +26,7 @@ import {
   selectOnly,
 } from "../graphCommands";
 import type { FlowPosition } from "../types";
+import { pluginPathIsDisabled } from "../pluginQuarantine";
 import type {
   DeleteGraphElementsRequest,
   DeleteGraphElementsResult,
@@ -224,9 +225,10 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
   /** Validate that every payload plugin path exists in the current library. */
   const validatePayloadPaths = useCallback((payload: GraphClipboardPayload): boolean => {
     const libraryPaths = new Set(libraryPlugins.map((plugin) => plugin.path));
-    const disabled = new Set(disabledPlugins);
     const invalid = payload.nodes.find((node) =>
-      node.type === "plugin" && (!libraryPaths.has(node.path) || disabled.has(node.path)));
+      node.type === "plugin" && (
+        !libraryPaths.has(node.path) || pluginPathIsDisabled(node.path, disabledPlugins)
+      ));
     if (invalid) {
       showToast("cannot paste — plugin unavailable or disabled", { type: "warning" });
       return false;

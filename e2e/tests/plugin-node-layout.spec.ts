@@ -44,8 +44,8 @@ const PRESET = JSON.stringify({
   ],
 });
 
-async function bootWithPreset(page: Page) {
-  await page.addInitScript(({ preset }) => {
+async function bootWithPreset(page: Page, applyError: Record<string, unknown> | null = null) {
+  await page.addInitScript(({ preset, applyError }) => {
     const overrides = ((window as any).__TAURI_MOCK_OVERRIDE__ ||= {});
     overrides.get_settings = () => ({
       $schema: "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
@@ -65,8 +65,8 @@ async function bootWithPreset(page: Page) {
       active_preset: "Test",
     });
     overrides.list_presets = () => ["Test"];
-    overrides.load_preset = () => preset;
-  }, { preset: PRESET });
+    overrides.load_preset = () => ({ graph: preset, apply_error: applyError });
+  }, { preset: PRESET, applyError });
 
   await page.reload();
   await page.locator("header").waitFor({ state: "visible" });
@@ -90,6 +90,79 @@ async function edgeEndpoint(path: Locator, end: "start" | "end") {
     return { x: screenPoint.x, y: screenPoint.y };
   }, end);
 }
+
+test("preset apply failure restores routing, marks the plugin, and can retry", async ({ page }) => {
+  await bootWithPreset(page, {
+    code: "plugin_probe_timeout",
+    message: "plugin probe timed out",
+    node_id: "preset-plugin",
+    path: REAEQ_PATH,
+    fingerprint: "mock-fingerprint",
+    probe_status: "timeout",
+    stage: "instantiation",
+    retryable: true,
+    quarantined: true,
+  });
+
+  const plugin = page.locator('.react-flow__node[data-id="preset-plugin"]');
+  await expect(plugin.locator('[data-plugin-load-badge="error"]')).toBeVisible();
+  await expect(plugin.locator('[data-plugin-load="error"]')).toBeVisible();
+  await expect(page.locator(".react-flow__node")).toHaveCount(3);
+  await expect(page.locator(".react-flow__edge")).toHaveCount(2);
+  await expect(page.getByRole("alert").filter({
+    hasText: "was restored to the canvas, but the unsafe plugin was not activated",
+  })).toBeVisible();
+
+  await page.getByRole("button", { name: "[ save ]", exact: true }).click();
+  await page.getByRole("button", { name: "[ save anyway ]", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => {
+    const saves = (window as any).__TAURI_MOCK_INVOKE_LOG__.filter(
+      (entry: any) => entry.cmd === "save_preset",
+    );
+    return saves.at(-1)?.args?.unavailableNodeIds ?? null;
+  })).toEqual(["preset-plugin"]);
+
+  await plugin.click({ button: "right" });
+  await page.getByRole("button", { name: "enable and retry plugin" }).click();
+  await expect(plugin.locator("[data-plugin-load-badge]")).toHaveCount(0);
+  await expect(page.locator(".react-flow__node")).toHaveCount(3);
+  await expect(page.locator(".react-flow__edge")).toHaveCount(2);
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__TAURI_MOCK_INVOKE_LOG__.filter(
+      (entry: any) => entry.cmd === "clear_plugin_quarantine" && entry.args?.path === "C:\\VST3\\ReaEQ.vst3",
+    ).length,
+  )).toBe(1);
+});
+
+test("retrying a transient probe error never creates manual quarantine", async ({ page }) => {
+  await bootWithPreset(page, {
+    code: "plugin_probe_incompatible",
+    message: "probe protocol mismatch",
+    node_id: "preset-plugin",
+    path: REAEQ_PATH,
+    fingerprint: "mock-fingerprint",
+    probe_status: "protocol_error",
+    stage: "decode",
+    retryable: true,
+    quarantined: false,
+  });
+
+  const plugin = page.locator('.react-flow__node[data-id="preset-plugin"]');
+  await expect(plugin.locator('[data-plugin-load-badge="error"]')).toBeVisible();
+  await expect(page.getByText("reaeq · cockos", { exact: true })).toBeVisible();
+
+  await plugin.click({ button: "right" });
+  await page.getByRole("button", { name: "enable and retry plugin" }).click();
+  await expect(plugin.locator("[data-plugin-load-badge]")).toHaveCount(0);
+  await expect(page.locator(".react-flow__node")).toHaveCount(3);
+  await expect(page.locator(".react-flow__edge")).toHaveCount(2);
+  expect(await page.evaluate(() =>
+    (window as any).__TAURI_MOCK_INVOKE_LOG__
+      .filter((entry: any) =>
+        entry.cmd === "set_plugin_quarantine" || entry.cmd === "clear_plugin_quarantine")
+      .map((entry: any) => entry.cmd),
+  )).toEqual([]);
+});
 
 test("plugin header stays on one row and edge endpoints meet the footer port centers", async ({ page }) => {
   await bootWithPreset(page);

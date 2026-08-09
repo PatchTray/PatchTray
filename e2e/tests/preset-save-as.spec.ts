@@ -17,8 +17,10 @@ async function trackSavedPresets(page: Page) {
     (window as any).__SAVED__ = [];
     const names = ["Default", "Vocal Chain", "Guitar Rig"];
     (window as any).__TAURI_MOCK_OVERRIDE__.list_presets = () => [...names];
-    (window as any).__TAURI_MOCK_OVERRIDE__.load_preset = () =>
-      JSON.stringify({ nodes: [], connections: [] });
+    (window as any).__TAURI_MOCK_OVERRIDE__.load_preset = () => ({
+      graph: JSON.stringify({ nodes: [], connections: [] }),
+      apply_error: null,
+    });
     (window as any).__TAURI_MOCK_OVERRIDE__.save_preset = (args: any) => {
       (window as any).__SAVED__.push(args.name);
       if (!names.includes(args.name)) names.push(args.name);

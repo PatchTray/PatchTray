@@ -51,6 +51,7 @@
 #include "GraphTypes.h"
 #include "JsonUtils.h"
 #include "ParameterTypes.h"
+#include "PluginProbe.h"
 #include "SafetyLimits.h"
 #include "../src/ParameterDiscovery.h"
 #include "../src/engine/AudioEngineImpl.h"
@@ -271,6 +272,25 @@ public:
     void processBlock(juce::AudioBuffer<float>& buffer,
                       juce::MidiBuffer& midi) override {
         ++process_calls;
+        if (auto* playhead = getPlayHead()) {
+            if (const auto position = playhead->getPosition()) {
+                ++playhead_observations;
+                playhead_is_playing.store(position->getIsPlaying(),
+                                          std::memory_order_release);
+                if (const auto samples = position->getTimeInSamples()) {
+                    playhead_samples.store(*samples,
+                                           std::memory_order_release);
+                }
+                if (const auto seconds = position->getTimeInSeconds()) {
+                    playhead_seconds.store(*seconds,
+                                           std::memory_order_release);
+                }
+                if (const auto host_time = position->getHostTimeNs()) {
+                    playhead_host_time_ns.store(*host_time,
+                                                std::memory_order_release);
+                }
+            }
+        }
         last_midi_events.store(midi.getNumEvents(), std::memory_order_release);
         const auto storage_before = midi.isEmpty()
             ? std::uintptr_t{0}
@@ -371,6 +391,11 @@ public:
     std::atomic<int> release_calls{0};
     std::atomic<int> reset_calls{0};
     std::atomic<int> process_calls{0};
+    std::atomic<int> playhead_observations{0};
+    std::atomic<bool> playhead_is_playing{false};
+    std::atomic<std::int64_t> playhead_samples{-1};
+    std::atomic<double> playhead_seconds{-1.0};
+    std::atomic<std::uint64_t> playhead_host_time_ns{0};
     std::atomic<int> last_midi_events{0};
     std::atomic<std::uintptr_t> last_midi_storage_before{0};
     std::atomic<std::uintptr_t> last_midi_storage_after{0};
@@ -2525,6 +2550,87 @@ void test_18_compiled_device_bindings_reach_plugin_and_output() {
     impl.audio_callback.set_graph_snapshot(nullptr);
 }
 
+void test_36_live_playhead_context_advances_for_every_plugin_path() {
+    AudioEngine engine;
+    auto& callback = engine.impl_->audio_callback;
+    callback.sample_rate_.store(48'000.0, std::memory_order_release);
+    callback.transport_sample_position_ = 0;
+
+    constexpr int samples = 64;
+    std::array<float, samples> input_left{};
+    std::array<float, samples> input_right{};
+    std::array<float, samples> output_left{};
+    std::array<float, samples> output_right{};
+    const float* inputs[] = {input_left.data(), input_right.data()};
+    float* outputs[] = {output_left.data(), output_right.data()};
+    const juce::AudioIODeviceCallbackContext context{};
+
+    // The legacy standalone path and the graph path must observe the same
+    // continuously advancing live timeline. The playhead is callback-scoped,
+    // so no processor may retain a dangling host pointer after processBlock.
+    TestPlugin standalone;
+    callback.set_active_plugin(&standalone);
+    callback.set_session_ready(true);
+    callback.audioDeviceIOCallbackWithContext(
+        inputs, 2, outputs, 2, samples, context);
+
+    PT_REQUIRE(standalone.playhead_observations.load() == 1);
+    PT_REQUIRE(standalone.playhead_is_playing.load());
+    PT_REQUIRE(standalone.playhead_samples.load() == 0);
+    PT_REQUIRE(std::abs(standalone.playhead_seconds.load()) < 1.0e-12);
+    PT_REQUIRE(standalone.playhead_host_time_ns.load() != 0);
+    PT_REQUIRE(standalone.getPlayHead() == nullptr);
+
+    callback.audioDeviceIOCallbackWithContext(
+        inputs, 2, outputs, 2, samples, context);
+    PT_REQUIRE(standalone.playhead_observations.load() == 2);
+    PT_REQUIRE(standalone.playhead_samples.load() == samples);
+    PT_REQUIRE(std::abs(standalone.playhead_seconds.load() -
+                        static_cast<double>(samples) / 48'000.0) < 1.0e-12);
+    PT_REQUIRE(standalone.getPlayHead() == nullptr);
+
+    callback.set_active_plugin(nullptr);
+    GraphSnapshot graph;
+    graph.generation = 1;
+    graph.max_block_size = samples;
+    TestPlugin graph_plugin;
+    graph.nodes.push_back(
+        make_node("plugin", NodeKind::Plugin, 2, 2, &graph_plugin));
+    graph.input_buffers.push_back(
+        std::make_unique<juce::AudioBuffer<float>>(2, samples));
+    graph.output_buffers.push_back(
+        std::make_unique<juce::AudioBuffer<float>>(2, samples));
+    graph.incoming_routes.resize(1);
+    graph.incoming_midi_routes.resize(1);
+    graph.compiled_input_slots.resize(1);
+    graph.midi_work_buffers.push_back(std::make_unique<juce::MidiBuffer>());
+    graph.midi_source_index_by_node.push_back(-1);
+    callback.set_graph_snapshot(&graph);
+
+    callback.audioDeviceIOCallbackWithContext(
+        inputs, 2, outputs, 2, samples, context);
+    PT_REQUIRE(graph_plugin.playhead_observations.load() == 1);
+    PT_REQUIRE(graph_plugin.playhead_is_playing.load());
+    PT_REQUIRE(graph_plugin.playhead_samples.load() == 2 * samples);
+    PT_REQUIRE(std::abs(graph_plugin.playhead_seconds.load() -
+                        static_cast<double>(2 * samples) / 48'000.0) < 1.0e-12);
+    PT_REQUIRE(graph_plugin.playhead_host_time_ns.load() != 0);
+    PT_REQUIRE(graph_plugin.getPlayHead() == nullptr);
+
+    callback.audioDeviceIOCallbackWithContext(
+        inputs, 2, outputs, 2, samples, context);
+    PT_REQUIRE(graph_plugin.playhead_observations.load() == 2);
+    PT_REQUIRE(graph_plugin.playhead_samples.load() == 3 * samples);
+    PT_REQUIRE(graph_plugin.getPlayHead() == nullptr);
+
+    // A new device stream owns a new transport timeline.
+    callback.audioDeviceAboutToStart(nullptr);
+    PT_REQUIRE(callback.transport_sample_position_ == 0);
+
+    callback.set_session_ready(false);
+    callback.set_graph_snapshot(nullptr);
+}
+
 void test_25_exclusive_cadence_runtime_monitor() {
     // WIN-25: runtime stream health catches a WASAPI-exclusive stream
     // that degrades AFTER the point-in-time empirical probe approved it (the
@@ -3215,7 +3321,7 @@ void test_29_midi_callback_routing_and_bounded_recovery() {
 
     const auto process = [&] {
         callback.process_graph_for_test(
-            graph, 64, patchtray::midi_monotonic_time_ns(), 1000.0);
+            graph, 64, patchtray::midi_monotonic_time_ns(), 0, 1000.0);
     };
 
     source->handleIncomingMidiMessage(
@@ -4674,10 +4780,81 @@ void test_35_discovery_typed_errors_and_commit_exception_cleanup() {
     }
 }
 
+void test_38_probe_contract_and_stale_graph_publication_guard() {
+    // The C ABI rejects malformed requests before initializing JUCE or touching
+    // any AudioEngine state, and always returns bounded, terminated diagnostics.
+    std::array<char, 128> code{};
+    std::array<char, 2048> message{};
+    PT_REQUIRE(patchtray_probe_vst3(
+                   nullptr, 48000.0, 512, 2, 2, nullptr, nullptr,
+                   code.data(), code.size(),
+                   message.data(), message.size()) == 0);
+    PT_REQUIRE(std::string(code.data()) == "probe_invalid_argument");
+    PT_REQUIRE(std::string(message.data()) ==
+               "VST3 probe arguments are invalid");
+
+    std::array<char, 5> short_code{'x', 'x', 'x', 'x', 'x'};
+    std::array<char, 8> short_message{
+        'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x'};
+    PT_REQUIRE(patchtray_probe_vst3(
+                   "", 48000.0, 512, 2, 2, nullptr, nullptr,
+                   short_code.data(),
+                   short_code.size(), short_message.data(),
+                   short_message.size()) == 0);
+    PT_REQUIRE(short_code.back() == '\0');
+    PT_REQUIRE(short_message.back() == '\0');
+    PT_REQUIRE(std::string(short_code.data()) == "prob");
+    PT_REQUIRE(std::string(short_message.data()) == "VST3 pr");
+
+    struct ProbeStageTrace {
+        std::array<const char*, 8> stages{};
+        std::size_t count{};
+    } trace;
+    const auto record_stage = [](const char* stage, void* context) noexcept {
+        auto& trace = *static_cast<ProbeStageTrace*>(context);
+        if (trace.count < trace.stages.size()) {
+            trace.stages[trace.count++] = stage;
+        }
+    };
+    code.fill(0);
+    message.fill(0);
+    PT_REQUIRE(patchtray_probe_vst3(
+                   "C:/PatchTray/does-not-exist/Fixture.vst3", 48000.0,
+                   512, 2, 2, record_stage, &trace, code.data(), code.size(),
+                   message.data(), message.size()) == 0);
+    PT_REQUIRE(std::string(code.data()) == "probe_plugin_not_found");
+    PT_REQUIRE(trace.count == 2);
+    PT_REQUIRE(std::string(trace.stages[0]) == "initialization");
+    PT_REQUIRE(std::string(trace.stages[1]) == "discovery");
+
+    // Candidate construction may finish after a newer control-thread apply
+    // has taken session authority. The final guard rejects it without changing
+    // the immutable live graph, ownership cache, or graph generation.
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+    impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
+    (void) drain_events(engine);
+    auto* const original_graph = impl.active_graph.get();
+    const auto original_generation = impl.active_graph->generation;
+    const auto next_generation = impl.next_graph_generation;
+    impl.session_generation.store(12, std::memory_order_release);
+
+    impl.set_graph(valid_io_graph(), kUnlimitedPlugins, 11);
+
+    PT_REQUIRE(!impl.last_graph_apply_succeeded);
+    PT_REQUIRE(impl.last_graph_apply_superseded);
+    PT_REQUIRE(impl.last_graph_error_code ==
+               patchtray::apply_result_code::kApplySuperseded);
+    PT_REQUIRE(impl.active_graph.get() == original_graph);
+    PT_REQUIRE(impl.active_graph->generation == original_generation);
+    PT_REQUIRE(impl.next_graph_generation == next_generation);
+    PT_REQUIRE(drain_events(engine).empty());
+}
+
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 36> tests{{
+    const std::array<NamedTest, 38> tests{{
         {"01 graph-build failure preserves old graph and reusable owners",
          test_01_transactional_graph_failure},
         {"02 graph and standalone state restoration use fresh unpublished instances",
@@ -4750,6 +4927,10 @@ int patchtray_run_native_tests() {
          test_34_async_discovery_pipeline_interleaves_and_coalesces},
         {"36 discovery terminal delivery retries queue pressure and reports oversize",
          test_35_discovery_typed_errors_and_commit_exception_cleanup},
+        {"37 live playhead is playing and advances across plugin paths",
+         test_36_live_playhead_context_advances_for_every_plugin_path},
+        {"38 probe diagnostics are bounded and stale graph publication is rejected",
+         test_38_probe_contract_and_stale_graph_publication_guard},
     }};
 
     int passed = 0;

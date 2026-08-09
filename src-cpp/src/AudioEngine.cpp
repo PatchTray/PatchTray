@@ -900,8 +900,14 @@ AudioEngine::~AudioEngine() {
         // the generation so those lambdas observe a mismatch and no-op. We are on
         // the Tauri main (message) thread, so we can then close the device
         // synchronously and correctly ourselves.
-        const std::uint64_t gen =
-            impl_->session_generation.fetch_add(1, std::memory_order_release) + 1;
+        std::uint64_t gen = 0;
+        {
+            std::lock_guard<std::mutex> generation_lock(
+                impl_->session_generation_mutex);
+            gen = impl_->session_generation.fetch_add(
+                      1, std::memory_order_release) +
+                1;
+        }
         dbg_logf("AudioEngine::~AudioEngine: bumped session_generation to %llu "
                  "(invalidates any queued open/close lambdas)",
                  static_cast<unsigned long long>(gen));

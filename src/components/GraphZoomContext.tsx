@@ -42,6 +42,12 @@ export function describeNodeStatus(data: PatchNodeData): NodeStatusSummary {
   }
 
   if (data.type === "plugin") {
+    if (data.pluginLoadFailure) {
+      return {
+        label: data.pluginLoadFailure.status === "quarantined" ? "quarantined" : "load error",
+        tone: "error",
+      };
+    }
     if (data.muted) return { label: "muted", tone: "muted" };
     if (data.bypassed) return { label: "bypassed", tone: "warning" };
     if (data.isRouted) return { label: "active", tone: "active" };

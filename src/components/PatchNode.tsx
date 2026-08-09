@@ -763,6 +763,27 @@ function ParamDiscoveryBlock({
   );
 }
 
+function PluginLoadFailureBlock({
+  status,
+  message,
+}: {
+  status: "error" | "quarantined";
+  message: string;
+}) {
+  return (
+    <div
+      className="pointer-events-none col-span-2 flex h-[104px] w-full items-center justify-center"
+      data-plugin-load={status}
+      role="alert"
+      title={message}
+    >
+      <span className="flex max-w-[320px] items-center gap-2 text-center font-mono text-[11px] lowercase tracking-[0.08em] text-[#ef4444]">
+        {status === "quarantined" ? "plugin quarantined — enable and retry from the node menu" : "plugin load failed — retry from the node menu"}
+      </span>
+    </div>
+  );
+}
+
 function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>>) {
   const isInput = data.type === "input";
   const isOutput = data.type === "output";
@@ -1419,7 +1440,9 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
   // that already landed reads as the empty state even if the lifecycle store
   // has not been marked ready yet.
   const hasDescriptors = !!data.params && data.params.length > 0;
-  const discoveryPresentation: ParamDiscoveryPresentation | null = hasDescriptors
+  const discoveryPresentation: ParamDiscoveryPresentation | null = data.pluginLoadFailure
+    ? null
+    : hasDescriptors
     ? null
     : paramDiscovery.status === "error"
       ? "error"
@@ -1496,10 +1519,19 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
             aria-label={isMuted ? "Muted" : isBypassed ? "Bypassed" : isRouted ? "Active" : "Disconnected"}
           />
           <EditableNodeLabel label={data.label} nodeId={id} selected={!!selected} commandRename onRename={(label) => data.onRename?.(id, label)} />
-          {data.midiCapabilities?.status === "pending" && (
+          {data.pluginLoadFailure && (
+            <span
+              className="shrink-0 font-mono text-[9px] text-[#ef4444]"
+              title={data.pluginLoadFailure.message}
+              data-plugin-load-badge={data.pluginLoadFailure.status}
+            >
+              {data.pluginLoadFailure.status === "quarantined" ? "[ quarantined ]" : "[ load error ]"}
+            </span>
+          )}
+          {!data.pluginLoadFailure && data.midiCapabilities?.status === "pending" && (
             <span className="shrink-0 font-mono text-[9px] text-[#b2b2b2]">[ midi pending ]</span>
           )}
-          {data.midiCapabilities?.status === "error" && (
+          {!data.pluginLoadFailure && data.midiCapabilities?.status === "error" && (
             <span className="shrink-0 font-mono text-[9px] text-[#ef4444]" title={data.midiCapabilities.error}>[ midi error ]</span>
           )}
         </div>
@@ -1535,14 +1567,16 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
 
           {/* Compact GUI toggle for the single-row plugin header. */}
           <button
+            disabled={data.pluginLoadFailure != null}
             onClick={() => {
+              if (data.pluginLoadFailure) return;
               if (data.editorOpen) {
                 data.onCloseEditor?.(id);
               } else {
                 data.onOpenEditor?.(id, data.label);
               }
             }}
-            className={`font-mono text-[13px] tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
+            className={`font-mono text-[13px] tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] disabled:cursor-not-allowed disabled:opacity-30 ${
               data.editorOpen ? "text-[#00ff66]" : "text-[#b2b2b2] hover:text-[#f5f5f5]"
             }`}
             title={data.editorOpen ? "Close GUI" : "Open GUI"}
@@ -1565,6 +1599,12 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
       {/* Body (~140px) */}
       <div className="edit-plugin-body flex flex-col" data-edit-plugin-body>
         <div className="grid grid-cols-2 gap-x-4 gap-y-3 p-4 place-items-center">
+          {data.pluginLoadFailure && (
+            <PluginLoadFailureBlock
+              status={data.pluginLoadFailure.status}
+              message={data.pluginLoadFailure.message}
+            />
+          )}
           {discoveryPresentation && (
             <ParamDiscoveryBlock
               presentation={discoveryPresentation}
@@ -1573,7 +1613,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
               onRetry={retryParamDiscovery}
             />
           )}
-          {!discoveryPresentation && gridSlots.slice(0, visibleSlotCount).map((slot, index) => {
+          {!data.pluginLoadFailure && !discoveryPresentation && gridSlots.slice(0, visibleSlotCount).map((slot, index) => {
             if (slot) {
               return (
                   <div

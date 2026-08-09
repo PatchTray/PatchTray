@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Edge, Node } from "@xyflow/react";
-import { parseIpcError } from "../../audio/deviceCatalog";
+import { parseIpcError, type IpcErrorInfo } from "../../audio/deviceCatalog";
 import { resolveStartupSampleRate } from "../../audio/startupSampleRate";
 import type { ToastOptions } from "../../components/AppToast";
 import type {
@@ -15,6 +15,7 @@ import type {
 } from "../../types";
 import { DEFAULT_APP_SETTINGS } from "../../types";
 import { graphSignature, serializeGraph } from "../../utils/graphUtils";
+import { LatestOnlyTaskQueue } from "../latestOnlyTaskQueue";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
 
@@ -30,6 +31,10 @@ type UseAudioSessionSyncOptions = {
   edgesRef: MutableRefObject<Edge[]>;
   currentDeviceAffinityRef: MutableRefObject<DeviceAffinity | undefined>;
   settingsRef: MutableRefObject<AppSettings>;
+  pluginQuarantineReady: boolean;
+  /** Explicit retry generation; changing it reapplies an otherwise-identical graph. */
+  pluginRetryRevision: number;
+  onPluginApplyError?: (info: IpcErrorInfo) => void;
   showToast: ShowToast;
 };
 
@@ -46,11 +51,30 @@ export function useAudioSessionSync({
   edgesRef,
   currentDeviceAffinityRef,
   settingsRef,
+  pluginQuarantineReady,
+  pluginRetryRevision,
+  onPluginApplyError,
   showToast,
 }: UseAudioSessionSyncOptions) {
   const startupSampleRateMatchDoneRef = useRef(false);
   const lastAppliedSessionKeyRef = useRef<string | null>(null);
+  const applyQueueRef = useRef<LatestOnlyTaskQueue<() => Promise<boolean>> | null>(null);
+  const mountedRef = useRef(false);
   const [startupVmObservationWaitExpired, setStartupVmObservationWaitExpired] = useState(false);
+
+  // React effect clean-up cannot cancel a native transaction already in
+  // flight. Serialize applies instead, retaining only the newest desired
+  // state while one transaction is active.
+  useEffect(() => {
+    mountedRef.current = true;
+    const queue = new LatestOnlyTaskQueue<() => Promise<boolean>>((work) => work());
+    applyQueueRef.current = queue;
+    return () => {
+      mountedRef.current = false;
+      queue.dispose();
+      if (applyQueueRef.current === queue) applyQueueRef.current = null;
+    };
+  }, []);
 
   const resetStartupPolicy = useCallback(() => {
     startupSampleRateMatchDoneRef.current = false;
@@ -87,9 +111,10 @@ export function useAudioSessionSync({
       device: config,
       capabilityRevision: capabilities.capability_revision,
       graph: graphSignature(nodesRef.current, edgesRef.current, affinity),
+      pluginRetryRevision,
     });
     settingsRef.current = { ...settingsRef.current, audio_device: config };
-  }, [edgesRef, nodesRef, settingsRef]);
+  }, [edgesRef, nodesRef, pluginRetryRevision, settingsRef]);
 
   useEffect(() => {
     const waitingForVoiceMeeter =
@@ -124,7 +149,14 @@ export function useAudioSessionSync({
   useEffect(() => {
     const configuredDevice = settingsRef.current.audio_device;
     const capabilityRevision = deviceCapabilities?.capability_revision;
-    if (!engineRunning || hasInvalidBindings || !configuredDevice || !deviceCapabilities || capabilityRevision == null) {
+    if (
+      !pluginQuarantineReady ||
+      !engineRunning ||
+      hasInvalidBindings ||
+      !configuredDevice ||
+      !deviceCapabilities ||
+      capabilityRevision == null
+    ) {
       return;
     }
 
@@ -158,13 +190,12 @@ export function useAudioSessionSync({
       device,
       capabilityRevision,
       graph: graphSignatureValue,
+      pluginRetryRevision,
     });
     const appliedKey = appliedKeyFor(startupDecision.device);
     if (!isStartupApply && lastAppliedSessionKeyRef.current === appliedKey) return;
 
-    let cancelled = false;
     const handle = window.setTimeout(() => {
-      if (cancelled) return;
       if (isStartupApply) startupSampleRateMatchDoneRef.current = true;
 
       const graphPayload: unknown = JSON.parse(serializeGraph(
@@ -173,9 +204,8 @@ export function useAudioSessionSync({
         currentDeviceAffinityRef.current,
       ));
       const commitSuccessfulCandidate = async (candidate: AudioDeviceConfig) => {
-        if (cancelled) return;
         lastAppliedSessionKeyRef.current = appliedKeyFor(candidate);
-        if (!isStartupApply) return;
+        if (!isStartupApply || !mountedRef.current) return;
 
         const formatChanged =
           candidate.sample_rate_hz !== configuredDevice.sample_rate_hz ||
@@ -195,7 +225,7 @@ export function useAudioSessionSync({
         };
         try {
           const saved = await invoke<AppSettings>("update_settings", { next });
-          if (cancelled) return;
+          if (!mountedRef.current) return;
           settingsRef.current = saved;
           setMatchDeviceSampleRateOnStartup(saved.preferences.match_device_sample_rate_on_startup !== false);
           if (startupDecision.repairedUnsupportedBuffer) {
@@ -215,31 +245,44 @@ export function useAudioSessionSync({
           }
         } catch (error) {
           console.error("Failed to persist startup audio-format adjustment:", error);
-          if (!cancelled) {
+          if (mountedRef.current) {
             showToast("started with an adjusted device format, but failed to save it", { type: "warning" });
           }
         }
       };
 
-      void invoke("apply_audio_session", {
-        request: {
-          device: startupDecision.device,
-          capability_revision: capabilityRevision,
-          graph: graphPayload,
+      applyQueueRef.current?.enqueue({
+        key: appliedKey,
+        value: async () => {
+          try {
+            await invoke("apply_audio_session", {
+              request: {
+                device: startupDecision.device,
+                capability_revision: capabilityRevision,
+                graph: graphPayload,
+              },
+            });
+            await commitSuccessfulCandidate(startupDecision.device);
+            return true;
+          } catch (error) {
+            if (!mountedRef.current) return false;
+            const info = parseIpcError(error);
+            console.error("Failed to apply audio session:", info.message);
+            if (
+              info.path != null ||
+              info.node_id != null ||
+              info.code?.startsWith("plugin_")
+            ) {
+              onPluginApplyError?.(info);
+            }
+            showToast(info.message.toLowerCase(), { type: "error" });
+            return false;
+          }
         },
-      }).then(
-        () => commitSuccessfulCandidate(startupDecision.device),
-        (error) => {
-          if (cancelled) return;
-          const info = parseIpcError(error);
-          console.error("Failed to apply audio session:", info.message);
-          showToast(info.message.toLowerCase(), { type: "error" });
-        },
-      );
+      });
     }, 700);
 
     return () => {
-      cancelled = true;
       window.clearTimeout(handle);
     };
   }, [
@@ -248,6 +291,9 @@ export function useAudioSessionSync({
     graphSignatureValue,
     hasInvalidBindings,
     matchDeviceSampleRateOnStartup,
+    onPluginApplyError,
+    pluginQuarantineReady,
+    pluginRetryRevision,
     settingsRef,
     showToast,
     startupVmObservationWaitExpired,

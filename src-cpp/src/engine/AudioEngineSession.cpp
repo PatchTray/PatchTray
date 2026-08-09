@@ -518,8 +518,34 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
     }
 
     preserve_existing_plugin_instances_for_apply = preserve_plugin_instances;
-    set_graph(graph_json, max_plugin_nodes);
+    set_graph(graph_json, max_plugin_nodes, generation);
     preserve_existing_plugin_instances_for_apply = false;
+
+    // Pair the post-publication decision/unmute with generation allocation.
+    // If this transaction obtains the lock first, its publication and complete
+    // success state linearize before the next apply is accepted. If the newer
+    // apply obtains it first, this transaction completes superseded and never
+    // overwrites the newer apply's session_ready=false transition.
+    std::unique_lock<std::mutex> generation_commit_lock(
+        session_generation_mutex);
+    if (last_graph_apply_superseded ||
+        session_generation.load(std::memory_order_acquire) != generation) {
+        generation_commit_lock.unlock();
+        // The generation guard inside set_graph rejected the unpublished
+        // candidate, or a newer transaction linearized immediately after the
+        // older candidate published. In both cases the newer transaction owns
+        // the device and final session state. Rolling the old device back here
+        // would tear down that newer transaction's target.
+        ApplyResult result;
+        result.status = ApplyResultStatus::superseded;
+        result.active_session_available =
+            audio_callback_registered.load(std::memory_order_acquire);
+        result.error_code = apply_result_code::kApplySuperseded;
+        result.error_message =
+            "a newer apply transaction owns the final session state";
+        complete_apply_once(transaction, std::move(result));
+        return;
+    }
     if (last_graph_apply_succeeded) {
         remember_operational_format(new_rate, new_block);
         audio_callback.set_session_ready(true);
@@ -541,6 +567,7 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
         complete_apply_once(transaction, std::move(result));
         return;
     }
+    generation_commit_lock.unlock();
 
     // Candidate compilation failed. The old immutable graph was never
     // replaced; restore the previous device/layout and prepared format.
