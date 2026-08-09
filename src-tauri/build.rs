@@ -38,7 +38,7 @@ fn main() {
         for lib in [
             "ole32", "oleaut32", "uuid", "winmm", "wininet", "ws2_32", "wsock32", "shlwapi",
             "version", "rpcrt4", "user32", "gdi32", "kernel32", "advapi32", "shell32", "comdlg32",
-            "imm32",
+            "imm32", "avrt",
         ] {
             println!("cargo:rustc-link-lib=dylib={lib}");
         }

@@ -6,9 +6,11 @@
 #include "AudioEngineSplitDuplex.h"
 #include "GraphTypes.h"
 #include "IOMeterFIFO.h"
+#include "MidiDeviceRegistry.h"
 #include "PluginEditorChildWindow.h"
 #include "SafetyLimits.h"
 #include "TelemetryFIFO.h"
+#include "../ParameterDiscovery.h"
 
 #include <algorithm>
 #include <atomic>
@@ -406,22 +408,40 @@ struct HostedPlugin {
     std::atomic<bool> editor_open{false};
     std::atomic<double> prepared_sample_rate{0.0};
     std::atomic<int> prepared_block_size{0};
+    bool accepts_midi{};
+    bool produces_midi{};
+    bool is_midi_effect{};
+    bool supports_mpe{};
 
     // Access to the following discovery/polling metadata is serialized by
     // AudioEngine::Impl::plugin_mutex. Keeping it on the shared handle means a
     // transactional graph candidate cannot lose a delayed discovery result.
+    // `parameter_catalog_ready` distinguishes a never-discovered handle from
+    // one with a complete cached catalog (basic pass + curation + the
+    // originally hydrated detail); a graph/plugin replacement creates a fresh
+    // HostedPlugin, so the cache naturally invalidates.
     juce::Array<ParamDescriptor> param_descriptors;
     std::vector<double> last_param_values;
     std::vector<int> meter_parameter_indices;
     std::vector<int> non_meter_parameter_indices;
     std::size_t meter_poll_cursor{};
     std::size_t non_meter_poll_cursor{};
+    bool parameter_catalog_ready{};
+    // Serialized by plugin_mutex. Once an old handle's invalidation has been
+    // published, every later stale terminal path for that handle is a no-op.
+    bool parameter_invalidation_emitted{};
 
     ~HostedPlugin() noexcept;
 };
 
 struct PluginCacheEntry {
     PluginHandle plugin;
+};
+
+enum class AuthoritativeBatchResult {
+    Queued,
+    QueuePressure,
+    PayloadTooLarge,
 };
 
 struct EditorEntry {
@@ -610,6 +630,34 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     std::uint64_t dropped_replaceable_events{};
     std::uint64_t authoritative_overflow_events{};
     bool overflow_error_pending{};
+#if defined(PATCHTRAY_NATIVE_TESTS)
+    // Deterministic permanent-rejection seam. Production always uses the
+    // fixed safety limit; native tests may lower only the atomic batch limit
+    // without allocating a 16 MiB plug-in metadata string.
+    std::size_t authoritative_batch_payload_limit_for_test{
+        safety_limits::kEventPayloadBytes};
+    // Runs after a job has entered terminal state but before its engine
+    // on_error callback acquires plugin_mutex. Used to deterministically prove
+    // that a fresh same-handle request cannot be poisoned by the old callback.
+    std::function<void(ParameterDiscoveryJob*)>
+        parameter_discovery_on_error_before_lock_for_test;
+#endif
+
+    // Small, typed terminal failures for parameter requests whose normal
+    // authoritative delivery could not be completed. This channel is
+    // independent of evt_queue's byte/count pressure, coalesces per node, and
+    // is exposed by poll_event after the normal events that preceded it. A
+    // graph can contain at most kGraphNodes node IDs, so normal operation keeps
+    // this bounded without retaining large catalog payloads.
+    struct DeferredPluginParamFailure {
+        std::string node_id;
+        // Identity token only: retaining a failure must not retain/destroy the
+        // hosted processor on the control thread or poll thread.
+        std::weak_ptr<HostedPlugin> plugin;
+        Event event;
+        std::size_t preceding_events{};
+    };
+    std::deque<DeferredPluginParamFailure> deferred_plugin_param_failures;
 
     // --- WIN-11: dedicated non-droppable apply-result channel (spec A3) -----
     // Deliberately independent of evt_queue, queued_event_bytes, and the
@@ -777,7 +825,16 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     PluginHandle active_plugin;
     juce::String active_plugin_path;
     std::unordered_map<std::string, PluginCacheEntry> plugin_cache;
+    // In-flight cooperative parameter discovery jobs (Phase 7 async pipeline),
+    // keyed by node id. Guarded by plugin_mutex: the control thread creates
+    // and cancels entries, the message thread removes them at job end. A stale
+    // job (its exact node_id + PluginHandle no longer current) suppresses its
+    // own result on the next pumped slice, so plugin replacement/reload and
+    // engine shutdown need no cross-thread job teardown.
+    std::unordered_map<std::string, std::shared_ptr<ParameterDiscoveryJob>>
+        param_discovery_jobs;
     std::unordered_map<std::string, EditorEntry> editor_windows;
+    MidiDeviceRegistry midi_registry;
     // Bounded retry queue for editor closes that could not be posted to the
     // message thread (MessageManager unavailable, or callAsync failed). A
     // JUCE editor must never be destroyed off the message thread, so the
@@ -800,6 +857,8 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     std::vector<RetiredGraph> retired_graphs;
     std::uint64_t next_graph_generation{1};
     bool last_graph_apply_succeeded{false};
+    std::string last_graph_error_code;
+    std::string last_graph_error_message;
     bool preserve_existing_plugin_instances_for_apply{false};
     int last_latency_samples{0};
     int last_total_latency_samples{-1};
@@ -813,6 +872,40 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     ~Impl();
 
     bool push_event(Event ev);
+    // evt_mutex must already be held.
+    bool push_event_locked(Event ev);
+
+    // Atomically queues capabilities followed by the matching parameter
+    // catalog. Neither event is inserted unless both fit, so queue pressure
+    // cannot self-starve a retry with duplicate capabilities. PayloadTooLarge
+    // is permanent; QueuePressure may be retried after the consumer drains.
+    AuthoritativeBatchResult push_authoritative_event_pair(
+        Event first, Event second, const std::string& node_id,
+        const PluginHandle& plugin);
+
+    // Atomically inserts an invalidation and removes any older deferred
+    // failure for the exact stale handle. If insertion fails the fallback is
+    // untouched, so poll_event can never observe a gap or stale-before-
+    // invalidation race.
+    bool push_plugin_param_invalidation(Event invalidation,
+                                        const std::string& node_id,
+                                        const PluginHandle& stale_plugin);
+
+    // Guaranteed-small fallback used only for typed kind-23 terminal errors.
+    // Same-node failures coalesce; a newer hosted identity supersedes the
+    // obsolete failure and receives a fresh FIFO barrier. The caller must
+    // hold plugin_mutex: admission prunes only IDs absent from plugin_cache,
+    // and the established lock order is plugin_mutex -> evt_mutex.
+    bool defer_plugin_param_failure(std::string node_id,
+                                    PluginHandle plugin,
+                                    Event failure);
+
+    // Removes only the deferred terminal failure belonging to this exact
+    // hosted identity. Callers hold plugin_mutex, preserving plugin -> event
+    // lock order. Used after a successful params pair, invalidation, or
+    // completed replacement makes an older failure obsolete.
+    void erase_deferred_plugin_param_failure(const std::string& node_id,
+                                             const PluginHandle& plugin);
 
     // --- WIN-11 apply-result channel (spec A3/A6) ---------------------------
     // Enqueues one terminal apply result. Never silently drops: the queue has
@@ -1076,6 +1169,14 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
 
     void reload_plugin(const juce::String& node_id,
                        bool run_inline_for_test = false);
+    // Cancel stale parameter work, notify the frontend to discard metadata
+    // for the old handle, then start discovery against the current handle.
+    void refresh_plugin_params_after_replacement(
+        const juce::String& node_id, const PluginHandle& replaced_plugin);
+    bool publish_plugin_param_invalidation_locked(
+        const juce::String& node_id, const PluginHandle& stale_plugin);
+    bool publish_plugin_param_invalidation(
+        const juce::String& node_id, const PluginHandle& stale_plugin);
 
     PluginHandle create_plugin_instance(const juce::String& path,
                                         int num_inputs,
@@ -1096,6 +1197,12 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     void set_graph(const std::string& graph_json, std::uint32_t max_plugin_nodes);
 
     void get_graph();
+
+    void publish_midi_catalog_and_states();
+
+    void publish_midi_activity();
+
+    void midi_panic(const std::string& payload);
 
     void get_plugin_params(const std::string& payload);
 

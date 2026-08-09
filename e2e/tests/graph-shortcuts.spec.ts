@@ -404,8 +404,13 @@ test("delete/backspace do not delete graph content while a toolbar button has fo
   await page.keyboard.press("Backspace");
   await expect.poll(() => pluginCount(page)).toBe(1);
 
-  // Focus returns to the canvas: Delete now removes the selected plugin.
+  // At semantic overview zoom, selecting the node can activate its summary
+  // button. That interactive control correctly keeps bare Delete guarded.
+  // Clear interactive focus while preserving graph selection; Delete now
+  // exercises the unguarded graph-command path.
   await selectNode(page, "preset-plugin-a");
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(true);
   await page.keyboard.press("Delete");
   await expect.poll(() => pluginCount(page)).toBe(0);
 });

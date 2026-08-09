@@ -335,25 +335,25 @@ circle.react-flow__edgeupdater[type="target"] {
    This is the node React Flow measures—not an overlay—so its single border,
    intrinsic height, common width, and ports all describe the visible shape. */
 .semantic-node-card {
-  --semantic-node-edge-padding: 20px;
+  --semantic-node-section-padding-y: 16px;
   box-sizing: border-box;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(80px, auto) minmax(96px, 1fr) auto;
   width: 360px;
-  min-height: 184px;
+  min-height: 272px;
   background: var(--color-te-carbon);
 }
 
 .node-zoom-summary-button {
   position: relative;
-  z-index: 1;
-  display: flex;
+  z-index: 2;
+  grid-column: 1;
+  grid-row: 1 / 3;
   min-width: 0;
-  flex: 1 1 auto;
-  flex-direction: column;
-  justify-content: center;
-  gap: 8px;
-  padding: var(--semantic-node-edge-padding) 24px 12px;
-  color: #f5f5f5;
-  font-family: var(--font-mono);
+  width: 100%;
+  height: 100%;
+  padding: 0;
 }
 
 .node-zoom-summary-button:focus-visible {
@@ -361,11 +361,41 @@ circle.react-flow__edgeupdater[type="target"] {
   outline-offset: -6px;
 }
 
+.semantic-node-header,
+.semantic-node-body {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  box-sizing: border-box;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  padding: var(--semantic-node-section-padding-y) 24px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.semantic-node-header {
+  grid-column: 1;
+  grid-row: 1;
+  justify-content: flex-start;
+  border-bottom: 1px solid rgba(229, 229, 229, 0.1);
+  text-align: left;
+}
+
+.semantic-node-body {
+  grid-column: 1;
+  grid-row: 2;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .node-zoom-summary-heading,
 .node-zoom-summary-meta {
   display: flex;
   min-width: 0;
   align-items: center;
+  justify-content: center;
   gap: 10px;
 }
 
@@ -374,9 +404,8 @@ circle.react-flow__edgeupdater[type="target"] {
 }
 
 .node-zoom-summary-heading {
-  align-items: flex-start;
-  padding-bottom: 12px;
-  border-bottom: 1px solid rgba(229, 229, 229, 0.1);
+  width: 100%;
+  justify-content: flex-start;
 }
 
 .node-zoom-summary-title {
@@ -387,6 +416,7 @@ circle.react-flow__edgeupdater[type="target"] {
   letter-spacing: 0.02em;
   line-height: 1.15;
   overflow-wrap: anywhere;
+  text-align: left;
   white-space: normal;
 }
 
@@ -398,23 +428,34 @@ circle.react-flow__edgeupdater[type="target"] {
   letter-spacing: 0.03em;
   line-height: 1.25;
   overflow-wrap: anywhere;
+  text-align: center;
   white-space: normal;
 }
 
 .semantic-node-footer {
   position: relative;
-  z-index: 1;
+  z-index: 3;
+  grid-column: 1;
+  grid-row: 3;
   display: flex;
-  min-height: 52px;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 96px;
   align-items: center;
+  justify-content: center;
   border-top: 1px solid rgba(229, 229, 229, 0.1);
-  padding: 10px 24px var(--semantic-node-edge-padding);
+  padding: var(--semantic-node-section-padding-y) 24px;
   font-family: var(--font-mono);
+  text-align: center;
 }
 
 .semantic-node-meter [data-io-meters] {
   width: 100%;
   gap: 8px;
+}
+
+.semantic-node-meter[data-channel-count="1"] {
+  min-height: 72px;
 }
 
 .semantic-node-meter [data-io-meters] > div {
@@ -438,8 +479,32 @@ circle.react-flow__edgeupdater[type="target"] {
 }
 
 .semantic-node-actions {
-  justify-content: flex-end;
   gap: 20px;
+}
+
+.semantic-node-activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #b2b2b2;
+  font-size: 18px;
+  line-height: 1.3;
+}
+
+/* Scaled to the overview tier's 18px text — the 6px node-card lamp would
+   disappear at this size. */
+.semantic-node-activity-led {
+  width: 10px;
+  height: 10px;
+  background: #4a4a52;
+}
+
+.semantic-node-activity-led.te-midi-led-live {
+  background: #ff6600;
+}
+
+.semantic-node-activity-alert {
+  color: #ef4444;
 }
 
 .semantic-node-action {
@@ -498,14 +563,34 @@ circle.react-flow__edgeupdater[type="target"] {
   color: #ef4444;
 }
 
-/* Ports belong to the semantic card and sit above its button, so the inner
-   half cannot disappear behind the interaction surface. React Flow keeps the
-   node wrapper overflow-visible, allowing the outer half to remain intact. */
+/* Audio ports are footer-relative, while semantic plugin MIDI inputs are
+   body-relative. Each 50% anchor therefore follows its owning section. */
 .semantic-node-port {
-  z-index: 2 !important;
+  z-index: 4 !important;
   pointer-events: none !important;
   opacity: 1 !important;
   cursor: default !important;
+}
+
+/* Detailed plugin nodes use the same explicit header/body/footer contract as
+   semantic nodes without changing the alignment inside those sections. */
+.edit-plugin-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto 32px;
+  width: 100%;
+}
+
+.edit-plugin-header,
+.edit-plugin-body,
+.edit-plugin-footer {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.edit-plugin-latency {
+  position: relative;
+  right: 16px;
 }
 
 .semantic-status-mark {
@@ -521,7 +606,7 @@ circle.react-flow__edgeupdater[type="target"] {
   width: 16px;
   height: 16px;
   border-width: 2px;
-  margin-top: 7px;
+  margin-top: 0;
 }
 
 .semantic-status-mark[data-status-tone="active"] { background: #00ff66; }
@@ -689,6 +774,37 @@ circle.react-flow__edgeupdater[type="target"] {
 }
 .te-cable-pulse {
   animation: te-cable-pulse 320ms var(--ease-out-quart);
+}
+
+/* Parameter-discovery activity LED — an opacity-only pulse (no motion, no
+   layout) that stays calm next to the grid. Reduced motion makes it a
+   static square via the prefers-reduced-motion block below. */
+@keyframes te-discovery-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+.te-discovery-pulse {
+  animation: te-discovery-pulse 1.2s ease-in-out infinite;
+}
+
+/* MIDI receive LED — the hardware idiom, square to match the node language.
+   Opacity and color only: it sits inline with the status text and must never
+   nudge the row. The dim state is a visible-but-unlit lamp rather than an
+   empty gap, so "idle" and "not rendered" stay distinguishable. */
+.te-midi-led,
+.te-midi-led-live {
+  flex: 0 0 auto;
+  transition: opacity 90ms var(--ease-out-quart), background-color 90ms var(--ease-out-quart);
+}
+.te-midi-led {
+  opacity: 0.5;
+}
+/* The lit state holds solid for the latch window rather than blinking: the
+   pulse hook already turns it on and off with the traffic, and a second
+   animated blink on top reads as a fault light. */
+.te-midi-led-live {
+  opacity: 1;
+  box-shadow: 0 0 4px rgba(255, 102, 0, 0.65);
 }
 
 /* Segmented control sliding indicator — transform-based, no layout animation.
@@ -897,6 +1013,8 @@ circle.react-flow__edgeupdater[type="target"] {
   .node-card,
   .te-transition,
   .te-led,
+  .te-midi-led,
+  .te-midi-led-live,
   .te-seg-indicator,
   .te-knob-needle,
   .tutorial-viewfinder-box {
@@ -913,6 +1031,7 @@ circle.react-flow__edgeupdater[type="target"] {
   .te-backdrop-enter,
   .te-backdrop-exit,
   .te-cable-pulse,
+  .te-discovery-pulse,
   .tutorial-coach-enter,
   .animate-viewfinder-pulse {
     animation: none !important;

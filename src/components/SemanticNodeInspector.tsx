@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Panel, type Edge, type Node } from "@xyflow/react";
 
 import type { ParamDescriptor, PatchNodeData } from "../types";
@@ -12,7 +12,10 @@ import {
   resolveTotalParamPages,
 } from "../utils/graphUtils";
 import { parameterStore } from "../stores/parameterStore";
+import { usePluginParamDiscoveryState } from "../stores/pluginParamDiscoveryStore";
+import { requestPluginParams } from "../app/pluginParamRequests";
 import { ParamWidget } from "./controls/ParamWidget";
+import { useMidiActivityPulse } from "./useMidiActivityPulse";
 import {
   describeNodeStatus,
   nodeBindingSummary,
@@ -204,12 +207,160 @@ export function SemanticNodeInspector({
     return selected.length === 1 ? selected[0] : null;
   }, [nodes]);
 
-  const page = useMemo(
-    () => selectedNode?.data.type === "plugin"
-      ? inspectorParameterPage(selectedNode.data)
-      : null,
-    [selectedNode],
+  // Stable semantic inputs for the page computation. Dragging recreates the
+  // selected node object every pointer move (position changes), but `id` and
+  // the `data` reference only change on meaningful state changes — so the
+  // catalog-scaled sort/search below never runs per move. Switching nodes or
+  // any data change still recomputes.
+  const selectedNodeId = selectedNode?.id ?? null;
+  const selectedNodeData = selectedNode?.data ?? null;
+  const selectedPluginPath = selectedNodeData?.type === "plugin" ? (selectedNodeData.path ?? "") : "";
+
+  // Discovery lifecycle for the selected node (idle when there is none);
+  // consulted only for plugins without a descriptor catalog below.
+  const paramDiscovery = usePluginParamDiscoveryState(selectedNodeId ?? "");
+
+  const page = useMemo(() => {
+    // The inspector renders nothing in the edit tier; skip the work entirely.
+    if (tier === "edit") return null;
+    return selectedNodeData?.type === "plugin"
+      ? inspectorParameterPage(selectedNodeData)
+      : null;
+  }, [tier, selectedNodeId, selectedNodeData]);
+
+  // Overview cards do not expose their inline parameter grid, so the
+  // inspector owns the visible page's targeted hydration lifecycle. Keep the
+  // request markers outside React state (they do not affect presentation),
+  // while failures are keyed by node ID so switching selections can never
+  // leak an unavailable state onto a different plugin that reuses a ParamID.
+  const inspectorHydrationRequestsRef = useRef(new Map<string, Set<number>>());
+  const inspectorHydrationIdentityRef = useRef<{ nodeId: string; pluginPath: string } | null>(null);
+  const [failedInspectorHydrations, setFailedInspectorHydrations] = useState<{
+    nodeId: string;
+    paramIds: Set<number>;
+  }>({ nodeId: "", paramIds: new Set() });
+  const partialInspectorParamIds = useMemo(
+    () => page?.params.filter((param) => !param.isHydrated).map((param) => param.id) ?? [],
+    [page],
   );
+  const partialInspectorParamKey = partialInspectorParamIds.join(",");
+
+  // Identity cleanup must run in the commit phase. A rapid delete followed by
+  // undo can otherwise commit the restored node before a passive effect for
+  // the brief no-selection render runs, leaving the outgoing request marker
+  // attached to the restored node ID.
+  useLayoutEffect(() => {
+    const nodeId = selectedNodeData?.type === "plugin" ? selectedNodeId : null;
+    const previousIdentity = inspectorHydrationIdentityRef.current;
+    const identityChanged = nodeId === null
+      ? previousIdentity !== null
+      : previousIdentity === null ||
+        previousIdentity.nodeId !== nodeId ||
+        previousIdentity.pluginPath !== selectedPluginPath;
+    if (!identityChanged) return;
+
+    inspectorHydrationRequestsRef.current.clear();
+    inspectorHydrationIdentityRef.current = nodeId
+      ? { nodeId, pluginPath: selectedPluginPath }
+      : null;
+    setFailedInspectorHydrations((current) => {
+      if (current.nodeId === "" && !nodeId) return current;
+      return { nodeId: nodeId ?? "", paramIds: new Set() };
+    });
+  }, [selectedNodeId, selectedNodeData?.type, selectedPluginPath]);
+
+  useEffect(() => {
+    const nodeId = selectedNodeData?.type === "plugin" ? selectedNodeId : null;
+    const partialIds = new Set(partialInspectorParamIds);
+
+    // Successful hydration, page changes, and catalog invalidation all prune
+    // obsolete local request/failure markers. Invalidation can later publish
+    // the same ParamID for a replacement instance, which must be requestable
+    // again rather than inheriting the outgoing instance's marker.
+    if (nodeId) {
+      const requested = inspectorHydrationRequestsRef.current.get(nodeId);
+      if (requested) {
+        const retained = new Set(Array.from(requested).filter((paramId) => partialIds.has(paramId)));
+        if (retained.size === 0) {
+          inspectorHydrationRequestsRef.current.delete(nodeId);
+        } else if (
+          retained.size !== requested.size ||
+          Array.from(retained).some((paramId) => !requested.has(paramId))
+        ) {
+          // A page/catalog transition owns a new request set. Promise catches
+          // capture the old Set identity and therefore cannot mutate the page
+          // that replaced it while the transport was still settling.
+          inspectorHydrationRequestsRef.current.set(nodeId, retained);
+        }
+      }
+    }
+    setFailedInspectorHydrations((current) => {
+      if (current.nodeId !== nodeId) {
+        return current.nodeId === "" && !nodeId
+          ? current
+          : { nodeId: nodeId ?? "", paramIds: new Set() };
+      }
+      const next = new Set(Array.from(current.paramIds).filter((paramId) => partialIds.has(paramId)));
+      const unchanged =
+        next.size === current.paramIds.size &&
+        Array.from(next).every((paramId) => current.paramIds.has(paramId));
+      return unchanged ? current : { nodeId: current.nodeId, paramIds: next };
+    });
+
+    if (
+      tier === "edit" ||
+      !nodeId ||
+      selectedNodeData?.type !== "plugin" ||
+      partialInspectorParamIds.length === 0
+    ) {
+      return;
+    }
+
+    let requested = inspectorHydrationRequestsRef.current.get(nodeId);
+    if (!requested) {
+      requested = new Set<number>();
+      inspectorHydrationRequestsRef.current.set(nodeId, requested);
+    }
+    const missing = partialInspectorParamIds.filter((paramId) => !requested!.has(paramId));
+    if (missing.length === 0) return;
+    for (const paramId of missing) requested.add(paramId);
+    const requestSet = requested;
+    void requestPluginParams(nodeId, missing).catch(() => {
+      const currentRequests = inspectorHydrationRequestsRef.current.get(nodeId);
+      // Deletion, replacement, or a page/catalog transition installs a new
+      // request set. A late rejection from the outgoing identity must not
+      // remove markers or paint unavailable state onto that replacement.
+      if (currentRequests !== requestSet) return;
+      for (const paramId of missing) currentRequests?.delete(paramId);
+      setFailedInspectorHydrations((current) => {
+        const next = current.nodeId === nodeId ? new Set(current.paramIds) : new Set<number>();
+        for (const paramId of missing) next.add(paramId);
+        return { nodeId, paramIds: next };
+      });
+    });
+    // The joined ID key deliberately represents the semantic partial set;
+    // descriptor value refreshes must not reissue targeted requests.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tier, selectedNodeId, selectedNodeData?.type, selectedPluginPath, partialInspectorParamKey]);
+
+  useEffect(() => {
+    const nodeId = selectedNodeId;
+    if (!nodeId || paramDiscovery.status !== "error" || partialInspectorParamIds.length === 0) return;
+    const requested = inspectorHydrationRequestsRef.current.get(nodeId);
+    const failed = partialInspectorParamIds.filter((paramId) => requested?.has(paramId));
+    if (failed.length === 0) return;
+    for (const paramId of failed) requested?.delete(paramId);
+    setFailedInspectorHydrations((current) => {
+      const next = current.nodeId === nodeId ? new Set(current.paramIds) : new Set<number>();
+      for (const paramId of failed) next.add(paramId);
+      return { nodeId, paramIds: next };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paramDiscovery.status, selectedNodeId, partialInspectorParamKey]);
+
+  // Above the early return so hook order survives selection changes; idles at
+  // `false` whenever the selection is not a MIDI input.
+  const midiReceiving = useMidiActivityPulse(selectedNodeData?.midiActivity);
 
   if (tier === "edit" || !selectedNode) return null;
 
@@ -219,10 +370,56 @@ export function SemanticNodeInspector({
   const inspectorId = `semantic-node-inspector-${id}`;
   const titleId = `${inspectorId}-title`;
   const isPlugin = data.type === "plugin";
+  const isMidiInput = data.type === "midi_input";
+  const midiOverflow = data.midiActivity?.overflow_count ?? 0;
 
   const commitParameter = (paramId: number, value: number) => {
     parameterStore.update(`${id}:${paramId}`, value);
     data.onSetParam?.(id, paramId, value);
+  };
+
+  // Discovery messaging mirrors the node grid: shown only while the catalog
+  // is absent entirely; any landed descriptors render the normal page below.
+  const inspectorNoCatalog = isPlugin && (!data.params || data.params.length === 0);
+  const discoveryPresentation = !inspectorNoCatalog
+    ? null
+    : paramDiscovery.status === "error"
+      ? "error"
+      : paramDiscovery.status === "pending"
+        ? "pending"
+        : paramDiscovery.status === "ready" || data.params
+          ? "empty"
+          : "idle";
+
+  const retryParamDiscovery = () => {
+    void requestPluginParams(id).catch(() => {});
+  };
+
+  const retryInspectorParamHydration = (paramId: number) => {
+    let requested = inspectorHydrationRequestsRef.current.get(id);
+    if (!requested) {
+      requested = new Set<number>();
+      inspectorHydrationRequestsRef.current.set(id, requested);
+    }
+    if (requested.has(paramId)) return;
+    requested.add(paramId);
+    const requestSet = requested;
+    setFailedInspectorHydrations((current) => {
+      if (current.nodeId !== id || !current.paramIds.has(paramId)) return current;
+      const next = new Set(current.paramIds);
+      next.delete(paramId);
+      return { nodeId: id, paramIds: next };
+    });
+    void requestPluginParams(id, [paramId]).catch(() => {
+      const currentRequests = inspectorHydrationRequestsRef.current.get(id);
+      if (currentRequests !== requestSet) return;
+      currentRequests.delete(paramId);
+      setFailedInspectorHydrations((current) => {
+        const next = current.nodeId === id ? new Set(current.paramIds) : new Set<number>();
+        next.add(paramId);
+        return { nodeId: id, paramIds: next };
+      });
+    });
   };
 
   return (
@@ -308,6 +505,17 @@ export function SemanticNodeInspector({
                 [ delete ]
               </InspectorAction>
             </>
+          ) : isMidiInput ? (
+            <InspectorAction
+              ariaLabel={`send panic for ${data.label}`}
+              onClick={() => data.onMidiPanic?.({
+                kind: "source",
+                node_id: id,
+                identifier: data.midi_binding?.identifier,
+              })}
+            >
+              [ send panic ]
+            </InspectorAction>
           ) : (
             <InspectorAction
               ariaLabel={`configure channels for ${data.label}`}
@@ -327,18 +535,23 @@ export function SemanticNodeInspector({
                   <button
                     type="button"
                     disabled={page.currentPage === 0}
+                    title="Previous Page"
                     aria-label={`previous parameter page for ${data.label}`}
                     onClick={() => data.onPageChange?.(id, page.currentPage - 1)}
                     className="min-h-6 min-w-6 text-[#b2b2b2] outline-none hover:text-white disabled:opacity-30 focus-visible:ring-2 focus-visible:ring-[#ff6600]"
                   >
                     ◀
                   </button>
-                  <span aria-label={`parameter page ${page.currentPage + 1} of ${page.totalPages}`}>
+                  <span
+                    role="status"
+                    aria-label={`parameter page ${page.currentPage + 1} of ${page.totalPages}`}
+                  >
                     {page.currentPage + 1}/{page.totalPages}
                   </span>
                   <button
                     type="button"
                     disabled={page.currentPage >= page.totalPages - 1}
+                    title="Next Page"
                     aria-label={`next parameter page for ${data.label}`}
                     onClick={() => data.onPageChange?.(id, page.currentPage + 1)}
                     className="min-h-6 min-w-6 text-[#b2b2b2] outline-none hover:text-white disabled:opacity-30 focus-visible:ring-2 focus-visible:ring-[#ff6600]"
@@ -349,7 +562,47 @@ export function SemanticNodeInspector({
               )}
             </div>
 
-            {page.params.length > 0 ? (
+            {discoveryPresentation ? (
+              <div
+                className="flex min-h-[84px] items-center justify-center border border-[#e5e5e5]/10 bg-[#0f0e12] p-2"
+                data-param-discovery={discoveryPresentation}
+                role={discoveryPresentation === "error" ? "alert" : "status"}
+              >
+                {discoveryPresentation === "pending" && (
+                  <span className="flex items-center gap-2 font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]">
+                    <span className="te-discovery-pulse h-1.5 w-1.5 rounded-none bg-[#ff6600]" aria-hidden="true" />
+                    discovering parameters…
+                  </span>
+                )}
+                {discoveryPresentation === "error" && (
+                  <span className="flex items-center gap-2 font-mono text-[10px] lowercase tracking-[0.08em]">
+                    <span className="text-[#ef4444]" title={paramDiscovery.error}>parameter discovery failed</span>
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        retryParamDiscovery();
+                      }}
+                      className="cursor-pointer text-[#ff9f43] transition-colors hover:text-[#f5f5f5] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                      title="Retry parameter discovery"
+                      aria-label={`retry parameter discovery for ${data.label}`}
+                    >
+                      [ retry ]
+                    </button>
+                  </span>
+                )}
+                {discoveryPresentation === "empty" && (
+                  <span className="font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]">
+                    no parameters discovered
+                  </span>
+                )}
+                {discoveryPresentation === "idle" && (
+                  <span className="font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]">
+                    no parameters yet
+                  </span>
+                )}
+              </div>
+            ) : page.params.length > 0 ? (
               <div className="grid grid-cols-2 gap-x-4 gap-y-4">
                 {page.params.map((param) => (
                   <div
@@ -358,11 +611,42 @@ export function SemanticNodeInspector({
                     aria-label={`${data.label}: ${param.title}`}
                     className="flex min-h-[84px] items-center justify-center border border-[#e5e5e5]/10 bg-[#0f0e12] p-2"
                   >
-                    <ParamWidget
-                      nodeId={id}
-                      param={param}
-                      onCommit={(value) => commitParameter(param.id, value)}
-                    />
+                    {param.isHydrated ? (
+                      <ParamWidget
+                        nodeId={id}
+                        param={param}
+                        onCommit={(value) => commitParameter(param.id, value)}
+                      />
+                    ) : failedInspectorHydrations.nodeId === id && failedInspectorHydrations.paramIds.has(param.id) ? (
+                      <div
+                        className="flex flex-col items-center gap-1 font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]"
+                        data-param-slot-status="unavailable"
+                      >
+                        <span title={paramDiscovery.error}>parameter unavailable</span>
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            retryInspectorParamHydration(param.id);
+                          }}
+                          className="text-[#ff9f43] transition-colors hover:text-[#f5f5f5] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                          title="Retry loading this parameter"
+                          aria-label={`retry loading ${param.title} in inspector`}
+                        >
+                          [ retry ]
+                        </button>
+                      </div>
+                    ) : (
+                      // Partial descriptor (id/title only): never mount a widget
+                      // on incomplete metadata; show the same grounded placeholder
+                      // the node grid uses while deep hydration is pending.
+                      <span
+                        className="font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]"
+                        data-param-slot-status="loading"
+                      >
+                        loading parameter…
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>
@@ -372,7 +656,43 @@ export function SemanticNodeInspector({
           </section>
         )}
 
-        {!isPlugin && (
+        {isMidiInput && (
+          <div className="px-4 py-3 font-mono text-[10px] leading-5 text-[#a9a9ad]">
+            <label className="flex flex-col gap-1">
+              exact midi source
+              <select
+                aria-label={`midi source for ${data.label}`}
+                value={data.midi_binding?.identifier ?? ""}
+                onChange={(event) => {
+                  const input = data.midiInputs?.find((candidate) => candidate.identifier === event.target.value);
+                  if (input) data.onMidiBindingChange?.(id, input);
+                }}
+                className="h-8 border border-[#e5e5e5]/20 bg-[#0f0e12] px-2 text-[#f5f5f5] outline-none focus:border-[#ff6600]"
+              >
+                {data.midi_binding && !data.midiInputs?.some((input) => input.identifier === data.midi_binding?.identifier) && (
+                  <option value={data.midi_binding.identifier}>{data.midi_binding.name} [ missing ]</option>
+                )}
+                {(data.midiInputs ?? []).map((input) => (
+                  <option key={input.identifier} value={input.identifier}>{input.name}{input.available ? "" : " [ unavailable ]"}</option>
+                ))}
+              </select>
+            </label>
+            <p className="mt-2 flex items-center gap-1.5" aria-live="polite" data-midi-activity={midiReceiving ? "receiving" : "idle"}>
+              <span
+                className={`h-1.5 w-1.5 ${midiReceiving ? "te-midi-led-live bg-[#ff6600]" : "te-midi-led bg-[#4a4a52]"}`}
+                aria-hidden="true"
+              />
+              {midiReceiving ? "receiving midi" : "no midi"}
+            </p>
+            {midiOverflow > 0 && (
+              <p role="alert" className="mt-1 text-[#ef4444]">
+                dropped {midiOverflow} message{midiOverflow === 1 ? "" : "s"}
+              </p>
+            )}
+          </div>
+        )}
+
+        {!isPlugin && !isMidiInput && (
           <div className="px-4 py-3 font-mono text-[10px] leading-5 text-[#a9a9ad]">
             <p className="truncate text-[#f5f5f5]" title={data.driverName}>{data.driverName || "no device open"}</p>
             {data.bindingError && <p role="alert" className="mt-2 text-[#ef4444]">{data.bindingError}</p>}

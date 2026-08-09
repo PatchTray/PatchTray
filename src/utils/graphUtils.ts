@@ -1,13 +1,23 @@
 import type { Edge, Node } from "@xyflow/react";
 
-import type { DeviceAffinity, ParamDescriptor, ParamPageGrid, ParamPages, PatchNodeData } from "../types";
-import { PARAM_GRID_SLOTS } from "../types";
+import type {
+  DeviceAffinity,
+  GraphEdgeData,
+  MidiBinding,
+  MidiChannelFilter,
+  ParamDescriptor,
+  ParamPageGrid,
+  ParamPages,
+  PatchNodeData,
+} from "../types";
+import { MAX_PARAM_PAGES, PARAM_GRID_SLOTS } from "../types";
 
 type SerializedGraph = {
+  schema_version?: 1 | 2 | 3;
   device_affinity?: DeviceAffinity;
   nodes: Array<{
     id: string;
-    type: "input" | "output" | "plugin";
+    type: "input" | "output" | "plugin" | "midi_input";
     path?: string;
     bypassed?: boolean;
     muted?: boolean;
@@ -35,14 +45,60 @@ type SerializedGraph = {
     currentPage?: number;
     collapsed?: boolean;
     configureMode?: boolean;
+    midi_binding?: MidiBinding;
   }>;
-  connections: Array<{
-    source: string;
-    source_channel: number;
-    target: string;
-    target_channel: number;
-  }>;
+  connections: Array<
+    | {
+        kind?: "audio";
+        source: string;
+        source_channel: number;
+        target: string;
+        target_channel: number;
+      }
+    | {
+        kind: "midi";
+        source: string;
+        target: string;
+        filter?: MidiChannelFilter;
+      }
+  >;
 };
+
+/** Untyped legacy React Flow edges are audio for in-memory v1/v2 compatibility. */
+export function edgeSignalKind(edge: Edge): "audio" | "midi" {
+  return (edge.data as GraphEdgeData | undefined)?.kind === "midi" ? "midi" : "audio";
+}
+
+export function midiEdgeFilter(edge: Edge): MidiChannelFilter | undefined {
+  const data = edge.data as GraphEdgeData | undefined;
+  return data?.kind === "midi" ? normalizeMidiFilter(data.filter) : undefined;
+}
+
+/** Canonical 1..16 channel allow-list; undefined means all channels. */
+export function normalizeMidiFilter(filter?: MidiChannelFilter): MidiChannelFilter | undefined {
+  const channels = Array.from(new Set(filter?.channels ?? []))
+    .filter((channel) => Number.isInteger(channel) && channel >= 1 && channel <= 16)
+    .sort((left, right) => left - right);
+  return channels.length > 0 && channels.length < 16 ? { channels } : undefined;
+}
+
+export function midiEdgePresentation(filter?: MidiChannelFilter) {
+  const normalized = normalizeMidiFilter(filter);
+  return {
+    label: normalized?.channels?.length
+      ? `MIDI · ch ${normalized.channels.join(",")}`
+      : "MIDI · all ch",
+    ariaLabel: normalized?.channels?.length
+      ? `MIDI route, channels ${normalized.channels.join(", ")}`
+      : "MIDI route, all channels",
+    animated: false,
+    style: { stroke: "#ff9f43", strokeWidth: 2.5, strokeDasharray: "2, 5" },
+    labelStyle: { fill: "#f5f5f5", fontFamily: "monospace", fontSize: 10 },
+    labelBgStyle: { fill: "#0a090d", fillOpacity: 0.94 },
+    labelBgPadding: [5, 3] as [number, number],
+    labelBgBorderRadius: 0,
+  };
+}
 
 /**
  * UI handle convention (single port per side):
@@ -118,9 +174,14 @@ const COMMON_NODE_PARAM_NAMES = [
   "pan",
 ];
 
-/** Promote commonly adjusted parameters while preserving order within each group. */
+/**
+ * Promote curated params first, then commonly adjusted parameters, preserving
+ * original order within each tie group. Curated wins over common-title matches:
+ * `isCurated === true` params always precede them when auto-populating pages.
+ */
 export function prioritizeCommonNodeParams(params: ParamDescriptor[]): ParamDescriptor[] {
   return [...params].sort((left, right) => {
+    if (left.isCurated !== right.isCurated) return left.isCurated ? -1 : 1;
     const leftCommon = COMMON_NODE_PARAM_NAMES.some((name) =>
       left.title.toLowerCase().includes(name),
     );
@@ -166,13 +227,17 @@ function normalizeParamGrid(
 /**
  * Build canonical page-aware `paramPages` from either the new field or a legacy
  * flat `paramGrid` (mapped to page 0). Returns `undefined` when nothing is configured.
+ * Hard five-page model: truncates to the first `MAX_PARAM_PAGES` pages before
+ * dropping trailing nulls, so there is never page-6 state.
  */
 export function normalizeParamPages(
   paramPages?: ParamPages | null,
   legacyParamGrid?: number[] | null,
 ): ParamPages | undefined {
   if (paramPages && paramPages.length > 0) {
-    const pages: ParamPages = paramPages.map((page) => normalizeParamPageGrid(page ?? undefined));
+    const pages: ParamPages = paramPages
+      .slice(0, MAX_PARAM_PAGES)
+      .map((page) => normalizeParamPageGrid(page ?? undefined));
     // Drop trailing nulls so sparse maps stay compact.
     while (pages.length > 0 && (pages[pages.length - 1] == null)) {
       pages.pop();
@@ -201,12 +266,17 @@ export function getParamPageGrid(
  * Immutable update of one page's grid inside a sparse `paramPages` map.
  * Pass `null` for `grid` to clear that page back to auto (distinct from writing
  * an all-`-1` grid, which keeps the page explicitly empty).
+ * Hard five-page model: invalid page indexes (negative or >= `MAX_PARAM_PAGES`)
+ * are ignored — the map is never expanded past five pages.
  */
 export function setParamPageGrid(
   paramPages: ParamPages | undefined,
   page: number,
   grid: ParamPageGrid | null,
 ): ParamPages | undefined {
+  if (!Number.isInteger(page) || page < 0 || page >= MAX_PARAM_PAGES) {
+    return normalizeParamPages(paramPages);
+  }
   const next: ParamPages = paramPages ? [...paramPages] : [];
   while (next.length <= page) {
     next.push(null);
@@ -219,16 +289,20 @@ export function setParamPageGrid(
 }
 
 /**
- * Derived page count from eligible param length (at least 1).
- * Used when the node has no user `pageCount`.
+ * Derived page count from eligible param length (at least 1), capped at the
+ * hard `MAX_PARAM_PAGES` bound. Used when the node has no user `pageCount`.
  */
 export function derivedParamPageCount(paramCount: number): number {
-  return Math.max(1, Math.ceil(Math.max(0, paramCount) / PARAM_GRID_SLOTS));
+  return Math.min(
+    MAX_PARAM_PAGES,
+    Math.max(1, Math.ceil(Math.max(0, paramCount) / PARAM_GRID_SLOTS)),
+  );
 }
 
 /**
- * Total pages for a node: max(derived-from-params, user pageCount).
- * Without `pageCount`, pure derived pagination (legacy behavior).
+ * Total pages for a node: max(derived-from-params, user pageCount), capped at
+ * `MAX_PARAM_PAGES`. Without `pageCount`, pure derived pagination (legacy
+ * behavior, also capped).
  */
 export function resolveTotalParamPages(
   paramCount: number,
@@ -236,7 +310,7 @@ export function resolveTotalParamPages(
 ): number {
   const derived = derivedParamPageCount(paramCount);
   if (pageCount == null || pageCount < 1) return derived;
-  return Math.max(derived, Math.floor(pageCount));
+  return Math.min(MAX_PARAM_PAGES, Math.max(derived, Math.floor(pageCount)));
 }
 
 /** Clamp a 0-based page index into [0, totalPages - 1] (totalPages is at least 1). */
@@ -252,6 +326,8 @@ export function clampParamPage(page: number | undefined | null, totalPages: numb
 /**
  * Append one user page: empty 6-slot grid at the next index, bump `pageCount`.
  * Preserves existing page grids. Returns next paramPages + pageCount + new page index.
+ * Hard five-page model: saturates at `MAX_PARAM_PAGES` — when already capped,
+ * state is preserved and the returned index is the last page (4).
  */
 export function appendEmptyParamPage(
   paramPages: ParamPages | undefined,
@@ -259,6 +335,13 @@ export function appendEmptyParamPage(
   pageCount?: number | null,
 ): { paramPages: ParamPages; pageCount: number; newPageIndex: number } {
   const total = resolveTotalParamPages(paramCount, pageCount);
+  if (total >= MAX_PARAM_PAGES) {
+    return {
+      paramPages: normalizeParamPages(paramPages) ?? [],
+      pageCount: MAX_PARAM_PAGES,
+      newPageIndex: MAX_PARAM_PAGES - 1,
+    };
+  }
   const newPageIndex = total;
   const nextPageCount = total + 1;
   // Materialize an explicit empty grid; do not drop prior pages.
@@ -272,12 +355,95 @@ export function appendEmptyParamPage(
   };
 }
 
-/** Clamp / sanitize persisted pageCount (undefined when unset or invalid). */
+/**
+ * Clamp / sanitize persisted pageCount (undefined when unset or invalid).
+ * Hard five-page model: values above `MAX_PARAM_PAGES` clamp to the cap.
+ */
 export function normalizePageCount(pageCount?: number | null): number | undefined {
   if (pageCount == null || !Number.isFinite(pageCount)) return undefined;
   const n = Math.floor(pageCount);
   if (n < 1) return undefined;
-  return n;
+  return Math.min(n, MAX_PARAM_PAGES);
+}
+
+/**
+ * Content that the hard five-page model would drop from a source document.
+ * Produced by {@link inspectParamPageOverflow} BEFORE normalization so callers
+ * can warn about migration losses before `graphToFlow` truncates the data.
+ */
+export interface ParamPageOverflowReport {
+  /**
+   * Total page span declared by the source (per-node max of paramPages length
+   * and a numeric pageCount), before any clamping.
+   */
+  declaredPages: number;
+  /** Explicit page grids at page indexes >= MAX_PARAM_PAGES (dropped by normalization). */
+  overflowPages: number;
+  /** Distinct nonnegative param IDs assigned on the dropped pages. */
+  overflowParamIds: number[];
+}
+
+/**
+ * Inspect a serialized preset string (or already-parsed preset / single node
+ * data) for page content beyond the hard five-page model, without normalizing.
+ * Fails closed on malformed input: never throws, and returns a zero report
+ * (no overflow) for anything that is not a recognizable document.
+ */
+export function inspectParamPageOverflow(source: string | unknown): ParamPageOverflowReport {
+  const root: unknown = typeof source === "string" ? parseJson(source) : source;
+  const closed: ParamPageOverflowReport = {
+    declaredPages: 0,
+    overflowPages: 0,
+    overflowParamIds: [],
+  };
+  if (!isPlainObject(root)) return closed;
+
+  const rootNodes = Array.isArray(root.nodes) ? root.nodes : undefined;
+  const candidates: unknown[] =
+    rootNodes ??
+    (Array.isArray(root.paramPages) || typeof root.id === "string" ? [root] : []);
+
+  let declaredPages = 0;
+  let overflowPages = 0;
+  const overflowParamIds = new Set<number>();
+  for (const candidate of candidates) {
+    if (!isPlainObject(candidate)) continue;
+    const node = candidate as Record<string, unknown>;
+    const rawPages = node.paramPages;
+    let nodeSpan = 0;
+    if (Array.isArray(rawPages)) {
+      nodeSpan = Math.max(nodeSpan, rawPages.length);
+      for (let page = MAX_PARAM_PAGES; page < rawPages.length; page++) {
+        const grid = rawPages[page];
+        if (!Array.isArray(grid)) continue;
+        const hasAssignment = grid.some(
+          (slot) => typeof slot === "number" && Number.isInteger(slot) && slot >= 0,
+        );
+        if (!hasAssignment) continue;
+        overflowPages += 1;
+        for (const slot of grid) {
+          if (typeof slot === "number" && Number.isInteger(slot) && slot >= 0) {
+            overflowParamIds.add(slot);
+          }
+        }
+      }
+    }
+    const rawCount = node.pageCount;
+    if (typeof rawCount === "number" && Number.isFinite(rawCount) && rawCount >= 1) {
+      nodeSpan = Math.max(nodeSpan, Math.floor(rawCount));
+    }
+    declaredPages = Math.max(declaredPages, nodeSpan);
+  }
+
+  return {
+    declaredPages,
+    overflowPages,
+    overflowParamIds: Array.from(overflowParamIds).sort((left, right) => left - right),
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -333,12 +499,22 @@ export function serializeGraph(
   edges: Edge[],
   deviceAffinity?: DeviceAffinity,
 ): string {
-  // Expand each UI edge into per-channel backend connections.
-  const connections: Array<{ source: string; source_channel: number; target: string; target_channel: number }> = [];
+  const connections: SerializedGraph["connections"] = [];
   for (const edge of edges) {
     const sourceNode = nodes.find((n) => n.id === edge.source);
     const targetNode = nodes.find((n) => n.id === edge.target);
     if (!sourceNode || !targetNode) continue;
+
+    if (edgeSignalKind(edge) === "midi") {
+      const filter = midiEdgeFilter(edge);
+      connections.push({
+        kind: "midi",
+        source: edge.source,
+        target: edge.target,
+        ...(filter ? { filter } : {}),
+      });
+      continue;
+    }
 
     const sourceChCount = channelCount(sourceNode);
     const targetChCount = channelCount(targetNode);
@@ -346,6 +522,7 @@ export function serializeGraph(
 
     for (let ch = 0; ch < linkChCount; ch++) {
       connections.push({
+        kind: "audio",
         source: edge.source,
         source_channel: ch,
         target: edge.target,
@@ -355,8 +532,21 @@ export function serializeGraph(
   }
 
   return JSON.stringify({
+    schema_version: 3,
     ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
     nodes: nodes.map((node) => {
+      if (node.data.type === "midi_input") {
+        return {
+          id: node.id,
+          type: "midi_input" as const,
+          x: node.position.x,
+          y: node.position.y,
+          ...(normalizePluginLabel(node.data.label) !== "MIDI Input"
+            ? { label: normalizePluginLabel(node.data.label) }
+            : {}),
+          midi_binding: node.data.midi_binding ?? { identifier: "", name: "Unassigned", protocol: "midi1" },
+        };
+      }
       const paramPages = normalizeParamPages(node.data.paramPages, node.data.paramGrid);
       const pageCount = normalizePageCount(node.data.pageCount);
       // Plugin labels retain their legacy field; I/O labels use `label`.
@@ -386,7 +576,11 @@ export function serializeGraph(
         // Write page-aware form only; omit legacy flat paramGrid on new saves.
         ...(paramPages ? { paramPages } : {}),
         ...(pageCount != null ? { pageCount } : {}),
-        currentPage: node.data.currentPage,
+        // Hard five-page model: never persist currentPage >= MAX_PARAM_PAGES.
+        currentPage:
+          node.data.currentPage == null
+            ? undefined
+            : clampParamPage(node.data.currentPage, MAX_PARAM_PAGES),
         collapsed: node.data.collapsed,
         configureMode: node.data.configureMode,
       };
@@ -400,25 +594,38 @@ export function graphSignature(
   edges: Edge[],
   deviceAffinity?: DeviceAffinity,
 ): string {
-  const serializedNodes = nodes.map((node) => ({
-    id: node.id,
-    type: node.data.type,
-    path: node.data.path ?? "",
-    state: node.data.state ?? "",
-    bypassed: !!node.data.bypassed,
-    muted: !!node.data.muted,
-    num_inputs: node.data.type === "input" ? 0 : channelCount(node),
-    num_outputs: node.data.type === "output" ? 0 : channelCount(node),
-    device_binding: canonicalBinding(node),
-  }));
+  const serializedNodes = nodes.map((node) => node.data.type === "midi_input"
+    ? { id: node.id, type: "midi_input" as const, midi_binding: node.data.midi_binding }
+    : {
+        id: node.id,
+        type: node.data.type,
+        path: node.data.path ?? "",
+        state: node.data.state ?? "",
+        bypassed: !!node.data.bypassed,
+        muted: !!node.data.muted,
+        num_inputs: node.data.type === "input" ? 0 : channelCount(node),
+        num_outputs: node.data.type === "output" ? 0 : channelCount(node),
+        device_binding: canonicalBinding(node),
+      });
   serializedNodes.sort((a, b) => a.id.localeCompare(b.id));
 
   // Expand edges to per-channel connections for signature stability.
-  const serializedConnections: Array<{ source: string; source_channel: number; target: string; target_channel: number }> = [];
+  const serializedConnections: SerializedGraph["connections"] = [];
   for (const edge of edges) {
     const sourceNode = nodes.find((n) => n.id === edge.source);
     const targetNode = nodes.find((n) => n.id === edge.target);
     if (!sourceNode || !targetNode) continue;
+
+    if (edgeSignalKind(edge) === "midi") {
+      const filter = midiEdgeFilter(edge);
+      serializedConnections.push({
+        kind: "midi",
+        source: edge.source,
+        target: edge.target,
+        ...(filter ? { filter } : {}),
+      });
+      continue;
+    }
 
     const sourceChCount = channelCount(sourceNode);
     const targetChCount = channelCount(targetNode);
@@ -426,6 +633,7 @@ export function graphSignature(
 
     for (let ch = 0; ch < linkChCount; ch++) {
       serializedConnections.push({
+        kind: "audio",
         source: edge.source,
         source_channel: ch,
         target: edge.target,
@@ -438,11 +646,13 @@ export function graphSignature(
     if (cmpSource !== 0) return cmpSource;
     const cmpTarget = a.target.localeCompare(b.target);
     if (cmpTarget !== 0) return cmpTarget;
+    if (a.kind === "midi" || b.kind === "midi") return a.kind === b.kind ? 0 : a.kind === "midi" ? 1 : -1;
     if (a.source_channel !== b.source_channel) return a.source_channel - b.source_channel;
     return a.target_channel - b.target_channel;
   });
 
   return JSON.stringify({
+    schema_version: 3,
     ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
     nodes: serializedNodes,
     connections: serializedConnections,
@@ -463,7 +673,16 @@ export function presetFingerprint(
   edges: Edge[],
   deviceAffinity?: DeviceAffinity,
 ): string {
-  const serializedNodes = nodes.map((node) => ({
+  const serializedNodes = nodes.map((node) => node.data.type === "midi_input" ? {
+    id: node.id,
+    type: "midi_input" as const,
+    midi_binding: node.data.midi_binding,
+    x: node.position.x,
+    y: node.position.y,
+    label: normalizePluginLabel(node.data.label) !== "MIDI Input"
+      ? normalizePluginLabel(node.data.label)
+      : undefined,
+  } : ({
     id: node.id,
     type: node.data.type,
     path: node.data.path ?? "",
@@ -480,25 +699,45 @@ export function presetFingerprint(
       node.data.type === "plugin"
         ? normalizePluginLabel(node.data.pluginLabel ?? node.data.label)
         : undefined,
-    label:
-      (node.data.type === "input" || node.data.type === "output") &&
-      normalizePluginLabel(node.data.label) !== (node.data.type === "input" ? "Device Input" : "Device Output")
-        ? normalizePluginLabel(node.data.label)
-        : undefined,
+    label: (() => {
+      if (node.data.type === "plugin") return undefined;
+      const defaultLabel = node.data.type === "input"
+        ? "Device Input"
+        : node.data.type === "output"
+          ? "Device Output"
+          : "MIDI Input";
+      const label = normalizePluginLabel(node.data.label);
+      return label !== defaultLabel ? label : undefined;
+    })(),
     paramPages: normalizeParamPages(node.data.paramPages, node.data.paramGrid),
     pageCount: normalizePageCount(node.data.pageCount),
-    currentPage: node.data.currentPage,
+    // Must mirror serializeGraph so the fingerprint tracks exactly what saves.
+    currentPage:
+      node.data.currentPage == null
+        ? undefined
+        : clampParamPage(node.data.currentPage, MAX_PARAM_PAGES),
     collapsed: node.data.collapsed,
     configureMode: node.data.configureMode,
   }));
   serializedNodes.sort((a, b) => a.id.localeCompare(b.id));
 
   // Expand edges to per-channel connections for fingerprint stability.
-  const serializedConnections: Array<{ source: string; source_channel: number; target: string; target_channel: number }> = [];
+  const serializedConnections: SerializedGraph["connections"] = [];
   for (const edge of edges) {
     const sourceNode = nodes.find((n) => n.id === edge.source);
     const targetNode = nodes.find((n) => n.id === edge.target);
     if (!sourceNode || !targetNode) continue;
+
+    if (edgeSignalKind(edge) === "midi") {
+      const filter = midiEdgeFilter(edge);
+      serializedConnections.push({
+        kind: "midi",
+        source: edge.source,
+        target: edge.target,
+        ...(filter ? { filter } : {}),
+      });
+      continue;
+    }
 
     const sourceChCount = channelCount(sourceNode);
     const targetChCount = channelCount(targetNode);
@@ -506,6 +745,7 @@ export function presetFingerprint(
 
     for (let ch = 0; ch < linkChCount; ch++) {
       serializedConnections.push({
+        kind: "audio",
         source: edge.source,
         source_channel: ch,
         target: edge.target,
@@ -518,11 +758,13 @@ export function presetFingerprint(
     if (cmpSource !== 0) return cmpSource;
     const cmpTarget = a.target.localeCompare(b.target);
     if (cmpTarget !== 0) return cmpTarget;
+    if (a.kind === "midi" || b.kind === "midi") return a.kind === b.kind ? 0 : a.kind === "midi" ? 1 : -1;
     if (a.source_channel !== b.source_channel) return a.source_channel - b.source_channel;
     return a.target_channel - b.target_channel;
   });
 
   return JSON.stringify({
+    schema_version: 3,
     ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
     nodes: serializedNodes,
     connections: serializedConnections,
@@ -547,8 +789,22 @@ export function graphToFlow(
   // All channels between the same pair collapse to one stereo edge.
   const edgeMap = new Map<string, Edge>();
   graphConnections.forEach((conn, i) => {
-    const key = `${conn.source}->${conn.target}`;
+    const kind = conn.kind === "midi" ? "midi" : "audio";
+    const key = `${kind}:${conn.source}->${conn.target}`;
     if (!edgeMap.has(key)) {
+      if (kind === "midi") {
+        const filter = normalizeMidiFilter(conn.kind === "midi" ? conn.filter : undefined);
+        edgeMap.set(key, {
+          id: `preset-midi-edge-${i}`,
+          source: conn.source,
+          sourceHandle: "out-midi",
+          target: conn.target,
+          targetHandle: "in-midi",
+          data: { kind: "midi", ...(filter ? { filter } : {}) },
+          ...midiEdgePresentation(filter),
+        });
+        return;
+      }
       const sourceNode = graphNodes.find((n) => n.id === conn.source);
       const isSourceMuted = sourceNode?.muted === true;
       const isSourceInput = sourceNode?.type === "input";
@@ -559,6 +815,7 @@ export function graphToFlow(
         sourceHandle: "out-stereo",
         target: conn.target,
         targetHandle: "in-stereo",
+        data: { kind: "audio" },
         animated: !isSourceMuted,
         style: { stroke, strokeWidth: 3, strokeDasharray: "6, 4" },
       });
@@ -568,6 +825,23 @@ export function graphToFlow(
   return {
     ...(graph.device_affinity ? { deviceAffinity: graph.device_affinity } : {}),
     nodes: graphNodes.map((node) => {
+      if (node.type === "midi_input") {
+        const binding = node.midi_binding ?? { identifier: "", name: "Unassigned", protocol: "midi1" };
+        return {
+          id: node.id,
+          type: "patch",
+          position: { x: node.x ?? 80, y: node.y ?? 420 },
+          draggable: true,
+          deletable: true,
+          data: {
+            label: normalizePluginLabel(node.label) ?? "MIDI Input",
+            type: "midi_input",
+            channels: 0,
+            midi_binding: binding,
+            midiStatus: "missing",
+          },
+        };
+      }
       // Prefer paramPages; fall back to legacy flat paramGrid → page 0.
       const paramPages = normalizeParamPages(node.paramPages, node.paramGrid);
       const pageCount = normalizePageCount(node.pageCount);
@@ -608,9 +882,14 @@ export function graphToFlow(
           },
           ...(paramPages ? { paramPages } : {}),
           ...(pageCount != null ? { pageCount } : {}),
-          currentPage: node.currentPage,
+          // Hard five-page model: clamp legacy currentPage into 0..4.
+          currentPage:
+            node.currentPage == null
+              ? undefined
+              : clampParamPage(node.currentPage, MAX_PARAM_PAGES),
           collapsed: node.collapsed,
           configureMode: node.configureMode,
+          ...(isPlugin ? { midiCapabilities: { status: "pending" as const } } : {}),
         },
       };
     }),

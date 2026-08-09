@@ -31,7 +31,7 @@ export interface UseTutorialBridgeOptions {
 
 /** Minimal PatchNodeData shape needed for route detection (avoids importing the full type). */
 type PatchNodeDataBridge = {
-  type?: "input" | "output" | "plugin";
+  type?: "input" | "output" | "plugin" | "midi_input";
   [key: string]: unknown;
 };
 

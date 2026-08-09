@@ -22,4 +22,8 @@ export const eventLabels: Record<number, string> = {
   7: "DEVICE",
   8: "PLUGIN",
   9: "LATENCY",
+  19: "MIDI_CATALOG",
+  20: "MIDI_SOURCE",
+  21: "MIDI_ACTIVITY",
+  22: "PLUGIN_CAPABILITIES",
 };

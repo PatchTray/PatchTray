@@ -104,6 +104,11 @@ enum EventKind : std::uint32_t {
     EVENT_DEVICE_CATALOG = 16,     // structured device catalog { revision, descriptors } (JSON, spec section 5.1)
     EVENT_DEVICE_CAPABILITIES = 17, // lazily probed capabilities for one descriptor (JSON, spec section 5.1)
     EVENT_IO_METERS = 18,           // per-absolute-channel input/output meters (JSON, spec section 3.7)
+    EVENT_MIDI_INPUT_CATALOG = 19,  // current MIDI 1.0 input descriptors (JSON)
+    EVENT_MIDI_SOURCE_STATE = 20,   // required source connection states (JSON)
+    EVENT_MIDI_ACTIVITY = 21,       // replaceable per-source activity counters (JSON)
+    EVENT_PLUGIN_CAPABILITIES = 22, // runtime MIDI capability facts (JSON)
+    EVENT_PLUGIN_PARAM_DISCOVERY = 23, // async parameter discovery job status (JSON)
 };
 
 // ---------------------------------------------------------------------------

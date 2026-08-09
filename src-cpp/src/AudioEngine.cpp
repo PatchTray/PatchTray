@@ -60,9 +60,15 @@ constexpr std::uint32_t kProbeDevice = 18;
 constexpr std::uint32_t kApplyAudioSession = 19;
 constexpr std::uint32_t kReloadPlugin = 20;
 constexpr std::uint32_t kSetVoiceMeeterEngineState = 21;
+constexpr std::uint32_t kMidiPanic = 22;
 }  // namespace cmd_kind
 
 namespace {
+
+bool same_plugin_owner(const std::weak_ptr<HostedPlugin>& weak,
+                       const PluginHandle& strong) noexcept {
+    return !weak.owner_before(strong) && !strong.owner_before(weak);
+}
 
 double db_to_linear(double db) noexcept {
     return std::pow(10.0, db / 20.0);
@@ -70,7 +76,8 @@ double db_to_linear(double db) noexcept {
 
 bool is_replaceable_event(std::uint32_t kind) noexcept {
     return kind == EVENT_TELEMETRY || kind == EVENT_METER_UPDATE ||
-           kind == EVENT_PARAMETER_CHANGED || kind == EVENT_IO_METERS;
+           kind == EVENT_PARAMETER_CHANGED || kind == EVENT_IO_METERS ||
+           kind == EVENT_MIDI_ACTIVITY;
 }
 
 bool add_dropped_event_count(Event& event, std::uint64_t count) {
@@ -179,6 +186,24 @@ AudioEngine::Impl::~Impl() {
 
 bool AudioEngine::Impl::push_event(Event ev) {
     std::lock_guard<std::mutex> lock(evt_mutex);
+    return push_event_locked(std::move(ev));
+}
+
+bool AudioEngine::Impl::push_event_locked(Event ev) {
+    const auto erase_queued_event = [this](auto position) {
+        const auto erased_index = static_cast<std::size_t>(
+            std::distance(evt_queue.begin(), position));
+        for (auto& failure : deferred_plugin_param_failures) {
+            if (erased_index < failure.preceding_events) {
+                --failure.preceding_events;
+            }
+        }
+        queued_event_bytes -= position->message.size();
+        if (is_replaceable_event(position->kind)) {
+            --queued_replaceable_events;
+        }
+        evt_queue.erase(position);
+    };
 
     const bool replaceable = is_replaceable_event(ev.kind);
     const auto reported_drop_count = dropped_replaceable_events;
@@ -214,9 +239,7 @@ bool AudioEngine::Impl::push_event(Event ev) {
             const auto existing = std::find_if(evt_queue.begin(), evt_queue.end(),
                 [](const Event& queued) { return queued.kind == EVENT_TELEMETRY; });
             if (existing != evt_queue.end()) {
-                queued_event_bytes -= existing->message.size();
-                --queued_replaceable_events;
-                evt_queue.erase(existing);
+                erase_queued_event(existing);
                 ++dropped_replaceable_events;
             }
         }
@@ -236,9 +259,7 @@ bool AudioEngine::Impl::push_event(Event ev) {
                 overflow_error_pending = true;
                 return false;
             }
-            queued_event_bytes -= oldest_replaceable->message.size();
-            --queued_replaceable_events;
-            evt_queue.erase(oldest_replaceable);
+            erase_queued_event(oldest_replaceable);
             ++dropped_replaceable_events;
         }
     }
@@ -252,6 +273,170 @@ bool AudioEngine::Impl::push_event(Event ev) {
         dropped_replaceable_events -= reported_drop_count;
     }
     return true;
+}
+
+AuthoritativeBatchResult AudioEngine::Impl::push_authoritative_event_pair(
+    Event first, Event second, const std::string& node_id,
+    const PluginHandle&) {
+    std::lock_guard<std::mutex> lock(evt_mutex);
+
+    auto payload_limit = safety_limits::kEventPayloadBytes;
+#if defined(PATCHTRAY_NATIVE_TESTS)
+    payload_limit = authoritative_batch_payload_limit_for_test;
+#endif
+    if (first.message.size() > payload_limit ||
+        second.message.size() > payload_limit ||
+        first.message.size() >
+            safety_limits::kQueuedEventBytes - second.message.size()) {
+        ++authoritative_overflow_events;
+        overflow_error_pending = true;
+        return AuthoritativeBatchResult::PayloadTooLarge;
+    }
+
+    const auto batch_bytes = first.message.size() + second.message.size();
+    const auto batch_fits = [&] {
+        return evt_queue.size() <= safety_limits::kQueuedEvents - 2u &&
+               queued_event_bytes <=
+                   safety_limits::kQueuedEventBytes - batch_bytes;
+    };
+    const auto erase_queued_event = [this](auto position) {
+        const auto erased_index = static_cast<std::size_t>(
+            std::distance(evt_queue.begin(), position));
+        for (auto& failure : deferred_plugin_param_failures) {
+            if (erased_index < failure.preceding_events) {
+                --failure.preceding_events;
+            }
+        }
+        queued_event_bytes -= position->message.size();
+        if (is_replaceable_event(position->kind)) {
+            --queued_replaceable_events;
+        }
+        evt_queue.erase(position);
+    };
+
+    while (!batch_fits()) {
+        const auto oldest_replaceable = std::find_if(
+            evt_queue.begin(), evt_queue.end(),
+            [](const Event& queued) { return is_replaceable_event(queued.kind); });
+        if (oldest_replaceable == evt_queue.end()) {
+            ++authoritative_overflow_events;
+            overflow_error_pending = true;
+            return AuthoritativeBatchResult::QueuePressure;
+        }
+        erase_queued_event(oldest_replaceable);
+        ++dropped_replaceable_events;
+    }
+
+    evt_queue.push_back(std::move(first));
+    queued_event_bytes += evt_queue.back().message.size();
+    evt_queue.push_back(std::move(second));
+    queued_event_bytes += evt_queue.back().message.size();
+    const auto stale_failure = std::find_if(
+        deferred_plugin_param_failures.begin(),
+        deferred_plugin_param_failures.end(),
+        [&](const DeferredPluginParamFailure& pending) {
+            // A successfully queued current catalog supersedes every older
+            // terminal failure for this node, including the outgoing handle
+            // in a replacement lifecycle.
+            return pending.node_id == node_id;
+        });
+    if (stale_failure != deferred_plugin_param_failures.end()) {
+        deferred_plugin_param_failures.erase(stale_failure);
+    }
+    return AuthoritativeBatchResult::Queued;
+}
+
+bool AudioEngine::Impl::push_plugin_param_invalidation(
+    Event invalidation, const std::string& node_id,
+    const PluginHandle& stale_plugin) {
+    std::lock_guard<std::mutex> lock(evt_mutex);
+    if (!push_event_locked(std::move(invalidation))) return false;
+    const auto stale_failure = std::find_if(
+        deferred_plugin_param_failures.begin(),
+        deferred_plugin_param_failures.end(),
+        [&](const DeferredPluginParamFailure& pending) {
+            return pending.node_id == node_id &&
+                   same_plugin_owner(pending.plugin, stale_plugin);
+        });
+    if (stale_failure != deferred_plugin_param_failures.end()) {
+        deferred_plugin_param_failures.erase(stale_failure);
+    }
+    return true;
+}
+
+bool AudioEngine::Impl::defer_plugin_param_failure(
+    std::string node_id, PluginHandle plugin, Event failure) {
+    std::lock_guard<std::mutex> lock(evt_mutex);
+
+    // The fallback must remain small regardless of caller behavior. Node IDs
+    // are validated at both IPC/native request boundaries; recheck here so a
+    // future caller cannot retain attacker-sized identity or JSON payload.
+    constexpr std::size_t kTerminalFailurePayloadBytes = 4096u;
+    if (node_id.empty() || node_id.size() > safety_limits::kNodeIdBytes ||
+        failure.kind != EVENT_PLUGIN_PARAM_DISCOVERY ||
+        failure.message.size() > kTerminalFailurePayloadBytes) {
+        dbg_log("defer_plugin_param_failure: rejected invalid fallback payload");
+        return false;
+    }
+
+    // Callers serialize this with plugin_mutex. Entries for IDs no longer in
+    // the authoritative cache belong to removed graph nodes; frontend node
+    // teardown already releases their coordinator state, so reclaiming them
+    // is not terminal-result eviction. Same-ID replacements remain present
+    // and coalesce by exact weak owner identity below.
+    std::erase_if(deferred_plugin_param_failures,
+                  [this](const DeferredPluginParamFailure& pending) {
+                      return plugin_cache.find(pending.node_id) ==
+                             plugin_cache.end();
+                  });
+
+    const auto existing = std::find_if(
+        deferred_plugin_param_failures.begin(),
+        deferred_plugin_param_failures.end(),
+        [&](const DeferredPluginParamFailure& pending) {
+            return pending.node_id == node_id;
+        });
+    if (existing != deferred_plugin_param_failures.end()) {
+        if (same_plugin_owner(existing->plugin, plugin)) {
+            // One terminal error releases every coalesced request for this
+            // exact hosted identity; keep the earlier FIFO position.
+            return true;
+        }
+        // A newer hosted identity owns a distinct request lifecycle. The old
+        // failure is obsolete (replacement publishes invalidation) and must
+        // not terminate the replacement request ahead of its discovering
+        // event, so reinsert it with a fresh barrier at the tail.
+        deferred_plugin_param_failures.erase(existing);
+    }
+
+    // Exact current-plugin identities are bounded by the native graph node
+    // limit. Never evict an older terminal result: that would strand the
+    // request it owns. Cache misses are deliberately excluded at the caller,
+    // so arbitrary IDs cannot consume these slots.
+    if (deferred_plugin_param_failures.size() >= safety_limits::kGraphNodes) {
+        dbg_log("defer_plugin_param_failure: current-plugin node bound exceeded");
+        return false;
+    }
+    deferred_plugin_param_failures.push_back(DeferredPluginParamFailure{
+        std::move(node_id), std::weak_ptr<HostedPlugin>(plugin),
+        std::move(failure),
+        evt_queue.size()});
+    return true;
+}
+
+void AudioEngine::Impl::erase_deferred_plugin_param_failure(
+    const std::string& node_id, const PluginHandle& plugin) {
+    std::lock_guard<std::mutex> lock(evt_mutex);
+    const auto existing = std::find_if(
+        deferred_plugin_param_failures.begin(),
+        deferred_plugin_param_failures.end(),
+        [&](const DeferredPluginParamFailure& pending) {
+            return pending.node_id == node_id &&
+                   same_plugin_owner(pending.plugin, plugin);
+        });
+    if (existing != deferred_plugin_param_failures.end()) {
+        deferred_plugin_param_failures.erase(existing);
+    }
 }
 
 // --- WIN-11 dedicated apply-result channel (spec A3/A6) ----------------------
@@ -458,6 +643,8 @@ void AudioEngine::Impl::control_loop() {
     push_event(Event{EVENT_STATUS, 0, "engine control thread started"});
     dbg_log("control_loop: ENTER");
     auto next_telemetry = std::chrono::steady_clock::now() + std::chrono::milliseconds(33);
+    auto next_midi_catalog = std::chrono::steady_clock::now();
+    publish_midi_catalog_and_states();
 
     while (running.load(std::memory_order_acquire)) {
         std::optional<Command> next_command;
@@ -523,7 +710,12 @@ void AudioEngine::Impl::control_loop() {
             // Retry editor closes that could not be posted while the message
             // pump was down; cheap empty-vector early-out.
             retry_pending_editor_closes();
+            publish_midi_activity();
             next_telemetry = now + std::chrono::milliseconds(33);
+        }
+        if (now >= next_midi_catalog) {
+            if (midi_registry.refresh()) publish_midi_catalog_and_states();
+            next_midi_catalog = now + std::chrono::seconds(1);
         }
     }
 
@@ -556,6 +748,7 @@ void AudioEngine::Impl::control_loop() {
     } else {
         dbg_log("control_loop: device already closed, skipping epilogue close_device");
     }
+    midi_registry.close_all();
     push_event(Event{EVENT_STATUS, 0, "engine control thread stopped"});
     dbg_log("control_loop: EXIT");
 }
@@ -614,6 +807,9 @@ void AudioEngine::Impl::handle_command(const Command& c) {
             break;
         case cmd_kind::kSetParam:
             set_param(c.payload);
+            break;
+        case cmd_kind::kMidiPanic:
+            midi_panic(c.payload);
             break;
         case cmd_kind::kNoop:
         default:
@@ -810,7 +1006,23 @@ bool AudioEngine::send_command(Command cmd) {
 
 bool AudioEngine::poll_event(Event& out) {
     std::lock_guard<std::mutex> lock(impl_->evt_mutex);
+
+    // A terminal parameter failure waits behind exactly the normal events
+    // that were already queued when it was deferred, but never behind newer
+    // producers. This preserves lifecycle FIFO while ensuring a continuously
+    // busy main queue cannot starve the typed failure forever.
+    if (!impl_->deferred_plugin_param_failures.empty() &&
+        impl_->deferred_plugin_param_failures.front().preceding_events == 0) {
+        out = std::move(impl_->deferred_plugin_param_failures.front().event);
+        impl_->deferred_plugin_param_failures.pop_front();
+        return true;
+    }
     if (impl_->evt_queue.empty()) {
+        if (!impl_->deferred_plugin_param_failures.empty()) {
+            out = std::move(impl_->deferred_plugin_param_failures.front().event);
+            impl_->deferred_plugin_param_failures.pop_front();
+            return true;
+        }
         if (impl_->overflow_error_pending) {
             out = Event{EVENT_ERROR, 2,
                 "event queue overflow: rejected " +
@@ -828,8 +1040,14 @@ bool AudioEngine::poll_event(Event& out) {
         --impl_->queued_replaceable_events;
     }
     impl_->evt_queue.pop_front();
+    for (auto& failure : impl_->deferred_plugin_param_failures) {
+        if (failure.preceding_events != 0) {
+            --failure.preceding_events;
+        }
+    }
 
-    if (impl_->overflow_error_pending) {
+    if (impl_->overflow_error_pending &&
+        impl_->deferred_plugin_param_failures.empty()) {
         Event overflow{EVENT_ERROR, 2,
             "event queue overflow: rejected " +
                 std::to_string(impl_->authoritative_overflow_events) +

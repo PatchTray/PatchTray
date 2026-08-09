@@ -48,6 +48,12 @@ struct ParamDescriptor {
     TaperType taper{TaperType::Linear};
     juce::StringArray discreteOptions;
     bool isModulated{};
+    // Two-stage catalog flags: `isCurated` marks the deterministic top-N
+    // selection the UI should render by default; `isHydrated` marks
+    // descriptors whose expensive detail work (discrete option enumeration,
+    // lying-discrete/taper probes, current plain text) has been completed.
+    bool isCurated{};
+    bool isHydrated{};
 };
 
 // VST3 ParameterFlags bit values (mirrored from Steinberg::Vst::ParameterFlags

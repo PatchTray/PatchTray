@@ -149,6 +149,13 @@ export const setupTauriMocks = `(function setupTauriMocks() {
       return null;
     },
     apply_audio_session: () => null,
+    list_midi_inputs: () => ({
+      revision: 1,
+      inputs: [
+        { identifier: "mock-midi-keyboard", name: "Mock MIDI Keyboard", protocol: "midi1", available: true },
+      ],
+    }),
+    midi_panic: () => null,
     close_device: () => null,
     load_plugin: () => null,
     get_plugin_state: () => null,

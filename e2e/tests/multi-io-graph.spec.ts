@@ -60,10 +60,10 @@ test("multi-I/O bindings round-trip independently and participate in signatures"
   ]);
   expect(serialized.nodes.every((node: any) => node.portType === undefined && node.selectedChannels === undefined)).toBe(true);
   expect(serialized.connections).toEqual([
-    { source: "input-a", source_channel: 0, target: "output-a", target_channel: 0 },
-    { source: "input-a", source_channel: 1, target: "output-a", target_channel: 1 },
-    { source: "input-b", source_channel: 0, target: "output-b", target_channel: 0 },
-    { source: "input-b", source_channel: 1, target: "output-b", target_channel: 1 },
+    { kind: "audio", source: "input-a", source_channel: 0, target: "output-a", target_channel: 0 },
+    { kind: "audio", source: "input-a", source_channel: 1, target: "output-a", target_channel: 1 },
+    { kind: "audio", source: "input-b", source_channel: 0, target: "output-b", target_channel: 0 },
+    { kind: "audio", source: "input-b", source_channel: 1, target: "output-b", target_channel: 1 },
   ]);
 
   const restored = graphToFlow(JSON.stringify(serialized));

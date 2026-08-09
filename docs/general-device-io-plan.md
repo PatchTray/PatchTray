@@ -5,6 +5,11 @@
 **Delivery units:** Workstream 1 — general full-duplex devices; Workstream 2 —
 multiple I/O nodes on one device
 
+**Mode scope (2026-08-08):** this document is the implemented authority for
+Direct Mode. The proposed [`direct-mixer-mode-spec.md`](direct-mixer-mode-spec.md)
+supersedes the arbitrary-bridge, SRC, and multiple-logical-device non-goals only
+inside Mixer Mode; it does not weaken the one-device Direct Mode contract.
+
 Acceptance status lives in [`general-device-io-checklist.md`](general-device-io-checklist.md).
 For WASAPI Exclusive cadence behavior, the newer
 [`wasapi-exclusive-advisory-cadence-policy.md`](wasapi-exclusive-advisory-cadence-policy.md)

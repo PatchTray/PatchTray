@@ -17,6 +17,7 @@ import {
 } from "../graphCommands";
 import {
   getNodeBounds,
+  getSelectedCopyableNodes,
   getSelectedEdgeIds,
   getSelectedNodeIds,
   getSelectedPluginNodes,
@@ -160,20 +161,21 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     }
   }, [showToast]);
 
-  /** Select the plugin nodes a command targets: explicit IDs or the current selection. */
-  const resolveTargetPlugins = useCallback((nodeIds?: Iterable<string>) => {
+  /** Select graph-owned nodes supported by clipboard operations. */
+  const resolveTargetNodes = useCallback((nodeIds?: Iterable<string>) => {
     const currentNodes = nodesRef.current;
     if (nodeIds) {
       const requested = new Set(Array.from(nodeIds));
-      return currentNodes.filter((node) => requested.has(node.id) && node.data.type === "plugin");
+      return currentNodes.filter((node) =>
+        requested.has(node.id) && (node.data.type === "plugin" || node.data.type === "midi_input"));
     }
-    return getSelectedPluginNodes(currentNodes);
+    return getSelectedCopyableNodes(currentNodes);
   }, [nodesRef]);
 
-  /** Capture + build the clipboard payload for the supplied plugin nodes. */
-  const buildClipboardPayload = useCallback(async (plugins: Node<PatchNodeData>[]) => {
-    const states = await capturePluginStates(plugins.map((node) => node.id));
-    return createGraphClipboardPayload(plugins, edgesRef.current, states);
+  const buildClipboardPayload = useCallback(async (targets: Node<PatchNodeData>[]) => {
+    const pluginIds = targets.filter((node) => node.data.type === "plugin").map((node) => node.id);
+    const states = await capturePluginStates(pluginIds);
+    return createGraphClipboardPayload(targets, edgesRef.current, states);
   }, [capturePluginStates, edgesRef]);
 
   /** Persist the payload text to the in-memory clipboard plus the OS. */
@@ -224,7 +226,7 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     const libraryPaths = new Set(libraryPlugins.map((plugin) => plugin.path));
     const disabled = new Set(disabledPlugins);
     const invalid = payload.nodes.find((node) =>
-      !libraryPaths.has(node.path) || disabled.has(node.path));
+      node.type === "plugin" && (!libraryPaths.has(node.path) || disabled.has(node.path)));
     if (invalid) {
       showToast("cannot paste — plugin unavailable or disabled", { type: "warning" });
       return false;
@@ -253,7 +255,7 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
       });
     }
     const bounds = getNodeBounds(
-      nodesRef.current.filter((node) => node.data.type === "plugin"),
+      nodesRef.current.filter((node) => node.data.type === "plugin" || node.data.type === "midi_input"),
     );
     if (bounds) return { x: bounds.minX + 80, y: bounds.minY + 80 };
     return { x: 380, y: 140 };
@@ -262,18 +264,21 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
   // ─── Command cores (unguarded; serialized by the public wrappers below) ────
 
   const copyNodesCore = useCallback(async (nodeIds?: Iterable<string>) => {
-    const plugins = resolveTargetPlugins(nodeIds);
-    if (plugins.length === 0) return; // silent no-op
-    const payload = await buildClipboardPayload(plugins);
+    const targets = resolveTargetNodes(nodeIds);
+    if (targets.length === 0) return; // silent no-op
+    const payload = await buildClipboardPayload(targets);
+    if (payload.nodes.length === 0) return;
     await storeClipboard(encodeGraphClipboardPayload(payload), payload);
-  }, [buildClipboardPayload, resolveTargetPlugins, storeClipboard]);
+  }, [buildClipboardPayload, resolveTargetNodes, storeClipboard]);
 
   const cutNodesCore = useCallback(async (nodeIds?: Iterable<string>) => {
-    const plugins = resolveTargetPlugins(nodeIds);
-    if (plugins.length === 0) return; // silent no-op
+    const targets = resolveTargetNodes(nodeIds);
+    if (targets.length === 0) return; // silent no-op
     // Capture once: the payload and the deletion snapshot share these states.
-    const states = await capturePluginStates(plugins.map((node) => node.id));
-    const payload = createGraphClipboardPayload(plugins, edgesRef.current, states);
+    const pluginIds = targets.filter((node) => node.data.type === "plugin").map((node) => node.id);
+    const states = await capturePluginStates(pluginIds);
+    const payload = createGraphClipboardPayload(targets, edgesRef.current, states);
+    if (payload.nodes.length === 0) return;
     const text = encodeGraphClipboardPayload(payload);
     clipboardRef.current = { text, payload };
     setHasInMemoryClipboard(true);
@@ -284,22 +289,24 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
       clipboardWriteFailed = true;
     }
     await deleteGraphElementsWithHistory(
-      { nodeIds: plugins.map((node) => node.id) },
+      { nodeIds: payload.nodes.map((node) => node.key) },
       { preCapturedStates: states },
     );
     if (clipboardWriteFailed) {
       showToast("system clipboard is unavailable — cut kept in app memory", { type: "warning" });
     }
-  }, [capturePluginStates, deleteGraphElementsWithHistory, edgesRef, showToast]);
+  }, [capturePluginStates, deleteGraphElementsWithHistory, edgesRef, resolveTargetNodes, showToast]);
 
   const duplicateNodesCore = useCallback(async (nodeIds?: Iterable<string>) => {
-    const plugins = resolveTargetPlugins(nodeIds);
-    if (plugins.length === 0) return; // silent no-op
-    if (!(await enforcePluginCapacity(plugins.length))) return;
-    const states = await capturePluginStates(plugins.map((node) => node.id));
+    const targets = resolveTargetNodes(nodeIds);
+    if (targets.length === 0) return; // silent no-op
+    const pluginIds = targets.filter((node) => node.data.type === "plugin").map((node) => node.id);
+    if (!(await enforcePluginCapacity(pluginIds.length))) return;
+    const states = await capturePluginStates(pluginIds);
     // Transient payload: never touches the OS or in-memory clipboard.
-    const payload = createGraphClipboardPayload(plugins, edgesRef.current, states);
-    const bounds = getNodeBounds(plugins);
+    const payload = createGraphClipboardPayload(targets, edgesRef.current, states);
+    if (payload.nodes.length === 0) return;
+    const bounds = getNodeBounds(targets);
     const anchor = bounds
       ? { x: bounds.minX + PASTE_CASCADE_STEP, y: bounds.minY + PASTE_CASCADE_STEP }
       : viewportCenterAnchor();
@@ -309,7 +316,7 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     capturePluginStates,
     edgesRef,
     enforcePluginCapacity,
-    resolveTargetPlugins,
+    resolveTargetNodes,
     viewportCenterAnchor,
     writeCluster,
   ]);
@@ -331,14 +338,16 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     } else {
       const memory = clipboardRef.current;
       if (!memory) {
-        showToast("clipboard unavailable — copy a plugin node first", { type: "warning" });
+        showToast("clipboard unavailable — copy a plugin or midi input first", { type: "warning" });
         return;
       }
       payload = memory.payload;
     }
 
+    if (payload.nodes.length === 0) return;
+
     if (!validatePayloadPaths(payload)) return;
-    if (!(await enforcePluginCapacity(payload.nodes.length))) return;
+    if (!(await enforcePluginCapacity(payload.nodes.filter((node) => node.type === "plugin").length))) return;
 
     // Same clipboard text cascades +24/+24; a different text resets it.
     const cascadeKey = nativeText ?? clipboardRef.current?.text ?? "";
@@ -474,11 +483,11 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
   }, [nodesRef, pageChange]);
 
   const renameSelectionCore = useCallback(() => {
-    const plugins = getSelectedPluginNodes(nodesRef.current);
-    if (plugins.length !== 1) return; // silent no-op
+    const targets = getSelectedCopyableNodes(nodesRef.current);
+    if (targets.length !== 1) return; // silent no-op
     window.dispatchEvent(
       new CustomEvent<GraphRenameSelectedEventDetail>(GRAPH_RENAME_SELECTED_EVENT, {
-        detail: { nodeId: plugins[0].id },
+        detail: { nodeId: targets[0].id },
       }),
     );
   }, [nodesRef]);

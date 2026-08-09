@@ -387,6 +387,57 @@ pub fn enumerate_devices(state: tauri::State<'_, EngineState>) -> Result<(), Str
     state::enqueue_engine_command(&state, cmd_kind::ENUMERATE_DEVICES, String::new())
 }
 
+#[tauri::command]
+pub fn list_midi_inputs(
+    state: tauri::State<'_, EngineState>,
+) -> Result<state::MidiInputCatalogCache, String> {
+    state
+        .midi_input_catalog
+        .read()
+        .map(|catalog| catalog.clone())
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MidiPanicTarget {
+    Plugin {
+        node_id: String,
+    },
+    Source {
+        identifier: Option<String>,
+        node_id: Option<String>,
+    },
+    All,
+}
+
+#[tauri::command]
+pub fn midi_panic(
+    target: MidiPanicTarget,
+    state: tauri::State<'_, EngineState>,
+) -> Result<(), String> {
+    match &target {
+        MidiPanicTarget::Plugin { node_id } if node_id.trim().is_empty() => {
+            return Err("midi panic plugin target needs a node id".to_string());
+        }
+        MidiPanicTarget::Source {
+            identifier,
+            node_id,
+        } if identifier
+            .as_deref()
+            .map_or(true, |value| value.trim().is_empty())
+            && node_id
+                .as_deref()
+                .map_or(true, |value| value.trim().is_empty()) =>
+        {
+            return Err("midi panic source target needs an identifier or node id".to_string());
+        }
+        _ => {}
+    }
+    let payload = serde_json::to_string(&target).map_err(|error| error.to_string())?;
+    state::enqueue_engine_command(&state, cmd_kind::MIDI_PANIC, payload)
+}
+
 /// Lazily probes one catalog descriptor for its full capabilities (spec
 /// §3.2). The result arrives asynchronously as EVENT_DEVICE_CAPABILITIES
 /// (kind 17) → `audio-device-capabilities`.
@@ -668,13 +719,43 @@ pub fn set_plugin_state(
 
 /// Requests the parameters for a specific plugin node. The payload is emitted
 /// asynchronously as EVENT_PLUGIN_PARAMS (kind 13).
+///
+/// `hydrate_param_ids` is optional: when provided, those parameter IDs receive
+/// expensive detail work (discrete options, taper probes, plain text) in
+/// addition to the curated top-N. Tauri JS callers pass `hydrateParamIds`
+/// (camelCase is mapped to the snake_case argument automatically).
+const MAX_PLUGIN_PARAM_NODE_ID_BYTES: usize = 128;
+const MAX_PLUGIN_PARAM_HYDRATE_IDS: usize = 128;
+
+fn validate_plugin_param_node_id(node_id: &str) -> Result<(), String> {
+    if node_id.is_empty() {
+        return Err("get_plugin_params: node_id must not be empty".to_string());
+    }
+    // String::len is the UTF-8 byte length, matching native kNodeIdBytes.
+    if node_id.len() > MAX_PLUGIN_PARAM_NODE_ID_BYTES {
+        return Err("get_plugin_params: node_id exceeds 128 UTF-8 bytes".to_string());
+    }
+    Ok(())
+}
+
+fn validate_plugin_param_hydrate_ids(ids: Option<&[u32]>) -> Result<(), String> {
+    if ids.is_some_and(|values| values.len() > MAX_PLUGIN_PARAM_HYDRATE_IDS) {
+        return Err("get_plugin_params: hydrate_param_ids exceeds 128 entries".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn get_plugin_params(
     node_id: String,
+    hydrate_param_ids: Option<Vec<u32>>,
     state: tauri::State<'_, EngineState>,
 ) -> Result<(), String> {
+    validate_plugin_param_node_id(&node_id)?;
+    validate_plugin_param_hydrate_ids(hydrate_param_ids.as_deref())?;
     let payload = serde_json::json!({
-        "node_id": node_id
+        "node_id": node_id,
+        "hydrate_param_ids": hydrate_param_ids.unwrap_or_default(),
     })
     .to_string();
     state::enqueue_engine_command(&state, cmd_kind::GET_PLUGIN_PARAMS, payload)
@@ -949,8 +1030,19 @@ pub fn save_preset(
     state.lifecycle.ensure_engine_work_allowed()?;
     presets::validate_preset_name(&name)?;
     let trimmed_name = name.trim().to_string();
+    let is_pro = state::has_pro_license(&license);
 
-    if !state::has_pro_license(&license) {
+    // The UI graph crosses a trust boundary here. Normalize legacy audio
+    // connections, then run the same structural/safety policy used for live
+    // session application before reserving a save slot or asking native to
+    // capture plug-in state.
+    let mut ui_graph: serde_json::Value =
+        serde_json::from_str(&current_ui_graph).map_err(|e| e.to_string())?;
+    presets::migrate_preset_graph(&mut ui_graph)?;
+    graph_policy::authorize_session_graph(&ui_graph, is_pro, None)?;
+    let current_ui_graph = serde_json::to_string(&ui_graph).map_err(|e| e.to_string())?;
+
+    if !is_pro {
         // Free tier: one slot, derived from what is actually on disk.
         let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
         let active = read_active_preset(&settings);
@@ -1760,7 +1852,9 @@ pub async fn load_preset(
     // A preset file is untrusted input: it may have been written while the
     // installation was Pro, or edited by hand. It gets the same authorization
     // as a live canvas update.
-    let graph: serde_json::Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+    let mut graph: serde_json::Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+    presets::migrate_preset_graph(&mut graph)?;
+    let migrated_content = serde_json::to_string(&graph).map_err(|e| e.to_string())?;
     let current_request = state
         .session_request
         .read()
@@ -1782,7 +1876,9 @@ pub async fn load_preset(
     // Reached only after native commit (or when no session apply was needed):
     // keep active_preset in sync on load for consistency.
     record_active_preset(&settings, &trimmed_name);
-    Ok(content)
+    // Return the in-memory migration to the canvas. The source file is not
+    // rewritten; only the next explicit save emits schema v3.
+    Ok(migrated_content)
 }
 
 #[tauri::command]
@@ -2848,6 +2944,7 @@ mod tests {
             open_editors: Mutex::new(std::collections::HashSet::new()),
             lifecycle: std::sync::Arc::new(state::ApplicationLifecycle::new(false)),
             device_catalog: RwLock::new(DeviceCatalogCache::default()),
+            midi_input_catalog: RwLock::new(state::MidiInputCatalogCache::default()),
             device_capabilities: RwLock::new(None),
             voicemeeter_observation: RwLock::new(None),
             session_request: RwLock::new(None),
@@ -2879,6 +2976,27 @@ mod tests {
 
     fn request_ids(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn plugin_param_node_id_limit_is_utf8_bytes() {
+        validate_plugin_param_node_id(&"x".repeat(128)).expect("128 ASCII bytes accepted");
+        validate_plugin_param_node_id(&"é".repeat(64)).expect("128 multibyte UTF-8 bytes accepted");
+        let error =
+            validate_plugin_param_node_id(&"é".repeat(65)).expect_err("130 UTF-8 bytes rejected");
+        assert!(error.contains("128 UTF-8 bytes"));
+        assert!(validate_plugin_param_node_id("").is_err());
+    }
+
+    #[test]
+    fn plugin_param_hydrate_id_limit_is_bounded_before_serialization() {
+        let accepted = vec![0; MAX_PLUGIN_PARAM_HYDRATE_IDS];
+        validate_plugin_param_hydrate_ids(Some(&accepted)).expect("128 IDs accepted");
+        let rejected = vec![0; MAX_PLUGIN_PARAM_HYDRATE_IDS + 1];
+        let error =
+            validate_plugin_param_hydrate_ids(Some(&rejected)).expect_err("129 IDs rejected");
+        assert!(error.contains("128 entries"));
+        validate_plugin_param_hydrate_ids(None).expect("omitted IDs accepted");
     }
 
     #[test]

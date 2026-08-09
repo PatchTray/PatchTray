@@ -14,6 +14,8 @@ mod tray_dismiss;
 mod updater;
 mod utils;
 mod voicemeeter_remote;
+#[cfg(windows)]
+mod windows_audio_policy;
 
 use std::fs;
 use std::sync::{Mutex, RwLock};
@@ -155,6 +157,18 @@ fn launch_window_size(work_area_width: u32, work_area_height: u32) -> (u32, u32)
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    match windows_audio_policy::ensure_timer_resolution_requests_are_honored() {
+        Ok(policy) => eprintln!(
+            "windows audio timer policy applied: control=0x{:08x} state=0x{:08x}",
+            policy.control_mask, policy.state_mask
+        ),
+        // Do not brick application startup on an older/locked-down Windows
+        // installation. The failure remains prominent in stderr diagnostics;
+        // audio can still run while the main window stays visible.
+        Err(error) => eprintln!("windows audio timer policy failed: {error}"),
+    }
+
     tauri::Builder::default()
         // Single-instance must be the FIRST plugin so a second launch exits
         // before any other plugin/setup runs. On a second launch, show and
@@ -342,6 +356,7 @@ pub fn run() {
                 open_editors: Mutex::new(std::collections::HashSet::new()),
                 lifecycle: lifecycle.clone(),
                 device_catalog: RwLock::new(state::DeviceCatalogCache::default()),
+                midi_input_catalog: RwLock::new(state::MidiInputCatalogCache::default()),
                 device_capabilities: RwLock::new(None),
                 voicemeeter_observation: RwLock::new(None),
                 session_request: RwLock::new(None),
@@ -539,6 +554,8 @@ pub fn run() {
             commands::update_settings,
             commands::was_launched_with_autostart,
             commands::enumerate_devices,
+            commands::list_midi_inputs,
+            commands::midi_panic,
             commands::close_device,
             commands::probe_device,
             commands::apply_audio_session,

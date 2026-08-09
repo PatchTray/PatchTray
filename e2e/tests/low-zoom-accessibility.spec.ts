@@ -13,6 +13,7 @@
  */
 
 import { emitMockEvent, expect, test } from "../fixtures/browser.fixture";
+import { getMockInvokeLog } from "../mocks/tauri-ipc";
 import type { Locator, Page } from "@playwright/test";
 
 const REAEQ_PATH = "C:\\VST3\\ReaEQ.vst3";
@@ -94,6 +95,29 @@ const pluginNode = (page: Page) => page.locator('.react-flow__node[data-id="pres
 const pluginSummary = (page: Page) => pluginNode(page).locator("[data-node-summary]");
 const pluginPrimary = (page: Page) => pluginSummary(page).locator("[data-semantic-node-primary]");
 const viewport = (page: Page) => page.locator(".react-flow__viewport");
+
+function overviewKnob(isHydrated: boolean) {
+  return {
+    id: 41,
+    title: "overview gain",
+    shortTitle: "gain",
+    units: "dB",
+    defaultValueNormalized: 0.5,
+    currentValueNormalized: 0.5,
+    stepCount: 0,
+    unitId: 0,
+    unitName: "dB",
+    flags: 0,
+    widgetType: "Knob",
+    taper: "Linear",
+    discreteOptions: [],
+    currentValuePlain: "0.0",
+    isModulated: false,
+    modDepth: 0,
+    isCurated: true,
+    isHydrated,
+  };
+}
 
 async function viewportScale(page: Page): Promise<number | null> {
   return viewport(page).evaluate((el) => {
@@ -177,13 +201,17 @@ test("overview zoom redraws readable measured cards with unobstructed ports", as
     const cardRect = card.getBoundingClientRect();
     const cardStyle = getComputedStyle(card);
     const button = card.querySelector("[data-semantic-node-primary]") as HTMLElement;
+    const header = card.querySelector("[data-semantic-node-header]") as HTMLElement;
+    const body = card.querySelector("[data-semantic-node-body]") as HTMLElement;
     const footer = card.querySelector(".semantic-node-footer") as HTMLElement;
     const title = card.querySelector(".node-zoom-summary-title") as HTMLElement;
     const meta = card.querySelector(".node-zoom-summary-meta") as HTMLElement;
     const textBlocks = Array.from(card.querySelectorAll(
       ".node-zoom-summary-title, .node-zoom-summary-meta, .node-zoom-summary-binding",
     )) as HTMLElement[];
-    const handles = Array.from(card.querySelectorAll(".semantic-node-port")) as HTMLElement[];
+    const handles = Array.from(
+      card.querySelectorAll(".semantic-node-footer .semantic-node-port"),
+    ) as HTMLElement[];
 
     return {
       kind: card.dataset.nodeKind,
@@ -205,19 +233,30 @@ test("overview zoom redraws readable measured cards with unobstructed ports", as
       }),
       targetWidth: button.getBoundingClientRect().width,
       targetHeight: button.getBoundingClientRect().height,
-      edgePaddingTop: Number.parseFloat(getComputedStyle(button).paddingTop),
+      sectionAlignment: [header, body, footer].map((section) => {
+        const style = getComputedStyle(section);
+        return {
+          alignItems: style.alignItems,
+          justifyContent: style.justifyContent,
+        };
+      }),
+      edgePaddingTop: Number.parseFloat(getComputedStyle(header).paddingTop),
       edgePaddingBottom: Number.parseFloat(getComputedStyle(footer).paddingBottom),
       handles: handles.map((handle) => {
         const rect = handle.getBoundingClientRect();
         const style = getComputedStyle(handle);
         return {
-          directChild: handle.parentElement === card,
+          footerChild: handle.parentElement === footer,
           isTarget: handle.classList.contains("target"),
           isSource: handle.classList.contains("source"),
           width: rect.width,
           height: rect.height,
           visible: style.visibility !== "hidden" && Number.parseFloat(style.opacity) > 0.9,
           aboveSurface: Number.parseInt(style.zIndex, 10) >= 2,
+          footerCenterOffset: Math.abs(
+            (rect.top + rect.height / 2) -
+            (footer.getBoundingClientRect().top + footer.getBoundingClientRect().height / 2),
+          ),
           crossesLeftEdge: rect.left < cardRect.left && rect.right > cardRect.left,
           crossesRightEdge: rect.left < cardRect.right && rect.right > cardRect.right,
         };
@@ -238,6 +277,11 @@ test("overview zoom redraws readable measured cards with unobstructed ports", as
   expect(metrics.every((metric) => metric.titleWhiteSpace === "normal" && metric.titleTextOverflow !== "ellipsis")).toBe(true);
   expect(metrics.every((metric) => metric.textFits), "overview text must wrap inside the card instead of clipping").toBe(true);
   expect(metrics.every((metric) => metric.targetWidth >= 44 && metric.targetHeight >= 44)).toBe(true);
+  expect(metrics.every((metric) => (
+    metric.sectionAlignment.every((alignment) => alignment.alignItems === "center") &&
+    metric.sectionAlignment[0].justifyContent === "flex-start" &&
+    metric.sectionAlignment.slice(1).every((alignment) => alignment.justifyContent === "center")
+  )), "headers must be left aligned while every section remains vertically centered").toBe(true);
   expect(metrics.every((metric) => metric.edgePaddingTop === metric.edgePaddingBottom), "overview cards need balanced outer padding").toBe(true);
 
   const byKind = Object.fromEntries(metrics.map((metric) => [metric.kind, metric]));
@@ -245,8 +289,9 @@ test("overview zoom redraws readable measured cards with unobstructed ports", as
   expect(byKind.plugin.handles).toHaveLength(2);
   expect(byKind.output.handles).toHaveLength(1);
   expect(metrics.flatMap((metric) => metric.handles).every((handle) => (
-    handle.directChild && handle.width >= 7 && handle.height >= 7 && handle.visible && handle.aboveSurface
-  )), "overview ports must be full-size direct children above the card surface").toBe(true);
+    handle.footerChild && handle.footerCenterOffset < 1 && handle.width >= 7 &&
+    handle.height >= 7 && handle.visible && handle.aboveSurface
+  )), "overview audio ports must be centered within the footer and above the card surface").toBe(true);
   expect(byKind.input.handles.every((handle) => handle.isSource && handle.crossesRightEdge)).toBe(true);
   expect(byKind.plugin.handles.some((handle) => handle.isTarget && handle.crossesLeftEdge)).toBe(true);
   expect(byKind.plugin.handles.some((handle) => handle.isSource && handle.crossesRightEdge)).toBe(true);
@@ -492,6 +537,62 @@ test("selecting an overview summary opens a readable inspector with one action r
     };
   });
   expect(actionLayout).toEqual({ fits: true, flexWrap: "nowrap", centerSpread: 0 });
+});
+
+test("overview inspector surfaces targeted hydration failure and retries the partial parameter", async ({ page }) => {
+  await bootWithPreset(page);
+  await settleViewport(page);
+  await zoomToOverview(page);
+  await pluginPrimary(page).click();
+
+  const inspector = page.locator('[data-node-inspector][data-node-id="preset-plugin-a"]');
+  await expect(inspector).toBeVisible();
+  await emitMockEvent(page, "plugin-params", {
+    kind: 13,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin-a",
+      params: [overviewKnob(false)],
+    }),
+  });
+
+  const targetedRequestCount = async () => {
+    const log = await getMockInvokeLog(page);
+    return log.filter((entry) =>
+      entry.cmd === "get_plugin_params" &&
+      entry.args?.nodeId === "preset-plugin-a" &&
+      JSON.stringify(entry.args?.hydrateParamIds) === "[41]"
+    ).length;
+  };
+  await expect(inspector.locator('[data-param-slot-status="loading"]')).toBeVisible();
+  await expect.poll(targetedRequestCount).toBe(1);
+
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin-a",
+      status: "error",
+      error: "targeted hydration failed",
+    }),
+  });
+
+  const unavailable = inspector.locator('[data-param-slot-status="unavailable"]');
+  await expect(unavailable).toContainText("parameter unavailable");
+  await unavailable.getByRole("button", { name: "retry loading overview gain in inspector" }).click();
+  await expect(inspector.locator('[data-param-slot-status="loading"]')).toBeVisible();
+  await expect.poll(targetedRequestCount).toBe(2);
+
+  await emitMockEvent(page, "plugin-params", {
+    kind: 13,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin-a",
+      params: [overviewKnob(true)],
+    }),
+  });
+  await expect(inspector.locator('[data-param-slot-status]')).toHaveCount(0);
+  await expect(inspector.getByRole("slider", { name: "overview gain" })).toBeVisible();
 });
 
 test("returning above 60% restores inline detail semantics and clears stale inspector state", async ({ page }) => {

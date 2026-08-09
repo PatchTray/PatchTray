@@ -13,7 +13,7 @@ import {
 import type { ToastOptions } from "../../components/AppToast";
 import { meterStore } from "../../stores/meterStore";
 import { parameterStore } from "../../stores/parameterStore";
-import type { PatchNodeData } from "../../types";
+import type { ParamPageGrid, PatchNodeData } from "../../types";
 import {
   appendEmptyParamPage,
   clampParamPage,
@@ -21,6 +21,8 @@ import {
   normalizeParamPages,
   resolveTotalParamPages,
   setParamPageGrid,
+  edgeSignalKind,
+  midiEdgePresentation,
 } from "../../utils/graphUtils";
 import {
   createGraphSnapshot,
@@ -28,6 +30,7 @@ import {
   type GraphSnapshot,
 } from "../graphCommands";
 import { createInitialNodes } from "../graphModel";
+import { resetPluginParamRequestState } from "../pluginParamRequests";
 import { useParameterControls } from "./useParameterControls";
 
 export type DeleteGraphElementsRequest = {
@@ -149,6 +152,9 @@ export function useGraphEditor(showToast: ShowToast) {
   const toggleBypass = useCallback((id: string) => {
     const target = nodesRef.current.find((node) => node.id === id);
     if (!target) return;
+    if (!target.data.bypassed && edgesRef.current.some((edge) => edge.target === id && edgeSignalKind(edge) === "midi")) {
+      void invoke("midi_panic", { target: { kind: "plugin", node_id: id } }).catch(() => {});
+    }
     commitGraphHistory();
     setNodes((current) => current.map((node) =>
       node.id === id
@@ -160,6 +166,9 @@ export function useGraphEditor(showToast: ShowToast) {
   const toggleMute = useCallback((id: string) => {
     const target = nodesRef.current.find((node) => node.id === id);
     if (!target) return;
+    if (!target.data.muted && edgesRef.current.some((edge) => edge.target === id && edgeSignalKind(edge) === "midi")) {
+      void invoke("midi_panic", { target: { kind: "plugin", node_id: id } }).catch(() => {});
+    }
     commitGraphHistory();
     setNodes((current) => current.map((node) =>
       node.id === id
@@ -192,8 +201,10 @@ export function useGraphEditor(showToast: ShowToast) {
    * best-effort via the existing runCommand pattern.
    */
   const cleanupRemovedPluginNodes = useCallback((removedNodes: readonly Node<PatchNodeData>[]) => {
+    const removedPluginIds: string[] = [];
     for (const node of removedNodes) {
       if (node.data.type !== "plugin") continue;
+      removedPluginIds.push(node.id);
       cancelPendingParamsForNodes([node.id]);
       for (const parameter of node.data.params ?? []) {
         const key = `${node.id}:${parameter.id}`;
@@ -205,6 +216,12 @@ export function useGraphEditor(showToast: ShowToast) {
           await invoke("close_plugin_editor", { nodeId: node.id });
         });
       }
+    }
+    // Removed plugins must forget any pending catalog/hydration requests and
+    // hydrated knowledge so a reused/restored node ID can request metadata
+    // again from scratch.
+    if (removedPluginIds.length > 0) {
+      resetPluginParamRequestState(removedPluginIds);
     }
   }, [cancelPendingParamsForNodes, runCommand]);
 
@@ -361,6 +378,19 @@ export function useGraphEditor(showToast: ShowToast) {
       return { removedNodeIds: [], removedEdgeIds: [], protectedNodeIds: [] };
     }
 
+    const panicTargets = new Set<string>();
+    for (const edge of currentEdges) {
+      if (
+        edgeSignalKind(edge) === "midi" &&
+        (requestedEdgeIds.has(edge.id) || requestedNodeIds.has(edge.source) || requestedNodeIds.has(edge.target))
+      ) {
+        panicTargets.add(edge.target);
+      }
+    }
+    await Promise.all(Array.from(panicTargets, (nodeId) =>
+      invoke("midi_panic", { target: { kind: "plugin", node_id: nodeId } }).catch(() => undefined),
+    ));
+
     // Only plugin instances that will actually disappear need live capture.
     const removablePluginIds = currentNodes
       .filter((node) =>
@@ -440,13 +470,32 @@ export function useGraphEditor(showToast: ShowToast) {
     ));
   }, [setNodes]);
 
-  const updateParamGrid = useCallback((id: string, page: number, grid: number[]) => {
+  /**
+   * Write one page's 6-slot grid. `null` clears that page back to
+   * auto-population (per-page reset), which is distinct from an all-`-1`
+   * grid that keeps the page explicitly empty.
+   */
+  const updateParamGrid = useCallback((id: string, page: number, grid: ParamPageGrid | null) => {
     setNodes((current) => current.map((node) => {
       if (node.id !== id) return node;
       const existing = normalizeParamPages(node.data.paramPages, node.data.paramGrid);
       const paramPages = setParamPageGrid(existing, page, grid);
       const { paramGrid: _legacy, ...data } = node.data;
       return { ...node, data: { ...data, paramPages } };
+    }));
+  }, [setNodes]);
+
+  /**
+   * Reset every page customization for a node: drop the page-aware grids and
+   * the legacy flat grid, clear the user page floor, and return to page 0.
+   * The node falls back to pure derived pagination over its curated params;
+   * all other node data is preserved.
+   */
+  const resetParamPages = useCallback((id: string) => {
+    setNodes((current) => current.map((node) => {
+      if (node.id !== id) return node;
+      const { paramGrid: _legacy, paramPages: _pages, pageCount: _floor, ...data } = node.data;
+      return { ...node, data: { ...data, currentPage: 0 } };
     }));
   }, [setNodes]);
 
@@ -478,6 +527,7 @@ export function useGraphEditor(showToast: ShowToast) {
     while (changed) {
       changed = false;
       edges.forEach((edge) => {
+        if (edgeSignalKind(edge) !== "audio") return;
         if (reachableFromInput.has(edge.source) && !reachableFromInput.has(edge.target)) {
           reachableFromInput.add(edge.target);
           changed = true;
@@ -492,6 +542,7 @@ export function useGraphEditor(showToast: ShowToast) {
     while (changed) {
       changed = false;
       edges.forEach((edge) => {
+        if (edgeSignalKind(edge) !== "audio") return;
         if (canReachOutput.has(edge.target) && !canReachOutput.has(edge.source)) {
           canReachOutput.add(edge.source);
           changed = true;
@@ -507,6 +558,7 @@ export function useGraphEditor(showToast: ShowToast) {
       return { ...node, data: { ...node.data, isRouted } };
     });
     const nextEdges = edges.map((edge) => {
+      if (edgeSignalKind(edge) === "midi") return edge;
       const sourceNode = nodes.find((node) => node.id === edge.source);
       if (!sourceNode) return edge;
       const sourceMuted = !!sourceNode.data.muted;
@@ -552,6 +604,7 @@ export function useGraphEditor(showToast: ShowToast) {
         node.data.onToggleConfigure === toggleConfigure &&
         node.data.onUpdateParamGrid === updateParamGrid &&
         node.data.onAddParamPage === addParamPage &&
+        node.data.onResetParamPages === resetParamPages &&
         node.data.onSetParam === handleSetParam;
       if (callbacksAttached) return node;
 
@@ -571,6 +624,7 @@ export function useGraphEditor(showToast: ShowToast) {
           onToggleConfigure: toggleConfigure,
           onUpdateParamGrid: updateParamGrid,
           onAddParamPage: addParamPage,
+          onResetParamPages: resetParamPages,
           onSetParam: handleSetParam,
         },
       };
@@ -585,6 +639,7 @@ export function useGraphEditor(showToast: ShowToast) {
     openEditor,
     pageChange,
     renameNode,
+    resetParamPages,
     toggleBypass,
     toggleCollapse,
     toggleConfigure,
@@ -598,18 +653,51 @@ export function useGraphEditor(showToast: ShowToast) {
 
   const onConnect = useCallback<NonNullable<FlowProps["onConnect"]>>((connection: Connection) => {
     if (connection.source === connection.target || !connection.sourceHandle || !connection.targetHandle) return;
+    const sourceNode = nodesRef.current.find((node) => node.id === connection.source);
+    const targetNode = nodesRef.current.find((node) => node.id === connection.target);
+    const usesMidiHandle = connection.sourceHandle === "out-midi" || connection.targetHandle === "in-midi";
+    if (usesMidiHandle) {
+      const validShape =
+        connection.sourceHandle === "out-midi" &&
+        connection.targetHandle === "in-midi" &&
+        sourceNode?.data.type === "midi_input" &&
+        targetNode?.data.type === "plugin";
+      if (!validShape) {
+        showToast("the midi route is invalid: connect a midi input to a plugin midi port", { type: "warning" });
+        return;
+      }
+      if (targetNode.data.midiCapabilities?.status !== "ready") {
+        showToast(`${targetNode.data.label.toLowerCase()} midi capability is still pending`, { type: "warning" });
+        return;
+      }
+      if (targetNode.data.midiCapabilities.accepts_midi !== true) {
+        showToast(`${targetNode.data.label.toLowerCase()} does not accept midi input`, { type: "warning" });
+        return;
+      }
+      if (edgesRef.current.some((edge) => edge.source === connection.source && edge.target === connection.target && edgeSignalKind(edge) === "midi")) {
+        showToast("the midi route is invalid: this route already exists", { type: "warning" });
+        return;
+      }
+      commitGraphHistory();
+      setEdges((current) => addEdge({
+        ...connection,
+        data: { kind: "midi" },
+        ...midiEdgePresentation(),
+      }, current));
+      return;
+    }
     // One history entry per connection, committed after validation and
     // immediately before the edge is added.
     commitGraphHistory();
-    const sourceNode = nodes.find((node) => node.id === connection.source);
     const sourceMuted = !!sourceNode?.data.muted;
     const stroke = sourceMuted ? "#9ca3af" : sourceNode?.data.type === "input" || sourceNode?.data.bypassed ? "#ff6600" : "#00ff66";
     setEdges((current) => addEdge({
       ...connection,
+      data: { kind: "audio" },
       animated: !sourceMuted,
       style: { stroke, strokeWidth: 2, strokeDasharray: "6, 4" },
     }, current));
-  }, [nodes, setEdges, commitGraphHistory]);
+  }, [commitGraphHistory, edgesRef, nodesRef, setEdges, showToast]);
 
   const onReconnectStart = useCallback<NonNullable<FlowProps["onReconnectStart"]>>(() => {
     edgeReconnectSuccessful.current = false;
@@ -619,12 +707,34 @@ export function useGraphEditor(showToast: ShowToast) {
   }, [commitGraphHistory]);
 
   const onReconnect = useCallback<NonNullable<FlowProps["onReconnect"]>>((oldEdge, connection) => {
+    const wasMidi = edgeSignalKind(oldEdge) === "midi";
+    const usesMidiHandle = connection.sourceHandle === "out-midi" || connection.targetHandle === "in-midi";
+    const sourceNode = nodesRef.current.find((node) => node.id === connection.source);
+    const targetNode = nodesRef.current.find((node) => node.id === connection.target);
+    if (wasMidi !== usesMidiHandle || (wasMidi && (
+      connection.sourceHandle !== "out-midi" ||
+      connection.targetHandle !== "in-midi" ||
+      sourceNode?.data.type !== "midi_input" ||
+      targetNode?.data.type !== "plugin" ||
+      targetNode.data.midiCapabilities?.status !== "ready" ||
+      targetNode.data.midiCapabilities.accepts_midi !== true ||
+      edgesRef.current.some((edge) => edge.id !== oldEdge.id && edge.source === connection.source && edge.target === connection.target && edgeSignalKind(edge) === "midi")
+    ))) {
+      edgeReconnectSuccessful.current = true;
+      showToast("the midi route is invalid", { type: "warning" });
+      return;
+    }
     edgeReconnectSuccessful.current = true;
     setEdges((current) => reconnectEdge(oldEdge, connection, current));
-  }, [setEdges]);
+  }, [edgesRef, nodesRef, setEdges, showToast]);
 
   const onReconnectEnd = useCallback<NonNullable<FlowProps["onReconnectEnd"]>>((_, edge) => {
     if (!edgeReconnectSuccessful.current) {
+      if (edgeSignalKind(edge) === "midi") {
+        void invoke("midi_panic", {
+          target: { kind: "plugin", node_id: edge.target },
+        }).catch(() => {});
+      }
       setEdges((current) => current.filter((candidate) => candidate.id !== edge.id));
     }
     edgeReconnectSuccessful.current = true;
@@ -666,6 +776,7 @@ export function useGraphEditor(showToast: ShowToast) {
     toggleConfigure,
     updateParamGrid,
     addParamPage,
+    resetParamPages,
     attachPluginCallbacks,
     onConnect,
     onReconnectStart,

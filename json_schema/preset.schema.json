@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/preset.schema.json",
   "title": "PatchTray Preset Graph",
-  "description": "Routing graph + plugin state document stored at %APPDATA%/io.patchtray.desktop/presets/<name>.json. Engine fields (path, state, channel counts, latency) come from C++ capture; UI fields (layout, portType, param grid) are merged from the frontend.\n\nGraph version 2 (General Device I/O — docs/general-device-io-plan.md §5.3): documents with schema_version=2 carry a top-level device_affinity object and a device_binding on every input/output node. device_affinity warns about semantic reuse; it does not override the global selected device. Unversioned (v1) presets remain valid: legacy portType/selectedChannels are accepted as deprecated read compatibility and are mapped to device_binding on load without rebasing (missing legacy channels default to [0,1], matching current behavior); loading does not rewrite the user's file, and the migrated in-memory graph is saved as v2 on the next explicit save.",
+  "description": "Routing graph + plugin state document stored at %APPDATA%/io.patchtray.desktop/presets/<name>.json. Engine fields (path, state, audio channel counts, latency) come from native capture; UI/preset fields (layout, MIDI binding and routes, labels, parameter grid) are merged by Rust.\n\nGraph version 3 adds midi_input nodes and discriminated audio/midi connections. Version 1/2 connections without kind remain valid read compatibility and migrate in memory to kind=audio; loading never rewrites the source file, and the next explicit save writes v3. Version 2 introduced device_affinity and per-I/O-node device_binding; those fields remain required in v3.\n\nParameter pages follow a hard five-page model: paramPages maxItems 5, pageCount 1..5, currentPage 0..4. Legacy documents with more pages remain loadable; the frontend truncates in memory, warns, and only rewrites the file on an explicit save.",
   "type": "object",
   "additionalProperties": true,
   "required": ["nodes", "connections"],
@@ -14,25 +14,37 @@
     },
     "schema_version": {
       "type": "integer",
-      "enum": [1, 2],
-      "description": "Graph persistence format version. Absent = v1 (legacy portType/selectedChannels on I/O nodes). 2 = device_affinity + per-node device_binding (General Device I/O §5.3)."
+      "enum": [1, 2, 3],
+      "description": "Graph persistence format version. Absent = v1. Version 2 adds device affinity/bindings. Version 3 adds MIDI nodes and discriminated connection kinds; explicit saves always write 3."
     },
     "device_affinity": {
       "$ref": "#/$defs/deviceAffinity",
-      "description": "§5.3 device affinity for this preset. Warns about semantic reuse; does NOT override the global selected device. Required when schema_version=2."
+      "description": "Audio device affinity for this preset. Warns about semantic reuse; does NOT override the global selected device. Required when schema_version is 2 or 3."
     },
     "nodes": {
       "type": "array",
-      "description": "Graph nodes (device I/O + VST3 plugins).",
+      "description": "Graph nodes (audio device I/O, MIDI inputs, and VST3 plugins).",
       "minItems": 0,
+      "contains": {
+        "properties": { "type": { "const": "midi_input" } },
+        "required": ["type"]
+      },
+      "minContains": 0,
+      "maxContains": 32,
       "items": {
         "$ref": "#/$defs/node"
       }
     },
     "connections": {
       "type": "array",
-      "description": "Per-channel audio routes. A stereo UI edge expands to two connections (channels 0 and 1).",
+      "description": "Legacy untyped audio routes in v1/v2; discriminated audio or MIDI routes in v3.",
       "minItems": 0,
+      "contains": {
+        "properties": { "kind": { "const": "midi" } },
+        "required": ["kind"]
+      },
+      "minContains": 0,
+      "maxContains": 256,
       "items": {
         "$ref": "#/$defs/connection"
       }
@@ -47,13 +59,13 @@
     {
       "if": {
         "properties": {
-          "schema_version": { "const": 2 }
+          "schema_version": { "enum": [2, 3] }
         },
         "required": ["schema_version"]
       },
       "then": {
         "required": ["device_affinity"],
-        "description": "§5.3 rule 1: in v2 graphs, only input/output nodes may contain device_binding, and each must contain it.",
+        "description": "In v2/v3 graphs, only audio input/output nodes may contain device_binding, and each must contain it.",
         "properties": {
           "nodes": {
             "items": {
@@ -69,7 +81,7 @@
                 },
                 {
                   "if": {
-                    "properties": { "type": { "const": "plugin" } },
+                    "properties": { "type": { "enum": ["plugin", "midi_input"] } },
                     "required": ["type"]
                   },
                   "then": {
@@ -81,13 +93,42 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": { "const": 3 }
+        },
+        "required": ["schema_version"]
+      },
+      "then": {
+        "properties": {
+          "connections": {
+            "items": { "$ref": "#/$defs/typedConnection" }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "nodes": {
+            "items": {
+              "properties": {
+                "type": { "enum": ["input", "output", "plugin"] }
+              }
+            }
+          },
+          "connections": {
+            "items": { "$ref": "#/$defs/legacyAudioConnection" }
+          }
+        }
+      }
     }
   ],
   "$defs": {
     "nodeType": {
       "type": "string",
-      "enum": ["input", "output", "plugin"],
-      "description": "Node role in the routing graph."
+      "enum": ["input", "output", "plugin", "midi_input"],
+      "description": "Node role in the routing graph. midi_input is available in schema v3."
     },
     "portType": {
       "type": "string",
@@ -307,7 +348,11 @@
         },
         "device_binding": {
           "$ref": "#/$defs/deviceBinding",
-          "description": "§5.3 device channel binding. Required on input/output nodes when the graph is schema_version=2 (see top-level allOf); forbidden on plugin nodes."
+          "description": "Audio device channel binding. Required on input/output nodes in v2/v3; forbidden on plugin and midi_input nodes."
+        },
+        "midi_binding": {
+          "$ref": "#/$defs/midiBinding",
+          "description": "Stable MIDI input selection and presentation metadata. Required only on midi_input nodes. Missing current hardware does not invalidate this binding."
         },
         "portType": {
           "$ref": "#/$defs/portType"
@@ -324,7 +369,8 @@
         },
         "paramPages": {
           "type": "array",
-          "description": "Phase 7 page-aware parameter slot customizations. Index = page; each entry is a 6-slot array of param IDs (-1 = empty), or null for auto-populate.",
+          "maxItems": 5,
+          "description": "Phase 7 page-aware parameter slot customizations. Index = page; each entry is a 6-slot array of param IDs (-1 = empty), or null for auto-populate. Hard five-page model: new saves write at most 5 pages (indexes 0-4). Legacy presets with more pages remain loadable; the frontend truncates to the first 5 in memory and warns before an explicit save rewrites the file.",
           "items": {
             "oneOf": [
               {
@@ -353,7 +399,8 @@
         "pageCount": {
           "type": "integer",
           "minimum": 1,
-          "description": "Phase C user-defined minimum parameter page count. totalPages = max(ceil(eligibleParams/6), pageCount). Absent → pure derived pagination."
+          "maximum": 5,
+          "description": "Phase C user-defined minimum parameter page count (hard 1..5 bound). totalPages = max(ceil(eligibleParams/6), pageCount), capped at 5. Absent → pure derived pagination. Legacy values above 5 are clamped to 5 on load/save; they do not block opening the preset."
         },
         "pluginLabel": {
           "type": "string",
@@ -368,7 +415,8 @@
         "currentPage": {
           "type": "integer",
           "minimum": 0,
-          "description": "Phase 7 zero-based parameter page index (UI-only)."
+          "maximum": 4,
+          "description": "Phase 7 zero-based parameter page index (UI-only). Always < 5 under the hard five-page model; legacy values above 4 are clamped on load."
         },
         "collapsed": {
           "type": "boolean",
@@ -378,36 +426,106 @@
           "type": "boolean",
           "description": "Phase 7 grid configure/edit mode (UI-only)."
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "type": { "const": "midi_input" } },
+            "required": ["type"]
+          },
+          "then": {
+            "required": ["midi_binding"],
+            "not": { "required": ["device_binding"] }
+          },
+          "else": {
+            "not": { "required": ["midi_binding"] }
+          }
+        }
+      ]
     },
-    "connection": {
+    "midiBinding": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["source", "target"],
+      "required": ["identifier", "name", "protocol"],
       "properties": {
-        "source": {
+        "identifier": {
           "type": "string",
           "minLength": 1,
-          "description": "Source node id (must exist in nodes[].id)."
+          "maxLength": 1024,
+          "description": "Selection authority. It is retained even while the corresponding hardware is absent."
         },
-        "source_channel": {
-          "type": "integer",
-          "minimum": 0,
-          "default": 0,
-          "description": "Source audio channel index (0-based)."
-        },
-        "target": {
+        "name": {
           "type": "string",
           "minLength": 1,
-          "description": "Target node id (must exist in nodes[].id)."
+          "maxLength": 256,
+          "description": "Presentation name and reconnect guidance; never identity authority."
         },
-        "target_channel": {
-          "type": "integer",
-          "minimum": 0,
-          "default": 0,
-          "description": "Target audio channel index (0-based)."
+        "protocol": {
+          "const": "midi1",
+          "description": "Phase-one protocol discriminator."
         }
       }
+    },
+    "legacyAudioConnection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "source_channel", "target", "target_channel"],
+      "properties": {
+        "source": { "type": "string", "minLength": 1 },
+        "source_channel": { "type": "integer", "minimum": 0 },
+        "target": { "type": "string", "minLength": 1 },
+        "target_channel": { "type": "integer", "minimum": 0 }
+      },
+      "description": "v1/v2 audio route. Rust adds kind=audio in memory without rewriting the source file."
+    },
+    "audioConnection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "source", "source_channel", "target", "target_channel"],
+      "properties": {
+        "kind": { "const": "audio" },
+        "source": { "type": "string", "minLength": 1 },
+        "source_channel": { "type": "integer", "minimum": 0 },
+        "target": { "type": "string", "minLength": 1 },
+        "target_channel": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "midiConnection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "source", "target"],
+      "properties": {
+        "kind": { "const": "midi" },
+        "source": { "type": "string", "minLength": 1 },
+        "target": { "type": "string", "minLength": 1 },
+        "filter": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "channels": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 1, "maximum": 16 },
+              "uniqueItems": true,
+              "minItems": 0,
+              "maxItems": 16,
+              "description": "Optional MIDI 1 channel filter, persisted/displayed as 1–16."
+            }
+          }
+        }
+      }
+    },
+    "typedConnection": {
+      "oneOf": [
+        { "$ref": "#/$defs/audioConnection" },
+        { "$ref": "#/$defs/midiConnection" }
+      ]
+    },
+    "connection": {
+      "oneOf": [
+        { "$ref": "#/$defs/legacyAudioConnection" },
+        { "$ref": "#/$defs/audioConnection" },
+        { "$ref": "#/$defs/midiConnection" }
+      ]
     }
   },
   "examples": [
@@ -523,6 +641,71 @@
         }
       ],
       "connections": []
+    },
+    {
+      "$schema": "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/preset.schema.json",
+      "schema_version": 3,
+      "device_affinity": {
+        "backend": "asio",
+        "juce_type_name": "ASIO",
+        "input_endpoint_id": null,
+        "output_endpoint_id": null,
+        "container_id": null,
+        "input_endpoint_name": "Example ASIO Device",
+        "output_endpoint_name": "Example ASIO Device",
+        "layout_fingerprint": "sha256:example"
+      },
+      "nodes": [
+        {
+          "id": "input-a",
+          "type": "input",
+          "num_inputs": 0,
+          "num_outputs": 2,
+          "device_binding": { "mode": "stereo", "channels": [0, 1] }
+        },
+        {
+          "id": "midi-input-1",
+          "type": "midi_input",
+          "x": 80,
+          "y": 420,
+          "label": "Keys",
+          "midi_binding": {
+            "identifier": "os-stable-device-id",
+            "name": "Launch Control XL",
+            "protocol": "midi1"
+          }
+        },
+        {
+          "id": "plugin-1",
+          "type": "plugin",
+          "path": "C:\\Program Files\\Common Files\\VST3\\Example.vst3",
+          "num_inputs": 2,
+          "num_outputs": 2,
+          "state": ""
+        },
+        {
+          "id": "output-a",
+          "type": "output",
+          "num_inputs": 2,
+          "num_outputs": 0,
+          "device_binding": { "mode": "stereo", "channels": [0, 1] }
+        }
+      ],
+      "connections": [
+        {
+          "kind": "audio",
+          "source": "input-a",
+          "source_channel": 0,
+          "target": "plugin-1",
+          "target_channel": 0
+        },
+        {
+          "kind": "midi",
+          "source": "midi-input-1",
+          "target": "plugin-1",
+          "filter": { "channels": [1] }
+        }
+      ]
     }
   ]
 }

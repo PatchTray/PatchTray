@@ -1,5 +1,5 @@
 import type { Edge, Node } from "@xyflow/react";
-import type { PatchNodeData } from "../../types";
+import type { GraphEdgeData, PatchNodeData } from "../../types";
 
 /** Immutable-by-convention graph state snapshot for undo/redo. */
 export type GraphSnapshot = {
@@ -45,7 +45,11 @@ function cloneNodeData(data: PatchNodeData): PatchNodeData {
 }
 
 function cloneEdge(edge: Edge): Edge {
-  return { ...edge, style: edge.style ? { ...edge.style } : undefined };
+  const typed = edge.data as GraphEdgeData | undefined;
+  const data = typed?.kind === "midi"
+    ? { ...typed, filter: typed.filter ? { ...typed.filter, channels: [...(typed.filter.channels ?? [])] } : undefined }
+    : typed ? { ...typed } : undefined;
+  return { ...edge, data, style: edge.style ? { ...edge.style } : undefined };
 }
 
 /**

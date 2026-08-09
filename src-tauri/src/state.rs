@@ -46,6 +46,7 @@ pub mod cmd_kind {
     pub const APPLY_AUDIO_SESSION: u32 = 19;
     pub const RELOAD_PLUGIN: u32 = 20;
     pub const SET_VOICEMEETER_ENGINE_STATE: u32 = 21;
+    pub const MIDI_PANIC: u32 = 22;
 }
 
 /// Runtime mirror of the EVENT_DEVICE_CATALOG (kind 16) payload (spec §5.1).
@@ -59,6 +60,20 @@ pub mod cmd_kind {
 pub struct DeviceCatalogCache {
     pub revision: u64,
     pub descriptors: Vec<DeviceDescriptor>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiInputCatalogCache {
+    pub revision: u64,
+    pub inputs: Vec<MidiInputDescriptor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiInputDescriptor {
+    pub identifier: String,
+    pub name: String,
+    pub protocol: String,
+    pub available: bool,
 }
 
 /// Complete Phase 2 device + graph transaction. No caller may independently
@@ -194,6 +209,8 @@ pub struct EngineState {
     /// EVENT_DEVICE_CATALOG (kind 16) before the payload is re-emitted. The
     /// apply/probe gates validate against this cache (V27/V28).
     pub device_catalog: RwLock<DeviceCatalogCache>,
+    /// Latest exact-identifier MIDI 1.0 input catalog (native event kind 19).
+    pub midi_input_catalog: RwLock<MidiInputCatalogCache>,
     /// Last probed device capabilities from EVENT_DEVICE_CAPABILITIES
     /// (kind 17), correlated by `DeviceCapabilities::catalog_id`. Advisory:
     /// native open revalidates everything (spec §3.2).
@@ -801,6 +818,7 @@ mod tests {
             open_editors: Mutex::new(std::collections::HashSet::new()),
             lifecycle: Arc::new(ApplicationLifecycle::new(false)),
             device_catalog: RwLock::new(DeviceCatalogCache::default()),
+            midi_input_catalog: RwLock::new(MidiInputCatalogCache::default()),
             device_capabilities: RwLock::new(None),
             voicemeeter_observation: RwLock::new(None),
             session_request: RwLock::new(None),
@@ -846,6 +864,8 @@ mod tests {
         assert_eq!(cmd_kind::SET_PARAM, 17);
         assert_eq!(cmd_kind::PROBE_DEVICE, 18);
         assert_eq!(cmd_kind::APPLY_AUDIO_SESSION, 19);
+        assert_eq!(cmd_kind::SET_VOICEMEETER_ENGINE_STATE, 21);
+        assert_eq!(cmd_kind::MIDI_PANIC, 22);
     }
 
     #[test]
@@ -853,6 +873,13 @@ mod tests {
         let cache = DeviceCatalogCache::default();
         assert_eq!(cache.revision, 0);
         assert!(cache.descriptors.is_empty());
+    }
+
+    #[test]
+    fn midi_input_catalog_defaults_to_empty_revision_zero() {
+        let cache = MidiInputCatalogCache::default();
+        assert_eq!(cache.revision, 0);
+        assert!(cache.inputs.is_empty());
     }
 
     /// The cache serde shape IS the EVENT_DEVICE_CATALOG payload and the

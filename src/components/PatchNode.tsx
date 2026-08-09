@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Handle, Position, useStoreApi, useUpdateNodeInternals, type Node, type NodeProps } from "@xyflow/react";
 
 import type { PatchNodeData, ParamDescriptor } from "../types";
-import { PARAM_GRID_SLOTS } from "../types";
+import { MAX_CURATED_PARAMS, MAX_PARAM_PAGES, PARAM_GRID_SLOTS } from "../types";
 import {
   GRAPH_RENAME_SELECTED_EVENT,
   type GraphRenameSelectedEventDetail,
 } from "../app/graphCommands";
+import { requestPluginParams } from "../app/pluginParamRequests";
+import { usePluginParamDiscoveryState } from "../stores/pluginParamDiscoveryStore";
 import {
   clampParamPage,
   filterEligibleNodeParams,
@@ -17,6 +19,7 @@ import {
 } from "../utils/graphUtils";
 
 import { ParamWidget } from "./controls/ParamWidget";
+import { useMidiActivityPulse } from "./useMidiActivityPulse";
 import { parameterStore } from "../stores/parameterStore";
 import { ioMeterStore, type IoMeterDirection, type IoMeterValue } from "../stores/ioMeterStore";
 import {
@@ -33,6 +36,23 @@ const PORT_BASE_CLASS =
 const PLUGIN_FOOTER_PORT_CLASS =
   "group !w-3 !h-3 !min-w-0 !min-h-0 !rounded-none !bg-transparent !border-0 !shadow-none !cursor-pointer !overflow-visible !opacity-100";
 
+const MIDI_PORT_CLASS =
+  "!h-3 !w-3 !rounded-none !border !border-[#ff9f43] !bg-[#0f0e12] !shadow-none !opacity-100 !rotate-45 hover:!bg-[#ff9f43]";
+
+const MIDI_PORT_ANCHOR_CLASS =
+  "group !min-w-0 !min-h-0 !rounded-none !border-0 !bg-transparent !shadow-none !overflow-visible !opacity-100";
+
+const DETAILED_MIDI_PORT_HALF_SIZE = 6;
+const DETAILED_MIDI_PORT_TIP_RADIUS = DETAILED_MIDI_PORT_HALF_SIZE * Math.SQRT2;
+const DETAILED_MIDI_INPUT_HANDLE_LEFT =
+  -1 - DETAILED_MIDI_PORT_TIP_RADIUS;
+/* The MIDI-out anchor hangs off the "out" label rather than the card, so
+   it inherits the label's vertical centre. Clearing the card's 1px border plus
+   the body's 12px px-3 padding puts the diamond's centre back on the card's
+   right edge, with its right tip on React Flow's endpoint. */
+const DETAILED_MIDI_OUTPUT_HANDLE_RIGHT =
+  -1 - 12 - DETAILED_MIDI_PORT_TIP_RADIUS;
+
 function JackInner() {
   return <span className="w-1 h-1 rounded-none bg-[#0f0e12] block pointer-events-none" />;
 }
@@ -47,6 +67,33 @@ function PluginFooterJack({ side }: { side: "left" | "right" }) {
     >
       <JackInner />
     </span>
+  );
+}
+
+/** The diamond is a square rotated 45°, so its tips overhang the span by
+    `halfSize * (√2 - 1)`. `anchorAtTip` insets the span by exactly that much,
+    which lands the near tip — left tip on a left port, right tip on a right
+    one — on the zero-width handle React Flow measures for edge endpoints. */
+function MidiPortVisual({
+  anchorAtTip = false,
+  overview = false,
+  side,
+}: {
+  anchorAtTip?: boolean;
+  overview?: boolean;
+  side: "left" | "right";
+}) {
+  const halfSize = overview ? 8 : 6;
+  const inset = anchorAtTip ? halfSize * (Math.SQRT2 - 1) : -halfSize;
+  return (
+    <span
+      data-midi-port-visual
+      aria-hidden="true"
+      className={`${MIDI_PORT_CLASS} ${anchorAtTip ? "pointer-events-auto" : "pointer-events-none"} absolute top-0 block group-hover:!bg-[#ff9f43] ${
+        overview ? "!h-4 !w-4" : ""
+      }`}
+      style={side === "left" ? { left: `${inset}px` } : { right: `${inset}px` }}
+    />
   );
 }
 
@@ -249,6 +296,44 @@ function EditableNodeLabel({
 }
 
 const OVERVIEW_PORT_CLASS = `${PORT_BASE_CLASS} semantic-node-port !w-4 !h-4 !cursor-default`;
+const OVERVIEW_MIDI_PORT_CLASS = `${MIDI_PORT_CLASS} semantic-node-port !w-4 !h-4 !cursor-default`;
+
+function SemanticAudioPorts({
+  hasInput,
+  hasOutput,
+}: {
+  hasInput: boolean;
+  hasOutput: boolean;
+}) {
+  return (
+    <>
+      {hasInput && (
+        <Handle
+          id="in-stereo"
+          type="target"
+          position={Position.Left}
+          isConnectable={false}
+          className={OVERVIEW_PORT_CLASS}
+          style={{ left: "-8px", top: "50%", transform: "translateY(-50%)" }}
+        >
+          <JackInner />
+        </Handle>
+      )}
+      {hasOutput && (
+        <Handle
+          id="out-stereo"
+          type="source"
+          position={Position.Right}
+          isConnectable={false}
+          className={OVERVIEW_PORT_CLASS}
+          style={{ right: "-8px", top: "50%", transform: "translateY(-50%)" }}
+        >
+          <JackInner />
+        </Handle>
+      )}
+    </>
+  );
+}
 
 function SemanticPluginActions({ id, data }: { id: string; data: PatchNodeData }) {
   const actions = [
@@ -294,11 +379,12 @@ function SemanticPluginActions({ id, data }: { id: string; data: PatchNodeData }
   ];
 
   return (
-    <div
+    <footer
       className="semantic-node-footer semantic-node-actions nodrag nopan"
       role="toolbar"
       aria-label={`plugin controls for ${data.label}`}
     >
+      <SemanticAudioPorts hasInput hasOutput />
       {actions.map((action) => (
         <button
           key={action.id}
@@ -320,7 +406,7 @@ function SemanticPluginActions({ id, data }: { id: string; data: PatchNodeData }
           {action.label}
         </button>
       ))}
-    </div>
+    </footer>
   );
 }
 
@@ -335,8 +421,13 @@ function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
   const status = describeNodeStatus(data);
   const type = nodeTypeLabel(data.type);
   const binding = nodeBindingSummary(data);
-  const hasInput = data.type !== "input";
-  const hasOutput = data.type !== "output";
+  const hasAudioInput = data.type === "plugin" || data.type === "output";
+  const hasAudioOutput = data.type === "plugin" || data.type === "input";
+  const hasMidiOutput = data.type === "midi_input";
+  const hasMidiInput = data.type === "plugin" && data.midiCapabilities?.status === "ready" && data.midiCapabilities.accepts_midi === true;
+  const deviceChannels = data.selectedChannels ?? data.device_binding?.channels ?? [];
+  const receiving = useMidiActivityPulse(data.midiActivity);
+  const overflow = data.midiActivity?.overflow_count ?? 0;
 
   useEffect(() => {
     // The semantic card replaces a differently sized edit card. Refresh once
@@ -353,33 +444,19 @@ function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
       data-overview-node
       data-node-kind={data.type}
       data-binding-invalid={data.bindingError ? "true" : undefined}
-      className={`node-card semantic-node-card relative flex flex-col select-none ${data.bindingError ? "!border-[#ef4444]" : ""}`}
+      className={`node-card semantic-node-card relative select-none ${data.bindingError ? "!border-[#ef4444]" : ""}`}
       role="group"
       aria-label={accessibleNodeLabel(data)}
     >
-      {hasInput && (
+      {hasMidiOutput && (
         <Handle
-          id="in-stereo"
-          type="target"
-          position={Position.Left}
-          isConnectable={false}
-          className={OVERVIEW_PORT_CLASS}
-          style={{ left: "-8px", top: "50%", transform: "translateY(-50%)" }}
-        >
-          <JackInner />
-        </Handle>
-      )}
-      {hasOutput && (
-        <Handle
-          id="out-stereo"
+          id="out-midi"
           type="source"
           position={Position.Right}
           isConnectable={false}
-          className={OVERVIEW_PORT_CLASS}
-          style={{ right: "-8px", top: "50%", transform: "translateY(-50%)" }}
-        >
-          <JackInner />
-        </Handle>
+          className={OVERVIEW_MIDI_PORT_CLASS}
+          style={{ right: "-10px", top: "calc(50% - 8px)", transform: "none" }}
+        />
       )}
       <button
         type="button"
@@ -404,51 +481,311 @@ function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
             zoomToNode(id);
           }
         }}
-        className="node-zoom-summary-button w-full cursor-grab bg-transparent text-left outline-none active:cursor-grabbing"
-      >
+        className="node-zoom-summary-button cursor-grab bg-transparent outline-none active:cursor-grabbing"
+      />
+      <header className="semantic-node-header" data-semantic-node-header>
         <span className="node-zoom-summary-heading">
           <span className="semantic-status-mark" data-status-tone={status.tone} aria-hidden="true" />
           <span className="node-zoom-summary-title">{data.label}</span>
         </span>
+      </header>
+      <section className="semantic-node-body" data-semantic-node-body>
+        {hasMidiInput && (
+          <Handle
+            id="in-midi"
+            type="target"
+            position={Position.Left}
+            isConnectable={false}
+            className={`${MIDI_PORT_ANCHOR_CLASS} semantic-node-port !h-4 !w-4 !cursor-default`}
+            style={{ left: "-2px", top: "calc(50% - 8px)", transform: "none" }}
+            data-semantic-midi-port
+            aria-label="MIDI input"
+          >
+            <MidiPortVisual overview side="left" />
+          </Handle>
+        )}
         <span className="node-zoom-summary-meta">
           <span>{type}</span>
           <span aria-hidden="true">·</span>
           <span className="semantic-status-text" data-status-tone={status.tone}>{status.label}</span>
         </span>
         <span className="node-zoom-summary-binding">{binding}</span>
-      </button>
+      </section>
       {data.type === "plugin" ? (
         <SemanticPluginActions id={id} data={data} />
-      ) : (
-        <div
+      ) : data.type === "input" || data.type === "output" ? (
+        <footer
           data-semantic-node-meter={data.type}
+          data-channel-count={deviceChannels.length}
           className="semantic-node-footer semantic-node-meter"
           role="img"
           aria-label={`${data.label} channel levels`}
         >
+          <SemanticAudioPorts hasInput={hasAudioInput} hasOutput={hasAudioOutput} />
           <DeviceChannelMeters
             direction={data.type === "input" ? "input" : "output"}
-            channels={data.selectedChannels ?? data.device_binding?.channels ?? []}
+            channels={deviceChannels}
           />
-        </div>
+        </footer>
+      ) : (
+        <footer
+          className="semantic-node-footer semantic-node-activity"
+          data-midi-activity={receiving ? "receiving" : "idle"}
+        >
+          <span
+            className={`semantic-node-activity-led ${receiving ? "te-midi-led-live" : "te-midi-led"}`}
+            aria-hidden="true"
+          />
+          {receiving ? "receiving" : "no midi"}
+          {overflow > 0 && <span className="semantic-node-activity-alert">· dropped {overflow}</span>}
+        </footer>
       )}
     </div>
   );
 }
 
-export function PatchNode(props: NodeProps<Node<PatchNodeData>>) {
+function PatchNodeInner(props: NodeProps<Node<PatchNodeData>>) {
   const { tier } = useGraphZoom();
   return tier === "overview" ? <OverviewPatchNode {...props} /> : <DetailedPatchNode {...props} />;
+}
+
+/**
+ * React Flow recreates the dragged node object on every pointer move — new
+ * position, dragging, zIndex, absolute coordinates, measured dimensions — but
+ * this component only consumes `id`, `data`, and `selected`. React Flow's
+ * node wrapper owns transform/position, so a position-blind comparator keeps
+ * the whole node subtree (including catalog-scaled parameter grids) out of
+ * per-move rerenders. `data` is immutable and replaced wholesale on any
+ * meaningful state change, so reference equality is sufficient. Context
+ * changes from useGraphZoom still rerender normally: memo only gates prop
+ * changes, never context updates.
+ */
+export const PatchNode = memo(PatchNodeInner, (prev, next) =>
+  prev.id === next.id &&
+  prev.data === next.data &&
+  prev.selected === next.selected,
+);
+
+/** Ranked suggestions shown when the add/replace popover opens unfiltered. */
+const PARAM_POPOVER_SUGGESTION_LIMIT = 12;
+/** Matching rows shown for a nonempty query (type to narrow further). */
+const PARAM_POPOVER_QUERY_LIMIT = 50;
+
+/**
+ * Add/replace parameter popover anchored under a grid slot. Searches every
+ * eligible descriptor — including non-curated params the auto pages omit —
+ * ranked by the shared curated-first ordering.
+ *
+ * Keyboard model: the input owns focus (combobox + listbox/option semantics,
+ * `aria-activedescendant` tracking); ArrowUp/ArrowDown move the highlighted
+ * row, Enter picks the highlighted (or top) row, Escape closes and returns
+ * focus to the slot that opened the popover.
+ */
+function ParamSearchPopover({
+  listboxId,
+  searchable,
+  totalCount,
+  onPick,
+  onClose,
+}: {
+  listboxId: string;
+  /** Unassigned eligible descriptors, already in curated-first rank order. */
+  searchable: ParamDescriptor[];
+  /** Eligible descriptor count, for the large-catalog placeholder. */
+  totalCount: number;
+  onPick: (param: ParamDescriptor) => void;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [highlightIndex, setHighlightIndex] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const trimmedQuery = query.trim().toLowerCase();
+  const results = useMemo(() => {
+    const pool = trimmedQuery
+      ? searchable.filter((param) => param.title.toLowerCase().includes(trimmedQuery))
+      : searchable;
+    return pool.slice(0, trimmedQuery ? PARAM_POPOVER_QUERY_LIMIT : PARAM_POPOVER_SUGGESTION_LIMIT);
+  }, [searchable, trimmedQuery]);
+
+  useEffect(() => {
+    setHighlightIndex(0);
+  }, [trimmedQuery]);
+
+  useEffect(() => {
+    listRef.current
+      ?.querySelector<HTMLElement>('[data-highlighted="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [highlightIndex, results]);
+
+  const highlighted = results[highlightIndex] ?? results[0];
+
+  return (
+    <div
+      role="dialog"
+      aria-label="add parameter"
+      className="absolute top-full left-1/2 -translate-x-1/2 mt-2 w-48 max-h-64 flex flex-col bg-[#0a090d] border border-[#e5e5e5]/15 rounded-none z-50 py-1 cursor-default"
+      onClick={(event) => { event.stopPropagation(); }}
+      onPointerDown={(event) => { event.stopPropagation(); }}
+      onKeyDown={(event) => { event.stopPropagation(); }}
+    >
+      <div className="px-2 pb-1 border-b border-[#e5e5e5]/10">
+        <input
+          autoFocus
+          role="combobox"
+          aria-expanded="true"
+          aria-controls={listboxId}
+          aria-activedescendant={highlighted ? `${listboxId}-opt-${highlighted.id}` : undefined}
+          aria-label="search parameters"
+          className="w-full bg-[#0f0e12] text-[#f5f5f5] font-mono text-[13px] tracking-[0.08em] px-2 py-1 rounded-none outline-none border border-transparent focus:border-[#ff6600]"
+          placeholder={
+            totalCount > PARAM_POPOVER_SUGGESTION_LIMIT
+              ? `search ${totalCount} parameters…`
+              : "search params…"
+          }
+          value={query}
+          spellCheck={false}
+          onChange={(event) => { setQuery(event.target.value); }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              onClose();
+            } else if (event.key === "ArrowDown") {
+              event.preventDefault();
+              setHighlightIndex((index) => Math.min(index + 1, Math.max(0, results.length - 1)));
+            } else if (event.key === "ArrowUp") {
+              event.preventDefault();
+              setHighlightIndex((index) => Math.max(0, index - 1));
+            } else if (event.key === "Enter") {
+              event.preventDefault();
+              if (highlighted) onPick(highlighted);
+            }
+          }}
+        />
+      </div>
+      <div
+        ref={listRef}
+        role="listbox"
+        id={listboxId}
+        aria-label="parameter suggestions"
+        className="overflow-y-auto flex-1 flex flex-col pt-1"
+      >
+        {results.length === 0 ? (
+          <div className="px-3 py-2 text-[11px] text-[#b2b2b2] font-mono text-center lowercase">no matches</div>
+        ) : (
+          results.map((param, index) => (
+            <div
+              key={param.id}
+              id={`${listboxId}-opt-${param.id}`}
+              role="option"
+              aria-selected={index === highlightIndex}
+              data-highlighted={index === highlightIndex ? "true" : undefined}
+              onMouseMove={() => { setHighlightIndex(index); }}
+              onClick={() => { onPick(param); }}
+              className={`px-3 py-1.5 text-left text-[13px] font-mono transition-colors truncate flex-shrink-0 lowercase tracking-[0.08em] cursor-pointer ${
+                index === highlightIndex
+                  ? "bg-[#ff6600]/10 text-[#f5f5f5]"
+                  : "text-[#b2b2b2] hover:bg-[#ff6600]/10 hover:text-[#f5f5f5]"
+              }`}
+              title={param.title}
+            >
+              {param.title.toLowerCase()}
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Presentation states of the grid-area discovery indicator. */
+type ParamDiscoveryPresentation = "pending" | "error" | "empty" | "idle";
+
+/**
+ * Grid-area status shown while the plugin's descriptor catalog is absent.
+ * It occupies exactly one slot row — the same footprint as the minimal empty
+ * grid — so it introduces no layout shift when the catalog lands, and it is
+ * pointer-transparent (except the error retry) so the card stays draggable
+ * and nothing about the node is blocked or dimmed. Rendered only when no
+ * descriptor exists; live controls are never overlaid.
+ */
+function ParamDiscoveryBlock({
+  presentation,
+  error,
+  nodeLabel,
+  onRetry,
+}: {
+  presentation: ParamDiscoveryPresentation;
+  error?: string;
+  nodeLabel: string;
+  onRetry: () => void;
+}) {
+  return (
+    <div
+      className="pointer-events-none col-span-2 flex h-[104px] w-full items-center justify-center"
+      data-param-discovery={presentation}
+      role={presentation === "error" ? "alert" : "status"}
+    >
+      {presentation === "pending" && (
+        <span className="flex items-center gap-2 font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]">
+          <span className="te-discovery-pulse h-1.5 w-1.5 rounded-none bg-[#ff6600]" aria-hidden="true" />
+          discovering parameters…
+        </span>
+      )}
+      {presentation === "error" && (
+        <span className="flex items-center gap-2 font-mono text-[11px] lowercase tracking-[0.08em]">
+          <span className="text-[#ef4444]" title={error}>parameter discovery failed</span>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              onRetry();
+            }}
+            className="pointer-events-auto nodrag cursor-pointer text-[#ff9f43] transition-colors hover:text-[#f5f5f5] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+            title="Retry parameter discovery"
+            aria-label={`retry parameter discovery for ${nodeLabel}`}
+          >
+            [ retry ]
+          </button>
+        </span>
+      )}
+      {presentation === "empty" && (
+        <span className="font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]">
+          no parameters discovered
+        </span>
+      )}
+      {presentation === "idle" && (
+        <span className="font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]">
+          no parameters yet
+        </span>
+      )}
+    </div>
+  );
 }
 
 function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>>) {
   const isInput = data.type === "input";
   const isOutput = data.type === "output";
+  const isMidiInput = data.type === "midi_input";
   const updateNodeInternals = useUpdateNodeInternals();
   const { selectNode } = useGraphZoom();
+  // Hoisted above the `isMidiInput` branch below so hook order stays stable
+  // across node types; it idles at `false` for everything but MIDI inputs.
+  const receiving = useMidiActivityPulse(data.midiActivity);
   const selectFocusedNode = () => {
     selectNode(id);
   };
+
+  // The node-card aria label is derived purely from `data`, which is
+  // immutable and replaced wholesale on meaningful state changes. Compute it
+  // once per data change and share it across every render branch below.
+  const cardLabel = useMemo(() => accessibleNodeLabel(data), [data]);
+
+  // Async parameter-discovery lifecycle for this node (idle → pending →
+  // ready | error). The store lives outside node data, so a transition
+  // re-renders only this node — and only while the catalog is absent does it
+  // affect what the parameter grid renders.
+  const paramDiscovery = usePluginParamDiscoveryState(id);
 
   const driverName = data.driverName || (data.driverName === "" ? "" : "No device open");
   const hasDevice = data.driverName && data.driverName !== "No ASIO device open" && data.driverName !== "No audio device open" && data.driverName !== "";
@@ -461,27 +798,234 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
   // Keep all hooks unconditional: input/output nodes use the same component.
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
   const [addingAtIndex, setAddingAtIndex] = useState<number | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
+  /** Assigned param IDs whose targeted hydration request was rejected. */
+  const [failedParamIds, setFailedParamIds] = useState<ReadonlySet<number>>(() => new Set());
   const { entering: nodeEntering, onAnimationEnd: onNodeAnimationEnd } = useNodeEntrance();
 
-  // Hydrate parameter store with current values from descriptors
-  useEffect(() => {
-    if (data.params) {
-      for (const p of data.params) {
-        parameterStore.hydrate(`${id}:${p.id}`, p.currentValueNormalized);
-      }
-    }
-  }, [id, data.params]);
+  /** The element that opened the add/replace popover; Escape returns focus here. */
+  const popoverOriginRef = useRef<HTMLElement | null>(null);
+  /** Assigned IDs this node already asked the engine to deep-hydrate. */
+  const hydrationRequestedRef = useRef<Set<number>>(new Set());
 
+  // Descriptor-driven parameter pipeline. The engine-event lane keeps
+  // `data.params` referentially stable across value-only updates (live values
+  // flow through parameterStore), so keying these memos on descriptor
+  // identity recomputes them only on real descriptor events — never per
+  // knob move.
+  const paramsById = useMemo(() => {
+    const map = new Map<number, ParamDescriptor>();
+    for (const param of data.params ?? []) map.set(param.id, param);
+    return map;
+  }, [data.params]);
+
+  // Eligible params via shared helper (must match App addParamPage counts),
+  // in the shared curated-first ordering.
+  const orderedParams = useMemo(
+    () => prioritizeCommonNodeParams(filterEligibleNodeParams(data.params)),
+    [data.params],
+  );
+  const eligibleCount = orderedParams.length;
+
+  // User pageCount (when set) floors total pages above pure param-derived count;
+  // the shared helper enforces the hard five-page cap.
+  const totalPages = resolveTotalParamPages(eligibleCount, data.pageCount);
+  // Clamp restored/out-of-range currentPage (e.g. 4/1 after pageCount shrink).
+  const currentPage = clampParamPage(data.currentPage, totalPages);
+
+  // Canonical page-aware map (legacy flat paramGrid → page 0).
+  const paramPages = useMemo(
+    () => normalizeParamPages(data.paramPages, data.paramGrid),
+    [data.paramPages, data.paramGrid],
+  );
+  const pageGrid = useMemo(
+    () => getParamPageGrid(paramPages, currentPage),
+    [paramPages, currentPage],
+  );
+  // null page → auto; explicit grid (incl. all -1) → configured/cleared, not auto.
+  const isPageConfigured = pageGrid !== null;
+
+  // Auto-populated baseline for the current page when user hasn't configured it.
+  const autoPageParams = useMemo(
+    () => orderedParams.slice(
+      currentPage * PARAM_GRID_SLOTS,
+      currentPage * PARAM_GRID_SLOTS + PARAM_GRID_SLOTS,
+    ),
+    [orderedParams, currentPage],
+  );
+
+  const currentGrid = useMemo(() => {
+    if (pageGrid) return pageGrid;
+    const ids: number[] = Array(PARAM_GRID_SLOTS).fill(-1);
+    for (let i = 0; i < PARAM_GRID_SLOTS; i += 1) {
+      const param = autoPageParams[i];
+      if (param) ids[i] = param.id;
+    }
+    return ids;
+  }, [pageGrid, autoPageParams]);
+
+  const gridSlots = useMemo(() => {
+    const slots: (ParamDescriptor | null)[] = Array(PARAM_GRID_SLOTS).fill(null);
+    for (let i = 0; i < PARAM_GRID_SLOTS; i += 1) {
+      const paramId = currentGrid[i];
+      if (paramId !== -1) slots[i] = paramsById.get(paramId) ?? null;
+    }
+    return slots;
+  }, [currentGrid, paramsById]);
+
+  // In normal mode, keep the grid's leading empty slots (they preserve the
+  // user's column/row placement) but remove empty rows after the last active
+  // slot. Configuration mode intentionally shows the complete grid so every
+  // slot remains available for editing. The calculation is row-based and does
+  // not depend on which column contains the last active parameter.
+  const visibleSlotCount = useMemo(() => {
+    if (data.configureMode) return PARAM_GRID_SLOTS;
+    const lastActiveRow = gridSlots.reduce((lastRow, slot, index) => {
+      return slot ? Math.max(lastRow, Math.floor(index / 2)) : lastRow;
+    }, -1);
+    return Math.max(2, (lastActiveRow + 1) * 2);
+  }, [data.configureMode, gridSlots]);
+
+  // A parameter may only be assigned once across the entire node, not once
+  // per page. Include both explicitly configured pages and auto-populated
+  // pages so the add-parameter menu cannot create cross-page duplicates.
+  const assignedParamIds = useMemo(() => {
+    const assigned = new Set<number>();
+    for (let page = 0; page < totalPages; page += 1) {
+      const configuredPage = getParamPageGrid(paramPages, page);
+      if (configuredPage !== null) {
+        for (const paramId of configuredPage) {
+          if (paramId !== -1) assigned.add(paramId);
+        }
+        continue;
+      }
+      const autoParams = orderedParams.slice(
+        page * PARAM_GRID_SLOTS,
+        page * PARAM_GRID_SLOTS + PARAM_GRID_SLOTS,
+      );
+      for (const param of autoParams) assigned.add(param.id);
+    }
+    return assigned;
+  }, [totalPages, paramPages, orderedParams]);
+
+  // Popover source: every eligible descriptor not assigned anywhere, in
+  // curated-first rank order. Search deliberately includes the non-curated
+  // params the auto pages omit once the curated cap is reached.
+  const searchableParams = useMemo(
+    () => orderedParams.filter((param) => !assignedParamIds.has(param.id)),
+    [orderedParams, assignedParamIds],
+  );
+
+  const allSlotsUsed = assignedParamIds.size >= MAX_CURATED_PARAMS;
+
+  // What actually renders in the grid (occupancy + visible rows), used as the
+  // geometry trigger for handle re-measurement — never live descriptor values.
+  const slotSignature = useMemo(() => {
+    const slotIds = gridSlots.map((slot) => slot?.id ?? -1).join(",");
+    return `${visibleSlotCount}|${slotIds}`;
+  }, [gridSlots, visibleSlotCount]);
+
+  // Hydrate parameter store with current values from descriptors. Value-only
+  // updates must never re-walk the list: the key covers stable descriptor
+  // metadata (IDs + deep-hydration flags) and changes only on descriptor
+  // events, so this stays an initial-hydration step.
+  const paramsHydrationKey = useMemo(() => {
+    if (!data.params) return "";
+    return data.params.map((param) => `${param.id}${param.isHydrated ? "h" : ""}`).join("|");
+  }, [data.params]);
+
+  useEffect(() => {
+    if (!data.params) return;
+    for (const param of data.params) {
+      parameterStore.hydrate(`${id}:${param.id}`, param.currentValueNormalized);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- gated by metadata key, not array identity
+  }, [id, paramsHydrationKey]);
+
+  // Cancel any in-flight drag and close the popover when the grid context
+  // (mode, page, assignments) changes under the gesture.
   useEffect(() => {
     setDraggedIndex(null);
-  }, [data.configureMode, data.currentPage, data.paramGrid, data.paramPages, data.params]);
+    setAddingAtIndex(null);
+  }, [data.configureMode, currentPage, paramPages, currentGrid]);
 
-  // Handles on plugin nodes are positioned relative to the node's rendered
-  // height. Re-measure them whenever dynamic node content changes so React
-  // Flow does not keep using endpoint coordinates from the previous layout.
+  // Assigned slots whose descriptors are still partial get one targeted
+  // hydration request (e.g. a restored layout referencing params the
+  // lightweight discovery pass has not detailed yet), so configured grids do
+  // not stall on placeholders. requestPluginParams dedupes per node.
   useEffect(() => {
-    updateNodeInternals(id);
+    const missing = currentGrid.filter((paramId) => {
+      if (paramId === -1 || hydrationRequestedRef.current.has(paramId)) return false;
+      const descriptor = paramsById.get(paramId);
+      return !!descriptor && !descriptor.isHydrated;
+    });
+    if (missing.length === 0) return;
+    for (const paramId of missing) hydrationRequestedRef.current.add(paramId);
+    void requestPluginParams(id, missing).catch(() => {
+      for (const paramId of missing) hydrationRequestedRef.current.delete(paramId);
+      setFailedParamIds((current) => {
+        const next = new Set(current);
+        for (const paramId of missing) next.add(paramId);
+        return next;
+      });
+    });
+  }, [id, currentGrid, paramsById]);
+
+  // Native discovery runs after the accepting invoke has resolved. Its typed
+  // async failure therefore arrives through the lifecycle store, not the
+  // Promise catch above. Convert every partial slot owned by that failed job
+  // into a retry state and release local in-flight markers.
+  useEffect(() => {
+    if (paramDiscovery.status !== "error" || hydrationRequestedRef.current.size === 0) return;
+    const failed: number[] = [];
+    for (const paramId of Array.from(hydrationRequestedRef.current)) {
+      const descriptor = paramsById.get(paramId);
+      if (assignedParamIds.has(paramId) && descriptor && !descriptor.isHydrated) {
+        failed.push(paramId);
+      }
+      hydrationRequestedRef.current.delete(paramId);
+    }
+    if (failed.length === 0) return;
+    setFailedParamIds((current) => {
+      const next = new Set(current);
+      for (const paramId of failed) next.add(paramId);
+      return next;
+    });
+  }, [paramDiscovery.status, assignedParamIds, paramsById]);
+
+  // Local request markers are scoped to an assignment and its current
+  // descriptor. Successful hydration, removal, and catalog invalidation all
+  // make that bookkeeping obsolete; clearing it permits a replacement plugin
+  // that reuses the same partial ParamID to issue a fresh request.
+  useEffect(() => {
+    for (const paramId of Array.from(hydrationRequestedRef.current)) {
+      const descriptor = paramsById.get(paramId);
+      if (!assignedParamIds.has(paramId) || !descriptor || descriptor.isHydrated) {
+        hydrationRequestedRef.current.delete(paramId);
+      }
+    }
+  }, [assignedParamIds, paramsById]);
+
+  // Drop failure markers once the slot is emptied, the id leaves the node, or
+  // a retry lands (descriptor becomes hydrated).
+  useEffect(() => {
+    if (failedParamIds.size === 0) return;
+    let changed = false;
+    const next = new Set<number>();
+    for (const paramId of failedParamIds) {
+      const descriptor = paramsById.get(paramId);
+      const stillFailed =
+        assignedParamIds.has(paramId) && descriptor != null && !descriptor.isHydrated;
+      if (stillFailed) next.add(paramId);
+      else changed = true;
+    }
+    if (changed) setFailedParamIds(next);
+  }, [failedParamIds, assignedParamIds, paramsById]);
+
+  // Handles are positioned relative to the node's rendered height. Re-measure
+  // once on the next frame — and only for geometry/membership inputs (page,
+  // configure, collapsed, rendered slot signature, MIDI capability, channel
+  // membership) — never for live descriptor values.
+  useEffect(() => {
     const frame = window.requestAnimationFrame(() => updateNodeInternals(id));
     return () => window.cancelAnimationFrame(frame);
   }, [
@@ -490,15 +1034,129 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
     nodeEntering,
     data.collapsed,
     data.configureMode,
-    data.currentPage,
+    currentPage,
     data.pageCount,
-    data.paramGrid,
-    data.paramPages,
-    data.params,
-    data.driverName,
-    data.portType,
+    slotSignature,
     data.selectedChannels,
+    data.midiCapabilities?.status,
+    data.midiCapabilities?.accepts_midi,
   ]);
+
+  if (isMidiInput) {
+    const bound = data.midi_binding;
+    const status = data.midiStatus === "connected"
+      ? "connected"
+      : data.midiStatus === "opening" || data.midiStatus === "reconnecting"
+        ? "opening"
+        : data.midiStatus === "error"
+          ? "error"
+          : "missing";
+    const inputs = data.midiInputs ?? [];
+    const boundInCatalog = inputs.some((input) => input.identifier === bound?.identifier);
+    const overflow = data.midiActivity?.overflow_count ?? 0;
+    return (
+      <div
+        className="node-card relative flex w-[300px] select-none flex-col"
+        data-node-kind="midi_input"
+        role="group"
+        aria-label={cardLabel}
+        onFocusCapture={selectFocusedNode}
+      >
+        <div className="node-header flex items-center gap-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] px-3 py-2 cursor-grab active:cursor-grabbing">
+          <span className="h-2 w-2 rotate-45 border border-[#ff9f43] bg-[#0f0e12]" aria-hidden="true" />
+          <EditableNodeLabel label={data.label} nodeId={id} selected={!!selected} commandRename onRename={(label) => data.onRename?.(id, label)} />
+        </div>
+        <div className="flex flex-col gap-3 px-3 py-3 font-mono text-[11px]">
+          <label className="nodrag flex flex-col gap-1 text-[#b2b2b2]">
+            source
+            <select
+              aria-label={`midi source for ${data.label}`}
+              value={bound?.identifier ?? ""}
+              onChange={(event) => {
+                const input = inputs.find((candidate) => candidate.identifier === event.target.value);
+                if (input) data.onMidiBindingChange?.(id, input);
+              }}
+              className="nowheel h-8 w-full border border-[#e5e5e5]/20 bg-[#0f0e12] px-2 text-[11px] text-[#f5f5f5] outline-none focus:border-[#ff6600]"
+            >
+              {bound && !boundInCatalog && (
+                <option value={bound.identifier}>{bound.name} [ missing ]</option>
+              )}
+              {inputs.map((input) => (
+                <option key={input.identifier} value={input.identifier}>
+                  {input.name}{input.available ? "" : " [ unavailable ]"}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div>
+            <span className="block text-[#b2b2b2]">status</span>
+            <span className="flex items-center gap-2">
+              <span data-midi-source-status={`[ ${status} ]`} className={status === "connected" ? "text-[#00ff66]" : status === "error" ? "text-[#ef4444]" : "text-[#ff9f43]"}>
+                [ {status} ]
+              </span>
+              {data.midiErrorCode && <span className="text-[#ef4444]">{data.midiErrorCode}</span>}
+              {/* The receiving light rides the status row rather than owning a
+                  section of its own: it answers a follow-up to "connected"
+                  ("...and is anything actually coming through?"), and the two
+                  are read together. */}
+              <span
+                className="ml-auto flex items-center gap-1.5 text-[#8f8f94]"
+                data-midi-activity={receiving ? "receiving" : "idle"}
+              >
+                <span
+                  className={`h-1.5 w-1.5 ${receiving ? "te-midi-led-live bg-[#ff6600]" : "te-midi-led bg-[#4a4a52]"}`}
+                  aria-hidden="true"
+                />
+                {receiving ? "rx" : "idle"}
+              </span>
+            </span>
+          </div>
+          {/* Overflow only means something when it happens: the ring buffer
+              filled and queued notes were dropped. A permanent "overflow: 0"
+              is noise, so this line stays absent until there is a real loss to
+              report. `useEngineEvents` also toasts on the transition. */}
+          {overflow > 0 && (
+            <p role="alert" data-midi-overflow={overflow} className="text-[#ef4444]">
+              dropped {overflow} message{overflow === 1 ? "" : "s"}
+            </p>
+          )}
+          {/* Screen readers get the state change without the visual row. */}
+          <span className="sr-only" aria-live="polite" data-midi-activity-text>
+            {receiving ? "receiving midi" : "no midi"}
+          </span>
+          <div className="relative flex items-center justify-between border-t border-[#e5e5e5]/10 pt-2">
+            <button
+              type="button"
+              className="nodrag text-[#b2b2b2] hover:text-[#ff9f43] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+              onClick={() => data.onMidiPanic?.({ kind: "source", identifier: bound?.identifier, node_id: id })}
+            >
+              [ panic ]
+            </button>
+            {/* The port hangs off the label so it tracks the label's baseline
+                row; the negative right offset walks it back out to the card edge. */}
+            <span className="relative flex items-center text-[#f5f5f5]" data-midi-output-label>
+              out
+              <Handle
+                id="out-midi"
+                type="source"
+                position={Position.Right}
+                className={`${MIDI_PORT_ANCHOR_CLASS} !h-3 !w-0`}
+                style={{
+                  right: `${DETAILED_MIDI_OUTPUT_HANDLE_RIGHT}px`,
+                  top: "calc(50% - 6px)",
+                  transform: "none",
+                }}
+                data-midi-output-port
+                aria-label="MIDI output"
+              >
+                <MidiPortVisual anchorAtTip side="right" />
+              </Handle>
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (isInput) {
     return (
@@ -507,7 +1165,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
         data-node-kind="input"
         data-binding-invalid={data.bindingError ? "true" : undefined}
         role="group"
-        aria-label={accessibleNodeLabel(data)}
+        aria-label={cardLabel}
         onFocusCapture={selectFocusedNode}
       >
         <div data-node-detail>
@@ -570,7 +1228,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
         data-node-kind="output"
         data-binding-invalid={data.bindingError ? "true" : undefined}
         role="group"
-        aria-label={accessibleNodeLabel(data)}
+        aria-label={cardLabel}
         onFocusCapture={selectFocusedNode}
       >
         <div data-node-detail>
@@ -653,87 +1311,38 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
   }
   // Otherwise it stays gray (unrouted, not bypassed, not muted)
 
-  // Eligible params via shared helper (must match App addParamPage counts).
-  const eligibleParams = filterEligibleNodeParams(data.params);
-  const orderedParams = prioritizeCommonNodeParams(eligibleParams);
-
-  // User pageCount (when set) floors total pages above pure param-derived count.
-  const totalPages = resolveTotalParamPages(orderedParams.length, data.pageCount);
-  // Clamp restored/out-of-range currentPage (e.g. 4/1 after pageCount shrink).
-  const currentPage = clampParamPage(data.currentPage, totalPages);
-
-  // Canonical page-aware map (legacy flat paramGrid → page 0).
-  const paramPages = normalizeParamPages(data.paramPages, data.paramGrid);
-  const pageGrid = getParamPageGrid(paramPages, currentPage);
-
-  const gridSlots: (ParamDescriptor | null)[] = Array(PARAM_GRID_SLOTS).fill(null);
-
-  // Auto-populated baseline for the current page when user hasn't configured it.
-  const autoGridIds: number[] = Array(PARAM_GRID_SLOTS).fill(-1);
-  const pageParams = orderedParams.slice(currentPage * PARAM_GRID_SLOTS, currentPage * PARAM_GRID_SLOTS + PARAM_GRID_SLOTS);
-  for (let i = 0; i < PARAM_GRID_SLOTS; i++) {
-    if (pageParams[i]) autoGridIds[i] = pageParams[i].id;
-  }
-
-  // null page → auto; explicit grid (incl. all -1) → configured/cleared, not auto.
-  const isPageConfigured = pageGrid !== null;
-  const currentGrid = isPageConfigured ? pageGrid! : autoGridIds;
-
-
-  if (isPageConfigured) {
-    for (let i = 0; i < PARAM_GRID_SLOTS; i++) {
-      const paramId = pageGrid![i];
-      if (paramId !== undefined && paramId !== -1) {
-        const found = (data.params || []).find((p) => p.id === paramId);
-        gridSlots[i] = found || null;
-      }
-    }
-  } else {
-    for (let i = 0; i < PARAM_GRID_SLOTS; i++) {
-      gridSlots[i] = pageParams[i] || null;
-    }
-  }
-
-  // In normal mode, keep the grid's leading empty slots (they preserve the
-  // user's column/row placement) but remove empty rows after the last active
-  // slot. Configuration mode intentionally shows the complete grid so every
-  // slot remains available for editing. The calculation is row-based and does
-  // not depend on which column contains the last active parameter.
-  const lastActiveRow = data.configureMode
-    ? Math.ceil(PARAM_GRID_SLOTS / 2) - 1
-    : gridSlots.reduce((lastRow, slot, index) => {
-        return slot ? Math.max(lastRow, Math.floor(index / 2)) : lastRow;
-      }, -1);
-  const visibleSlotCount = data.configureMode
-    ? PARAM_GRID_SLOTS
-    : Math.max(2, (lastActiveRow + 1) * 2);
-
-  // A parameter may only be assigned once across the entire node, not once
-  // per page. Include both explicitly configured pages and auto-populated
-  // pages so the add-parameter menu cannot create cross-page duplicates.
-  const assignedParamIds = new Set<number>();
-  for (let page = 0; page < totalPages; page++) {
-    const configuredPage = getParamPageGrid(paramPages, page);
-    if (configuredPage !== null) {
-      for (const paramId of configuredPage) {
-        if (paramId !== -1) assignedParamIds.add(paramId);
-      }
-      continue;
-    }
-
-    const autoPageParams = orderedParams.slice(
-      page * PARAM_GRID_SLOTS,
-      page * PARAM_GRID_SLOTS + PARAM_GRID_SLOTS,
-    );
-    for (const param of autoPageParams) {
-      assignedParamIds.add(param.id);
-    }
-  }
-
-  const availableParams = eligibleParams.filter((p) => !assignedParamIds.has(p.id));
-
   const commitGrid = (nextGrid: number[]) => {
     data.onUpdateParamGrid?.(id, currentPage, nextGrid);
+  };
+
+  const openParamPopover = (slotIndex: number, origin: HTMLElement | null) => {
+    popoverOriginRef.current = origin;
+    setAddingAtIndex(slotIndex);
+  };
+
+  const closeParamPopover = () => {
+    setAddingAtIndex(null);
+    popoverOriginRef.current?.focus();
+    popoverOriginRef.current = null;
+  };
+
+  /** Ask the engine to deep-hydrate one assigned param; failures stay local. */
+  const requestHydration = (paramId: number) => {
+    setFailedParamIds((current) => {
+      if (!current.has(paramId)) return current;
+      const next = new Set(current);
+      next.delete(paramId);
+      return next;
+    });
+    hydrationRequestedRef.current.add(paramId);
+    void requestPluginParams(id, [paramId]).catch(() => {
+      hydrationRequestedRef.current.delete(paramId);
+      setFailedParamIds((current) => {
+        const next = new Set(current);
+        next.add(paramId);
+        return next;
+      });
+    });
   };
 
   const handleDragStart = (e: React.DragEvent, index: number) => {
@@ -777,11 +1386,54 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
     commitGrid(nextGrid);
   };
 
-  const handleAddParam = (slotIndex: number, paramId: number) => {
+  // Occupies the slot immediately (even before deep metadata lands), then
+  // asks the engine to hydrate partial descriptors; the slot renders a
+  // placeholder until the descriptor event completes it.
+  const handleAddParam = (slotIndex: number, param: ParamDescriptor) => {
     const nextGrid = [...currentGrid];
-    nextGrid[slotIndex] = paramId;
+    nextGrid[slotIndex] = param.id;
     commitGrid(nextGrid);
-    setAddingAtIndex(null);
+    closeParamPopover();
+    if (!param.isHydrated) requestHydration(param.id);
+  };
+
+  // Per-page reset: only offered for explicitly configured pages; auto pages
+  // have nothing to reset. `null` writes the page back to auto-population.
+  const handleResetPage = () => {
+    data.onUpdateParamGrid?.(id, currentPage, null);
+  };
+
+  // Configure-mode status line: explains the curated cap and why no further
+  // adds are possible when every slot is occupied.
+  const configureNote = allSlotsUsed && addingAtIndex === null
+    ? `all ${MAX_CURATED_PARAMS} slots in use — remove one first`
+    : eligibleCount > MAX_CURATED_PARAMS
+      ? `top ${MAX_CURATED_PARAMS} of ${eligibleCount} shown`
+      : "";
+
+  // Discovery indicator: rendered only while the descriptor catalog is absent
+  // entirely. Once any descriptor exists, the grid below renders unchanged —
+  // even if targeted hydration is still pending or failed — so live controls
+  // are never overlaid. `idle` before the first request keeps the card from
+  // reading hollow without claiming discovery has started; an empty catalog
+  // that already landed reads as the empty state even if the lifecycle store
+  // has not been marked ready yet.
+  const hasDescriptors = !!data.params && data.params.length > 0;
+  const discoveryPresentation: ParamDiscoveryPresentation | null = hasDescriptors
+    ? null
+    : paramDiscovery.status === "error"
+      ? "error"
+      : paramDiscovery.status === "pending"
+        ? "pending"
+        : paramDiscovery.status === "ready" || data.params
+          ? "empty"
+          : "idle";
+
+  // Retry re-issues the base catalog request; the request coordinator cleared
+  // its in-flight markers on the failure, so this always sends a new invoke
+  // and flips the lifecycle back to pending synchronously.
+  const retryParamDiscovery = () => {
+    void requestPluginParams(id).catch(() => {});
   };
 
   const onCommitParam = (paramId: number, valueNorm: number) => {
@@ -791,7 +1443,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
 
   return (
     <div
-      className={`node-card w-[400px] flex flex-col select-none relative transition-colors duration-200 ${
+      className={`node-card edit-plugin-card w-[400px] flex flex-col select-none relative transition-colors duration-200 ${
         nodeEntering ? "node-entering" : ""
       } ${
         data.configureMode
@@ -800,15 +1452,43 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
       }`}
       onAnimationEnd={onNodeAnimationEnd}
       role="group"
-      aria-label={accessibleNodeLabel(data)}
+      aria-label={cardLabel}
       onFocusCapture={selectFocusedNode}
+      data-edit-plugin-card
     >
-      <div data-node-detail>
+      {data.midiCapabilities?.status === "ready" && data.midiCapabilities.accepts_midi === true && (
+        <>
+          <Handle
+            id="in-midi"
+            type="target"
+            position={Position.Left}
+            className={`${MIDI_PORT_ANCHOR_CLASS} !h-3 !w-0`}
+            style={{ left: `${DETAILED_MIDI_INPUT_HANDLE_LEFT}px`, top: "calc(50% - 6px)", transform: "none" }}
+            data-edit-plugin-midi-port
+            aria-label="MIDI input"
+          >
+            <MidiPortVisual anchorAtTip side="left" />
+          </Handle>
+          {!data.configureMode && (
+            <span
+              className="pointer-events-none absolute left-2 top-1/2 z-10 -translate-y-1/2 font-mono text-[9px] tracking-[0.08em] text-[#ff9f43]"
+              data-edit-plugin-midi-label
+              aria-hidden="true"
+            >
+              MIDI
+            </span>
+          )}
+        </>
+      )}
+      <div className="edit-plugin-layout" data-node-detail data-edit-plugin-layout>
         {addingAtIndex !== null && data.configureMode && (
-          <div className="fixed inset-0 z-40 nodrag" onClick={() => { setAddingAtIndex(null); setSearchQuery(""); }} />
+          <div className="fixed inset-0 z-40 nodrag" onClick={closeParamPopover} />
         )}
 
-      <div className="node-header flex items-center gap-3 px-3 py-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing">
+      <div
+        className="node-header edit-plugin-header flex items-center gap-3 px-3 py-2 border-b border-[#e5e5e5]/10 bg-[#0a090d] cursor-grab active:cursor-grabbing"
+        data-edit-plugin-header
+      >
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <div
             className="te-led w-3 h-3 rounded-none flex-shrink-0"
@@ -816,6 +1496,12 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
             aria-label={isMuted ? "Muted" : isBypassed ? "Bypassed" : isRouted ? "Active" : "Disconnected"}
           />
           <EditableNodeLabel label={data.label} nodeId={id} selected={!!selected} commandRename onRename={(label) => data.onRename?.(id, label)} />
+          {data.midiCapabilities?.status === "pending" && (
+            <span className="shrink-0 font-mono text-[9px] text-[#b2b2b2]">[ midi pending ]</span>
+          )}
+          {data.midiCapabilities?.status === "error" && (
+            <span className="shrink-0 font-mono text-[9px] text-[#ef4444]" title={data.midiCapabilities.error}>[ midi error ]</span>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center justify-end gap-2.5 nodrag">
@@ -877,9 +1563,17 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
       </div>
 
       {/* Body (~140px) */}
-      <div className="flex-1 flex flex-col">
+      <div className="edit-plugin-body flex flex-col" data-edit-plugin-body>
         <div className="grid grid-cols-2 gap-x-4 gap-y-3 p-4 place-items-center">
-          {gridSlots.slice(0, visibleSlotCount).map((slot, index) => {
+          {discoveryPresentation && (
+            <ParamDiscoveryBlock
+              presentation={discoveryPresentation}
+              error={paramDiscovery.error}
+              nodeLabel={data.label}
+              onRetry={retryParamDiscovery}
+            />
+          )}
+          {!discoveryPresentation && gridSlots.slice(0, visibleSlotCount).map((slot, index) => {
             if (slot) {
               return (
                   <div
@@ -898,22 +1592,81 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                     }`}
                   >
                     {data.configureMode && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleRemove(index);
-                        }}
-                        className="absolute top-1 right-1 font-mono text-[13px] text-[#b2b2b2] hover:text-[#ef4444] bg-[#0a090d] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-                        title="Remove Parameter"
-                      >
-                        [ × ]
-                      </button>
+                      <>
+                        {/* Configure-only replacement: opens the same popover
+                            for this slot, so an occupied slot never requires a
+                            forced remove-then-add two-step. */}
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (addingAtIndex !== index) {
+                              openParamPopover(index, e.currentTarget);
+                            }
+                          }}
+                          className="absolute top-1 left-1 font-mono text-[13px] text-[#b2b2b2] hover:text-[#ff9f43] bg-[#0a090d] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                          title="Replace Parameter"
+                          aria-label={`replace ${slot.title}`}
+                        >
+                          [ r ]
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRemove(index);
+                          }}
+                          className="absolute top-1 right-1 font-mono text-[13px] text-[#b2b2b2] hover:text-[#ef4444] bg-[#0a090d] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                          title="Remove Parameter"
+                          aria-label={`remove ${slot.title}`}
+                        >
+                          [ × ]
+                        </button>
+                      </>
                     )}
-                    <ParamWidget
-                      nodeId={id}
-                      param={slot}
-                      onCommit={(v) => onCommitParam(slot.id, v)}
-                    />
+                    {slot.isHydrated ? (
+                      <ParamWidget
+                        nodeId={id}
+                        param={slot}
+                        onCommit={(v) => onCommitParam(slot.id, v)}
+                      />
+                    ) : failedParamIds.has(slot.id) ? (
+                      // Assignment is preserved; only the metadata request
+                      // failed, so offer a local retry instead of a widget on
+                      // incomplete metadata.
+                      <div
+                        className="flex flex-col items-center gap-1 font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]"
+                        data-param-slot-status="unavailable"
+                      >
+                        <span>parameter unavailable</span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            requestHydration(slot.id);
+                          }}
+                          className="nodrag text-[#ff9f43] hover:text-[#f5f5f5] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                          title="Retry loading this parameter"
+                          aria-label={`retry loading ${slot.title}`}
+                        >
+                          [ retry ]
+                        </button>
+                      </div>
+                    ) : (
+                      <span
+                        className="font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]"
+                        data-param-slot-status="loading"
+                      >
+                        loading parameter…
+                      </span>
+                    )}
+                    {addingAtIndex === index && data.configureMode && (
+                      <ParamSearchPopover
+                        listboxId={`param-popover-${id}-${index}`}
+                        searchable={searchableParams}
+                        totalCount={eligibleCount}
+                        onPick={(param) => handleAddParam(index, param)}
+                        onClose={closeParamPopover}
+                      />
+                    )}
                   </div>
               );
             } else {
@@ -921,17 +1674,28 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                 <div
                   key={`slot-${index}-empty`}
                   draggable={data.configureMode}
+                  role={data.configureMode ? "button" : undefined}
+                  tabIndex={data.configureMode ? 0 : undefined}
+                  aria-label={data.configureMode ? `add parameter to slot ${index + 1}` : undefined}
                   onDragStart={(e) => handleDragStart(e, index)}
                   onDragEnd={handleDragEnd}
                   onDragOver={handleDragOver}
                   onDrop={(e) => handleDrop(e, index)}
-                  onClick={data.configureMode ? () => {
+                  onClick={data.configureMode ? (e) => {
                     if (addingAtIndex !== index) {
-                      setSearchQuery("");
-                      setAddingAtIndex(index);
+                      openParamPopover(index, e.currentTarget);
                     }
                   } : undefined}
-                  className={`w-full h-[104px] flex flex-col items-center justify-center rounded-none transition-[border-color,background-color,opacity] duration-150 nodrag relative ${
+                  onKeyDown={data.configureMode ? (e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (addingAtIndex !== index) {
+                        openParamPopover(index, e.currentTarget);
+                      }
+                    }
+                  } : undefined}
+                  className={`w-full h-[104px] flex flex-col items-center justify-center rounded-none transition-[border-color,background-color,opacity] duration-150 nodrag relative focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
                     data.configureMode
                       ? "border border-dashed border-[#ff6600] bg-[#ff6600]/5 hover:bg-[#ff6600]/10 cursor-pointer text-[#ff6600]"
                       : "invisible"
@@ -944,54 +1708,54 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                     <span className="font-mono text-[13px] leading-none pointer-events-none">[ + ]</span>
                     <span className="text-[11px] font-mono mt-1 lowercase tracking-[0.08em] pointer-events-none">add</span>
                   </>}
-                  
-                  {addingAtIndex === index && (
-                    <div className="absolute top-full left-1/2 -translate-x-1/2 mt-2 w-48 max-h-64 flex flex-col bg-[#0a090d] border border-[#e5e5e5]/15 rounded-none z-50 py-1 cursor-default">
-                      <div className="px-2 pb-1 border-b border-[#e5e5e5]/10">
-                        <input
-                          autoFocus
-                          className="w-full bg-[#0f0e12] text-[#f5f5f5] font-mono text-[13px] tracking-[0.08em] px-2 py-1 rounded-none outline-none border border-transparent focus:border-[#ff6600]"
-                          placeholder="search params..."
-                          value={searchQuery}
-                          onChange={(e) => { setSearchQuery(e.target.value); }}
-                          onClick={(e) => { e.stopPropagation(); }}
-                        />
-                      </div>
-                      <div className="overflow-y-auto flex-1 flex flex-col pt-1">
-                        {(() => {
-                           const filtered = availableParams.filter(p => p.title.toLowerCase().includes(searchQuery.toLowerCase()));
-                           if (filtered.length === 0) return <div className="px-3 py-2 text-[11px] text-[#b2b2b2] font-mono text-center lowercase">no matches</div>;
-                           // Limit rendering to 100 items to keep the DOM snappy, user can type to narrow down
-                            return filtered.slice(0, 100).map(p => (
-                              <button
-                                key={p.id}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleAddParam(index, p.id);
-                                  setSearchQuery("");
-                                }}
-                                className="px-3 py-1.5 text-left text-[13px] font-mono text-[#b2b2b2] hover:bg-[#ff6600]/10 hover:text-[#f5f5f5] transition-colors truncate flex-shrink-0 lowercase tracking-[0.08em] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-                                title={p.title}
-                              >
-                                {p.title.toLowerCase()}
-                              </button>
-                            ))
-                        })()}
-                      </div>
-                    </div>
+
+                  {addingAtIndex === index && data.configureMode && (
+                    <ParamSearchPopover
+                      listboxId={`param-popover-${id}-${index}`}
+                      searchable={searchableParams}
+                      totalCount={eligibleCount}
+                      onPick={(param) => handleAddParam(index, param)}
+                      onClose={closeParamPopover}
+                    />
                   )}
                 </div>
               );
             }
           })}
         </div>
+
+        {/* Configure-mode status row: curated-cap note / full-grid explanation
+            on the left, per-page reset on the right. Rendered in the body so
+            the 32px footer and 400px card width stay untouched. */}
+        {data.configureMode && (configureNote !== "" || isPageConfigured) && (
+          <div
+            className="flex items-center justify-between gap-3 px-4 pb-3 font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]"
+            data-edit-plugin-status
+          >
+            <span className="min-w-0 truncate" aria-live="polite">
+              {configureNote}
+            </span>
+            {isPageConfigured && (
+              <button
+                type="button"
+                onClick={handleResetPage}
+                className="nodrag shrink-0 text-[#b2b2b2] hover:text-[#ff6600] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                title="Reset this page to the plugin's top parameters"
+                aria-label={`reset parameter page ${currentPage + 1} to auto`}
+              >
+                [ reset ]
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Footer (32px) — 3 sections: pagination | cfg (centered) | sample count.
          px-8 (32px) padding clears the absolutely-positioned "in"/"out" port labels. */}
       <div
-        className="relative h-[32px] flex items-center justify-between px-8 border-t border-[#e5e5e5]/10 bg-[#0a090d]"
+        className="edit-plugin-footer relative h-[32px] flex items-center justify-between px-8 border-t border-[#e5e5e5]/10 bg-[#0a090d]"
         data-plugin-footer
+        data-edit-plugin-footer
       >
         {/* Each handle owns an inward hit area while its visible jack is
             centered on React Flow's side endpoint at the footer boundary. */}
@@ -1017,7 +1781,10 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
         >
           <PluginFooterJack side="right" />
         </Handle>
-        <div className="pointer-events-none absolute right-[10px] top-1/2 -translate-y-1/2 font-mono text-[11px] lowercase tracking-[0.1em] text-[#b2b2b2]">
+        <div
+          className="pointer-events-none absolute right-[10px] top-1/2 -translate-y-1/2 font-mono text-[11px] lowercase tracking-[0.1em] text-[#b2b2b2]"
+          data-plugin-output-label
+        >
           out
         </div>
 
@@ -1036,10 +1803,15 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                     disabled={currentPage === 0}
                     className="font-mono text-[13px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#f5f5f5] disabled:opacity-30 disabled:pointer-events-none cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                     title="Previous Page"
+                    aria-label={`previous parameter page for ${data.label}`}
                   >
                     ◀
                   </button>
-                  <span className="font-mono text-[13px] tracking-[0.08em] select-none text-[#b2b2b2] whitespace-nowrap">
+                  <span
+                    role="status"
+                    aria-label={`parameter page ${currentPage + 1} of ${totalPages}`}
+                    className="font-mono text-[13px] tracking-[0.08em] select-none text-[#b2b2b2] whitespace-nowrap"
+                  >
                     <span className="text-[#ff6600] font-semibold">{currentPage + 1}</span>/{totalPages}
                   </span>
                   <button
@@ -1051,21 +1823,30 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                     disabled={currentPage === totalPages - 1}
                     className="font-mono text-[13px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#f5f5f5] disabled:opacity-30 disabled:pointer-events-none cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                     title="Next Page"
+                    aria-label={`next parameter page for ${data.label}`}
                   >
                     ▶
                   </button>
                 </>
               )}
               {totalPages === 1 && data.configureMode && (
-                <span className="font-mono text-[13px] tracking-[0.08em] select-none text-[#b2b2b2] whitespace-nowrap">
+                <span
+                  role="status"
+                  aria-label="parameter page 1 of 1"
+                  className="font-mono text-[13px] tracking-[0.08em] select-none text-[#b2b2b2] whitespace-nowrap"
+                >
                   <span className="text-[#ff6600] font-semibold">1</span>/1
                 </span>
               )}
               {data.configureMode && (
+                // Stays visible at the five-page cap; only its affordance and
+                // copy change so the limit is explained, not hidden.
                 <button
                   onClick={() => data.onAddParamPage?.(id)}
-                  className="font-mono text-[13px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#ff6600] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
-                  title="Add Page"
+                  disabled={totalPages >= MAX_PARAM_PAGES}
+                  aria-disabled={totalPages >= MAX_PARAM_PAGES ? "true" : undefined}
+                  className="font-mono text-[13px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#ff6600] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] disabled:opacity-30 disabled:pointer-events-none"
+                  title={totalPages >= MAX_PARAM_PAGES ? "maximum of 5 pages" : "Add Page"}
                   aria-label="Add parameter page"
                 >
                   [ + ]
@@ -1075,10 +1856,11 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           )}
         </div>
 
-        {/* Center: Configure button */}
-        <div className="flex-1 flex justify-center nodrag">
+        {/* Center against the full footer, independent of asymmetric side controls. */}
+        <div className="absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 justify-center nodrag">
           <button
             onClick={() => data.onToggleConfigure?.(id)}
+            data-plugin-configure-button
             className={`font-mono text-[13px] tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
               data.configureMode
                 ? "text-[#ff6600]"
@@ -1092,7 +1874,10 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
         {/* Right: sample latency */}
         <div className="flex justify-end shrink-0">
           {data.latency !== undefined && data.latency > 0 && (
-            <span className="font-mono text-[11px] tracking-[0.08em] text-[#b2b2b2] select-none whitespace-nowrap">
+            <span
+              className="edit-plugin-latency font-mono text-[11px] tracking-[0.08em] text-[#b2b2b2] select-none whitespace-nowrap"
+              data-plugin-latency
+            >
               {data.latency} smp
             </span>
           )}

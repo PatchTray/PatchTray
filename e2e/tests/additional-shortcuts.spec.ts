@@ -633,6 +633,8 @@ type MockParamDescriptor = {
   currentValuePlain: string;
   isModulated: boolean;
   modDepth: number;
+  isCurated: boolean;
+  isHydrated: boolean;
 };
 
 function knobParam(id: number, title: string): MockParamDescriptor {
@@ -653,6 +655,8 @@ function knobParam(id: number, title: string): MockParamDescriptor {
     currentValuePlain: "0.50",
     isModulated: false,
     modDepth: 0,
+    isCurated: false,
+    isHydrated: true,
   };
 }
 
@@ -675,7 +679,7 @@ test("PageUp/PageDown flip parameter pages and stay suppressed on focused knobs"
   });
 
   const indicator = (page: Page, text: string) =>
-    node(page, "preset-plugin-a").getByText(text, { exact: true });
+    page.getByText(text, { exact: true });
 
   await expect(indicator(page, "1/3")).toBeVisible();
 
