@@ -22,6 +22,7 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
+use tauri::Emitter;
 use tauri_plugin_autostart::ManagerExt;
 
 /// The launch argument the autostart plugin appends to the HKCU Run entry.
@@ -773,7 +774,11 @@ pub fn set_plugin_state(
 /// `hydrate_param_ids` is optional: when provided, those parameter IDs receive
 /// expensive detail work (discrete options, taper probes, plain text) in
 /// addition to the curated top-N. Tauri JS callers pass `hydrateParamIds`
-/// (camelCase is mapped to the snake_case argument automatically).
+/// (camelCase is mapped to the snake_case argument automatically). Hydration
+/// callers also pass the complete `pluginGeneration` / `catalogRevision`
+/// identity learned from the catalog snapshot; base requests may omit both.
+/// Frontend catalog requests pass a canonical decimal `requestToken`, forwarded
+/// as `request_token`; it remains optional for native and older callers.
 const MAX_PLUGIN_PARAM_NODE_ID_BYTES: usize = 128;
 const MAX_PLUGIN_PARAM_HYDRATE_IDS: usize = 128;
 
@@ -795,19 +800,113 @@ fn validate_plugin_param_hydrate_ids(ids: Option<&[u32]>) -> Result<(), String> 
     Ok(())
 }
 
+fn validate_plugin_param_request_token(request_token: Option<&str>) -> Result<(), String> {
+    let Some(token) = request_token else {
+        // Optional for native/older callers; the frontend catalog coordinator
+        // supplies it for the pre-identity lifecycle guard.
+        return Ok(());
+    };
+    let parsed = token
+        .parse::<u64>()
+        .map_err(|_| "get_plugin_params: request_token must be a decimal u64 string".to_string())?;
+    if parsed == 0 || token != parsed.to_string() {
+        return Err(
+            "get_plugin_params: request_token must be a canonical non-zero decimal u64 string"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_plugin_param_identity(
+    plugin_generation: Option<&str>,
+    catalog_revision: Option<u64>,
+    has_hydration: bool,
+) -> Result<(), String> {
+    match (plugin_generation, catalog_revision) {
+        (None, None) if has_hydration => Err(
+            "get_plugin_params: hydration requires plugin_generation and catalog_revision"
+                .to_string(),
+        ),
+        (None, None) => Ok(()),
+        (Some(generation), Some(revision)) => {
+            let parsed = generation.parse::<u64>().map_err(|_| {
+                "get_plugin_params: plugin_generation must be a decimal u64 string".to_string()
+            })?;
+            if parsed == 0 || generation != parsed.to_string() {
+                return Err(
+                    "get_plugin_params: plugin_generation must be a canonical non-zero decimal u64 string"
+                        .to_string(),
+                );
+            }
+            if revision == 0 {
+                return Err(
+                    "get_plugin_params: catalog_revision must be greater than zero".to_string(),
+                );
+            }
+            Ok(())
+        }
+        _ => Err(
+            "get_plugin_params: plugin_generation and catalog_revision must be provided together"
+                .to_string(),
+        ),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct PluginParamsRequestPayload<'a> {
+    node_id: &'a str,
+    hydrate_param_ids: &'a [u32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin_generation: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_revision: Option<u64>,
+}
+
+fn plugin_params_request_payload(
+    node_id: &str,
+    hydrate_param_ids: Option<&[u32]>,
+    request_token: Option<&str>,
+    plugin_generation: Option<&str>,
+    catalog_revision: Option<u64>,
+) -> Result<String, String> {
+    validate_plugin_param_node_id(node_id)?;
+    validate_plugin_param_hydrate_ids(hydrate_param_ids)?;
+    validate_plugin_param_request_token(request_token)?;
+    let hydrate_param_ids = hydrate_param_ids.unwrap_or_default();
+    validate_plugin_param_identity(
+        plugin_generation,
+        catalog_revision,
+        !hydrate_param_ids.is_empty(),
+    )?;
+    serde_json::to_string(&PluginParamsRequestPayload {
+        node_id,
+        hydrate_param_ids,
+        request_token,
+        plugin_generation,
+        catalog_revision,
+    })
+    .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub fn get_plugin_params(
     node_id: String,
     hydrate_param_ids: Option<Vec<u32>>,
+    request_token: Option<String>,
+    plugin_generation: Option<String>,
+    catalog_revision: Option<u64>,
     state: tauri::State<'_, EngineState>,
 ) -> Result<(), String> {
-    validate_plugin_param_node_id(&node_id)?;
-    validate_plugin_param_hydrate_ids(hydrate_param_ids.as_deref())?;
-    let payload = serde_json::json!({
-        "node_id": node_id,
-        "hydrate_param_ids": hydrate_param_ids.unwrap_or_default(),
-    })
-    .to_string();
+    let payload = plugin_params_request_payload(
+        &node_id,
+        hydrate_param_ids.as_deref(),
+        request_token.as_deref(),
+        plugin_generation.as_deref(),
+        catalog_revision,
+    )?;
     state::enqueue_engine_command(&state, cmd_kind::GET_PLUGIN_PARAMS, payload)
 }
 
@@ -1974,6 +2073,66 @@ fn filter_plugin_states(
 pub struct LoadPresetResult {
     pub graph: String,
     pub apply_error: Option<serde_json::Value>,
+    pub session_applied: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PresetLoadPreview<'a> {
+    name: &'a str,
+    graph: &'a str,
+    request_token: &'a str,
+}
+
+fn validate_preset_load_request_token(request_token: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(token) = request_token else {
+        return Ok(None);
+    };
+    let parsed = token.parse::<u64>().map_err(|_| {
+        "load_preset: request_token must be a canonical non-zero decimal u64 string".to_string()
+    })?;
+    if parsed == 0 || token != parsed.to_string() {
+        return Err(
+            "load_preset: request_token must be a canonical non-zero decimal u64 string"
+                .to_string(),
+        );
+    }
+    Ok(Some(parsed))
+}
+
+fn begin_preset_load_intent(
+    latest: &std::sync::Mutex<u64>,
+    request_token: Option<u64>,
+) -> Result<bool, String> {
+    let Some(request_token) = request_token else {
+        return Ok(true);
+    };
+    let mut latest = latest.lock().map_err(|error| error.to_string())?;
+    if request_token < *latest {
+        return Ok(false);
+    }
+    *latest = request_token;
+    Ok(true)
+}
+
+fn preset_load_intent_is_current(
+    latest: &std::sync::Mutex<u64>,
+    request_token: Option<u64>,
+) -> Result<bool, String> {
+    let Some(request_token) = request_token else {
+        return Ok(true);
+    };
+    latest
+        .lock()
+        .map(|latest| *latest == request_token)
+        .map_err(|error| error.to_string())
+}
+
+fn preset_load_superseded_error() -> String {
+    serde_json::json!({
+        "code": "preset_load_superseded",
+        "message": "a newer preset selection superseded this load"
+    })
+    .to_string()
 }
 
 fn plugin_apply_error(error: &str) -> Option<serde_json::Value> {
@@ -1992,11 +2151,17 @@ fn plugin_apply_error(error: &str) -> Option<serde_json::Value> {
 #[tauri::command]
 pub async fn load_preset(
     name: String,
+    request_token: Option<String>,
+    app: tauri::AppHandle,
     state: tauri::State<'_, EngineState>,
     license: tauri::State<'_, AppLicenseState>,
     settings: tauri::State<'_, AppSettingsState>,
 ) -> Result<LoadPresetResult, String> {
     presets::validate_preset_name(&name)?;
+    let request_token_value = validate_preset_load_request_token(request_token.as_deref())?;
+    if !begin_preset_load_intent(&settings.preset_load_intent, request_token_value)? {
+        return Err(preset_load_superseded_error());
+    }
     let trimmed_name = name.trim().to_string();
     let is_pro = state::has_pro_license(&license);
 
@@ -2030,36 +2195,84 @@ pub async fn load_preset(
         .map_err(|e| e.to_string())?
         .as_ref()
         .map(|request| (**request).clone());
-    let mut apply_error = None;
-    if let Some(request) = prepare_loaded_preset(graph, current_request, is_pro)? {
+    let prepared_request = prepare_loaded_preset(graph, current_request, is_pro)?;
+    let capabilities = if let Some(request) = prepared_request.as_ref() {
         let request_catalog_id = session_catalog_id(&request.device);
-        let capabilities = state
+        state
             .device_capabilities
             .read()
             .map_err(|e| e.to_string())?
             .as_ref()
             .filter(|value| value.catalog_id == request_catalog_id)
-            .cloned();
+            .cloned()
+    } else {
+        None
+    };
+    if let Some(request) = prepared_request.as_ref() {
+        // `apply_authorized_session` repeats this gate, but the preview must
+        // never expose a graph that would fail the complete device-aware gate.
+        graph_policy::authorize_session_graph(&request.graph, is_pro, capabilities.as_ref())?;
+    }
+    if !preset_load_intent_is_current(&settings.preset_load_intent, request_token_value)? {
+        return Err(preset_load_superseded_error());
+    }
+    if let Some(request_token) = request_token.as_deref() {
+        // Preview delivery is opportunistic. The result envelope remains the
+        // recovery path if the webview is not listening or event delivery fails.
+        let _ = app.emit(
+            "preset-load-preview",
+            PresetLoadPreview {
+                name: &trimmed_name,
+                graph: &migrated_content,
+                request_token,
+            },
+        );
+    }
+
+    let mut apply_error = None;
+    let mut session_applied = false;
+    if let Some(request) = prepared_request {
         // Await the complete native transaction. A plug-in preflight failure
         // is the one soft failure: the preset remains selected and its graph
         // is returned so the canvas can hydrate disabled/quarantined nodes.
         // Device, authorization, enqueue, and native apply failures remain
         // hard errors and do not update active_preset.
-        if let Err(error) =
-            state::apply_authorized_session(&state, &license, request, capabilities.as_ref(), false)
-                .await
+        match state::apply_authorized_session(
+            &state,
+            &license,
+            request,
+            capabilities.as_ref(),
+            false,
+        )
+        .await
         {
-            apply_error = Some(plugin_apply_error(&error).ok_or(error)?);
+            Ok(()) => session_applied = true,
+            Err(error) => apply_error = Some(plugin_apply_error(&error).ok_or(error)?),
         }
     }
     // Reached only after native commit (or when no session apply was needed):
     // keep active_preset in sync on load for consistency.
-    record_active_preset(&settings, &trimmed_name);
+    if let Some(request_token_value) = request_token_value {
+        // Linearize the latest-intent check with persistence. A newer load can
+        // either supersede us before this lock or begin after this committed
+        // write; it can never be overwritten by an older completion.
+        let latest = settings
+            .preset_load_intent
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if *latest != request_token_value {
+            return Err(preset_load_superseded_error());
+        }
+        record_active_preset(&settings, &trimmed_name);
+    } else {
+        record_active_preset(&settings, &trimmed_name);
+    }
     // Return the in-memory migration to the canvas. The source file is not
     // rewritten; only the next explicit save emits schema v3.
     Ok(LoadPresetResult {
         graph: migrated_content,
         apply_error,
+        session_applied,
     })
 }
 
@@ -3185,6 +3398,70 @@ mod tests {
     }
 
     #[test]
+    fn plugin_param_base_request_omits_unknown_identity() {
+        let payload = plugin_params_request_payload("plugin-a", None, Some("7"), None, None)
+            .expect("base request accepted");
+        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(value["node_id"], "plugin-a");
+        assert_eq!(value["hydrate_param_ids"], serde_json::json!([]));
+        assert_eq!(value["request_token"], "7");
+        assert!(value.get("plugin_generation").is_none());
+        assert!(value.get("catalog_revision").is_none());
+    }
+
+    #[test]
+    fn plugin_param_request_token_is_optional_but_must_be_canonical_nonzero_u64() {
+        plugin_params_request_payload("plugin-a", None, None, None, None)
+            .expect("legacy native caller may omit the token");
+        for token in ["", "0", "01", "-1", "18446744073709551616"] {
+            assert!(
+                plugin_params_request_payload("plugin-a", None, Some(token), None, None,).is_err()
+            );
+        }
+        let maximum = plugin_params_request_payload(
+            "plugin-a",
+            None,
+            Some("18446744073709551615"),
+            None,
+            None,
+        )
+        .expect("u64 maximum accepted");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&maximum).unwrap()["request_token"],
+            "18446744073709551615"
+        );
+    }
+
+    #[test]
+    fn plugin_param_hydration_forwards_a_complete_snake_case_identity() {
+        let payload = plugin_params_request_payload(
+            "plugin-a",
+            Some(&[7, 9]),
+            Some("8"),
+            Some("18446744073709551615"),
+            Some(3),
+        )
+        .expect("identified hydration accepted");
+        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(value["hydrate_param_ids"], serde_json::json!([7, 9]));
+        assert_eq!(value["request_token"], "8");
+        assert_eq!(value["plugin_generation"], "18446744073709551615");
+        assert_eq!(value["catalog_revision"], 3);
+    }
+
+    #[test]
+    fn plugin_param_hydration_rejects_missing_or_malformed_identity() {
+        for result in [
+            plugin_params_request_payload("plugin-a", Some(&[7]), Some("9"), None, None),
+            plugin_params_request_payload("plugin-a", Some(&[7]), Some("9"), Some("42"), None),
+            plugin_params_request_payload("plugin-a", Some(&[7]), Some("9"), Some("042"), Some(3)),
+            plugin_params_request_payload("plugin-a", Some(&[7]), Some("9"), Some("42"), Some(0)),
+        ] {
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
     fn unavailable_save_ids_are_intersected_with_authorized_ui_plugins() {
         let graph = serde_json::json!({
             "nodes": [
@@ -3413,9 +3690,37 @@ mod tests {
         let value = serde_json::to_value(LoadPresetResult {
             graph: "{\"nodes\":[]}".to_string(),
             apply_error: Some(serde_json::json!({"code":"plugin_quarantined"})),
+            session_applied: true,
         })
         .unwrap();
         assert_eq!(value["graph"], "{\"nodes\":[]}");
         assert_eq!(value["apply_error"]["code"], "plugin_quarantined");
+        assert_eq!(value["session_applied"], true);
+    }
+
+    #[test]
+    fn preset_load_preview_serializes_and_validates_its_token() {
+        let value = serde_json::to_value(PresetLoadPreview {
+            name: "Live",
+            graph: "{\"nodes\":[]}",
+            request_token: "42",
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"name":"Live","graph":"{\"nodes\":[]}","request_token":"42"})
+        );
+        assert!(validate_preset_load_request_token(None).is_ok());
+        assert!(validate_preset_load_request_token(Some("42")).is_ok());
+        for invalid in ["", "0", "01", "-1", "18446744073709551616"] {
+            assert!(validate_preset_load_request_token(Some(invalid)).is_err());
+        }
+
+        let latest = std::sync::Mutex::new(0);
+        assert!(begin_preset_load_intent(&latest, Some(1)).unwrap());
+        assert!(preset_load_intent_is_current(&latest, Some(1)).unwrap());
+        assert!(begin_preset_load_intent(&latest, Some(2)).unwrap());
+        assert!(!preset_load_intent_is_current(&latest, Some(1)).unwrap());
+        assert!(!begin_preset_load_intent(&latest, Some(1)).unwrap());
     }
 }

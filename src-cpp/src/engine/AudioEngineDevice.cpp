@@ -1340,7 +1340,17 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
     // legitimately report generation zero.
     auto transaction = std::make_shared<ApplyTransaction>();
     transaction->request_id = request_id;
-    register_in_flight_apply(transaction);
+    if (register_in_flight_apply(transaction)) {
+        ApplyResult result;
+        result.status = ApplyResultStatus::failed;
+        result.active_session_available =
+            audio_callback_registered.load(std::memory_order_acquire);
+        result.error_code = apply_result_code::kApplyCancelled;
+        result.error_message =
+            "apply cancelled before native transaction registration";
+        complete_apply_once(transaction, std::move(result));
+        return;
+    }
 
     const auto parsed = juce::JSON::parse(juce::String(payload));
     auto* root = parsed.getDynamicObject();

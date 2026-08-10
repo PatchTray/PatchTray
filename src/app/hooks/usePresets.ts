@@ -15,7 +15,7 @@ import type { ToastOptions } from "../../components/AppToast";
 import type { IpcErrorInfo } from "../../audio/deviceCatalog";
 import { FREE_TIER_PRESET_UPSELL_MESSAGE } from "../../constants";
 import { meterStore } from "../../stores/meterStore";
-import { parameterStore } from "../../stores/parameterStore";
+import { getPluginParamCatalogParams } from "../../stores/pluginParamCatalogStore";
 import type { AppSettings, DeviceAffinity, PatchNodeData } from "../../types";
 import { MAX_PARAM_PAGES } from "../../types";
 import {
@@ -44,10 +44,43 @@ type ShowChoice = (
   options: ChoiceDialogOptions | string,
 ) => Promise<"confirm" | "secondary" | "cancel">;
 
+const MAX_UINT64 = 18446744073709551615n;
+
 export interface PresetLoadResult {
   graph: string;
   apply_error?: IpcErrorInfo | null;
+  session_applied?: boolean;
 }
+
+interface PresetLoadPreview {
+  name: string;
+  graph: string;
+  request_token: string;
+}
+
+type PresetMigrationState = {
+  presetName: string;
+  report: ParamPageOverflowReport;
+} | null;
+
+type PresetCanvasSnapshot = {
+  nodes: Node<PatchNodeData>[];
+  edges: Edge[];
+  selectedPreset: string;
+  baselineFingerprint: string | null;
+  paramsDirty: boolean;
+  migrationReport: PresetMigrationState;
+};
+
+type ActivePresetLoad = {
+  token: string;
+  name: string;
+  rollback: PresetCanvasSnapshot;
+  previewGraph?: string;
+  restoredNodes?: Node<PatchNodeData>[];
+  restoredEdges?: Edge[];
+  migrationReport?: PresetMigrationState;
+};
 
 /**
  * Distinct nonnegative param IDs assigned in a node's normalized pages
@@ -70,11 +103,20 @@ type UsePresetsOptions = PresetDirtyRefs & {
   nodes: Node<PatchNodeData>[];
   edges: Edge[];
   nodesRef: MutableRefObject<Node<PatchNodeData>[]>;
+  edgesRef: MutableRefObject<Edge[]>;
   settingsRef: MutableRefObject<AppSettings>;
+  presetLoadInProgressRef: MutableRefObject<number>;
   setNodes: Dispatch<SetStateAction<Node<PatchNodeData>[]>>;
   setEdges: Dispatch<SetStateAction<Edge[]>>;
   currentDeviceAffinity: DeviceAffinity | undefined;
   prepareLoadedNodes: (nodes: Node<PatchNodeData>[]) => Node<PatchNodeData>[];
+  recordPresetSessionApplied: (
+    nodes: Node<PatchNodeData>[],
+    edges: Edge[],
+    affinity: DeviceAffinity | undefined,
+  ) => void;
+  beginPresetSessionTransition: () => void;
+  requestSessionSync: () => void;
   onPluginApplyError: (info: IpcErrorInfo) => void;
   flushPendingParams: () => Promise<void>;
   showDialogAlert: ShowAlert;
@@ -93,11 +135,16 @@ export function usePresets({
   nodes,
   edges,
   nodesRef,
+  edgesRef,
   settingsRef,
+  presetLoadInProgressRef,
   setNodes,
   setEdges,
   currentDeviceAffinity,
   prepareLoadedNodes,
+  recordPresetSessionApplied,
+  beginPresetSessionTransition,
+  requestSessionSync,
   onPluginApplyError,
   flushPendingParams,
   baselineFingerprintRef,
@@ -116,6 +163,11 @@ export function usePresets({
   const [selectedPreset, setSelectedPreset] = useState("");
   const [presetLoadedEpoch, setPresetLoadedEpoch] = useState(0);
   const didAutoloadPreset = useRef(false);
+  const nextPresetLoadTokenRef = useRef(1n);
+  const activePresetLoadRef = useRef<ActivePresetLoad | null>(null);
+  const sessionSyncAfterPresetLoadsRef = useRef(true);
+  const previewListenerReadyRef = useRef<Promise<void> | null>(null);
+  const handlePresetPreviewRef = useRef<(preview: PresetLoadPreview) => void>(() => {});
   /**
    * Transient migration report for the currently loaded preset whose raw
    * content exceeded the hard five-page model (inspectParamPageOverflow ran
@@ -123,12 +175,99 @@ export function usePresets({
    * still derives from that preset; cleared on blank/new preset and after a
    * successful save.
    */
-  const migrationReportRef = useRef<{ presetName: string; report: ParamPageOverflowReport } | null>(null);
+  const migrationReportRef = useRef<PresetMigrationState>(null);
 
   useEffect(() => {
     baselineFingerprintRef.current ??= presetFingerprint(nodes, edges, currentDeviceAffinity);
     // This intentionally captures only the initial canvas.
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const installPresetGraph = useCallback((transition: ActivePresetLoad, graph: string) => {
+    const active = activePresetLoadRef.current;
+    if (active?.token !== transition.token || active.name !== transition.name) return;
+    if (transition.previewGraph === graph && transition.restoredNodes && transition.restoredEdges) return;
+
+    // Inspect before graphToFlow truncates pages beyond the supported limit.
+    const overflow = inspectParamPageOverflow(graph);
+    const migrationReport: PresetMigrationState = overflow.declaredPages > MAX_PARAM_PAGES
+      ? { presetName: transition.name, report: overflow }
+      : null;
+    const restored = graphToFlow(graph);
+    const restoredNodes = prepareLoadedNodes(restored.nodes);
+
+    // Pending must be visible to the external stores before React paints the
+    // incoming nodes, otherwise the first frame briefly renders empty controls.
+    resetPluginParamRequestState();
+    stagePresetParamRequests(restoredNodes.flatMap((node) =>
+      node.data.type === "plugin"
+        ? [{ nodeId: node.id, hydrateParamIds: manualParamIdsForNode(node) }]
+        : [],
+    ));
+
+    transition.previewGraph = graph;
+    transition.restoredNodes = restoredNodes;
+    transition.restoredEdges = restored.edges;
+    transition.migrationReport = migrationReport;
+    migrationReportRef.current = migrationReport;
+    nodesRef.current = restoredNodes;
+    edgesRef.current = restored.edges;
+    baselineFingerprintRef.current = presetFingerprint(
+      restoredNodes,
+      restored.edges,
+      currentDeviceAffinity,
+    );
+    paramsDirtyRef.current = false;
+    setNodes(restoredNodes);
+    setEdges(restored.edges);
+    // Frame and history-reset the selected canvas now, not after plug-in load.
+    setPresetLoadedEpoch((epoch) => epoch + 1);
+  }, [
+    baselineFingerprintRef,
+    currentDeviceAffinity,
+    edgesRef,
+    nodesRef,
+    paramsDirtyRef,
+    prepareLoadedNodes,
+    setEdges,
+    setNodes,
+  ]);
+
+  handlePresetPreviewRef.current = (preview) => {
+    const active = activePresetLoadRef.current;
+    if (
+      !active ||
+      preview.request_token !== active.token ||
+      preview.name !== active.name ||
+      typeof preview.graph !== "string"
+    ) return;
+    try {
+      installPresetGraph(active, preview.graph);
+    } catch (error) {
+      // The result-bearing command remains authoritative and will surface the
+      // same invalid graph through its normal error path.
+      console.error("Failed to install preset preview:", error);
+    }
+  };
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const ready = listen<PresetLoadPreview>("preset-load-preview", (event) => {
+      handlePresetPreviewRef.current(event.payload);
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch((error) => {
+      // Final load_preset results still install the graph if event delivery is
+      // unavailable, preserving compatibility and failure recovery.
+      console.error("Failed to listen for preset previews:", error);
+    });
+    previewListenerReadyRef.current = ready;
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   const isPresetDirty = useCallback(() =>
@@ -140,16 +279,16 @@ export function usePresets({
   [baselineFingerprintRef, currentDeviceAffinity, edges, nodes, paramsDirtyRef]);
 
   const clearCanvasToBlank = useCallback(() => {
+    activePresetLoadRef.current = null;
     // A blank canvas must not carry over per-node request knowledge; restored
     // nodes with reused IDs would otherwise skip metadata requests.
-    resetPluginParamRequestState();
     nodes.forEach((node) => {
       if (node.data.type !== "plugin") return;
-      node.data.params?.forEach((parameter) => {
-        parameterStore.remove(`${node.id}:${parameter.id}`);
+      getPluginParamCatalogParams(node.id).forEach((parameter) => {
         meterStore.unsubscribe(`${node.id}:${parameter.id}`);
       });
     });
+    resetPluginParamRequestState();
     const keepFirst = (kind: "input" | "output", position: FlowPosition) => {
       const node = nodes.find((candidate) => candidate.data.type === kind);
       if (!node) return [];
@@ -169,6 +308,8 @@ export function usePresets({
       ...keepFirst("input", { x: 50, y: 180 }),
       ...keepFirst("output", { x: 820, y: 180 }),
     ];
+    nodesRef.current = blankNodes;
+    edgesRef.current = [];
     setNodes(blankNodes);
     setEdges([]);
     baselineFingerprintRef.current = presetFingerprint(blankNodes, [], currentDeviceAffinity);
@@ -176,89 +317,173 @@ export function usePresets({
     // Blank/new preset state must not inherit the previous preset's migration warning.
     migrationReportRef.current = null;
     setPresetLoadedEpoch((epoch) => epoch + 1);
-  }, [baselineFingerprintRef, currentDeviceAffinity, nodes, paramsDirtyRef, setEdges, setNodes]);
-
-  const applyLoadedPreset = useCallback(async (name: string) => {
-    suppressParamDirtyRef.current = true;
-    if (suppressParamDirtyTimeoutRef.current !== undefined) {
-      window.clearTimeout(suppressParamDirtyTimeoutRef.current);
-      suppressParamDirtyTimeoutRef.current = undefined;
-    }
-    // Snapshot the apply-complete epoch before the load await: if it moves
-    // while load_preset is in flight (live session), the kind-2 handler has
-    // already run and the staged flush below must happen immediately.
-    const applyEpochBeforeLoad = getPluginParamApplyEpoch();
-    const loaded = await invoke<PresetLoadResult>("load_preset", { name });
-    if (!loaded || typeof loaded.graph !== "string") {
-      throw new Error("preset load returned an invalid graph recovery envelope");
-    }
-    const preset = loaded.graph;
-    // Inspect the RAW preset string BEFORE graphToFlow truncates it: pages
-    // beyond five are dropped in memory, but the source file is never
-    // rewritten on load. The report keys the migration warning to this preset
-    // until it is saved or the canvas is reset.
-    const overflow = inspectParamPageOverflow(preset);
-    migrationReportRef.current =
-      overflow.declaredPages > MAX_PARAM_PAGES
-        ? { presetName: name, report: overflow }
-        : null;
-    // Stale catalog/hydration knowledge must not suppress requests for reused
-    // or restored node IDs after the whole graph is replaced.
-    resetPluginParamRequestState();
-    const restored = graphToFlow(preset);
-    const restoredNodes = prepareLoadedNodes(restored.nodes);
-    nodesRef.current = restoredNodes;
-    setNodes(restoredNodes);
-    setEdges(restored.edges);
-    if (loaded.apply_error) {
-      // Hydration comes first so the shared error handler can mark the exact
-      // recovered node while every preset node and edge remains on canvas.
-      onPluginApplyError(loaded.apply_error);
-      showToast(
-        `preset "${name.toLowerCase()}" was restored to the canvas, but the unsafe plugin was not activated. ${loaded.apply_error.message}`,
-        { type: "warning" },
-      );
-    }
-    // Preset loads issue ZERO get_plugin_params invokes before the engine
-    // confirms the graph apply; stage the requests instead and flush them on
-    // the kind-2 apply-complete signal (or right now if that signal already
-    // arrived while load_preset was awaited).
-    const stagedEntries: Array<{ nodeId: string; hydrateParamIds?: number[] }> = [];
-    for (const node of restoredNodes) {
-      if (node.data.type !== "plugin") continue;
-      // Manual grid assignments survive via native deep hydration: request
-      // them explicitly so preserved controls get full display metadata.
-      stagedEntries.push({ nodeId: node.id, hydrateParamIds: manualParamIdsForNode(node) });
-    }
-    stagePresetParamRequests(stagedEntries);
-    if (getPluginParamApplyEpoch() !== applyEpochBeforeLoad) {
-      try {
-        await flushStagedPresetParamRequests();
-      } catch (error) {
-        console.error("Preset plugin metadata refresh failed:", error);
-      }
-    }
-    baselineFingerprintRef.current = presetFingerprint(restoredNodes, restored.edges, currentDeviceAffinity);
-    paramsDirtyRef.current = false;
-    if (migrationReportRef.current) {
-      const { report } = migrationReportRef.current;
-      showToast(
-        `preset "${name.toLowerCase()}" has ${report.declaredPages} pages; layout is limited to ${MAX_PARAM_PAGES} pages. review before saving.`,
-        { type: "warning" },
-      );
-    }
-    suppressParamDirtyTimeoutRef.current = window.setTimeout(() => {
-      suppressParamDirtyRef.current = false;
-      suppressParamDirtyTimeoutRef.current = undefined;
-    }, 2000);
-    setPresetLoadedEpoch((epoch) => epoch + 1);
   }, [
     baselineFingerprintRef,
     currentDeviceAffinity,
+    edgesRef,
+    nodes,
+    nodesRef,
+    paramsDirtyRef,
+    setEdges,
+    setNodes,
+  ]);
+
+  const applyLoadedPreset = useCallback(async (name: string, previousSelectedPreset: string) => {
+    if (nextPresetLoadTokenRef.current > MAX_UINT64) {
+      throw new Error("preset load request token space exhausted");
+    }
+    const token = nextPresetLoadTokenRef.current.toString();
+    nextPresetLoadTokenRef.current += 1n;
+    beginPresetSessionTransition();
+    // Latest selection wins this shared terminal decision. An older load that
+    // settles last must not re-enable automatic sync after the current preset
+    // ended in a terminal plug-in preflight failure.
+    sessionSyncAfterPresetLoadsRef.current = true;
+    const precedingTransition = activePresetLoadRef.current;
+    const transition: ActivePresetLoad = {
+      token,
+      name,
+      // Rapid selections share the last non-preview rollback point. A stale
+      // failed load can therefore never restore another provisional canvas.
+      rollback: precedingTransition?.rollback ?? {
+        nodes: nodesRef.current,
+        edges: edgesRef.current,
+        selectedPreset: previousSelectedPreset,
+        baselineFingerprint: baselineFingerprintRef.current,
+        paramsDirty: paramsDirtyRef.current,
+        migrationReport: migrationReportRef.current,
+      },
+    };
+    activePresetLoadRef.current = transition;
+    presetLoadInProgressRef.current += 1;
+    let transitionActive = true;
+    const finishPresetLoadTransition = (): boolean => {
+      if (!transitionActive) return presetLoadInProgressRef.current === 0;
+      transitionActive = false;
+      presetLoadInProgressRef.current = Math.max(0, presetLoadInProgressRef.current - 1);
+      return presetLoadInProgressRef.current === 0;
+    };
+    try {
+      suppressParamDirtyRef.current = true;
+      if (suppressParamDirtyTimeoutRef.current !== undefined) {
+        window.clearTimeout(suppressParamDirtyTimeoutRef.current);
+        suppressParamDirtyTimeoutRef.current = undefined;
+      }
+      // The listener is registered before invoking native so a fast preview
+      // cannot race the WebView subscription during startup autoload.
+      await (previewListenerReadyRef.current ?? Promise.resolve());
+      // Snapshot the apply-complete epoch before the load await: if it moves
+      // while load_preset is in flight (live session), the kind-2 handler has
+      // already run and the staged flush below must happen immediately.
+      const applyEpochBeforeLoad = getPluginParamApplyEpoch();
+      const loaded = await invoke<PresetLoadResult>("load_preset", { name, requestToken: token });
+      if (!loaded || typeof loaded.graph !== "string") {
+        throw new Error("preset load returned an invalid graph recovery envelope");
+      }
+
+      // A newer dropdown choice owns the visible canvas and all follow-up UI.
+      // Native supersession still resolves this older result exactly once.
+      if (activePresetLoadRef.current?.token !== token) return;
+
+      // Event delivery is the fast path. This fallback preserves behavior for
+      // older backends, tests, or a WebView whose preview event could not emit.
+      installPresetGraph(transition, loaded.graph);
+      const restoredNodes = transition.restoredNodes;
+      const restoredEdges = transition.restoredEdges;
+      if (!restoredNodes || !restoredEdges) {
+        throw new Error("preset load did not install its recovered canvas");
+      }
+      if (loaded.apply_error) {
+        // The preview remains visible for the intentionally soft plugin
+        // preflight failure; quarantine marks the exact recovered node.
+        onPluginApplyError(loaded.apply_error);
+        showToast(
+          `preset "${name.toLowerCase()}" was restored to the canvas, but the unsafe plugin was not activated. ${loaded.apply_error.message}`,
+          { type: "warning" },
+        );
+        // Probe/quarantine failures are terminal for this attempt. Retrying
+        // immediately through normal graph sync would repeat the same child
+        // probe; the explicit enable/retry action owns that next attempt.
+        sessionSyncAfterPresetLoadsRef.current = false;
+      }
+      if (loaded.session_applied === true) {
+        recordPresetSessionApplied(restoredNodes, restoredEdges, currentDeviceAffinity);
+      }
+      // Once the incoming IDs are staged, either this continuation or a later
+      // kind-2 handler can safely flush them. Release the transition before the
+      // optional await so unrelated engine events are not suppressed.
+      finishPresetLoadTransition();
+      const applyCompletedDuringLoad =
+        loaded.session_applied === true ||
+        (
+          loaded.session_applied === undefined &&
+          getPluginParamApplyEpoch() !== applyEpochBeforeLoad
+        );
+      if (applyCompletedDuringLoad) {
+        try {
+          await flushStagedPresetParamRequests();
+        } catch (error) {
+          console.error("Preset plugin metadata refresh failed:", error);
+        }
+      }
+      if (migrationReportRef.current) {
+        const { report } = migrationReportRef.current;
+        showToast(
+          `preset "${name.toLowerCase()}" has ${report.declaredPages} pages; layout is limited to ${MAX_PARAM_PAGES} pages. review before saving.`,
+          { type: "warning" },
+        );
+      }
+      suppressParamDirtyTimeoutRef.current = window.setTimeout(() => {
+        suppressParamDirtyRef.current = false;
+        suppressParamDirtyTimeoutRef.current = undefined;
+      }, 2000);
+      if (activePresetLoadRef.current?.token === token) activePresetLoadRef.current = null;
+    } catch (error) {
+      // Superseded loads resolve only their native transaction; the latest
+      // transition remains the sole owner of the canvas and error surface.
+      if (activePresetLoadRef.current?.token !== token) return;
+
+      const rollback = transition.rollback;
+      resetPluginParamRequestState();
+      stagePresetParamRequests(rollback.nodes.flatMap((node) =>
+        node.data.type === "plugin"
+          ? [{ nodeId: node.id, hydrateParamIds: manualParamIdsForNode(node) }]
+          : [],
+      ));
+      nodesRef.current = rollback.nodes;
+      edgesRef.current = rollback.edges;
+      migrationReportRef.current = rollback.migrationReport;
+      baselineFingerprintRef.current = rollback.baselineFingerprint;
+      paramsDirtyRef.current = rollback.paramsDirty;
+      setSelectedPreset(rollback.selectedPreset);
+      setNodes(rollback.nodes);
+      setEdges(rollback.edges);
+      setPresetLoadedEpoch((epoch) => epoch + 1);
+      suppressParamDirtyRef.current = false;
+      activePresetLoadRef.current = null;
+      finishPresetLoadTransition();
+      try {
+        await flushStagedPresetParamRequests();
+      } catch (refreshError) {
+        console.error("Rolled-back preset metadata refresh failed:", refreshError);
+      }
+      throw error;
+    } finally {
+      const allPresetLoadsFinished = finishPresetLoadTransition();
+      if (allPresetLoadsFinished && sessionSyncAfterPresetLoadsRef.current) requestSessionSync();
+    }
+  }, [
+    baselineFingerprintRef,
+    beginPresetSessionTransition,
+    currentDeviceAffinity,
+    edgesRef,
+    installPresetGraph,
     nodesRef,
     onPluginApplyError,
     paramsDirtyRef,
-    prepareLoadedNodes,
+    presetLoadInProgressRef,
+    recordPresetSessionApplied,
+    requestSessionSync,
     setEdges,
     setNodes,
     showToast,
@@ -276,7 +501,7 @@ export function usePresets({
         const saved = settingsRef.current.active_preset?.trim() || selectedPreset.trim();
         if (saved && list.includes(saved)) {
           setSelectedPreset(saved);
-          await applyLoadedPreset(saved);
+          await applyLoadedPreset(saved, selectedPreset);
         } else if (!saved) {
           setSelectedPreset("");
         }
@@ -467,15 +692,16 @@ export function usePresets({
         clearCanvasToBlank();
         return;
       }
+      const previousPreset = selectedPreset;
       setSelectedPreset(name);
-      await applyLoadedPreset(name);
+      await applyLoadedPreset(name, previousPreset);
     });
   }, [applyLoadedPreset, clearCanvasToBlank, guardUnsavedChanges, runPresetCommand, selectedPreset]);
 
   const loadPreset = useCallback(() => {
     runPresetCommand(async () => {
       if (!selectedPreset || !(await guardUnsavedChanges())) return;
-      await applyLoadedPreset(selectedPreset);
+      await applyLoadedPreset(selectedPreset, selectedPreset);
     });
   }, [applyLoadedPreset, guardUnsavedChanges, runPresetCommand, selectedPreset]);
 

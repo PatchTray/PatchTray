@@ -1,5 +1,10 @@
 import { Panel, useReactFlow, useViewport } from "@xyflow/react";
 
+import {
+  GRAPH_ZOOM_TRANSITION_OPTIONS,
+  resolveGraphZoomStep,
+} from "./GraphZoomContext";
+
 interface FloatingToolbarProps {
   showMiniMap: boolean;
   onToggleMiniMap: () => void;
@@ -16,16 +21,21 @@ export function FloatingToolbar({
   onToggleMiniMap,
   onUserCameraChange,
 }: FloatingToolbarProps) {
-  const { zoomIn, zoomOut, setViewport, fitView } = useReactFlow();
+  const { zoomTo, setViewport, fitView } = useReactFlow();
   const { zoom, x, y } = useViewport();
   const zoomPercent = Math.round(zoom * 100);
+
+  const changeZoom = (direction: "in" | "out") => {
+    onUserCameraChange?.();
+    void zoomTo(resolveGraphZoomStep(zoom, direction), GRAPH_ZOOM_TRANSITION_OPTIONS);
+  };
 
   return (
     <Panel position="bottom-left" className="m-4 flex gap-2 select-none">
       {/* Zoom Control Pod */}
       <div className="flex items-center bg-[#0a090d] border border-[#e5e5e5]/15 h-7">
         <button
-          onClick={() => { onUserCameraChange?.(); zoomOut(); }}
+          onClick={() => changeZoom("out")}
           aria-label="zoom graph out"
           className="h-full px-2 text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] border-r border-[#e5e5e5]/15 transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Zoom Out"
@@ -33,7 +43,10 @@ export function FloatingToolbar({
           [ - ]
         </button>
         <button
-          onClick={() => { onUserCameraChange?.(); setViewport({ zoom: 1, x, y }); }}
+          onClick={() => {
+            onUserCameraChange?.();
+            void setViewport({ zoom: 1, x, y }, GRAPH_ZOOM_TRANSITION_OPTIONS);
+          }}
           aria-label={`reset graph zoom, current zoom ${zoomPercent} percent`}
           className="h-full px-2 text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] border-r border-[#e5e5e5]/15 transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Reset Zoom to 100%"
@@ -41,7 +54,7 @@ export function FloatingToolbar({
           [ {zoomPercent}% ]
         </button>
         <button
-          onClick={() => { onUserCameraChange?.(); zoomIn(); }}
+          onClick={() => changeZoom("in")}
           aria-label="zoom graph in"
           className="h-full px-2 text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] transition-colors cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Zoom In"

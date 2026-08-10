@@ -1,5 +1,8 @@
 import { emitMockEvent, expect, test } from "../fixtures/browser.fixture";
-import { getMockInvokeLog } from "../mocks/tauri-ipc";
+import {
+  getLatestMockPluginParamRequestToken,
+  getMockInvokeLog,
+} from "../mocks/tauri-ipc";
 import type { Page } from "@playwright/test";
 
 /**
@@ -19,6 +22,10 @@ import type { Page } from "@playwright/test";
  */
 
 const REAEQ_PATH = "C:\\VST3\\ReaEQ.vst3";
+const PARAM_IDENTITY = {
+  plugin_generation: "9007199254740993",
+  catalog_revision: 1,
+} as const;
 
 const PRESET = JSON.stringify({
   schema_version: 2,
@@ -146,19 +153,47 @@ async function emitGraphApplied(page: Page) {
 }
 
 async function emitCatalog(page: Page, params: MockParamDescriptor[]) {
+  const requestToken = await getLatestMockPluginParamRequestToken(page, "preset-plugin");
+  if (!requestToken) throw new Error("catalog request token was not recorded");
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin",
+      ...PARAM_IDENTITY,
+      request_token: requestToken,
+      status: "discovering",
+      phase: "catalog",
+    }),
+  });
   await emitMockEvent(page, "plugin-params", {
     kind: 13,
     code: 0,
-    message: JSON.stringify({ node_id: "preset-plugin", params }),
+    message: JSON.stringify({
+      schema_version: 2,
+      node_id: "preset-plugin",
+      ...PARAM_IDENTITY,
+      params,
+    }),
   });
 }
 
 /** Kind-23 native discovery lifecycle event. */
 async function emitNativeDiscoveryError(page: Page, error: string) {
+  const requestToken = await getLatestMockPluginParamRequestToken(page, "preset-plugin");
+  if (!requestToken) throw new Error("catalog request token was not recorded");
   await emitMockEvent(page, "plugin-param-discovery", {
     kind: 23,
     code: 0,
-    message: JSON.stringify({ node_id: "preset-plugin", status: "error", error }),
+    message: JSON.stringify({
+      node_id: "preset-plugin",
+      ...PARAM_IDENTITY,
+      request_token: requestToken,
+      status: "error",
+      phase: "catalog",
+      scope: "catalog",
+      error,
+    }),
   });
 }
 
@@ -169,13 +204,13 @@ const paramInvokes = (page: Page) =>
     log.filter((entry) => entry.cmd === "get_plugin_params" && entry.args?.nodeId === "preset-plugin"),
   );
 
-test("before any discovery request the grid shows the neutral idle placeholder", async ({ page }) => {
+test("the six-cell skeleton paints before apply completion without requesting a catalog", async ({ page }) => {
   await bootWithPreset(page);
 
-  const idle = card(page).locator('[data-param-discovery="idle"]');
-  await expect(idle).toBeVisible();
-  await expect(idle).toContainText("no parameters yet");
-  // No other discovery presentation, and no catalog request has been issued.
+  const pending = card(page).locator('[data-param-discovery="pending"]');
+  await expect(pending).toBeVisible();
+  await expect(pending.locator("[data-param-skeleton-cell]")).toHaveCount(6);
+  // The optimistic paint precedes the engine apply ACK and native request.
   await expect(discoveryBlock(page)).toHaveCount(1);
   expect(await paramInvokes(page)).toHaveLength(0);
 });
@@ -191,7 +226,7 @@ test("pending indicator follows the real catalog request and the node stays inte
   const pending = card(page).locator('[data-param-discovery="pending"]');
   await expect(pending).toBeVisible();
   await expect(pending).toContainText("discovering parameters…");
-  await expect(pending.locator(".te-discovery-pulse")).toBeVisible();
+  await expect(pending.locator("[data-param-skeleton-cell]")).toHaveCount(6);
   await expect(pending).toHaveAttribute("role", "status");
 
   // The rest of the node is unaffected: a header action still works while
@@ -210,6 +245,8 @@ test("pending indicator follows the real catalog request and the node stays inte
 
 test("native discovery failure shows retry and retry issues exactly one new request", async ({ page }) => {
   await bootWithPreset(page);
+  await emitGraphApplied(page);
+  await expect.poll(async () => (await paramInvokes(page)).length).toBe(1);
   await emitNativeDiscoveryError(page, "native scan exploded");
 
   const failed = card(page).locator('[data-param-discovery="error"]');
@@ -222,11 +259,11 @@ test("native discovery failure shows retry and retry issues exactly one new requ
   const retry = failed.getByRole("button", { name: "retry parameter discovery for KHS Gate" });
   await expect(retry).toBeVisible();
 
-  // No request has been issued yet; the retry produces exactly one new invoke
-  // and flips the indicator back to pending synchronously.
-  expect(await paramInvokes(page)).toHaveLength(0);
+  // The matching native error settles the first request; retry produces
+  // exactly one fresh token/invoke and flips pending synchronously.
+  expect(await paramInvokes(page)).toHaveLength(1);
   await retry.click();
-  await expect.poll(async () => (await paramInvokes(page)).length).toBe(1);
+  await expect.poll(async () => (await paramInvokes(page)).length).toBe(2);
   await expect(card(page).locator('[data-param-discovery="pending"]')).toBeVisible();
   await expect(failed).toHaveCount(0);
 });

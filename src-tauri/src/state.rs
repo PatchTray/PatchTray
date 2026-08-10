@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Must not exceed the native per-command payload limit. Native validation is
 /// authoritative; this duplicate prevents oversized allocations crossing FFI.
@@ -167,30 +167,45 @@ fn apply_result_outcome(result: NativeApplyResult) -> Result<(), String> {
     }
 }
 
-/// A registered in-flight apply transaction awaiting its terminal native
-/// result (WIN-11). Keyed in `EngineState::pending_applies` by the request ID
-/// that correlates the native `ApplyResult`. The sender's `Err` variant is
-/// reserved for the pump-shutdown orphan guard; native failed/superseded
-/// results travel as `Ok` and are mapped to IPC errors by the waiter.
-pub struct PendingApply {
-    pub request: Arc<ApplyAudioSessionRequest>,
-    pub sender: std::sync::mpsc::SyncSender<Result<NativeApplyResult, String>>,
+/// One apply coordinator entry. A timed-out waiter becomes a lightweight
+/// tombstone rather than disappearing: the eventual native terminal result
+/// consumes it without being allowed to commit stale session state.
+pub enum PendingApply {
+    Waiting {
+        request: Arc<ApplyAudioSessionRequest>,
+        sender: std::sync::mpsc::SyncSender<Result<NativeApplyResult, String>>,
+    },
+    TimedOut {
+        cancellation_requested: bool,
+        timed_out_at: Instant,
+    },
 }
 
 /// Reported to every still-registered waiter when the event pump exits before
 /// the native transaction delivered a result (WIN-11 §B4 orphan guard).
 pub const ENGINE_STOPPED_APPLY_MESSAGE: &str = "audio engine stopped before apply completed";
 
-/// Reported when a native apply transaction does not complete within
-/// `APPLY_RESULT_TIMEOUT` (watchdog; explicit cancellation remains future work).
+/// Fallback reported only when the Rust apply coordinator itself cannot
+/// arbitrate the timeout. A native publication/terminal win is not an error:
+/// that path keeps draining the authoritative result instead.
 pub const ENGINE_APPLY_TIMEOUT_MESSAGE: &str = "audio engine apply timed out";
+
+/// Reported when the timeout watchdog successfully requested cooperative
+/// native cancellation. This is intentionally distinct from an ordinary
+/// native apply failure.
+pub const ENGINE_APPLY_CANCELLED_TIMEOUT_MESSAGE: &str =
+    "audio engine apply timed out; cancellation was requested";
 
 /// Generous deadline for one apply transaction. A WASAPI-exclusive cadence
 /// re-probe plus device open can take several seconds, so this only fires for
-/// genuinely stuck driver transactions — which never commit, so failing the
-/// waiter cannot produce a stale `session_request` (the unregistered waiter
-/// makes a late native result be discarded exactly like an unknown id).
+/// genuinely stuck driver transactions. Timeout arbitration requests native
+/// cancellation before replacing the live waiter with a no-commit tombstone.
 const APPLY_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Native admission is bounded to 128 queued commands. Keep no more than the
+/// same number of timeout tombstones; capacity eviction remains safe because
+/// an unregistered late result is discarded by the same coordinator rule.
+const MAX_APPLY_TIMEOUT_TOMBSTONES: usize = 128;
 
 /// Tauri state managing the C++ AudioEngine instance and background threads.
 pub struct EngineState {
@@ -406,6 +421,10 @@ impl MainWindowActivityState {
 pub struct AppSettingsState {
     pub path: PathBuf,
     pub settings: RwLock<crate::settings::AppSettings>,
+    /// Latest frontend preset-load intent. Serializes the final
+    /// `active_preset` write so a slower superseded load cannot win after a
+    /// newer dropdown choice has completed.
+    pub preset_load_intent: Mutex<u64>,
 }
 
 pub fn has_pro_license(license: &AppLicenseState) -> bool {
@@ -495,6 +514,157 @@ fn allocate_command_id(state: &EngineState) -> u64 {
             return id;
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyTimeoutDisposition {
+    CancellationRequested,
+    AwaitTerminal,
+    CompletionWon,
+    CoordinatorFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeApplyCancellationOutcome {
+    CancellationRequested,
+    TerminalWon,
+    NotFound,
+}
+
+impl NativeApplyCancellationOutcome {
+    fn from_ffi(raw: u8, request_id: u64) -> Self {
+        match raw {
+            0 => Self::CancellationRequested,
+            1 => Self::TerminalWon,
+            2 => Self::NotFound,
+            other => {
+                eprintln!(
+                    "state: native cancellation for apply {request_id} returned unknown outcome {other}; preserving the live waiter"
+                );
+                Self::NotFound
+            }
+        }
+    }
+}
+
+fn request_native_apply_cancellation(
+    state: &EngineState,
+    request_id: u64,
+) -> NativeApplyCancellationOutcome {
+    let mut engine = match state.engine.lock() {
+        Ok(engine) => engine,
+        Err(error) => {
+            eprintln!(
+                "state: could not lock native engine to cancel timed-out apply {request_id}: {error}"
+            );
+            return NativeApplyCancellationOutcome::NotFound;
+        }
+    };
+    let Some(engine) = engine.as_mut() else {
+        return NativeApplyCancellationOutcome::NotFound;
+    };
+    NativeApplyCancellationOutcome::from_ffi(
+        ffi::engine_cancel_apply(engine, request_id),
+        request_id,
+    )
+}
+
+/// Linearize timeout against terminal-result coordination. The pending-map
+/// mutex remains held while `request_cancellation` runs, so a result cannot
+/// claim and commit the candidate between the cancellation signal and the
+/// tombstone replacement.
+fn arbitrate_apply_timeout(
+    state: &EngineState,
+    request_id: u64,
+    request_cancellation: impl FnOnce() -> NativeApplyCancellationOutcome,
+) -> ApplyTimeoutDisposition {
+    let mut pending = match state.pending_applies.lock() {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!(
+                "state: could not lock apply coordinator after request {request_id} timed out: {error}"
+            );
+            return ApplyTimeoutDisposition::CoordinatorFailed;
+        }
+    };
+
+    match pending.get(&request_id) {
+        None => return ApplyTimeoutDisposition::CompletionWon,
+        Some(PendingApply::TimedOut {
+            cancellation_requested,
+            ..
+        }) => {
+            return if *cancellation_requested {
+                ApplyTimeoutDisposition::CancellationRequested
+            } else {
+                ApplyTimeoutDisposition::CoordinatorFailed
+            };
+        }
+        Some(PendingApply::Waiting { .. }) => {}
+    }
+
+    // Signal native first. Only a claimed, pre-publication cancellation is
+    // allowed to replace the live waiter. If publication/completion won (or
+    // the transaction is temporarily absent from the registry), the
+    // authoritative terminal result still owns session commit and must retain
+    // this waiter until the pump resolves it.
+    let cancellation_outcome = request_cancellation();
+    match cancellation_outcome {
+        NativeApplyCancellationOutcome::TerminalWon => {
+            return ApplyTimeoutDisposition::AwaitTerminal;
+        }
+        NativeApplyCancellationOutcome::NotFound => {
+            // A nonzero accepted request is guaranteed either a native
+            // pre-registration cancellation claim or a terminal-history hit.
+            // Treat NotFound as a bounded protocol/engine failure. Leave the
+            // waiter registered so an unexpected late result can still apply
+            // authoritative session state rather than being discarded.
+            return ApplyTimeoutDisposition::CoordinatorFailed;
+        }
+        NativeApplyCancellationOutcome::CancellationRequested => {}
+    }
+
+    let tombstone_count = pending
+        .values()
+        .filter(|entry| matches!(entry, PendingApply::TimedOut { .. }))
+        .count();
+    if tombstone_count >= MAX_APPLY_TIMEOUT_TOMBSTONES {
+        let oldest = pending
+            .iter()
+            .filter_map(|(id, entry)| match entry {
+                PendingApply::TimedOut { timed_out_at, .. } => Some((*id, *timed_out_at)),
+                PendingApply::Waiting { .. } => None,
+            })
+            .min_by_key(|(_, timed_out_at)| *timed_out_at)
+            .map(|(id, _)| id);
+        if let Some(oldest) = oldest {
+            pending.remove(&oldest);
+        }
+    }
+
+    pending.insert(
+        request_id,
+        PendingApply::TimedOut {
+            cancellation_requested: true,
+            timed_out_at: Instant::now(),
+        },
+    );
+
+    ApplyTimeoutDisposition::CancellationRequested
+}
+
+fn apply_timeout_error(disposition: ApplyTimeoutDisposition) -> String {
+    let (code, message) = match disposition {
+        ApplyTimeoutDisposition::CancellationRequested => {
+            ("apply_cancelled", ENGINE_APPLY_CANCELLED_TIMEOUT_MESSAGE)
+        }
+        ApplyTimeoutDisposition::AwaitTerminal
+        | ApplyTimeoutDisposition::CompletionWon
+        | ApplyTimeoutDisposition::CoordinatorFailed => {
+            ("apply_timeout", ENGINE_APPLY_TIMEOUT_MESSAGE)
+        }
+    };
+    serde_json::json!({ "code": code, "message": message }).to_string()
 }
 
 /// Single authorization chokepoint for every runnable audio session source.
@@ -599,7 +769,7 @@ pub async fn apply_authorized_session(
             .map_err(|e| e.to_string())?
             .insert(
                 request_id,
-                PendingApply {
+                PendingApply::Waiting {
                     request: Arc::new(request),
                     sender,
                 },
@@ -625,27 +795,45 @@ pub async fn apply_authorized_session(
     // across the wait: the transaction can take several seconds (a
     // WASAPI-exclusive cadence re-probe). A generous watchdog (far beyond
     // any legitimate device open) still bounds the wait: a transaction that
-    // never completes must not pin its full-graph request in `pending_applies`
-    // for the whole session. The waiter is unregistered on timeout, so a
-    // late native result is discarded exactly like any unknown request id —
-    // the same no-stale-commit guarantee the pump-shutdown orphan guard
-    // relies on (UI-08 adds explicit cancellation).
-    let received =
-        tauri::async_runtime::spawn_blocking(move || receiver.recv_timeout(APPLY_RESULT_TIMEOUT))
-            .await
-            .map_err(|e| format!("{ENGINE_STOPPED_APPLY_MESSAGE}: {e}"))?;
+    // never completes must not pin its full-graph request for the whole
+    // session. Timeout swaps that request and sender for a bounded tombstone
+    // after signaling native cancellation; the terminal result later consumes
+    // the tombstone without committing stale session state.
+    let (received, receiver) = tauri::async_runtime::spawn_blocking(move || {
+        let received = receiver.recv_timeout(APPLY_RESULT_TIMEOUT);
+        (received, receiver)
+    })
+    .await
+    .map_err(|e| format!("{ENGINE_STOPPED_APPLY_MESSAGE}: {e}"))?;
 
     match received {
         Ok(Ok(result)) => apply_result_outcome(result),
         // Pump-shutdown orphan guard delivered the failure.
         Ok(Err(message)) => Err(message),
-        // Watchdog: the native transaction never completed in time.
+        // Watchdog: cancellation and tombstone replacement are one
+        // coordinator-critical section. If completion already won that race,
+        // its result was sent before the pending entry became unobservable.
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            let _ = state
-                .pending_applies
-                .lock()
-                .map(|mut pending| pending.remove(&request_id));
-            Err(ENGINE_APPLY_TIMEOUT_MESSAGE.to_owned())
+            let disposition = arbitrate_apply_timeout(state, request_id, || {
+                request_native_apply_cancellation(state, request_id)
+            });
+            if matches!(
+                disposition,
+                ApplyTimeoutDisposition::AwaitTerminal | ApplyTimeoutDisposition::CompletionWon
+            ) {
+                // Publication/terminal completion won the native boundary, or
+                // the event-pump coordinator already removed the entry. Keep
+                // draining the original live waiter: replacing it with a
+                // tombstone here could discard an Applied result after the
+                // graph is already public. Engine-pump shutdown is the bound
+                // for this terminal-owned phase and wakes every live waiter.
+                return match receiver.recv() {
+                    Ok(Ok(result)) => apply_result_outcome(result),
+                    Ok(Err(message)) => Err(message),
+                    Err(_) => Err(ENGINE_STOPPED_APPLY_MESSAGE.to_owned()),
+                };
+            }
+            Err(apply_timeout_error(disposition))
         }
         // Sender dropped without a result: still an orphan, never success.
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -655,23 +843,35 @@ pub async fn apply_authorized_session(
 }
 
 /// Event-pump apply-result coordinator (WIN-11 §B4). Converts one drained
-/// native result, removes the matching waiter, applies the `session_request`
-/// commit/retain/clear rule (§B3) BEFORE waking the waiter, then delivers the
-/// result. Unknown request IDs and unknown status discriminants are logged
-/// and discarded without mutating committed state or waking anyone.
+/// native result and claims the matching coordinator entry. Live entries apply
+/// the `session_request` commit/retain/clear rule (§B3) BEFORE waking the
+/// waiter; timeout tombstones are consumed without state mutation. Unknown
+/// request IDs and status discriminants are discarded without waking anyone.
 pub fn resolve_pending_apply(state: &EngineState, raw: ffi::EngineApplyResult) {
     let Some(result) = NativeApplyResult::from_ffi(raw) else {
         return;
     };
-    let pending = state
-        .pending_applies
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(&result.request_id));
-    let Some(pending) = pending else {
+    let mut pending_applies = match state.pending_applies.lock() {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!(
+                "state: dropping apply result for request {} after coordinator lock failure: {error}",
+                result.request_id
+            );
+            return;
+        }
+    };
+    let Some(pending) = pending_applies.remove(&result.request_id) else {
         eprintln!(
             "state: discarding apply result for unregistered request id {}",
             result.request_id
+        );
+        return;
+    };
+    let PendingApply::Waiting { request, sender } = pending else {
+        eprintln!(
+            "state: consumed terminal result for timed-out apply request {} without committing it: status={:?} code={}",
+            result.request_id, result.status, result.error_code
         );
         return;
     };
@@ -681,7 +881,7 @@ pub fn resolve_pending_apply(state: &EngineState, raw: ffi::EngineApplyResult) {
     if let Ok(mut slot) = state.session_request.write() {
         match result.status {
             // Applied: the candidate is now the committed session.
-            NativeApplyStatus::Applied => *slot = Some(pending.request),
+            NativeApplyStatus::Applied => *slot = Some(request),
             // Failed: retain the previous request while native still owns a
             // live session (rollback case); clear it when no session remains
             // (first-ever failure or failed rollback).
@@ -714,7 +914,7 @@ pub fn resolve_pending_apply(state: &EngineState, raw: ffi::EngineApplyResult) {
     // superseded onto structured IPC errors. A send error only means the IPC
     // future was dropped (window closed) — the commit above stays
     // authoritative.
-    let _ = pending.sender.send(Ok(result));
+    let _ = sender.send(Ok(result));
 }
 
 /// Pump-shutdown orphan guard (WIN-11 §B4): fail every still-registered
@@ -722,18 +922,18 @@ pub fn resolve_pending_apply(state: &EngineState, raw: ffi::EngineApplyResult) {
 /// produces `apply_cancelled` results before this runs; this drain is the
 /// final guarantee that no IPC waiter blocks forever.
 pub fn fail_all_pending_applies(state: &EngineState) {
-    let drained = state
-        .pending_applies
-        .lock()
-        .map(|mut map| map.drain().collect::<Vec<_>>())
-        .unwrap_or_default();
-    for (request_id, pending) in drained {
-        eprintln!(
-            "state: failing orphaned apply waiter for request id {request_id}: engine pump exited"
-        );
-        let _ = pending
-            .sender
-            .send(Err(ENGINE_STOPPED_APPLY_MESSAGE.to_owned()));
+    let Ok(mut pending_applies) = state.pending_applies.lock() else {
+        return;
+    };
+    for (request_id, pending) in pending_applies.drain() {
+        if let PendingApply::Waiting { sender, .. } = pending {
+            eprintln!(
+                "state: failing orphaned apply waiter for request id {request_id}: engine pump exited"
+            );
+            // Send while coordinator ownership is still held so a timeout
+            // that observes a missing entry can always observe this result.
+            let _ = sender.send(Err(ENGINE_STOPPED_APPLY_MESSAGE.to_owned()));
+        }
     }
 }
 
@@ -1103,7 +1303,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         state.pending_applies.lock().expect("lock").insert(
             id,
-            PendingApply {
+            PendingApply::Waiting {
                 request: Arc::new(request),
                 sender,
             },
@@ -1135,6 +1335,194 @@ mod tests {
         assert!(apply_result_outcome(result).is_ok());
         assert_eq!(committed_name(&state).as_deref(), Some("B"));
         assert!(state.pending_applies.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn timeout_signals_cancellation_before_replacing_the_waiter() {
+        let state = detached_state();
+        let receiver = register_pending(&state, 20, sample_request("B"));
+        let cancellation_called = AtomicBool::new(false);
+
+        let disposition = arbitrate_apply_timeout(&state, 20, || {
+            // The live sender must still be registered when the native
+            // cancellation handshake runs.
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            cancellation_called.store(true, Ordering::SeqCst);
+            NativeApplyCancellationOutcome::CancellationRequested
+        });
+
+        assert!(cancellation_called.load(Ordering::SeqCst));
+        assert_eq!(disposition, ApplyTimeoutDisposition::CancellationRequested);
+        assert!(matches!(
+            state.pending_applies.lock().expect("lock").get(&20),
+            Some(PendingApply::TimedOut {
+                cancellation_requested: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+
+        let error: serde_json::Value =
+            serde_json::from_str(&apply_timeout_error(disposition)).expect("structured timeout");
+        assert_eq!(error["code"], "apply_cancelled");
+        assert_eq!(error["message"], ENGINE_APPLY_CANCELLED_TIMEOUT_MESSAGE);
+    }
+
+    #[test]
+    fn late_applied_result_consumes_timeout_tombstone_without_committing() {
+        let state = detached_state();
+        *state.session_request.write().expect("write") = Some(Arc::new(sample_request("A")));
+        let receiver = register_pending(&state, 21, sample_request("B"));
+        assert_eq!(
+            arbitrate_apply_timeout(&state, 21, || {
+                NativeApplyCancellationOutcome::CancellationRequested
+            }),
+            ApplyTimeoutDisposition::CancellationRequested
+        );
+
+        // Even a success that crossed the native cancellation boundary is
+        // terminal bookkeeping only after Rust's timeout won arbitration.
+        resolve_pending_apply(&state, ffi_result(21, 0, true));
+
+        assert_eq!(committed_name(&state).as_deref(), Some("A"));
+        assert!(!state
+            .pending_applies
+            .lock()
+            .expect("lock")
+            .contains_key(&21));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn terminal_result_wins_timeout_boundary_exactly_once() {
+        let state = detached_state();
+        let receiver = register_pending(&state, 22, sample_request("B"));
+        resolve_pending_apply(&state, ffi_result(22, 0, true));
+
+        let disposition = arbitrate_apply_timeout(&state, 22, || {
+            panic!("completion already won, so cancellation must not be requested")
+        });
+        assert_eq!(disposition, ApplyTimeoutDisposition::CompletionWon);
+
+        let result = receiver
+            .try_recv()
+            .expect("one terminal result")
+            .expect("applied");
+        assert_eq!(result.status, NativeApplyStatus::Applied);
+        assert_eq!(committed_name(&state).as_deref(), Some("B"));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn timeout_after_publication_preserves_waiter_and_commits_terminal_result() {
+        let state = detached_state();
+        *state.session_request.write().expect("write") = Some(Arc::new(sample_request("A")));
+        let receiver = register_pending(&state, 23, sample_request("B"));
+
+        // Deterministic timeout-between-publication-and-result-poll seam: the
+        // native graph is already public, but the pump has not drained its
+        // terminal Applied result yet. Cancellation must leave the live waiter
+        // registered instead of replacing it with a no-commit tombstone.
+        let disposition =
+            arbitrate_apply_timeout(&state, 23, || NativeApplyCancellationOutcome::TerminalWon);
+        assert_eq!(disposition, ApplyTimeoutDisposition::AwaitTerminal);
+        assert!(matches!(
+            state.pending_applies.lock().expect("lock").get(&23),
+            Some(PendingApply::Waiting { .. })
+        ));
+
+        resolve_pending_apply(&state, ffi_result(23, 0, true));
+        let result = receiver.recv().expect("delivered").expect("applied result");
+        assert!(apply_result_outcome(result).is_ok());
+        assert_eq!(committed_name(&state).as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn timeout_after_native_result_poll_preserves_waiter_until_rust_resolution() {
+        let state = detached_state();
+        *state.session_request.write().expect("write") = Some(Arc::new(sample_request("A")));
+        let receiver = register_pending(&state, 24, sample_request("B"));
+        // The event pump has already removed this result from native's queue,
+        // but is blocked on the pending coordinator. Native's bounded terminal
+        // ledger must still classify cancellation as TerminalWon.
+        let already_polled = ffi_result(24, 0, true);
+        let disposition =
+            arbitrate_apply_timeout(&state, 24, || NativeApplyCancellationOutcome::TerminalWon);
+        assert_eq!(disposition, ApplyTimeoutDisposition::AwaitTerminal);
+
+        resolve_pending_apply(&state, already_polled);
+        let result = receiver.recv().expect("delivered").expect("applied result");
+        assert!(apply_result_outcome(result).is_ok());
+        assert_eq!(committed_name(&state).as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn unexpected_native_not_found_is_bounded_without_discarding_late_result() {
+        let state = detached_state();
+        let receiver = register_pending(&state, 25, sample_request("B"));
+        let disposition =
+            arbitrate_apply_timeout(&state, 25, || NativeApplyCancellationOutcome::NotFound);
+        assert_eq!(disposition, ApplyTimeoutDisposition::CoordinatorFailed);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            state.pending_applies.lock().expect("lock").get(&25),
+            Some(PendingApply::Waiting { .. })
+        ));
+
+        // The bounded caller would return a timeout, but retaining the live
+        // coordinator entry means an unexpected late terminal result still
+        // applies authoritative state instead of being tombstoned/discarded.
+        resolve_pending_apply(&state, ffi_result(25, 1, true));
+        assert_eq!(
+            receiver
+                .recv()
+                .expect("delivered")
+                .expect("native result")
+                .status,
+            NativeApplyStatus::Failed
+        );
+    }
+
+    #[test]
+    fn timeout_tombstones_stay_bounded() {
+        let state = detached_state();
+        for offset in 0..(MAX_APPLY_TIMEOUT_TOMBSTONES + 2) {
+            let request_id = 1_000 + offset as u64;
+            let _receiver = register_pending(&state, request_id, sample_request("B"));
+            assert_eq!(
+                arbitrate_apply_timeout(&state, request_id, || {
+                    NativeApplyCancellationOutcome::CancellationRequested
+                }),
+                ApplyTimeoutDisposition::CancellationRequested
+            );
+        }
+
+        let pending = state.pending_applies.lock().expect("lock");
+        assert_eq!(
+            pending
+                .values()
+                .filter(|entry| matches!(entry, PendingApply::TimedOut { .. }))
+                .count(),
+            MAX_APPLY_TIMEOUT_TOMBSTONES
+        );
+        assert!(pending
+            .values()
+            .all(|entry| matches!(entry, PendingApply::TimedOut { .. })));
     }
 
     #[test]

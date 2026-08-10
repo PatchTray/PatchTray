@@ -440,6 +440,7 @@ pub fn run() {
             app.manage(state::AppSettingsState {
                 path: settings_path,
                 settings: RwLock::new(loaded_settings),
+                preset_load_intent: Mutex::new(0),
             });
             app.manage(TrayMenuAnchor::default());
 

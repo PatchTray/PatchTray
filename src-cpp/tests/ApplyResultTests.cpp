@@ -1,11 +1,9 @@
 // Hardware-free tests for the transactional apply-result channel. These pin
 // the WIN-11 exactly-once completion and rollback contract.
 //
-// The apply transaction runs synchronously on the test thread: the test
-// thread IS the JUCE message thread (the engine Impl constructs
-// ScopedJuceInitialiser_GUI here), so apply_audio_session takes its direct
-// (non-posted) branch and the whole open/graph/rollback transaction completes
-// inline. Device opens are replaced by a deterministic test-only hook
+// Device open runs on the test/JUCE message thread and graph construction then
+// advances through posted continuation quanta. Device opens are replaced by a
+// deterministic test-only hook
 // (Impl::test_open_hook, compiled in only under PATCHTRAY_NATIVE_TESTS) that
 // records call order and applies the same authoritative state transitions the
 // real open applies — no audio hardware is required. The one exception is the
@@ -147,15 +145,38 @@ struct Harness {
     Harness& operator=(const Harness&) = delete;
 };
 
-// Drains results until one with the requested ID arrives (fails on timeout-
-// free exhaustion: every test's result is produced synchronously).
+// Pumps the JUCE/Win32 queue until the continuation produces the correlated
+// result, or fails with a bounded timeout.
 patchtray::ApplyResult require_result(patchtray::AudioEngine& engine,
-                                      std::uint64_t request_id) {
-    patchtray::ApplyResult result;
-    while (engine.poll_apply_result(result)) {
-        if (result.request_id == request_id) {
-            return result;
+                                       std::uint64_t request_id) {
+    const auto deadline = std::chrono::steady_clock::now() + 2000ms;
+    std::vector<patchtray::ApplyResult> deferred;
+    while (std::chrono::steady_clock::now() < deadline) {
+#if defined(_WIN32)
+        MSG message{};
+        bool dispatched = false;
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+            dispatched = true;
         }
+#else
+        constexpr bool dispatched = false;
+#endif
+        patchtray::ApplyResult result;
+        while (engine.poll_apply_result(result)) {
+            if (result.request_id == request_id) {
+                for (auto& pending : deferred) {
+                    engine.impl_->push_apply_result(std::move(pending));
+                }
+                return result;
+            }
+            deferred.push_back(std::move(result));
+        }
+        if (!dispatched) std::this_thread::sleep_for(1ms);
+    }
+    for (auto& pending : deferred) {
+        engine.impl_->push_apply_result(std::move(pending));
     }
     fail("poll_apply_result returned a result for request_id", __FILE__,
          __LINE__, "no result for id " + std::to_string(request_id));
@@ -295,6 +316,7 @@ void test_04_graph_failure_rolls_back_before_failed_result() {
     // parsing accepts it, set_graph rejects it on the message thread.
     impl.apply_audio_session(104, apply_payload("DeviceB", false),
                              kUnlimitedPlugins);
+    const auto result = require_result(h.engine, 104);
 
     // B was opened, then the transaction closed B and reopened A BEFORE the
     // failed result became pollable.
@@ -307,7 +329,6 @@ void test_04_graph_failure_rolls_back_before_failed_result() {
     PT_REQUIRE(impl.reconnect_device_identity.display_name == "DeviceA");
     PT_REQUIRE(impl.audio_callback.session_ready());
 
-    const auto result = require_result(h.engine, 104);
     PT_REQUIRE(result.status == patchtray::ApplyResultStatus::failed);
     PT_REQUIRE(result.error_code ==
                patchtray::apply_result_code::kGraphApplyFailed);
@@ -750,9 +771,8 @@ void test_12_prepublication_supersession_preserves_graph_without_rollback() {
     };
 
     impl.apply_audio_session(602, apply_payload("DeviceB"), kUnlimitedPlugins);
-    impl.before_graph_publication_for_test = {};
-
     const auto result = require_result(h.engine, 602);
+    impl.before_graph_publication_for_test = {};
     PT_REQUIRE(superseded_at_commit);
     PT_REQUIRE(result.status == patchtray::ApplyResultStatus::superseded);
     PT_REQUIRE(result.error_code ==
@@ -772,6 +792,93 @@ void test_12_prepublication_supersession_preserves_graph_without_rollback() {
     require_no_more_results(h.engine, 602);
 }
 
+// --- 13: explicit cancellation rolls back and completes exactly once ---------
+void test_13_prepublication_cancellation_rolls_back_once() {
+    Harness h;
+    auto& impl = h.impl;
+
+    impl.apply_audio_session(701, apply_payload("DeviceA"), kUnlimitedPlugins);
+    const auto initial = require_result(h.engine, 701);
+    PT_REQUIRE(initial.status == patchtray::ApplyResultStatus::applied);
+    auto* const graph_a = impl.active_graph.get();
+    const auto graph_a_generation = impl.active_graph->generation;
+
+    h.open_order.clear();
+    h.queue_size_on_open.clear();
+    impl.apply_audio_session(702, apply_payload("DeviceB"), kUnlimitedPlugins);
+
+    // Device open is indivisible and has returned, while graph validation is a
+    // queued continuation quantum. Cancellation must win before publication.
+    PT_REQUIRE(h.engine.cancel_apply(702) ==
+               patchtray::ApplyCancellationOutcome::cancellation_requested);
+    const auto result = require_result(h.engine, 702);
+    PT_REQUIRE(result.status == patchtray::ApplyResultStatus::failed);
+    PT_REQUIRE(result.error_code ==
+               patchtray::apply_result_code::kApplyCancelled);
+    PT_REQUIRE(result.rollback_attempted);
+    PT_REQUIRE(result.rollback_succeeded);
+    PT_REQUIRE(result.active_session_available);
+    PT_REQUIRE(h.open_order.size() == 2);
+    PT_REQUIRE(h.open_order[0] == "DeviceB");
+    PT_REQUIRE(h.open_order[1] == "DeviceA");
+    PT_REQUIRE(impl.active_device_identity.display_name == "DeviceA");
+    PT_REQUIRE(impl.reconnect_device_identity.display_name == "DeviceA");
+    PT_REQUIRE(impl.audio_callback.session_ready());
+    PT_REQUIRE(impl.active_graph.get() == graph_a);
+    PT_REQUIRE(impl.active_graph->generation == graph_a_generation);
+    PT_REQUIRE(h.engine.cancel_apply(702) ==
+               patchtray::ApplyCancellationOutcome::terminal_won);
+    require_no_more_results(h.engine, 702);
+}
+
+// --- 14: a polled terminal result remains visible to timeout arbitration -----
+void test_14_publication_wins_cancellation_with_terminal_outcome() {
+    Harness h;
+    auto& impl = h.impl;
+
+    auto transaction = std::make_shared<Impl::ApplyTransaction>();
+    transaction->request_id = 703;
+    transaction->session_generation = 77;
+    impl.register_in_flight_apply(transaction);
+    transaction->publication_committed.store(true, std::memory_order_release);
+
+    PT_REQUIRE(h.engine.cancel_apply(703) ==
+               patchtray::ApplyCancellationOutcome::terminal_won);
+    PT_REQUIRE(!transaction->cancel_requested.load(std::memory_order_acquire));
+
+    patchtray::ApplyResult applied;
+    applied.status = patchtray::ApplyResultStatus::applied;
+    applied.active_session_available = true;
+    impl.complete_apply_once(transaction, std::move(applied));
+    const auto result = require_result(h.engine, 703);
+    PT_REQUIRE(result.status == patchtray::ApplyResultStatus::applied);
+    PT_REQUIRE(result.session_generation == 77);
+    PT_REQUIRE(h.engine.cancel_apply(703) ==
+               patchtray::ApplyCancellationOutcome::terminal_won);
+    require_no_more_results(h.engine, 703);
+}
+
+// --- 15: timeout can cancel an accepted command before registration ----------
+void test_15_preregistration_cancellation_completes_before_work() {
+    Harness h;
+    auto& impl = h.impl;
+
+    PT_REQUIRE(h.engine.cancel_apply(704) ==
+               patchtray::ApplyCancellationOutcome::cancellation_requested);
+    impl.apply_audio_session(704, apply_payload("DeviceB"), kUnlimitedPlugins);
+
+    const auto result = require_result(h.engine, 704);
+    PT_REQUIRE(result.status == patchtray::ApplyResultStatus::failed);
+    PT_REQUIRE(result.error_code ==
+               patchtray::apply_result_code::kApplyCancelled);
+    PT_REQUIRE(!result.rollback_attempted);
+    PT_REQUIRE(h.open_order.empty());
+    PT_REQUIRE(impl.active_graph == nullptr);
+    PT_REQUIRE(h.engine.cancel_apply(704) ==
+               patchtray::ApplyCancellationOutcome::terminal_won);
+    require_no_more_results(h.engine, 704);
+}
+
 struct NamedTest {
     const char* name;
     void (*function)();
@@ -780,7 +887,7 @@ struct NamedTest {
 }  // namespace
 
 int patchtray_run_apply_result_tests() {
-    const std::array<NamedTest, 12> tests{{
+    const std::array<NamedTest, 15> tests{{
         {"01 failed B rolls back A before the result",
          test_01_failed_b_rolls_back_a_before_result},
         {"02 first apply failure leaves no session or reconnect target",
@@ -805,6 +912,12 @@ int patchtray_run_apply_result_tests() {
          test_11_shutdown_cancellation_completes_in_flight_applies},
         {"12 prepublication supersession preserves graph without rollback",
          test_12_prepublication_supersession_preserves_graph_without_rollback},
+        {"13 prepublication cancellation rolls back and completes exactly once",
+         test_13_prepublication_cancellation_rolls_back_once},
+        {"14 publication wins cancellation with terminal-owned outcome",
+         test_14_publication_wins_cancellation_with_terminal_outcome},
+        {"15 pre-registration cancellation completes before native work",
+         test_15_preregistration_cancellation_completes_before_work},
     }};
 
     int passed = 0;

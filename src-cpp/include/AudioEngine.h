@@ -34,6 +34,9 @@ struct Event {
     std::uint32_t kind{};
     std::int32_t code{};
     std::string message;
+    // Internal enqueue timestamp used only by development diagnostics. It is
+    // never copied into EngineEvent and cannot alter the wire payload.
+    std::uint64_t diagnostic_enqueued_at_us{};
 };
 
 // ---------------------------------------------------------------------------
@@ -63,6 +66,18 @@ struct ApplyResult {
     bool rollback_succeeded{};
     std::string error_code;
     std::string error_message;
+};
+
+// Result of a cooperative timeout-cancellation request. This is deliberately
+// not a bool: once graph publication (or terminal completion) has won, Rust
+// must keep the live waiter so the authoritative ApplyResult can still commit
+// the session. `not_found` is reserved for an invalid zero ID or an exceptional
+// bridge/engine failure: unknown nonzero IDs are claimed in a bounded native
+// pre-registration ledger, while completed IDs remain in terminal history.
+enum class ApplyCancellationOutcome : std::uint8_t {
+    cancellation_requested = 0,
+    terminal_won = 1,
+    not_found = 2,
 };
 
 // Native-only apply result codes used when no existing device error code is
@@ -109,6 +124,7 @@ enum EventKind : std::uint32_t {
     EVENT_MIDI_ACTIVITY = 21,       // replaceable per-source activity counters (JSON)
     EVENT_PLUGIN_CAPABILITIES = 22, // runtime MIDI capability facts (JSON)
     EVENT_PLUGIN_PARAM_DISCOVERY = 23, // async parameter discovery job status (JSON)
+    EVENT_PLUGIN_PARAM_METADATA = 24, // generation-scoped parameter enrichment delta (JSON)
 };
 
 // ---------------------------------------------------------------------------
@@ -297,6 +313,8 @@ std::string device_state_json_ex(const DeviceSessionState& state);
 // All queues are guarded by mutexes; the pimpl hides the queue/thread members
 // so this header stays free of heavy includes and of the cxx shared structs.
 // ---------------------------------------------------------------------------
+class GraphBuildJob;
+
 class AudioEngine {
 public:
     AudioEngine();
@@ -326,6 +344,12 @@ public:
     // decide whether persistence is authorized.
     bool poll_apply_result(ApplyResult& out) noexcept;
 
+    // Cooperative timeout cancellation for an accepted apply. The explicit
+    // outcome distinguishes a claimed pre-publication cancellation from the
+    // publication/terminal side winning the race. An indivisible vendor call
+    // may still need to return before its terminal result is produced.
+    ApplyCancellationOutcome cancel_apply(std::uint64_t request_id) noexcept;
+
     // Whether the engine threads are currently running.
     bool is_running() const;
 
@@ -335,6 +359,8 @@ public:
     void resize_editor(const std::string& node_id, int width, int height, int strip_height_physical);
 
 private:
+    friend class GraphBuildJob;
+
     std::atomic<double> input_gain{1.0};
     std::atomic<double> output_gain{1.0};
 
@@ -365,6 +391,10 @@ bool engine_poll_event(AudioEngine& engine, EngineEvent& out);
 // WIN-11: drains one terminal apply-transaction result (dedicated
 // non-droppable queue). Returns false when none is pending.
 bool engine_poll_apply_result(AudioEngine& engine, EngineApplyResult& out);
+// Requests cooperative cancellation of one accepted apply transaction. The
+// pinned wire values are those of ApplyCancellationOutcome (0/1/2).
+std::uint8_t engine_cancel_apply(AudioEngine& engine,
+                                 std::uint64_t request_id);
 bool engine_is_running(const AudioEngine& engine);
 
 }  // namespace patchtray

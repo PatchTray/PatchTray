@@ -7,6 +7,7 @@
 // cxx-generated header.
 #include "patchtray/src/bridge.rs.h"
 
+#include <chrono>
 #include <cstdio>
 #include <exception>
 
@@ -60,6 +61,26 @@ bool engine_poll_event(AudioEngine& engine, EngineEvent& out) {
         if (!engine.poll_event(native)) {
             return false;
         }
+#if !defined(NDEBUG)
+        if (native.diagnostic_enqueued_at_us != 0u &&
+            (native.kind == EVENT_PLUGIN_PARAMS ||
+             native.kind == EVENT_PLUGIN_PARAM_DISCOVERY ||
+             native.kind == EVENT_PLUGIN_PARAM_METADATA)) {
+            const auto now_us = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            std::fprintf(
+                stderr,
+                "[PatchTray DBG] parameter-event kind=%u native_queue_us=%llu payload_bytes=%zu\n",
+                native.kind,
+                static_cast<unsigned long long>(
+                    now_us >= native.diagnostic_enqueued_at_us
+                        ? now_us - native.diagnostic_enqueued_at_us
+                        : 0u),
+                native.message.size());
+        }
+#endif
         out.kind = native.kind;
         out.code = native.code;
         out.message = rust::String(native.message);
@@ -91,6 +112,16 @@ bool engine_poll_apply_result(AudioEngine& engine, EngineApplyResult& out) {
         return true;
     } catch (...) {
         return false;
+    }
+}
+
+std::uint8_t engine_cancel_apply(AudioEngine& engine,
+                                 std::uint64_t request_id) {
+    try {
+        return static_cast<std::uint8_t>(engine.cancel_apply(request_id));
+    } catch (...) {
+        return static_cast<std::uint8_t>(
+            ApplyCancellationOutcome::not_found);
     }
 }
 

@@ -30,26 +30,22 @@ using engine_detail::safe_call_async;
 
 namespace {
 
-juce::AudioPluginInstance* raw_instance(const PluginHandle& plugin) noexcept {
-    return plugin && plugin->instance ? plugin->instance.get() : nullptr;
+std::atomic<std::uint64_t> next_hosted_plugin_generation{1};
+
+std::uint64_t allocate_hosted_plugin_generation() noexcept {
+    // A process cannot realistically exhaust uint64_t hosted instances. Keep
+    // zero reserved as "identity absent" even if a synthetic wrap is forced.
+    auto generation = next_hosted_plugin_generation.fetch_add(
+        1, std::memory_order_relaxed);
+    if (generation == 0) {
+        generation = next_hosted_plugin_generation.fetch_add(
+            1, std::memory_order_relaxed);
+    }
+    return generation;
 }
 
-std::string plugin_capability_event_json(const juce::String& node_id,
-                                         const PluginHandle& plugin) {
-    juce::var root(new juce::DynamicObject());
-    auto* object = root.getDynamicObject();
-    object->setProperty("node_id", node_id);
-    object->setProperty("accepts_midi", plugin && plugin->accepts_midi);
-    object->setProperty("produces_midi", plugin && plugin->produces_midi);
-    object->setProperty("is_midi_effect", plugin && plugin->is_midi_effect);
-    object->setProperty("supports_mpe", plugin && plugin->supports_mpe);
-    object->setProperty(
-        "audio_inputs", plugin && plugin->instance
-                            ? plugin->instance->getTotalNumInputChannels() : 0);
-    object->setProperty(
-        "audio_outputs", plugin && plugin->instance
-                             ? plugin->instance->getTotalNumOutputChannels() : 0);
-    return json_to_string(root);
+juce::AudioPluginInstance* raw_instance(const PluginHandle& plugin) noexcept {
+    return plugin && plugin->instance ? plugin->instance.get() : nullptr;
 }
 
 // Tracks whether this operation synchronously removed the device callback and
@@ -141,6 +137,9 @@ private:
 };
 
 }  // namespace
+
+HostedPlugin::HostedPlugin() noexcept
+    : plugin_generation(allocate_hosted_plugin_generation()) {}
 
 HostedPlugin::~HostedPlugin() noexcept {
     dbg_logf("~HostedPlugin: thread=%s path=%s", dbg_thread_tag(),
@@ -771,12 +770,8 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
         retired.reset(); // message thread: safe after callback quiescence
         push_event(Event{EVENT_ACK, 0,
                          "plugin reloaded: " + node_id.toStdString()});
-        push_event(Event{EVENT_PLUGIN_CAPABILITIES, 0,
-                         plugin_capability_event_json(node_id, replacement)});
-        // The replacement owns a fresh, not-ready catalog. Invalidate every
-        // old request/cache marker and discover metadata from the restored
-        // replacement instead of leaving the UI on the prior instance's
-        // descriptors indefinitely.
+        // The replacement owns a fresh, not-ready catalog. Invalidate the old
+        // identity; the frontend's correlated base request starts discovery.
         refresh_plugin_params_after_replacement(node_id, expected);
     };
 

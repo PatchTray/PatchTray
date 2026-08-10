@@ -1,7 +1,12 @@
 import { emitMockEvent, expect, test } from "../fixtures/browser.fixture";
+import { getLatestMockPluginParamRequestToken } from "../mocks/tauri-ipc";
 import type { Locator, Page } from "@playwright/test";
 
 const REAEQ_PATH = "C:\\VST3\\ReaEQ.vst3";
+const PARAM_IDENTITY = {
+  plugin_generation: "9007199254741201",
+  catalog_revision: 1,
+} as const;
 
 const PRESET = JSON.stringify({
   schema_version: 2,
@@ -91,6 +96,43 @@ async function edgeEndpoint(path: Locator, end: "start" | "end") {
   }, end);
 }
 
+async function emitPluginCapabilities(page: Page) {
+  if (!await getLatestMockPluginParamRequestToken(page, "preset-plugin")) {
+    await emitMockEvent(page, "engine-event", {
+      kind: 2,
+      code: 0,
+      message: "audio session transaction applied: plugin layout e2e",
+    });
+  }
+  await expect.poll(() =>
+    getLatestMockPluginParamRequestToken(page, "preset-plugin")
+  ).not.toBeNull();
+  const requestToken = await getLatestMockPluginParamRequestToken(page, "preset-plugin");
+  if (!requestToken) throw new Error("plugin catalog request token was not recorded");
+
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin",
+      ...PARAM_IDENTITY,
+      request_token: requestToken,
+      status: "discovering",
+      phase: "catalog",
+    }),
+  });
+  await emitMockEvent(page, "engine-event", {
+    kind: 22,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin",
+      ...PARAM_IDENTITY,
+      accepts_midi: true,
+      produces_midi: false,
+    }),
+  });
+}
+
 test("preset apply failure restores routing, marks the plugin, and can retry", async ({ page }) => {
   await bootWithPreset(page, {
     code: "plugin_probe_timeout",
@@ -167,11 +209,7 @@ test("retrying a transient probe error never creates manual quarantine", async (
 test("plugin header stays on one row and edge endpoints meet the footer port centers", async ({ page }) => {
   await bootWithPreset(page);
 
-  await emitMockEvent(page, "engine-event", {
-    kind: 22,
-    code: 0,
-    message: JSON.stringify({ node_id: "preset-plugin", accepts_midi: true, produces_midi: false }),
-  });
+  await emitPluginCapabilities(page);
   await emitMockEvent(page, "latency-changed", {
     kind: 0,
     code: 106,

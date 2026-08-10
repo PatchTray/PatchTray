@@ -31,6 +31,8 @@ type UseAudioSessionSyncOptions = {
   edgesRef: MutableRefObject<Edge[]>;
   currentDeviceAffinityRef: MutableRefObject<DeviceAffinity | undefined>;
   settingsRef: MutableRefObject<AppSettings>;
+  /** Suppresses the normal graph debounce while load_preset owns the apply. */
+  presetLoadInProgressRef: MutableRefObject<number>;
   pluginQuarantineReady: boolean;
   /** Explicit retry generation; changing it reapplies an otherwise-identical graph. */
   pluginRetryRevision: number;
@@ -51,6 +53,7 @@ export function useAudioSessionSync({
   edgesRef,
   currentDeviceAffinityRef,
   settingsRef,
+  presetLoadInProgressRef,
   pluginQuarantineReady,
   pluginRetryRevision,
   onPluginApplyError,
@@ -59,8 +62,21 @@ export function useAudioSessionSync({
   const startupSampleRateMatchDoneRef = useRef(false);
   const lastAppliedSessionKeyRef = useRef<string | null>(null);
   const applyQueueRef = useRef<LatestOnlyTaskQueue<() => Promise<boolean>> | null>(null);
+  const sessionIntentRevisionRef = useRef(0);
   const mountedRef = useRef(false);
   const [startupVmObservationWaitExpired, setStartupVmObservationWaitExpired] = useState(false);
+  const [requestedSyncRevision, setRequestedSyncRevision] = useState(0);
+
+  const requestSessionSync = useCallback(() => {
+    setRequestedSyncRevision((revision) => revision + 1);
+  }, []);
+
+  const beginPresetSessionTransition = useCallback(() => {
+    // Native apply coordination will supersede older work. Mirror that intent
+    // in the WebView so a late result from the outgoing canvas cannot update
+    // the incoming preview's quarantine state or applied-session key.
+    sessionIntentRevisionRef.current += 1;
+  }, []);
 
   // React effect clean-up cannot cancel a native transaction already in
   // flight. Serialize applies instead, retaining only the newest desired
@@ -116,6 +132,27 @@ export function useAudioSessionSync({
     settingsRef.current = { ...settingsRef.current, audio_device: config };
   }, [edgesRef, nodesRef, pluginRetryRevision, settingsRef]);
 
+  /**
+   * load_preset can commit the replacement graph as part of its backend
+   * transaction. Record that exact result so the graph-sync effect does not
+   * enqueue the same session again after React adopts the returned canvas.
+   */
+  const recordPresetSessionApplied = useCallback((
+    appliedNodes: Node<PatchNodeData>[],
+    appliedEdges: Edge[],
+    affinity: DeviceAffinity | undefined,
+  ) => {
+    const configuredDevice = settingsRef.current.audio_device;
+    const capabilityRevision = deviceCapabilities?.capability_revision;
+    if (!configuredDevice || capabilityRevision == null) return;
+    lastAppliedSessionKeyRef.current = JSON.stringify({
+      device: configuredDevice,
+      capabilityRevision,
+      graph: graphSignature(appliedNodes, appliedEdges, affinity),
+      pluginRetryRevision,
+    });
+  }, [deviceCapabilities?.capability_revision, pluginRetryRevision, settingsRef]);
+
   useEffect(() => {
     const waitingForVoiceMeeter =
       !startupSampleRateMatchDoneRef.current &&
@@ -150,6 +187,7 @@ export function useAudioSessionSync({
     const configuredDevice = settingsRef.current.audio_device;
     const capabilityRevision = deviceCapabilities?.capability_revision;
     if (
+      presetLoadInProgressRef.current > 0 ||
       !pluginQuarantineReady ||
       !engineRunning ||
       hasInvalidBindings ||
@@ -194,8 +232,12 @@ export function useAudioSessionSync({
     });
     const appliedKey = appliedKeyFor(startupDecision.device);
     if (!isStartupApply && lastAppliedSessionKeyRef.current === appliedKey) return;
+    const sessionIntentRevision = sessionIntentRevisionRef.current;
 
     const handle = window.setTimeout(() => {
+      // A preset preview may have painted after this timer was armed. Its
+      // result-bearing load_preset transaction is the sole native apply owner.
+      if (presetLoadInProgressRef.current > 0) return;
       if (isStartupApply) startupSampleRateMatchDoneRef.current = true;
 
       const graphPayload: unknown = JSON.parse(serializeGraph(
@@ -254,6 +296,7 @@ export function useAudioSessionSync({
       applyQueueRef.current?.enqueue({
         key: appliedKey,
         value: async () => {
+          if (sessionIntentRevisionRef.current !== sessionIntentRevision) return false;
           try {
             await invoke("apply_audio_session", {
               request: {
@@ -262,9 +305,11 @@ export function useAudioSessionSync({
                 graph: graphPayload,
               },
             });
+            if (sessionIntentRevisionRef.current !== sessionIntentRevision) return false;
             await commitSuccessfulCandidate(startupDecision.device);
             return true;
           } catch (error) {
+            if (sessionIntentRevisionRef.current !== sessionIntentRevision) return false;
             if (!mountedRef.current) return false;
             const info = parseIpcError(error);
             console.error("Failed to apply audio session:", info.message);
@@ -294,6 +339,8 @@ export function useAudioSessionSync({
     onPluginApplyError,
     pluginQuarantineReady,
     pluginRetryRevision,
+    presetLoadInProgressRef,
+    requestedSyncRevision,
     settingsRef,
     showToast,
     startupVmObservationWaitExpired,
@@ -307,5 +354,8 @@ export function useAudioSessionSync({
     markStartupPolicyComplete,
     resetAppliedSession,
     recordManualDeviceApply,
+    recordPresetSessionApplied,
+    beginPresetSessionTransition,
+    requestSessionSync,
   };
 }

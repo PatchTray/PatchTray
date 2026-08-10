@@ -1,5 +1,8 @@
 import { emitMockEvent, expect, test } from "../fixtures/browser.fixture";
-import { getMockInvokeLog } from "../mocks/tauri-ipc";
+import {
+  getLatestMockPluginParamRequestToken,
+  getMockInvokeLog,
+} from "../mocks/tauri-ipc";
 import type { Page } from "@playwright/test";
 
 /**
@@ -15,6 +18,14 @@ import type { Page } from "@playwright/test";
  */
 
 const REAEQ_PATH = "C:\\VST3\\ReaEQ.vst3";
+const PARAM_IDENTITY = {
+  plugin_generation: "9007199254740993",
+  catalog_revision: 1,
+} as const;
+const REPLACEMENT_IDENTITY = {
+  plugin_generation: "9007199254740994",
+  catalog_revision: 1,
+} as const;
 
 // No pageCount on the plugin node: pagination must derive purely from the
 // plugin-params metadata event, so these tests exercise the descriptor path.
@@ -146,13 +157,82 @@ async function bootWithPreset(page: Page) {
   await page.locator("header").waitFor({ state: "visible" });
   await page.locator('.react-flow__node[data-id="preset-plugin"]').waitFor({ state: "visible" });
   await page.waitForTimeout(250);
-}
-
-async function emitCatalog(page: Page, params: MockParamDescriptor[]) {
-  await emitMockEvent(page, "plugin-params", {
+  await emitMockEvent(page, "engine-event", {
     kind: 2,
     code: 0,
-    message: JSON.stringify({ node_id: "preset-plugin", params }),
+    message: "audio session transaction applied: parameter page e2e",
+  });
+  await expect.poll(() =>
+    getLatestMockPluginParamRequestToken(page, "preset-plugin")
+  ).not.toBeNull();
+}
+
+async function emitCatalog(
+  page: Page,
+  params: MockParamDescriptor[],
+  identity: { plugin_generation: string; catalog_revision: number } = PARAM_IDENTITY,
+) {
+  const requestToken = await getLatestMockPluginParamRequestToken(page, "preset-plugin");
+  if (!requestToken) throw new Error("catalog request token was not recorded");
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin",
+      ...identity,
+      request_token: requestToken,
+      status: "discovering",
+      phase: "catalog",
+    }),
+  });
+  await emitMockEvent(page, "plugin-params", {
+    kind: 13,
+    code: 0,
+    message: JSON.stringify({
+      schema_version: 2,
+      node_id: "preset-plugin",
+      ...identity,
+      params,
+    }),
+  });
+}
+
+async function emitHydration(page: Page, param: MockParamDescriptor) {
+  const requestToken = await getLatestMockPluginParamRequestToken(page, "preset-plugin");
+  if (!requestToken) throw new Error("hydration request token was not recorded");
+  await emitMockEvent(page, "plugin-param-metadata", {
+    kind: 24,
+    code: 0,
+    message: JSON.stringify({
+      schema_version: 1,
+      node_id: "preset-plugin",
+      ...PARAM_IDENTITY,
+      patches: [{
+        id: param.id,
+        widgetType: param.widgetType,
+        taper: param.taper,
+        discreteOptions: param.discreteOptions,
+        isHydrated: true,
+        valueSeed: {
+          normalized: param.currentValueNormalized,
+          plain: param.currentValuePlain,
+        },
+      }],
+    }),
+  });
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin",
+      ...PARAM_IDENTITY,
+      request_token: requestToken,
+      status: "settled",
+      phase: "enrichment",
+      settled_param_ids: [param.id],
+      unknown_param_ids: [],
+      failed_param_ids: [],
+    }),
   });
 }
 
@@ -216,20 +296,17 @@ test("search finds a descriptor beyond the curated 30 and requests its hydration
   await expect(card(page).locator('[data-param-slot-status="loading"]')).toBeVisible();
 
   // Selecting a non-hydrated result triggers the targeted hydration invoke.
-  await expect
-    .poll(async () => {
-      const log = await getMockInvokeLog(page);
-      return log.filter(
-        (entry) =>
-          entry.cmd === "get_plugin_params" &&
-          entry.args?.nodeId === "preset-plugin" &&
-          JSON.stringify(entry.args?.hydrateParamIds) === "[31]",
-      ).length;
-    })
-    .toBe(1);
+  await expect.poll(async () => (await getMockInvokeLog(page)).filter(
+    (entry) => entry.cmd === "get_plugin_params" && entry.args?.hydrateParamIds?.[0] === 31,
+  ).at(-1)?.args).toMatchObject({
+    nodeId: "preset-plugin",
+    hydrateParamIds: [31],
+    pluginGeneration: PARAM_IDENTITY.plugin_generation,
+    catalogRevision: PARAM_IDENTITY.catalog_revision,
+  });
 });
 
-test("a native async hydration failure turns the partial slot into a retry", async ({ page }) => {
+test("a hydration failure retries locally and settles from a delta without replaying the catalog", async ({ page }) => {
   await bootWithPreset(page);
   await emitCatalog(page, catalog40());
   await configureButton(page).click();
@@ -243,7 +320,11 @@ test("a native async hydration failure turns the partial slot into a retry", asy
     code: 0,
     message: JSON.stringify({
       node_id: "preset-plugin",
+      ...PARAM_IDENTITY,
       status: "error",
+      phase: "enrichment",
+      scope: "enrichment",
+      failed_param_ids: [31],
       error: "native hydration exploded",
     }),
   });
@@ -265,9 +346,7 @@ test("a native async hydration failure turns the partial slot into a retry", asy
     })
     .toBe(2);
 
-  const hydrated = catalog40();
-  hydrated[30] = knobParam(31, true);
-  await emitCatalog(page, hydrated);
+  await emitHydration(page, knobParam(31, true));
   await expect(card(page).locator('[data-param-slot-status]')).toHaveCount(0);
   await expect(card(page).locator('[aria-label="knob 31"]')).toBeVisible();
 });
@@ -294,14 +373,32 @@ test("plugin invalidation rehydrates a reused partial parameter id", async ({ pa
   await emitMockEvent(page, "plugin-param-discovery", {
     kind: 23,
     code: 0,
-    message: JSON.stringify({ node_id: "preset-plugin", status: "invalidated" }),
+    message: JSON.stringify({
+      node_id: "preset-plugin",
+      ...PARAM_IDENTITY,
+      status: "invalidated",
+      phase: "catalog",
+    }),
   });
   await expect(replaceSlot(page, "knob 31")).toHaveCount(0);
   // The replacement catalog may legally reuse the same ParamID while still
   // requiring deep hydration. Its old component-local request marker must not
   // suppress a fresh targeted request.
-  await emitCatalog(page, catalog40());
+  await expect.poll(async () => (await getMockInvokeLog(page)).filter(
+    (entry) =>
+      entry.cmd === "get_plugin_params" &&
+      entry.args?.nodeId === "preset-plugin" &&
+      !Array.isArray(entry.args?.hydrateParamIds),
+  ).length).toBe(2);
+  await emitCatalog(page, catalog40(), REPLACEMENT_IDENTITY);
   await expect.poll(targetedRequestCount).toBe(2);
+  const requests = (await getMockInvokeLog(page)).filter(
+    (entry) => entry.cmd === "get_plugin_params" && entry.args?.hydrateParamIds?.[0] === 31,
+  );
+  expect(requests.at(-1)?.args).toMatchObject({
+    pluginGeneration: REPLACEMENT_IDENTITY.plugin_generation,
+    catalogRevision: REPLACEMENT_IDENTITY.catalog_revision,
+  });
 });
 
 test("per-page reset and context-menu reset both restore auto layout", async ({ page }) => {
@@ -341,4 +438,39 @@ test("per-page reset and context-menu reset both restore auto layout", async ({ 
 
   await expect(replaceSlot(page, "knob 01")).toBeVisible();
   await expect(resetPageButton(page)).toHaveCount(0);
+});
+
+test("the detailed node trims empty rows below its lowest assigned parameter", async ({ page }) => {
+  await bootWithPreset(page);
+  await emitCatalog(page, catalog40());
+  await page.locator('button[title="Reset Zoom to 100%"]')
+    .click();
+
+  const card = page.locator('.react-flow__node[data-id="preset-plugin"] .node-card');
+  const slots = card.locator("[data-param-grid-slot]");
+  const intrinsicHeight = () => card.evaluate((element) => (element as HTMLElement).offsetHeight);
+
+  await expect(slots).toHaveCount(6);
+  const threeRowHeight = await intrinsicHeight();
+
+  await configureButton(page).click();
+  for (const title of ["knob 04", "knob 05", "knob 06"]) {
+    await card.getByRole("button", { name: `remove ${title}` }).click();
+  }
+  // Configure mode retains all six drop targets; leaving it applies the
+  // lowest-occupied-slot rule. Slot 3 is row 2, column 1.
+  await expect(slots).toHaveCount(6);
+  await configureButton(page).click();
+  await expect(slots).toHaveCount(4);
+  const twoRowHeight = await intrinsicHeight();
+  expect(threeRowHeight - twoRowHeight).toBe(116);
+
+  await configureButton(page).click();
+  for (const title of ["knob 02", "knob 03"]) {
+    await card.getByRole("button", { name: `remove ${title}` }).click();
+  }
+  await configureButton(page).click();
+  await expect(slots).toHaveCount(2);
+  const oneRowHeight = await intrinsicHeight();
+  expect(twoRowHeight - oneRowHeight).toBe(116);
 });

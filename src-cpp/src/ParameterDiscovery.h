@@ -1,10 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <array>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +25,7 @@
 #include <pluginterfaces/vst/ivsteditcontroller.h>
 
 #include "GraphTypes.h"
+#include "ParameterMetadataWorker.h"
 #include "ParameterTypes.h"
 
 namespace patchtray {
@@ -29,10 +34,11 @@ namespace patchtray {
 //
 // Stage 1 (basic): a cheap metadata pass over every accepted parameter that
 // preserves exact plugin/index order and stable IDs. Production async
-// discovery rejects counts above safety_limits::kPluginParameters; synchronous
-// compatibility helpers truncate to that bound. It collects current/default
-// normalized values, title/shortTitle/units, stepCount/unitId/flags, and the
-// metadata-derived widgetType/taper. It NEVER calls probeLyingDiscrete,
+// discovery and synchronous compatibility helpers both retain the first
+// safety_limits::kPluginParameters entries when a plug-in reports more. It
+// collects current/default normalized values, title/shortTitle/units,
+// stepCount/unitId/flags, and the metadata-derived widgetType/taper. It NEVER
+// calls probeLyingDiscrete,
 // probeTaperMidpoint, enumerates discrete option strings, or computes the
 // formatted current text for non-selected parameters.
 //
@@ -48,6 +54,7 @@ namespace patchtray {
 // Manually requested hydration IDs may hydrate additional descriptors beyond
 // this count.
 inline constexpr int kMaxCuratedParameters = 30;
+inline constexpr int kInitialVisibleParameters = 6;
 
 // Stage 1: builds the basic catalog for ALL parameters of a hosted plugin.
 // MUST be called on the JUCE message thread (it queries
@@ -113,11 +120,13 @@ juce::String serializeParamDescriptors(const juce::String& nodeId,
 // Production discovery never runs discoverParameters/hydrateParameterDescriptors
 // inside a single message-loop turn. ParameterDiscoveryJob is a message-thread
 // state machine that performs the SAME Stage 1/2/3 work in bounded slices:
-// every slice stops after kDiscoverySliceOpsCap plugin/controller operations
-// and/or kDiscoverySliceBudgetMs of wall time (whichever comes first — the
-// hybrid boundary is enforced BETWEEN operations, so a single slow plugin call
-// can never extend a turn by more than itself) and re-posts the next slice
-// through MessageManager::callAsync. The JUCE/Tauri/WebView message loop keeps
+// every slice stops after kDiscoverySliceOpsCap plugin/controller operations,
+// kDiscoverySliceBudgetMs of normal work, or kDiscoverySliceHardLimitMs from
+// the start of the scheduler turn (whichever comes first). Boundaries are
+// enforced BETWEEN operations, so an indivisible slow vendor call is the only
+// permitted overrun, and no second host-controlled operation starts afterward.
+// The job then re-enqueues through the
+// engine-owned scheduler. The JUCE/Tauri/WebView message loop keeps
 // servicing input and other jobs between slices. The IEditController reference
 // is acquired and released on the message thread (VST3 UI-thread contract) and
 // released before the terminal callback.
@@ -131,8 +140,13 @@ juce::String serializeParamDescriptors(const juce::String& nodeId,
 // No shared_ptr cycles are formed (callbacks capture the engine's alive flag,
 // never the job; queued slices keep themselves alive).
 // ---------------------------------------------------------------------------
-inline constexpr int kDiscoverySliceOpsCap = 64;
-inline constexpr int kDiscoverySliceBudgetMs = 8;
+// The wall-clock budget remains the primary responsiveness guard. A larger
+// operation cap lets fast catalog calls make meaningful progress for synths
+// with thousands of parameters instead of requiring hundreds of message-loop
+// turns; pathological zero-cost loops are still bounded.
+inline constexpr int kDiscoverySliceOpsCap = 1024;
+inline constexpr int kDiscoverySliceBudgetMs = 2;
+inline constexpr int kDiscoverySliceHardLimitMs = 8;
 // Terminal event delivery is retried on separate message-loop turns so a
 // temporarily saturated event queue can drain without duplicating half of an
 // authoritative capabilities/params pair. The bound prevents a broken event
@@ -140,6 +154,15 @@ inline constexpr int kDiscoverySliceBudgetMs = 8;
 // through the engine's small typed-failure fallback channel.
 inline constexpr int kDiscoveryDeliveryRetryLimit = 16;
 inline constexpr int kDiscoveryDeliveryRetryDelayMs = 10;
+
+class ParameterDiscoveryScheduler;
+
+enum class ParameterDiscoveryPriority : std::uint8_t {
+    Delivery = 0,
+    Requested = 1,
+    Catalog = 2,
+    Speculative = 3,
+};
 
 class ParameterDiscoveryJob : public std::enable_shared_from_this<ParameterDiscoveryJob> {
 public:
@@ -199,13 +222,27 @@ public:
         // This is distinct from a discovery failure: callers may immediately
         // request a fresh catalog for the replacement handle.
         std::function<void()> on_invalidated;
+        // Catalog-mode only: invoked after the pure worker has curated and
+        // serialized the immutable base snapshot, before any hydration. The
+        // engine atomically queues capabilities + kind 13 here and may retain
+        // the exact serialized bytes across queue-pressure retries.
+        std::function<CommitResult(
+            ParameterDiscoveryJob* self,
+            const juce::Array<ParamDescriptor>& descriptors,
+            const std::string& capabilities_json,
+            const std::string& snapshot_json)> publish_catalog;
     };
 
     ParameterDiscoveryJob(std::string node_id, PluginHandle plugin,
                           juce::AudioPluginInstance* instance, Mode mode,
                           std::vector<std::uint32_t> initial_hydrate_ids,
                           juce::Array<ParamDescriptor> cached_descriptors,
-                          Callbacks callbacks);
+                          Callbacks callbacks,
+                          std::weak_ptr<ParameterDiscoveryScheduler> scheduler,
+                          std::shared_ptr<ParameterMetadataWorker> metadata_worker = {},
+                          ParameterCatalogIdentity identity = {},
+                          ParameterCapabilityValue capabilities = {},
+                          std::string request_token = {});
     ~ParameterDiscoveryJob();
 
     ParameterDiscoveryJob(const ParameterDiscoveryJob&) = delete;
@@ -223,9 +260,14 @@ public:
     bool cancelled() const noexcept;
     bool finished() const noexcept;
     const PluginHandle& plugin_handle() const noexcept;
+    const std::string& request_token() const noexcept;
+    const std::string& metadata_delta_json() const noexcept;
+    const std::string& metadata_settlement_json() const noexcept;
+    const std::vector<std::uint32_t>& settled_hydrate_ids() const noexcept;
+    const std::vector<std::uint32_t>& unknown_hydrate_ids() const noexcept;
 
-    // Message-thread entry: runs the first slice (inline when already on the
-    // message thread, otherwise posted). Call exactly once.
+    // Any-thread entry. The first slice is always enqueued so even a caller
+    // already on the message thread yields before controller work. Call once.
     void start();
 
     // Message thread only. Called by the commit callback WHILE IT HOLDS the
@@ -237,8 +279,11 @@ public:
     bool deferCommitForPendingIds();
 
 private:
+    friend class ParameterDiscoveryScheduler;
+
     enum class Phase { Catalog, Curate, Hydrate, Done };
     enum class Step { Options, Probe, Taper, Text, Done };
+    enum class CatalogStep { Begin, Value, DefaultValue, Name, Info, Finalize };
 
     // Resumable per-parameter hydration state (message thread only): the
     // discrete option enumeration and the 101-point lying-discrete probe
@@ -249,20 +294,29 @@ private:
         Step step{Step::Options};
         int sub_index{};
         bool probe_aborted{};
+        double taper_mid{};
+        double taper_low{};
+        double taper_high{};
         juce::StringArray probe_options;
         std::unordered_set<juce::String> probe_unique;
     };
 
     void run_slice() noexcept;
+    ParameterDiscoveryPriority scheduler_priority() const noexcept;
     void post_next_slice();
     void post_delivery_retry();
-    void run_catalog_slice();
-    void run_curate_slice();
-    void run_hydration_slice();
+    void run_catalog_slice(std::chrono::steady_clock::time_point slice_started);
+    void run_curate_slice(std::chrono::steady_clock::time_point slice_started);
+    void run_hydration_slice(std::chrono::steady_clock::time_point slice_started);
+    void handoff_catalog_result(ParameterCatalogResult result);
+    void handoff_metadata_result(ParameterMetadataResult result);
+    void drain_worker_results();
+    bool submit_metadata_work();
+    CommitResult publish_catalog_result();
     bool advance_current(juce::AudioPluginInstance* plugin,
                          Steinberg::Vst::IEditController* controller,
                          const juce::Array<juce::AudioProcessorParameter*>& parameters,
-                         int& ops,
+                         const std::function<bool()>& record_call,
                          const std::function<bool()>& over_budget);
     void ensure_id_map();
     bool drain_pending_ids();
@@ -271,6 +325,9 @@ private:
     void finish_error(const std::string& error);
     void abort(bool notify_invalidated = false);
     bool mark_finished() noexcept;
+    void record_vendor_call(
+        const char* phase,
+        std::chrono::steady_clock::time_point started_at) noexcept;
     void release_controller() noexcept;
 
     std::string node_id_;
@@ -281,6 +338,20 @@ private:
     juce::AudioPluginInstance* instance_{};
     Mode mode_{Mode::Catalog};
     Callbacks callbacks_;
+    std::weak_ptr<ParameterDiscoveryScheduler> scheduler_;
+    std::shared_ptr<ParameterMetadataWorker> metadata_worker_;
+    ParameterCatalogIdentity identity_;
+    ParameterCapabilityValue capabilities_;
+    std::string request_token_;
+    ParameterMetadataCancellation metadata_cancellation_;
+
+    // The metadata thread writes completed pure values here before waking the
+    // existing message-thread scheduler. run_slice drains them into the
+    // message-thread-only result fields below. No plugin/controller ownership
+    // crosses this mutex or is released by a worker completion.
+    std::mutex worker_result_mutex_;
+    std::optional<ParameterCatalogResult> pending_catalog_result_;
+    std::optional<ParameterMetadataResult> pending_metadata_result_;
 
     // Cross-thread: written by appendHydrateIds (engine control thread,
     // holding the engine's plugin mutex), drained by the message thread.
@@ -291,8 +362,17 @@ private:
 
     // Message-thread-only mutable state.
     Steinberg::OPtr<Steinberg::Vst::IEditController> controller_;
+    bool controller_acquired_{};
     juce::Array<ParamDescriptor> descriptors_;
     std::vector<std::uint32_t> hydrated_ids_;
+    // Requested IDs that were already hydrated when this job admitted them.
+    // These are the explicit resync exception to the normal changed-only
+    // metadata delta.
+    std::vector<std::uint32_t> resync_ids_;
+    std::vector<std::uint32_t> settlement_ids_;
+    std::vector<std::uint32_t> unknown_ids_;
+    std::unordered_set<std::uint32_t> settlement_id_set_;
+    std::unordered_set<std::uint32_t> unknown_id_set_;
     std::vector<std::uint32_t> hydration_queue_;
     std::unordered_set<std::uint32_t> queued_ids_;
     std::unordered_map<std::uint32_t, int> id_to_index_;
@@ -302,9 +382,84 @@ private:
     Phase phase_{Phase::Catalog};
     int catalog_index_{};
     int catalog_count_{-1};
+    CatalogStep catalog_step_{CatalogStep::Begin};
+    ParamDescriptor catalog_descriptor_;
     std::size_t hydration_cursor_{};
     int delivery_retry_count_{};
+    std::uint64_t slice_count_{};
+    std::uint64_t vendor_call_count_{};
+    std::uint64_t max_vendor_call_micros_{};
+    bool waiting_for_worker_{};
+    bool catalog_work_submitted_{};
+    std::vector<ParameterCatalogValue> catalog_task_values_;
+    std::size_t catalog_task_cursor_{};
+    std::size_t catalog_result_cursor_{};
+    bool catalog_published_{};
+    bool metadata_work_submitted_{};
+    std::optional<ParameterCatalogResult> catalog_result_;
+    std::optional<ParameterMetadataResult> metadata_result_;
     std::atomic<bool> finished_{false};
+};
+
+// One engine-owned dispatcher for all controller work. It posts at most one
+// callback and runs one bounded job slice per message-loop turn. Queue entries
+// are deduplicated by job address; FIFO order within priority classes plus a
+// small aging threshold prevents both large catalogs and interactive hydration
+// from starving other nodes.
+class ParameterDiscoveryScheduler
+    : public std::enable_shared_from_this<ParameterDiscoveryScheduler> {
+public:
+    ParameterDiscoveryScheduler() = default;
+    ~ParameterDiscoveryScheduler();
+
+    ParameterDiscoveryScheduler(const ParameterDiscoveryScheduler&) = delete;
+    ParameterDiscoveryScheduler& operator=(const ParameterDiscoveryScheduler&) = delete;
+
+    // Any thread. A stopped scheduler rejects new jobs and returns false.
+    bool enqueue(const std::shared_ptr<ParameterDiscoveryJob>& job);
+    // Any thread. Worker completions already represent delivery-priority pure
+    // values, so this entry avoids reading the job's message-thread-only phase
+    // while selecting a queue.
+    bool enqueueWorkerResult(const std::shared_ptr<ParameterDiscoveryJob>& job);
+    // Any thread. Stops admission and cancels/relinquishes queued jobs. A
+    // callback already in the message queue becomes an inert no-op.
+    void shutdown() noexcept;
+
+#if defined(PATCHTRAY_NATIVE_TESTS)
+    std::uint64_t posted_callbacks_for_test() const noexcept;
+    std::size_t max_queue_depth_for_test() const noexcept;
+    std::uint64_t max_turn_micros_for_test() const noexcept;
+#endif
+
+private:
+    struct Item {
+        std::shared_ptr<ParameterDiscoveryJob> job;
+        std::uint64_t enqueued_at_dispatch{};
+        std::chrono::steady_clock::time_point enqueued_at{};
+    };
+
+    static constexpr std::size_t kPriorityCount = 4;
+    static constexpr std::uint64_t kAgingDispatches = 8;
+
+    bool enqueueWithPriority(const std::shared_ptr<ParameterDiscoveryJob>& job,
+                             ParameterDiscoveryPriority priority);
+    bool post_locked();
+    void run_one() noexcept;
+    std::optional<Item> pop_next_locked();
+    std::size_t queue_depth_locked() const noexcept;
+
+    mutable std::mutex mutex_;
+    std::array<std::deque<Item>, kPriorityCount> queues_;
+    std::unordered_set<ParameterDiscoveryJob*> queued_;
+    bool post_pending_{};
+    bool dispatching_{};
+    bool stopped_{};
+    std::uint64_t dispatch_count_{};
+#if defined(PATCHTRAY_NATIVE_TESTS)
+    std::uint64_t posted_callbacks_{};
+    std::size_t max_queue_depth_{};
+    std::uint64_t max_turn_micros_{};
+#endif
 };
 
 }  // namespace patchtray

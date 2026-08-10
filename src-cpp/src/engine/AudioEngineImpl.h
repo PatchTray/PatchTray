@@ -36,6 +36,8 @@
 
 namespace patchtray {
 
+class GraphBuildJob;
+
 inline constexpr std::array<int, 5> kReconnectBackoffMs{
     1000, 2000, 5000, 10000, 30000};
 
@@ -400,6 +402,7 @@ inline bool should_emit_exclusive_instability_warning(
 }
 
 struct HostedPlugin {
+    HostedPlugin() noexcept;
     juce::String path;
     int num_inputs{};
     int num_outputs{};
@@ -412,6 +415,13 @@ struct HostedPlugin {
     bool produces_midi{};
     bool is_midi_effect{};
     bool supports_mpe{};
+
+    // Stable wire identity for parameter metadata. The generation is allocated
+    // once with this hosted instance and therefore survives graph reuse; a
+    // replacement handle receives a new value. Revision 1 is the first base
+    // catalog for that instance.
+    std::uint64_t plugin_generation{};
+    std::uint64_t catalog_revision{1};
 
     // Access to the following discovery/polling metadata is serialized by
     // AudioEngine::Impl::plugin_mutex. Keeping it on the shared handle means a
@@ -427,6 +437,10 @@ struct HostedPlugin {
     std::size_t meter_poll_cursor{};
     std::size_t non_meter_poll_cursor{};
     bool parameter_catalog_ready{};
+    // Immutable worker-produced base payload retained for explicit frontend
+    // resynchronization. Hydration never rebuilds or re-emits this snapshot.
+    std::string serialized_parameter_catalog;
+    std::string serialized_parameter_capabilities;
     // Serialized by plugin_mutex. Once an old handle's invalidation has been
     // published, every later stale terminal path for that handle is a no-op.
     bool parameter_invalidation_emitted{};
@@ -436,6 +450,14 @@ struct HostedPlugin {
 
 struct PluginCacheEntry {
     PluginHandle plugin;
+};
+
+struct GraphApplyOutcome {
+    bool succeeded{};
+    bool superseded{};
+    bool cancelled{};
+    std::string error_code;
+    std::string error_message;
 };
 
 enum class AuthoritativeBatchResult {
@@ -573,6 +595,16 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
         std::uint64_t request_id{};
         std::uint64_t session_generation{};
         std::atomic<bool> completed{false};
+        // One vendor call is indivisible, so timeout/shutdown cancellation is
+        // cooperative. GraphBuildJob checks this on both sides of every call.
+        std::atomic<bool> cancel_requested{false};
+        // Set under session_generation_mutex in the atomic graph publication
+        // section. A concurrent timeout may cancel only while this is false.
+        std::atomic<bool> publication_committed{false};
+        // Process-local progress handshake. A changed sequence proves forward
+        // movement; stage is an internal diagnostic ordinal.
+        std::atomic<std::uint64_t> progress_sequence{0};
+        std::atomic<std::uint32_t> progress_stage{0};
     };
 
     struct ApplySessionSnapshot {
@@ -648,17 +680,23 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
         parameter_discovery_on_error_before_lock_for_test;
 #endif
 
-    // Small, typed terminal failures for parameter requests whose normal
-    // authoritative delivery could not be completed. This channel is
-    // independent of evt_queue's byte/count pressure, coalesces per node, and
-    // is exposed by poll_event after the normal events that preceded it. A
-    // graph can contain at most kGraphNodes node IDs, so normal operation keeps
-    // this bounded without retaining large catalog payloads.
+    // Small, typed lifecycle terminals whose normal authoritative delivery
+    // could not be completed. Errors coalesce per node; distinct-handle
+    // invalidations retain their ordered replacement chain. The channel is
+    // independent of evt_queue pressure and bounded by the normal event-count
+    // ceiling without retaining processor ownership or catalog payloads.
     struct DeferredPluginParamFailure {
         std::string node_id;
         // Identity token only: retaining a failure must not retain/destroy the
         // hosted processor on the control thread or poll thread.
         std::weak_ptr<HostedPlugin> plugin;
+        // False only for the pre-identity cache-miss terminal. Those failures
+        // cannot be reclaimed merely because the cache has no node—the absence
+        // is exactly what they report.
+        bool identity_scoped{true};
+        // Invalidation dominates other terminals for the node lifecycle and
+        // must survive until the frontend discards the old catalog identity.
+        bool invalidation{};
         Event event;
         std::size_t preceding_events{};
     };
@@ -682,6 +720,21 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     // registry empty and fails every survivor.
     std::mutex in_flight_applies_mutex;
     std::vector<std::shared_ptr<ApplyTransaction>> in_flight_applies;
+    // Fixed-capacity, allocation-free cancellation ledgers protected by
+    // in_flight_applies_mutex. A timeout can arrive after Rust enqueues an
+    // apply but before the control thread registers its transaction; the
+    // pre-registration ledger lets that timeout claim cancellation without
+    // making the 30-second watchdog unbounded. Terminal IDs remain remembered
+    // after their result is polled so a timeout blocked on Rust coordination
+    // still learns that publication/completion won.
+    static constexpr std::size_t kApplyCancellationLedgerCapacity =
+        safety_limits::kQueuedCommands * 2;
+    std::array<std::uint64_t, kApplyCancellationLedgerCapacity>
+        pre_registration_cancelled_apply_ids{};
+    std::size_t pre_registration_cancelled_apply_count{};
+    std::array<std::uint64_t, kApplyCancellationLedgerCapacity>
+        terminal_apply_ids{};
+    std::size_t terminal_apply_count{};
 
     // Retained for the engine lifetime and drained at 30 Hz on the control
     // tick (publish_telemetry pops until empty, keeping the last record; full
@@ -838,6 +891,8 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     // engine shutdown need no cross-thread job teardown.
     std::unordered_map<std::string, std::shared_ptr<ParameterDiscoveryJob>>
         param_discovery_jobs;
+    std::shared_ptr<ParameterDiscoveryScheduler> param_discovery_scheduler;
+    std::shared_ptr<ParameterMetadataWorker> param_metadata_worker;
     std::unordered_map<std::string, EditorEntry> editor_windows;
     MidiDeviceRegistry midi_registry;
     // Bounded retry queue for editor closes that could not be posted to the
@@ -860,6 +915,9 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     std::vector<PendingEditorClose> pending_editor_closes;
     std::unique_ptr<GraphSnapshot> active_graph;
     std::vector<RetiredGraph> retired_graphs;
+    // Message-thread owner for the current graph-build continuation. Queued
+    // callbacks retain the same job until their turn is delivered.
+    std::shared_ptr<GraphBuildJob> active_graph_build_job;
     std::uint64_t next_graph_generation{1};
     bool last_graph_apply_succeeded{false};
     bool last_graph_apply_superseded{false};
@@ -888,20 +946,26 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     AuthoritativeBatchResult push_authoritative_event_pair(
         Event first, Event second, const std::string& node_id,
         const PluginHandle& plugin);
-
-    // Atomically inserts an invalidation and removes any older deferred
-    // failure for the exact stale handle. If insertion fails the fallback is
-    // untouched, so poll_event can never observe a gap or stale-before-
-    // invalidation race.
+    // General all-or-nothing authoritative insertion used by metadata delta
+    // + settlement batches. Events retain input order; queue pressure can
+    // evict replaceable telemetry only and never inserts a partial batch.
+    AuthoritativeBatchResult push_authoritative_event_batch(
+        std::vector<Event> events, const std::string& node_id,
+        const PluginHandle& plugin);
+    // Queues an invalidation or retains it in the bounded terminal lane when
+    // the main queue is full. Same-handle retries update in place; distinct
+    // identities retain FIFO order so rapid replacements cannot leave an
+    // intermediate catalog installed. Invalidation dominates deferred errors
+    // for the node.
     bool push_plugin_param_invalidation(Event invalidation,
                                         const std::string& node_id,
                                         const PluginHandle& stale_plugin);
 
-    // Guaranteed-small fallback used only for typed kind-23 terminal errors.
-    // Same-node failures coalesce; a newer hosted identity supersedes the
-    // obsolete failure and receives a fresh FIFO barrier. The caller must
-    // hold plugin_mutex: admission prunes only IDs absent from plugin_cache,
-    // and the established lock order is plugin_mutex -> evt_mutex.
+    // Guaranteed-small fallback for typed kind-23 terminal errors. Same-node
+    // failures coalesce; a newer hosted identity supersedes the obsolete
+    // failure and receives a fresh FIFO barrier. Invalidation entries share
+    // the lane but are admitted only by push_plugin_param_invalidation. The
+    // caller must hold plugin_mutex, preserving plugin_mutex -> evt_mutex.
     bool defer_plugin_param_failure(std::string node_id,
                                     PluginHandle plugin,
                                     Event failure);
@@ -922,9 +986,9 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     bool poll_apply_result(ApplyResult& out) noexcept;
 
     // Registers an accepted apply transaction so shutdown/exception boundaries
-    // can complete it. Called before the message-thread post so a very fast
-    // completion can never outrun registration.
-    void register_in_flight_apply(
+    // can complete it. Returns true when a timeout claimed this request before
+    // registration; the caller must complete it as cancelled before doing work.
+    bool register_in_flight_apply(
         const std::shared_ptr<ApplyTransaction>& transaction);
 
     // The single exactly-once completion point (spec A6): compare/exchanges
@@ -940,6 +1004,11 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     // No-op when the request already completed or was never registered.
     void complete_in_flight_apply(std::uint64_t request_id,
                                   ApplyResult result) noexcept;
+
+    // Thread-safe timeout cancellation handshake. The tri-state result keeps
+    // publication/terminal wins distinct from a claimed cancellation.
+    ApplyCancellationOutcome request_apply_cancellation(
+        std::uint64_t request_id) noexcept;
 
     // Message thread, engine teardown: fails every still-in-flight apply
     // exactly once with failed/apply_cancelled before owners are destroyed,
@@ -1036,6 +1105,13 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
         bool preserve_plugin_instances,
         std::uint64_t generation,
         std::shared_ptr<ApplySessionSnapshot> snapshot = {});
+
+    void finish_audio_session_graph_apply(
+        std::shared_ptr<ApplyTransaction> transaction,
+        std::shared_ptr<ApplySessionSnapshot> snapshot,
+        DeviceOpenParams params, std::uint64_t generation,
+        bool layout_unchanged, bool runtime_format_changed,
+        double new_rate, int new_block, GraphApplyOutcome outcome);
 
     void begin_exclusive_cadence_apply_qualification(
         std::shared_ptr<ApplyTransaction> transaction,
@@ -1180,16 +1256,19 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     void refresh_plugin_params_after_replacement(
         const juce::String& node_id, const PluginHandle& replaced_plugin);
     bool publish_plugin_param_invalidation_locked(
-        const juce::String& node_id, const PluginHandle& stale_plugin);
+        const juce::String& node_id, const PluginHandle& stale_plugin,
+        const std::string& request_token = {});
     bool publish_plugin_param_invalidation(
-        const juce::String& node_id, const PluginHandle& stale_plugin);
+        const juce::String& node_id, const PluginHandle& stale_plugin,
+        const std::string& request_token = {});
 
     PluginHandle create_plugin_instance(const juce::String& path,
                                         int num_inputs,
                                         int num_outputs,
                                         double sr,
                                         int bs,
-                                        juce::String& error);
+                                        juce::String& error,
+                                        const std::function<void()>& checkpoint = {});
 
     // Restores state only on a replacement that has not been published to the
     // audio callback. VST3 component state is applied while deactivated, then
@@ -1203,6 +1282,20 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     void set_graph(
         const std::string& graph_json, std::uint32_t max_plugin_nodes,
         std::optional<std::uint64_t> expected_session_generation = std::nullopt);
+
+    void set_graph_async(
+        std::string graph_json, std::uint32_t max_plugin_nodes,
+        std::uint64_t expected_session_generation,
+        bool preserve_plugin_instances,
+        std::shared_ptr<ApplyTransaction> transaction,
+        std::function<void(GraphApplyOutcome)> completion);
+
+    void set_graph_internal(
+        const std::string& graph_json, std::uint32_t max_plugin_nodes,
+        std::optional<std::uint64_t> expected_session_generation,
+        const std::unordered_map<std::string, PluginCacheEntry>* prepared_plugins,
+        GraphBuildJob* validation_target,
+        GraphBuildJob* continuation_job);
 
     void get_graph();
 
@@ -1241,6 +1334,10 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     // generation/publication guard. This deterministically models a newer
     // control-thread apply arriving at the final commit boundary.
     std::function<void()> before_graph_publication_for_test;
+    // Runs at the start of each heap-owned graph continuation quantum. Tests
+    // use this to force cancellation/supersession at precise yield points.
+    std::function<void(std::uint64_t, const char*)>
+        graph_build_stage_for_test;
 #endif
 };
 

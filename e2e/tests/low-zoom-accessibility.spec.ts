@@ -13,10 +13,17 @@
  */
 
 import { emitMockEvent, expect, test } from "../fixtures/browser.fixture";
-import { getMockInvokeLog } from "../mocks/tauri-ipc";
+import {
+  getLatestMockPluginParamRequestToken,
+  getMockInvokeLog,
+} from "../mocks/tauri-ipc";
 import type { Locator, Page } from "@playwright/test";
 
 const REAEQ_PATH = "C:\\VST3\\ReaEQ.vst3";
+const PARAM_IDENTITY = {
+  plugin_generation: "9007199254740993",
+  catalog_revision: 1,
+} as const;
 
 const PRESET = JSON.stringify({
   schema_version: 2,
@@ -139,28 +146,33 @@ async function settleViewport(page: Page) {
 
 async function resetZoom(page: Page) {
   await page.locator('button[title="Reset Zoom to 100%"]').click();
-  await expect.poll(() => readScale(page), { timeout: 5000 }).toBeGreaterThan(0.99);
+  await expect.poll(() => readScale(page), { timeout: 5000 }).toBeCloseTo(1, 3);
   await expect(canvas(page)).toHaveAttribute("data-zoom-tier", "edit");
 }
 
-/** Drive the viewport to the user's problematic overview scale (about 50%). */
+/** Drive the viewport strictly below the 50% semantic-overview boundary. */
 async function zoomToOverview(page: Page) {
   await resetZoom(page);
   const zoomOut = page.locator('button[title="Zoom Out"]');
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    if (await readScale(page) <= 0.5) return;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (await readScale(page) < 0.5) return;
+    const previousScale = await readScale(page);
+    const expectedScale = Math.max(0.25, previousScale - 0.03);
     await zoomOut.click();
-    await page.waitForTimeout(40);
+    await expect.poll(() => readScale(page), { timeout: 5000 }).toBeCloseTo(expectedScale, 3);
   }
-  await expect.poll(() => readScale(page), { timeout: 5000 }).toBeLessThanOrEqual(0.5);
+  await expect.poll(() => readScale(page), { timeout: 5000 }).toBeLessThan(0.5);
 }
 
 async function zoomToMinimum(page: Page) {
   await resetZoom(page);
   const zoomOut = page.locator('button[title="Zoom Out"]');
-  for (let attempt = 0; attempt < 14; attempt += 1) {
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    const previousScale = await readScale(page);
+    if (previousScale <= 0.251) break;
+    const expectedScale = Math.max(0.25, previousScale - 0.03);
     await zoomOut.click();
-    await page.waitForTimeout(40);
+    await expect.poll(() => readScale(page), { timeout: 5000 }).toBeCloseTo(expectedScale, 3);
   }
   await expect.poll(() => readScale(page), { timeout: 5000 }).toBeLessThanOrEqual(0.251);
   await expect.poll(() => readScale(page), { timeout: 5000 }).toBeGreaterThanOrEqual(0.249);
@@ -444,6 +456,72 @@ test("graph navigation reaches and holds the new 25 percent zoom floor", async (
   expect(await readScale(page)).toBeCloseTo(floor, 4);
 });
 
+test("semantic overview starts below 50 percent after linear three-point zoom steps", async ({ page }) => {
+  await bootWithPreset(page);
+  await settleViewport(page);
+  await resetZoom(page);
+
+  const zoomOut = page.locator('button[title="Zoom Out"]');
+  let expectedScale = 1;
+  for (let click = 0; click < 16; click += 1) {
+    expectedScale -= 0.03;
+    await zoomOut.click();
+    await expect.poll(() => readScale(page), { timeout: 5000 }).toBeCloseTo(expectedScale, 3);
+  }
+
+  expect(expectedScale).toBeGreaterThan(0.5);
+  expect(expectedScale).toBeLessThan(0.52);
+  await expect(canvas(page)).toHaveAttribute("data-zoom-tier", "edit");
+
+  expectedScale -= 0.03;
+  await zoomOut.click();
+  await expect.poll(() => readScale(page), { timeout: 5000 }).toBeCloseTo(expectedScale, 3);
+  expect(expectedScale).toBeLessThan(0.5);
+  await expect(canvas(page)).toHaveAttribute("data-zoom-tier", "overview");
+});
+
+test("mouse-wheel zoom uses the same cursor-centered three-point step", async ({ page }) => {
+  await bootWithPreset(page);
+  await settleViewport(page);
+  await resetZoom(page);
+
+  const pane = page.locator(".react-flow__pane");
+  await pane.hover({ position: { x: 300, y: 180 } });
+  await page.mouse.wheel(0, -100);
+  await expect.poll(() => readScale(page), { timeout: 5000 }).toBeCloseTo(1.03, 3);
+
+  await page.mouse.wheel(0, 100);
+  await expect.poll(() => readScale(page), { timeout: 5000 }).toBeCloseTo(1, 3);
+});
+
+test("sustained wheel zoom accelerates and resets to precision after a pause", async ({ page }) => {
+  await bootWithPreset(page);
+  await settleViewport(page);
+  await resetZoom(page);
+
+  const pane = page.locator(".react-flow__pane");
+  await pane.hover({ position: { x: 300, y: 180 } });
+  await pane.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    for (let step = 0; step < 4; step += 1) {
+      element.dispatchEvent(new WheelEvent("wheel", {
+        bubbles: true,
+        cancelable: true,
+        clientX: rect.left + 300,
+        clientY: rect.top + 180,
+        deltaY: -100,
+      }));
+    }
+  });
+  // Sustained input ramps 3% + 5% + 7% + 9%.
+  await expect.poll(() => readScale(page), { timeout: 5000 }).toBeCloseTo(1.24, 3);
+
+  await page.waitForTimeout(400);
+  await page.mouse.wheel(0, 100);
+  // A pause resets the next movement to the precise 3% step.
+  await expect.poll(() => readScale(page), { timeout: 5000 }).toBeCloseTo(1.21, 3);
+});
+
 test("selecting an overview summary opens a readable inspector with one action row", async ({ page }) => {
   await bootWithPreset(page);
   await settleViewport(page);
@@ -547,11 +625,33 @@ test("overview inspector surfaces targeted hydration failure and retries the par
 
   const inspector = page.locator('[data-node-inspector][data-node-id="preset-plugin-a"]');
   await expect(inspector).toBeVisible();
+  await emitMockEvent(page, "engine-event", {
+    kind: 2,
+    code: 0,
+    message: "audio session transaction applied: overview e2e",
+  });
+  await expect.poll(() =>
+    getLatestMockPluginParamRequestToken(page, "preset-plugin-a")
+  ).not.toBeNull();
+  const requestToken = await getLatestMockPluginParamRequestToken(page, "preset-plugin-a");
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "preset-plugin-a",
+      ...PARAM_IDENTITY,
+      request_token: requestToken,
+      status: "discovering",
+      phase: "catalog",
+    }),
+  });
   await emitMockEvent(page, "plugin-params", {
     kind: 13,
     code: 0,
     message: JSON.stringify({
+      schema_version: 2,
       node_id: "preset-plugin-a",
+      ...PARAM_IDENTITY,
       params: [overviewKnob(false)],
     }),
   });
@@ -572,7 +672,11 @@ test("overview inspector surfaces targeted hydration failure and retries the par
     code: 0,
     message: JSON.stringify({
       node_id: "preset-plugin-a",
+      ...PARAM_IDENTITY,
       status: "error",
+      phase: "enrichment",
+      scope: "enrichment",
+      failed_param_ids: [41],
       error: "targeted hydration failed",
     }),
   });
@@ -583,19 +687,48 @@ test("overview inspector surfaces targeted hydration failure and retries the par
   await expect(inspector.locator('[data-param-slot-status="loading"]')).toBeVisible();
   await expect.poll(targetedRequestCount).toBe(2);
 
-  await emitMockEvent(page, "plugin-params", {
-    kind: 13,
+  // A user move after the snapshot owns the live value; the later metadata
+  // seed must not restore the snapshot's stale 0.5.
+  const slider = inspector.getByRole("slider", { name: "overview gain" });
+  await slider.press("End");
+  await expect(slider).toHaveAttribute("aria-valuenow", "1");
+
+  await emitMockEvent(page, "plugin-param-metadata", {
+    kind: 24,
+    code: 0,
+    message: JSON.stringify({
+      schema_version: 1,
+      node_id: "preset-plugin-a",
+      ...PARAM_IDENTITY,
+      patches: [{
+        id: 41,
+        widgetType: "Knob",
+        taper: "Linear",
+        discreteOptions: [],
+        isHydrated: true,
+        valueSeed: { normalized: 0.5, plain: "0.0" },
+      }],
+    }),
+  });
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
     code: 0,
     message: JSON.stringify({
       node_id: "preset-plugin-a",
-      params: [overviewKnob(true)],
+      ...PARAM_IDENTITY,
+      request_token: requestToken,
+      status: "settled",
+      phase: "enrichment",
+      settled_param_ids: [41],
+      unknown_param_ids: [],
+      failed_param_ids: [],
     }),
   });
   await expect(inspector.locator('[data-param-slot-status]')).toHaveCount(0);
-  await expect(inspector.getByRole("slider", { name: "overview gain" })).toBeVisible();
+  await expect(slider).toHaveAttribute("aria-valuenow", "1");
 });
 
-test("returning above 60% restores inline detail semantics and clears stale inspector state", async ({ page }) => {
+test("returning to 50% or above restores inline detail semantics and clears stale inspector state", async ({ page }) => {
   await bootWithPreset(page);
   await settleViewport(page);
   await zoomToOverview(page);

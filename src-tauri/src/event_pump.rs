@@ -20,14 +20,22 @@ const EVENT_PLUGIN_METERS: u32 = 15;
 const EVENT_IO_METERS: u32 = 18;
 const EVENT_MIDI_INPUT_CATALOG: u32 = 19;
 const EVENT_MIDI_ACTIVITY: u32 = 21;
+const EVENT_PLUGIN_PARAMS: u32 = 13;
 /// EVENT_PLUGIN_PARAM_DISCOVERY (kind 23, pinned with AudioEngine.cpp Lane
-/// C3): per-plugin-node async discovery lifecycle. Its message is
-/// `{"node_id": "...", "status": "discovering"}` or
-/// `{"node_id": "...", "status": "error", "error": "..."}` — there are no
-/// partial/progress events, and the full descriptor catalog still arrives
-/// via the typed kind-13 "plugin-params" channel as the sole completion
-/// event.
+/// C3): per-plugin-node async discovery lifecycle and request settlement.
 const EVENT_PLUGIN_PARAM_DISCOVERY: u32 = 23;
+/// EVENT_PLUGIN_PARAM_METADATA (kind 24): generation-scoped metadata patches.
+/// Kind 13 remains the single catalog snapshot; hydrate-only work arrives here.
+const EVENT_PLUGIN_PARAM_METADATA: u32 = 24;
+
+fn plugin_param_event_channel(kind: u32) -> Option<&'static str> {
+    match kind {
+        EVENT_PLUGIN_PARAMS => Some("plugin-params"),
+        EVENT_PLUGIN_PARAM_DISCOVERY => Some("plugin-param-discovery"),
+        EVENT_PLUGIN_PARAM_METADATA => Some("plugin-param-metadata"),
+        _ => None,
+    }
+}
 
 /// Presentation-only frames (telemetry, plugin meters, IO meters) are
 /// forwarded to the frontend at most once per interval. Intermediate frames
@@ -41,7 +49,16 @@ const FRONTEND_FORWARD_INTERVAL: Duration = Duration::from_millis(30);
 /// was particularly expensive for meter frames, and the generic React listener
 /// used to log every duplicate frame to Chromium's production console.
 fn needs_generic_frontend_event(kind: u32) -> bool {
-    !matches!(kind, 9 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 23)
+    plugin_param_event_channel(kind).is_none()
+        && !matches!(kind, 9 | 11 | 12 | 14 | 15 | 16 | 17 | 18)
+}
+
+#[cfg(debug_assertions)]
+fn log_plugin_param_transport(kind: u32, payload_bytes: usize, polled_at: Instant) {
+    eprintln!(
+        "event_pump: kind={kind} payload_bytes={payload_bytes} poll_to_emit_us={}",
+        polled_at.elapsed().as_micros()
+    );
 }
 
 /// Meter and telemetry frames are presentation-only. The audio engine keeps
@@ -271,6 +288,8 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
         kind: u32,
         code: i32,
         message: String,
+        #[cfg(debug_assertions)]
+        polled_at: Instant,
     }
 
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -391,6 +410,8 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                                 kind: ev.kind,
                                 code: ev.code,
                                 message: std::mem::take(&mut ev.message),
+                                #[cfg(debug_assertions)]
+                                polled_at: Instant::now(),
                             });
                         }
                         // WIN-11: drain the dedicated non-droppable apply-result
@@ -432,6 +453,8 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
 
             for ev in batch {
                 forwarded_any = true;
+                #[cfg(debug_assertions)]
+                let polled_at = ev.polled_at;
                 let payload = EngineEventPayload {
                     kind: ev.kind,
                     code: ev.code,
@@ -441,20 +464,18 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                     let _ = app.emit_to("main", "latency-changed", payload);
                     continue;
                 }
-                if payload.kind == 13 {
-                    let _ = app.emit_to("main", "plugin-params", payload);
-                    continue;
-                }
                 if payload.kind == 14 {
                     let _ = app.emit_to("main", "parameter-changed", payload);
                     continue;
                 }
-                if payload.kind == EVENT_PLUGIN_PARAM_DISCOVERY {
-                    // Discovery lifecycle is forwarded verbatim to its typed
-                    // channel; needs_generic_frontend_event excludes it from
-                    // the generic engine-event delivery so the React listener
-                    // never sees a duplicate.
-                    let _ = app.emit_to("main", "plugin-param-discovery", payload);
+                if let Some(channel) = plugin_param_event_channel(payload.kind) {
+                    // Authoritative catalog, lifecycle, and metadata state is
+                    // forwarded verbatim even while the main window is in the
+                    // background. The classifier excludes every typed route
+                    // from duplicate generic engine-event delivery.
+                    #[cfg(debug_assertions)]
+                    log_plugin_param_transport(payload.kind, payload.message.len(), polled_at);
+                    let _ = app.emit_to("main", channel, payload);
                     continue;
                 }
                 if payload.kind == EVENT_PLUGIN_METERS {
@@ -889,7 +910,16 @@ mod tests {
 
     #[test]
     fn typed_and_native_only_events_are_not_delivered_twice() {
-        for kind in [9, 11, 12, 13, 14, 15, 16, 17, 18, 23] {
+        assert_eq!(plugin_param_event_channel(13), Some("plugin-params"));
+        assert_eq!(
+            plugin_param_event_channel(23),
+            Some("plugin-param-discovery")
+        );
+        assert_eq!(
+            plugin_param_event_channel(24),
+            Some("plugin-param-metadata")
+        );
+        for kind in [9, 11, 12, 13, 14, 15, 16, 17, 18, 23, 24] {
             assert!(!needs_generic_frontend_event(kind), "event kind {kind}");
         }
         for kind in [1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22] {
@@ -908,7 +938,7 @@ mod tests {
             assert!(!should_forward_to_frontend(kind, true), "event kind {kind}");
             assert!(should_forward_to_frontend(kind, false), "event kind {kind}");
         }
-        for kind in [1, 2, 4, 5, 7, 9, 11, 13, 14, 16, 17, 19, 20, 22, 23] {
+        for kind in [1, 2, 4, 5, 7, 9, 11, 13, 14, 16, 17, 19, 20, 22, 23, 24] {
             assert!(should_forward_to_frontend(kind, true), "event kind {kind}");
         }
     }
