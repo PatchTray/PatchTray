@@ -32,10 +32,19 @@
 
 import { expect, test } from "../fixtures/browser.fixture";
 import type { Page } from "@playwright/test";
-import { emitMockEvent, countMockInvokes, getMockInvokeLog } from "../mocks/tauri-ipc";
+import {
+  countMockInvokes,
+  emitMockEvent,
+  getLatestMockPluginParamRequestToken,
+  getMockInvokeLog,
+} from "../mocks/tauri-ipc";
 
 const REAEQ_PATH = "C:\\VST3\\ReaEQ.vst3";
 const REACOMP_PATH = "C:\\VST3\\ReaComp.vst3";
+const PARAM_IDENTITY = {
+  plugin_generation: "9007199254740993",
+  catalog_revision: 1,
+} as const;
 
 type PresetNode = {
   id: string;
@@ -669,11 +678,33 @@ test("PageUp/PageDown flip parameter pages and stay suppressed on focused knobs"
   // the selection click never lands on a knob.
   await selectNode(page, "preset-plugin-a");
   const titles = ["Gain", "Drive", "Cutoff", "Resonance", "Attack", "Release", "Threshold", "Ratio", "Mix", "Output", "Pan", "Depth", "Tone"];
-  await emitMockEvent(page, "plugin-params", {
+  await emitMockEvent(page, "engine-event", {
     kind: 2,
+    code: 0,
+    message: "audio session transaction applied: page shortcuts e2e",
+  });
+  await expect.poll(() =>
+    getLatestMockPluginParamRequestToken(page, "preset-plugin-a")
+  ).not.toBeNull();
+  const requestToken = await getLatestMockPluginParamRequestToken(page, "preset-plugin-a");
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
     code: 0,
     message: JSON.stringify({
       node_id: "preset-plugin-a",
+      ...PARAM_IDENTITY,
+      request_token: requestToken,
+      status: "discovering",
+      phase: "catalog",
+    }),
+  });
+  await emitMockEvent(page, "plugin-params", {
+    kind: 13,
+    code: 0,
+    message: JSON.stringify({
+      schema_version: 2,
+      node_id: "preset-plugin-a",
+      ...PARAM_IDENTITY,
       params: titles.map((title, index) => knobParam(index + 1, title)),
     }),
   });
@@ -703,8 +734,12 @@ test("PageUp/PageDown flip parameter pages and stay suppressed on focused knobs"
   await expect(gainKnob).toHaveAttribute("aria-valuenow", "0.5");
   // The knob preventDefaults pointer-down (drag start), so a click never
   // focuses it — focus it directly, as keyboard navigation would.
-  await gainKnob.focus();
   const before = (await roundedFlowPosition(page, "preset-plugin-a"))!;
+  await gainKnob.focus();
+  await expect.poll(() => page.evaluate(() => ({
+    role: document.activeElement?.getAttribute("role"),
+    label: document.activeElement?.getAttribute("aria-label"),
+  }))).toEqual({ role: "slider", label: "Gain" });
   await page.keyboard.press("PageDown");
   await expect(indicator(page, "1/3")).toBeVisible();
   await expect.poll(() => roundedFlowPosition(page, "preset-plugin-a")).toEqual(before);

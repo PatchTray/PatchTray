@@ -69,6 +69,7 @@ import {
   type GraphShortcutOverrides,
 } from "./app/graphCommands";
 import { createMidiNodeId, createPluginNodeId } from "./app/graphCommands";
+import { setPluginParamCatalogPending } from "./stores/pluginParamCatalogStore";
 
 /* ---------------------------------------------------------------------- */
 /* Graph-shortcut persistence bridge                                      */
@@ -433,6 +434,10 @@ function App() {
     onReconnect,
     onReconnectEnd,
   } = useGraphEditor(showToast);
+  // Backend preset loads can publish native graph events before their invoke
+  // resolves. This shared depth counter lets event handlers distinguish that
+  // transition from ordinary graph applies, including overlapping loads.
+  const presetLoadInProgressRef = useRef(0);
 
   const quarantineByPath = useMemo(() => new Map(
     quarantineRecords.map((record) => [pluginPathKey(record.path), record] as const),
@@ -514,6 +519,7 @@ function App() {
     selectedDevice,
     settingsRef,
     setupInProgressRef,
+    presetLoadInProgressRef,
     nodesRef,
     setNodes,
     paramsDirtyRef,
@@ -667,6 +673,9 @@ function App() {
     markStartupPolicyComplete,
     resetAppliedSession,
     recordManualDeviceApply,
+    recordPresetSessionApplied,
+    beginPresetSessionTransition,
+    requestSessionSync,
   } = useAudioSessionSync({
     engineRunning,
     hasInvalidBindings,
@@ -679,6 +688,7 @@ function App() {
     edgesRef,
     currentDeviceAffinityRef,
     settingsRef,
+    presetLoadInProgressRef,
     pluginQuarantineReady,
     pluginRetryRevision,
     onPluginApplyError: handlePluginApplyError,
@@ -1043,6 +1053,7 @@ function App() {
     };
     // One history entry per add; write refs + state together so rapid
     // commands always see the freshest graph.
+    setPluginParamCatalogPending(id);
     commitGraphHistory();
     const next = [...current, pluginNode];
     nodesRef.current = next;
@@ -1175,11 +1186,16 @@ function App() {
     nodes,
     edges,
     nodesRef,
+    edgesRef,
     settingsRef,
+    presetLoadInProgressRef,
     setNodes,
     setEdges,
     currentDeviceAffinity,
     prepareLoadedNodes,
+    recordPresetSessionApplied,
+    beginPresetSessionTransition,
+    requestSessionSync,
     onPluginApplyError: handlePluginApplyError,
     flushPendingParams,
     baselineFingerprintRef,

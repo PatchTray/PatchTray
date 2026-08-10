@@ -4,6 +4,7 @@ import type { Edge, Node, ReactFlowInstance } from "@xyflow/react";
 import type { DialogOptions } from "../../components/AppDialog";
 import type { ToastOptions } from "../../components/AppToast";
 import { FREE_TIER_VST3_NODE_LIMIT } from "../../constants";
+import { setPluginParamCatalogPending } from "../../stores/pluginParamCatalogStore";
 import type { PatchNodeData, PluginLibraryItem } from "../../types";
 import {
   createGraphClipboardPayload,
@@ -192,6 +193,9 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
 
   const writeCluster = useCallback((insertedNodes: Node<PatchNodeData>[], insertedEdges: Edge[]) => {
     commitGraphHistory();
+    for (const node of insertedNodes) {
+      if (node.data.type === "plugin") setPluginParamCatalogPending(node.id);
+    }
     const currentNodes = nodesRef.current;
     const currentEdges = edgesRef.current;
     const insertedNodeIds = new Set(insertedNodes.map((node) => node.id));

@@ -386,6 +386,19 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
         complete_apply_once(transaction, std::move(result));
         return;
     }
+    if (transaction->cancel_requested.load(std::memory_order_acquire)) {
+        const bool active =
+            audio_callback_registered.load(std::memory_order_acquire);
+        if (active) audio_callback.set_session_ready(true);
+        ApplyResult result;
+        result.status = ApplyResultStatus::failed;
+        result.active_session_available = active;
+        result.error_code = apply_result_code::kApplyCancelled;
+        result.error_message =
+            "the apply transaction was cancelled before device work began";
+        complete_apply_once(transaction, std::move(result));
+        return;
+    }
 
     // A newer apply may arrive while an older request owns a temporary probe.
     // Cancel the old job, complete it as superseded, and inherit its original
@@ -462,6 +475,13 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
             complete_apply_once(transaction, std::move(result));
             return;
         }
+        if (transaction->cancel_requested.load(std::memory_order_acquire)) {
+            fail_apply_with_rollback_on_message_thread(
+                transaction, snapshot, params,
+                apply_result_code::kApplyCancelled,
+                "the apply transaction was cancelled after device open");
+            return;
+        }
         if (!open_outcome.success) {
             // WIN-11 (spec A8): the candidate failure result is NOT published
             // when the open first returns failure — the transaction rolls the
@@ -517,9 +537,34 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
         reprepare_graph_in_place(new_rate, new_block);
     }
 
-    preserve_existing_plugin_instances_for_apply = preserve_plugin_instances;
-    set_graph(graph_json, max_plugin_nodes, generation);
-    preserve_existing_plugin_instances_for_apply = false;
+    set_graph_async(
+        std::move(graph_json), max_plugin_nodes, generation,
+        preserve_plugin_instances, transaction,
+        [alive = this->alive, this, transaction, snapshot,
+         params = std::move(params), generation, layout_unchanged,
+         runtime_format_changed, new_rate, new_block](
+            GraphApplyOutcome outcome) mutable {
+            if (!alive->load(std::memory_order_acquire)) return;
+            finish_audio_session_graph_apply(
+                std::move(transaction), std::move(snapshot),
+                std::move(params), generation, layout_unchanged,
+                runtime_format_changed, new_rate, new_block,
+                std::move(outcome));
+        });
+}
+
+void AudioEngine::Impl::finish_audio_session_graph_apply(
+    std::shared_ptr<ApplyTransaction> transaction,
+    std::shared_ptr<ApplySessionSnapshot> snapshot,
+    DeviceOpenParams params, std::uint64_t generation,
+    bool layout_unchanged, bool runtime_format_changed,
+    double new_rate, int new_block, GraphApplyOutcome outcome) {
+    (void)params;
+    const auto& old_identity = snapshot->old_identity;
+    const auto& old_layout = snapshot->old_layout;
+    const bool old_was_open = snapshot->old_was_open;
+    const double old_rate = snapshot->old_rate;
+    const int old_block = snapshot->old_block;
 
     // Pair the post-publication decision/unmute with generation allocation.
     // If this transaction obtains the lock first, its publication and complete
@@ -528,7 +573,7 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
     // overwrites the newer apply's session_ready=false transition.
     std::unique_lock<std::mutex> generation_commit_lock(
         session_generation_mutex);
-    if (last_graph_apply_superseded ||
+    if (outcome.superseded ||
         session_generation.load(std::memory_order_acquire) != generation) {
         generation_commit_lock.unlock();
         // The generation guard inside set_graph rejected the unpublished
@@ -546,7 +591,7 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
         complete_apply_once(transaction, std::move(result));
         return;
     }
-    if (last_graph_apply_succeeded) {
+    if (outcome.succeeded) {
         remember_operational_format(new_rate, new_block);
         audio_callback.set_session_ready(true);
         if (runtime_format_changed) {
@@ -575,13 +620,13 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
     // finishes, and let the result describe the final post-rollback state.
     ApplyResult result;
     result.status = ApplyResultStatus::failed;
-    result.error_code = last_graph_error_code.empty()
+    result.error_code = outcome.error_code.empty()
                             ? apply_result_code::kGraphApplyFailed
-                            : last_graph_error_code;
-    result.error_message = last_graph_error_message.empty()
+                            : outcome.error_code;
+    result.error_message = outcome.error_message.empty()
                                ? "graph construction or publication failed; "
                                  "the previous session was restored"
-                               : last_graph_error_message;
+                               : outcome.error_message;
     if (!layout_unchanged) {
         close_device_on_message_thread(false);
         result.rollback_attempted = old_was_open;
@@ -603,8 +648,6 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
                 audio_callback.set_session_ready(true);
                 commit_reconnect_target(active_device_identity);
             } else {
-                result.error_message =
-                    "graph construction or publication failed";
                 result.error_message +=
                     " | rollback of the previous session failed";
                 if (!rollback.error_message.empty()) {
@@ -625,9 +668,11 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
         result.rollback_attempted = false;
         result.active_session_available =
             audio_callback_registered.load(std::memory_order_acquire);
-        result.error_message =
-            "graph construction or publication failed; the unchanged session "
-            "was retained";
+        if (!outcome.cancelled) {
+            result.error_message =
+                "graph construction or publication failed; the unchanged "
+                "session was retained";
+        }
     }
     complete_apply_once(transaction, std::move(result));
 }

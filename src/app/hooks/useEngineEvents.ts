@@ -22,12 +22,25 @@ import { telemetryStore } from "../../stores/telemetryStore";
 import {
   flushStagedPresetParamRequests,
   markPluginParamApplyComplete,
+  markPluginParamHydrationSettled,
+  markPluginParamMetadataReceived,
+  markPluginParamSnapshotReceived,
   markPluginParamsInvalidated,
   markPluginParamsNativeFailed,
-  markPluginParamsReceived,
+  pluginParamRequestTokenMatches,
   requestPluginParams,
 } from "../pluginParamRequests";
 import { setPluginParamDiscoveryPending } from "../../stores/pluginParamDiscoveryStore";
+import { measurePluginParamWork } from "../pluginParamDiagnostics";
+import {
+  applyPluginParamMetadata,
+  getPluginParamCatalogState,
+  installPluginParamCatalog,
+  pluginParamCatalogIdentityEqual,
+  setPluginParamCatalogPending,
+  type PluginParamCatalogIdentity,
+  type PluginParamMetadataPatch,
+} from "../../stores/pluginParamCatalogStore";
 import type {
   AppSettings,
   DeviceCapabilities,
@@ -49,54 +62,23 @@ import { INITIAL_DEVICE_STATE, INITIAL_TELEMETRY } from "../defaults";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
 
-/**
- * Rendering-relevant equality for a single parameter descriptor.
- *
- * Live current values are intentionally excluded: `currentValueNormalized` and
- * `currentValuePlain` are delivered at audio rate through `parameterStore` and
- * must not force a node remap. Every other field is compared — including
- * metadata a refresh can change (defaults, units, flags, modulation state) so
- * stale double-click defaults or modulation visuals never survive a metadata
- * refresh, while the value-only no-remap optimization is preserved.
- */
-function paramRenderingEqual(a: ParamDescriptor, b: ParamDescriptor): boolean {
+function pluginParamIdentity(payload: {
+  plugin_generation?: unknown;
+  catalog_revision?: unknown;
+}): PluginParamCatalogIdentity | undefined {
   if (
-    a.id !== b.id ||
-    a.isCurated !== b.isCurated ||
-    a.isHydrated !== b.isHydrated ||
-    a.title !== b.title ||
-    a.shortTitle !== b.shortTitle ||
-    a.units !== b.units ||
-    a.widgetType !== b.widgetType ||
-    a.taper !== b.taper ||
-    a.stepCount !== b.stepCount ||
-    a.defaultValueNormalized !== b.defaultValueNormalized ||
-    a.unitId !== b.unitId ||
-    a.unitName !== b.unitName ||
-    a.flags !== b.flags ||
-    a.isModulated !== b.isModulated ||
-    a.modDepth !== b.modDepth
+    typeof payload.plugin_generation !== "string" ||
+    !/^[1-9]\d*$/.test(payload.plugin_generation) ||
+    BigInt(payload.plugin_generation) > 18446744073709551615n ||
+    !Number.isSafeInteger(payload.catalog_revision) ||
+    (payload.catalog_revision as number) <= 0
   ) {
-    return false;
+    return undefined;
   }
-  return discreteOptionsEqual(a.discreteOptions, b.discreteOptions);
-}
-
-function discreteOptionsEqual(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-/** Order-sensitive metadata equality for whole descriptor lists. */
-function paramListsEqual(a: ParamDescriptor[], b: ParamDescriptor[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (!paramRenderingEqual(a[i], b[i])) return false;
-  }
-  return true;
+  return {
+    pluginGeneration: payload.plugin_generation,
+    catalogRevision: payload.catalog_revision as number,
+  };
 }
 
 function midiCapabilitiesEqual(a: PluginMidiCapabilities, b: PluginMidiCapabilities): boolean {
@@ -128,6 +110,7 @@ type UseEngineEventsOptions = {
   selectedDevice: string;
   settingsRef: MutableRefObject<AppSettings>;
   setupInProgressRef: MutableRefObject<boolean>;
+  presetLoadInProgressRef: MutableRefObject<number>;
   nodesRef: MutableRefObject<Node<PatchNodeData>[]>;
   setNodes: Dispatch<SetStateAction<Node<PatchNodeData>[]>>;
   paramsDirtyRef: MutableRefObject<boolean>;
@@ -141,6 +124,7 @@ export function useEngineEvents({
   selectedDevice,
   settingsRef,
   setupInProgressRef,
+  presetLoadInProgressRef,
   nodesRef,
   setNodes,
   paramsDirtyRef,
@@ -318,11 +302,21 @@ export function useEngineEvents({
         // to the generic base-request loop for nodes without metadata (those
         // dedupe against the staged hydration's catalog-bearing invoke).
         markPluginParamApplyComplete();
+        // A graph apply that was already in flight for the outgoing canvas can
+        // acknowledge after the incoming preset preview has painted. The
+        // result-bearing load_preset continuation owns the target transaction
+        // and flushes its staged IDs only after that exact apply settles.
+        if (presetLoadInProgressRef.current > 0) {
+          return;
+        }
         void flushStagedPresetParamRequests().catch((error) => {
           console.error("Staged preset param requests failed:", error);
         });
         nodesRef.current.forEach((node) => {
-          if (node.data.type === "plugin" && !node.data.params) {
+          if (
+            node.data.type === "plugin" &&
+            getPluginParamCatalogState(node.id).status !== "ready"
+          ) {
             void requestPluginParams(node.id).catch((error) => {
               console.error("Rescan params failed:", error);
             });
@@ -453,6 +447,8 @@ export function useEngineEvents({
       if (kind === 22) {
         const parsed = parseJson<{
           node_id: string;
+          plugin_generation?: string;
+          catalog_revision?: number;
           accepts_midi?: boolean;
           produces_midi?: boolean;
           is_midi_effect?: boolean;
@@ -460,12 +456,17 @@ export function useEngineEvents({
           error?: string;
         }>(message);
         if (parsed?.node_id) {
+          const identity = pluginParamIdentity(parsed);
+          if (
+            !identity ||
+            !pluginParamCatalogIdentityEqual(
+              getPluginParamCatalogState(parsed.node_id).identity,
+              identity,
+            )
+          ) return;
           // Kind-22 is asynchronous and can arrive after deletion or node-ID
-          // reuse. Snapshot the currently hosted plugin identity before the
-          // React state update, then re-check both type and path inside the
-          // functional updater. The native payload has no generation token,
-          // so path is the strongest identity discriminator available for a
-          // replacement that deliberately retains its graph node ID.
+          // reuse. The exact catalog identity is authoritative; path remains a
+          // second guard inside the functional React update.
           const currentPlugin = nodesRef.current.find(
             (node) => node.id === parsed.node_id && node.data.type === "plugin",
           );
@@ -512,70 +513,142 @@ export function useEngineEvents({
       setPluginLatencies(latencies);
     });
     const unlistenPluginParams = listen<EngineEvent>("plugin-params", (event) => {
-      const parsed = parseJson<{ node_id: string; params: ParamDescriptor[] }>(event.payload.message);
-      if (!parsed) return;
-      const { node_id: nodeId, params } = parsed;
+      const parsed = measurePluginParamWork("snapshot-parse", () =>
+        parseJson<{
+          schema_version?: number;
+          node_id?: string;
+          plugin_generation?: string;
+          catalog_revision?: number;
+          params?: ParamDescriptor[];
+        }>(event.payload.message));
+      const identity = parsed ? pluginParamIdentity(parsed) : undefined;
+      if (
+        parsed?.schema_version !== 2 ||
+        typeof parsed.node_id !== "string" ||
+        !identity ||
+        !Array.isArray(parsed.params)
+      ) return;
+      const nodeId = parsed.node_id;
       // A terminal event may already be queued when its node is deleted or
       // its ID is reused by a non-plugin node. Ignore it before touching the
-      // coordinator, React state, or the parameter value store.
+      // generation store, coordinator, or parameter value store.
       const target = nodesRef.current.find((node) => node.id === nodeId);
       if (!target || target.data.type !== "plugin") return;
-      markPluginParamsReceived(nodeId, params);
-      setNodes((nodes) => {
-        let changed = false;
-        const next = nodes.map((node) => {
-          if (node.id !== nodeId || node.data.type !== "plugin") return node;
-          const current = node.data.params;
-          // Identical metadata payloads (e.g. a re-emitted catalog) must not
-          // replace the node array; live values live in parameterStore anyway.
-          if (current && paramListsEqual(current, params)) return node;
-          changed = true;
-          return { ...node, data: { ...node.data, params } };
-        });
-        return changed ? next : nodes;
-      });
-      for (const parameter of params) {
-        parameterStore.update(
-          `${nodeId}:${parameter.id}`,
-          parameter.currentValueNormalized,
-          parameter.currentValuePlain,
-        );
+      const installed = measurePluginParamWork("snapshot-apply", () =>
+        installPluginParamCatalog(nodeId, identity, parsed.params!));
+      if (!installed) return;
+      markPluginParamSnapshotReceived(nodeId, identity, parsed.params);
+    });
+    const unlistenPluginParamMetadata = listen<EngineEvent>("plugin-param-metadata", (event) => {
+      const parsed = measurePluginParamWork("delta-parse", () =>
+        parseJson<{
+          schema_version?: number;
+          node_id?: string;
+          plugin_generation?: string;
+          catalog_revision?: number;
+          patches?: PluginParamMetadataPatch[];
+        }>(event.payload.message));
+      const identity = parsed ? pluginParamIdentity(parsed) : undefined;
+      if (
+        parsed?.schema_version !== 1 ||
+        typeof parsed.node_id !== "string" ||
+        !identity ||
+        !Array.isArray(parsed.patches)
+      ) return;
+      const target = nodesRef.current.find((node) => node.id === parsed.node_id);
+      if (!target || target.data.type !== "plugin") return;
+      const result = measurePluginParamWork("delta-apply", () =>
+        applyPluginParamMetadata(parsed.node_id!, identity, parsed.patches!));
+      if (result.accepted) {
+        markPluginParamMetadataReceived(parsed.node_id, identity, result.knownIds);
       }
     });
     const unlistenParamDiscovery = listen<EngineEvent>("plugin-param-discovery", (event) => {
-      // Kind-23 lifecycle: discovering, terminal error, or identity
-      // invalidation. Kind-13 plugin-params remains the sole successful
-      // completion event. Unknown statuses/malformed payloads are ignored.
-      const parsed = parseJson<{ node_id?: string; status?: string; error?: string }>(
-        event.payload.message,
-      );
+      const parsed = parseJson<{
+        node_id?: string;
+        plugin_generation?: string;
+        catalog_revision?: number;
+        request_token?: string;
+        status?: string;
+        phase?: string;
+        scope?: string;
+        error?: string;
+        settled_param_ids?: number[];
+        unknown_param_ids?: number[];
+        failed_param_ids?: number[];
+        stale_request?: boolean;
+      }>(event.payload.message);
       const nodeId = parsed?.node_id;
+      const identity = parsed ? pluginParamIdentity(parsed) : undefined;
       if (!parsed || typeof nodeId !== "string" || nodeId.length === 0) return;
       const target = nodesRef.current.find((node) => node.id === nodeId);
+      if (!identity) {
+        // A valid request can race removal before native has any hosted
+        // instance from which to derive a generation. Accept only that narrow
+        // pre-identity catalog failure; all state-bearing lifecycle events
+        // still require the exact tuple.
+        if (
+          parsed.status === "error" &&
+          target?.data.type === "plugin" &&
+          pluginParamRequestTokenMatches(nodeId, parsed.request_token) &&
+          !getPluginParamCatalogState(nodeId).identity
+        ) {
+          markPluginParamsNativeFailed(
+            nodeId,
+            typeof parsed.error === "string" && parsed.error.length > 0
+              ? parsed.error
+              : "plugin parameter discovery failed",
+          );
+        }
+        return;
+      }
       if (parsed.status === "discovering") {
         if (!target || target.data.type !== "plugin") return;
-        setPluginParamDiscoveryPending(nodeId);
+        if (parsed.phase === "catalog") {
+          if (!pluginParamRequestTokenMatches(nodeId, parsed.request_token)) return;
+          const currentIdentity = getPluginParamCatalogState(nodeId).identity;
+          if (currentIdentity && !pluginParamCatalogIdentityEqual(currentIdentity, identity)) return;
+          setPluginParamCatalogPending(nodeId, identity);
+          setPluginParamDiscoveryPending(nodeId);
+        }
+      } else if (parsed.status === "settled" && parsed.phase === "enrichment") {
+        markPluginParamHydrationSettled(
+          nodeId,
+          identity,
+          parsed.settled_param_ids ?? [],
+          parsed.unknown_param_ids ?? [],
+          parsed.failed_param_ids ?? [],
+          parsed.error,
+          parsed.request_token,
+          parsed.stale_request === true,
+        );
       } else if (parsed.status === "error") {
         if (!target || target.data.type !== "plugin") return;
+        const catalogError = parsed.scope !== "enrichment" && parsed.phase !== "enrichment";
+        if (
+          catalogError &&
+          !pluginParamRequestTokenMatches(nodeId, parsed.request_token)
+        ) return;
         markPluginParamsNativeFailed(
           nodeId,
           typeof parsed.error === "string" && parsed.error.length > 0
             ? parsed.error
             : "plugin parameter discovery failed",
+          identity,
+          parsed.scope === "enrichment" || parsed.phase === "enrichment"
+            ? "enrichment"
+            : "catalog",
+          parsed.failed_param_ids ?? [],
         );
       } else if (parsed.status === "invalidated") {
-        // Every descriptor and hydrated-ID marker belongs to the old hosted
-        // instance. Clear them before requesting the replacement catalog so
-        // stale controls cannot remain visible or suppress deep hydration.
-        const replacementRequestIsStaged = markPluginParamsInvalidated(nodeId);
+        const { invalidated, replacementRequestIsStaged } =
+          markPluginParamsInvalidated(nodeId, identity, parsed.request_token);
+        if (!invalidated) return;
         // A removal also invalidates its native job. Release bookkeeping but
         // do not recreate a request/error entry for a node that no longer
         // exists (or whose id was reused by a non-plugin node).
         if (!target || target.data.type !== "plugin") return;
         const invalidatedPluginPath = target.data.path;
-        for (const parameter of target.data.params ?? []) {
-          parameterStore.remove(`${nodeId}:${parameter.id}`);
-        }
         setNodes((nodes) => {
           let changed = false;
           const next = nodes.map((node) => {
@@ -586,24 +659,25 @@ export function useEngineEvents({
             ) {
               return node;
             }
-            const paramsAlreadyClear = node.data.params === undefined;
             const capabilitiesAlreadyPending =
               node.data.midiCapabilities !== undefined &&
               midiCapabilitiesEqual(node.data.midiCapabilities, PENDING_PLUGIN_MIDI_CAPABILITIES);
-            if (paramsAlreadyClear && capabilitiesAlreadyPending) return node;
+            if (capabilitiesAlreadyPending) return node;
             changed = true;
             return {
               ...node,
               data: {
                 ...node.data,
-                params: undefined,
                 midiCapabilities: PENDING_PLUGIN_MIDI_CAPABILITIES,
               },
             };
           });
           return changed ? next : nodes;
         });
-        if (!replacementRequestIsStaged) {
+        // Native invalidation also precedes load_preset's resolved value. Do
+        // not recreate discovery for an outgoing ID while the frontend is
+        // still waiting to install and stage the incoming graph.
+        if (!replacementRequestIsStaged && presetLoadInProgressRef.current === 0) {
           void requestPluginParams(nodeId).catch((error) => {
             console.error("Replacement param discovery failed:", error);
           });
@@ -613,12 +687,22 @@ export function useEngineEvents({
     const unlistenParameterChanged = listen<EngineEvent>("parameter-changed", (event) => {
       const parsed = parseJson<{
         node_id: string;
+        plugin_generation?: string;
+        catalog_revision?: number;
         param_id: number;
         value_norm: number;
         plain: string;
       }>(event.payload.message);
       if (!parsed) return;
       const { node_id: nodeId, param_id: paramId, value_norm: valueNorm, plain } = parsed;
+      const identity = pluginParamIdentity(parsed);
+      if (
+        !identity ||
+        !pluginParamCatalogIdentityEqual(
+          getPluginParamCatalogState(nodeId).identity,
+          identity,
+        )
+      ) return;
       if (!suppressParamDirtyRef.current) paramsDirtyRef.current = true;
       // Live values never touch node state: parameterStore's per-key equal-value
       // guard already prevents emits for unchanged values, so a knob drag that
@@ -655,6 +739,7 @@ export function useEngineEvents({
       void unlistenEngine.then((unlisten) => { unlisten(); });
       void unlistenLatency.then((unlisten) => { unlisten(); });
       void unlistenPluginParams.then((unlisten) => { unlisten(); });
+      void unlistenPluginParamMetadata.then((unlisten) => { unlisten(); });
       void unlistenParamDiscovery.then((unlisten) => { unlisten(); });
       void unlistenParameterChanged.then((unlisten) => { unlisten(); });
       void unlistenMeterUpdate.then((unlisten) => { unlisten(); });

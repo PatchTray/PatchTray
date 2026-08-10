@@ -13,6 +13,10 @@ import {
 } from "../utils/graphUtils";
 import { parameterStore } from "../stores/parameterStore";
 import { usePluginParamDiscoveryState } from "../stores/pluginParamDiscoveryStore";
+import {
+  getPluginParamCatalogParams,
+  usePluginParamCatalogState,
+} from "../stores/pluginParamCatalogStore";
 import { requestPluginParams } from "../app/pluginParamRequests";
 import { ParamWidget } from "./controls/ParamWidget";
 import { useMidiActivityPulse } from "./useMidiActivityPulse";
@@ -31,12 +35,12 @@ type SemanticNodeInspectorProps = {
   onConfigureIoNode: (nodeId: string) => void;
 };
 
-function inspectorParameterPage(data: PatchNodeData): {
+function inspectorParameterPage(data: PatchNodeData, catalogParams: ParamDescriptor[]): {
   currentPage: number;
   params: ParamDescriptor[];
   totalPages: number;
 } {
-  const ordered = prioritizeCommonNodeParams(filterEligibleNodeParams(data.params));
+  const ordered = prioritizeCommonNodeParams(filterEligibleNodeParams(catalogParams));
   const totalPages = resolveTotalParamPages(ordered.length, data.pageCount);
   const currentPage = clampParamPage(data.currentPage, totalPages);
   const pages = normalizeParamPages(data.paramPages, data.paramGrid);
@@ -48,7 +52,7 @@ function inspectorParameterPage(data: PatchNodeData): {
       totalPages,
       params: configured
         .filter((paramId) => paramId !== -1)
-        .map((paramId) => data.params?.find((param) => param.id === paramId))
+        .map((paramId) => catalogParams.find((param) => param.id === paramId))
         .filter((param): param is ParamDescriptor => Boolean(param)),
     };
   }
@@ -61,6 +65,15 @@ function inspectorParameterPage(data: PatchNodeData): {
       currentPage * PARAM_GRID_SLOTS + PARAM_GRID_SLOTS,
     ),
   };
+}
+
+function safePartialDescriptor(param: ParamDescriptor): ParamDescriptor {
+  if (
+    param.isHydrated ||
+    param.discreteOptions.length > 0 ||
+    (param.widgetType !== "Dropdown" && param.widgetType !== "Segmented")
+  ) return param;
+  return { ...param, widgetType: param.stepCount === 1 ? "Toggle" : "Knob" };
 }
 
 function InspectorAction({
@@ -219,14 +232,19 @@ export function SemanticNodeInspector({
   // Discovery lifecycle for the selected node (idle when there is none);
   // consulted only for plugins without a descriptor catalog below.
   const paramDiscovery = usePluginParamDiscoveryState(selectedNodeId ?? "");
+  const paramCatalog = usePluginParamCatalogState(selectedNodeId ?? "");
+  const catalogParams = useMemo(
+    () => getPluginParamCatalogParams(selectedNodeId ?? ""),
+    [selectedNodeId, paramCatalog.revision],
+  );
 
   const page = useMemo(() => {
     // The inspector renders nothing in the edit tier; skip the work entirely.
     if (tier === "edit") return null;
     return selectedNodeData?.type === "plugin"
-      ? inspectorParameterPage(selectedNodeData)
+      ? inspectorParameterPage(selectedNodeData, catalogParams)
       : null;
-  }, [tier, selectedNodeId, selectedNodeData]);
+  }, [tier, selectedNodeId, selectedNodeData, catalogParams]);
 
   // Overview cards do not expose their inline parameter grid, so the
   // inspector owns the visible page's targeted hydration lifecycle. Keep the
@@ -345,9 +363,11 @@ export function SemanticNodeInspector({
 
   useEffect(() => {
     const nodeId = selectedNodeId;
-    if (!nodeId || paramDiscovery.status !== "error" || partialInspectorParamIds.length === 0) return;
+    if (!nodeId || paramDiscovery.failedParamIds.size === 0 || partialInspectorParamIds.length === 0) return;
     const requested = inspectorHydrationRequestsRef.current.get(nodeId);
-    const failed = partialInspectorParamIds.filter((paramId) => requested?.has(paramId));
+    const failed = partialInspectorParamIds.filter((paramId) =>
+      requested?.has(paramId) && paramDiscovery.failedParamIds.has(paramId),
+    );
     if (failed.length === 0) return;
     for (const paramId of failed) requested?.delete(paramId);
     setFailedInspectorHydrations((current) => {
@@ -356,7 +376,7 @@ export function SemanticNodeInspector({
       return { nodeId, paramIds: next };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paramDiscovery.status, selectedNodeId, partialInspectorParamKey]);
+  }, [paramDiscovery.failedParamIds, selectedNodeId, partialInspectorParamKey]);
 
   // Above the early return so hook order survives selection changes; idles at
   // `false` whenever the selection is not a MIDI input.
@@ -380,14 +400,14 @@ export function SemanticNodeInspector({
 
   // Discovery messaging mirrors the node grid: shown only while the catalog
   // is absent entirely; any landed descriptors render the normal page below.
-  const inspectorNoCatalog = isPlugin && (!data.params || data.params.length === 0);
+  const inspectorNoCatalog = isPlugin && catalogParams.length === 0;
   const discoveryPresentation = !inspectorNoCatalog
     ? null
-    : paramDiscovery.status === "error"
+    : paramCatalog.status === "error"
       ? "error"
-      : paramDiscovery.status === "pending"
+      : paramCatalog.status === "pending"
         ? "pending"
-        : paramDiscovery.status === "ready" || data.params
+        : paramCatalog.status === "ready"
           ? "empty"
           : "idle";
 
@@ -462,7 +482,7 @@ export function SemanticNodeInspector({
           <span className="text-[#8f8f94]">state</span>
           <span data-status-tone={status.tone} className="semantic-status-text">{status.label}</span>
           <span className="text-[#8f8f94]">routing</span>
-          <span>{nodeBindingSummary(data)}</span>
+          <span>{nodeBindingSummary(data, id)}</span>
           <span className="text-[#8f8f94]">connections</span>
           <span data-inspector-connection-count>{connectionCount}</span>
         </div>
@@ -562,21 +582,33 @@ export function SemanticNodeInspector({
               )}
             </div>
 
-            {discoveryPresentation ? (
+            {discoveryPresentation === "pending" ? (
+              <div
+                className="grid grid-cols-2 gap-x-4 gap-y-4"
+                data-param-discovery="pending"
+                role="status"
+              >
+                <span className="sr-only">discovering parameters…</span>
+                {Array.from({ length: PARAM_GRID_SLOTS }, (_, index) => (
+                  <div
+                    key={index}
+                    aria-hidden="true"
+                    data-param-skeleton-cell
+                    className="flex min-h-[84px] items-center justify-center border border-[#e5e5e5]/10 bg-[#0f0e12] p-2"
+                  >
+                    <span className="te-discovery-pulse h-9 w-9 border border-[#e5e5e5]/10 bg-[#e5e5e5]/5" />
+                  </div>
+                ))}
+              </div>
+            ) : discoveryPresentation ? (
               <div
                 className="flex min-h-[84px] items-center justify-center border border-[#e5e5e5]/10 bg-[#0f0e12] p-2"
                 data-param-discovery={discoveryPresentation}
                 role={discoveryPresentation === "error" ? "alert" : "status"}
               >
-                {discoveryPresentation === "pending" && (
-                  <span className="flex items-center gap-2 font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]">
-                    <span className="te-discovery-pulse h-1.5 w-1.5 rounded-none bg-[#ff6600]" aria-hidden="true" />
-                    discovering parameters…
-                  </span>
-                )}
                 {discoveryPresentation === "error" && (
                   <span className="flex items-center gap-2 font-mono text-[10px] lowercase tracking-[0.08em]">
-                    <span className="text-[#ef4444]" title={paramDiscovery.error}>parameter discovery failed</span>
+                    <span className="text-[#ef4444]" title={paramCatalog.error}>parameter discovery failed</span>
                     <button
                       type="button"
                       onClick={(event) => {
@@ -604,7 +636,18 @@ export function SemanticNodeInspector({
               </div>
             ) : page.params.length > 0 ? (
               <div className="grid grid-cols-2 gap-x-4 gap-y-4">
-                {page.params.map((param) => (
+                {Array.from({ length: PARAM_GRID_SLOTS }, (_, index) => {
+                  const param = page.params[index];
+                  if (!param) {
+                    return (
+                      <div
+                        key={`empty-${index}`}
+                        aria-hidden="true"
+                        className="min-h-[84px] border border-transparent"
+                      />
+                    );
+                  }
+                  return (
                   <div
                     key={param.id}
                     role="group"
@@ -637,18 +680,25 @@ export function SemanticNodeInspector({
                         </button>
                       </div>
                     ) : (
-                      // Partial descriptor (id/title only): never mount a widget
-                      // on incomplete metadata; show the same grounded placeholder
-                      // the node grid uses while deep hydration is pending.
-                      <span
-                        className="font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]"
+                      <div
+                        className="relative flex h-full w-full items-center justify-center opacity-80"
                         data-param-slot-status="loading"
+                        aria-busy="true"
                       >
-                        loading parameter…
-                      </span>
+                        <ParamWidget
+                          nodeId={id}
+                          param={safePartialDescriptor(param)}
+                          onCommit={(value) => commitParameter(param.id, value)}
+                        />
+                        <span
+                          className="te-discovery-pulse pointer-events-none absolute right-0 top-0 h-1.5 w-1.5 bg-[#ff6600]"
+                          aria-hidden="true"
+                        />
+                      </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             ) : (
               <p className="font-mono text-[10px] text-[#8f8f94]">no parameters assigned to this page</p>

@@ -1,6 +1,18 @@
 import { expect, test, emitMockEvent } from "../fixtures/browser.fixture";
-import { getMockInvokeLog } from "../mocks/tauri-ipc";
+import {
+  getLatestMockPluginParamRequestToken,
+  getMockInvokeLog,
+} from "../mocks/tauri-ipc";
 import type { Locator, Page } from "@playwright/test";
+
+const PARAM_IDENTITY = {
+  plugin_generation: "9007199254741101",
+  catalog_revision: 1,
+} as const;
+const REPLACEMENT_PARAM_IDENTITY = {
+  plugin_generation: "9007199254741102",
+  catalog_revision: 1,
+} as const;
 
 const preset = JSON.stringify({
   schema_version: 3,
@@ -54,7 +66,9 @@ test.beforeEach(async ({ page }) => {
 
 async function resetZoomToEdit(page: Page) {
   const canvas = page.locator('[data-tour="canvas-drop"]');
-  await page.locator('button[title="Reset Zoom to 100%"]').click();
+  const resetZoom = page.locator('button[title="Reset Zoom to 100%"]');
+  await resetZoom.click();
+  await expect(resetZoom).toHaveAccessibleName(/current zoom 100 percent/i);
   await expect(canvas).toHaveAttribute("data-zoom-tier", "edit");
 }
 
@@ -64,10 +78,10 @@ async function zoomToOverview(page: Page) {
 
   await resetZoomToEdit(page);
   const zoomOut = page.locator('button[title="Zoom Out"]');
-  for (let attempt = 0; attempt < 8; attempt += 1) {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
     if (await canvas.getAttribute("data-zoom-tier") === "overview") break;
     await zoomOut.click();
-    await page.waitForTimeout(40);
+    await page.waitForTimeout(220);
   }
   await expect(canvas).toHaveAttribute("data-zoom-tier", "overview");
 }
@@ -83,17 +97,60 @@ async function edgeEndpoint(path: Locator, end: "start" | "end") {
   }, end);
 }
 
+async function emitPluginCapabilities(
+  page: Page,
+  identity: { plugin_generation: string; catalog_revision: number } = PARAM_IDENTITY,
+  previousRequestToken?: string,
+): Promise<string> {
+  if (!await getLatestMockPluginParamRequestToken(page, "plugin")) {
+    await emitMockEvent(page, "engine-event", {
+      kind: 2,
+      code: 0,
+      message: "audio session transaction applied: MIDI routing e2e",
+    });
+  }
+  await expect.poll(() =>
+    getLatestMockPluginParamRequestToken(page, "plugin")
+  ).not.toBeNull();
+  if (previousRequestToken) {
+    await expect.poll(() =>
+      getLatestMockPluginParamRequestToken(page, "plugin")
+    ).not.toBe(previousRequestToken);
+  }
+  const requestToken = await getLatestMockPluginParamRequestToken(page, "plugin");
+  if (!requestToken) throw new Error("plugin catalog request token was not recorded");
+
+  await emitMockEvent(page, "plugin-param-discovery", {
+    kind: 23,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "plugin",
+      ...identity,
+      request_token: requestToken,
+      status: "discovering",
+      phase: "catalog",
+    }),
+  });
+  await emitMockEvent(page, "engine-event", {
+    kind: 22,
+    code: 0,
+    message: JSON.stringify({
+      node_id: "plugin",
+      ...identity,
+      accepts_midi: true,
+      produces_midi: false,
+    }),
+  });
+  return requestToken;
+}
+
 test("exact identity, status/activity text, capability port, and MIDI edge treatment", async ({ page }) => {
   const midi = page.locator('.react-flow__node[data-id="midi"]');
   await expect(midi.getByText("[ missing ]")).toBeVisible();
   await expect(midi.locator("select")).toHaveValue("saved-exact-id");
   const plugin = page.locator('.react-flow__node[data-id="plugin"]');
   await expect(plugin.locator('[data-handleid="in-midi"]')).toHaveCount(0);
-  await emitMockEvent(page, "engine-event", {
-    kind: 22,
-    code: 0,
-    message: JSON.stringify({ node_id: "plugin", accepts_midi: true, produces_midi: false }),
-  });
+  await emitPluginCapabilities(page);
   await expect(plugin.locator('[data-handleid="in-midi"] [data-midi-port-visual]')).toBeVisible();
   await expect(page.getByText("MIDI · ch 1,16")).toBeVisible();
 
@@ -159,35 +216,27 @@ test("plugin invalidation clears stale MIDI capabilities before replacement disc
   const midiPort = plugin.locator('[data-edit-plugin-midi-port] [data-midi-port-visual]');
   await expect(midiPort).toHaveCount(0);
 
-  await emitMockEvent(page, "engine-event", {
-    kind: 22,
-    code: 0,
-    message: JSON.stringify({ node_id: "plugin", accepts_midi: true, produces_midi: false }),
-  });
+  const initialRequestToken = await emitPluginCapabilities(page);
   await expect(midiPort).toBeVisible();
 
   await emitMockEvent(page, "plugin-param-discovery", {
     kind: 23,
     code: 0,
-    message: JSON.stringify({ node_id: "plugin", status: "invalidated" }),
+    message: JSON.stringify({
+      node_id: "plugin",
+      ...PARAM_IDENTITY,
+      status: "invalidated",
+    }),
   });
   await expect(midiPort).toHaveCount(0);
 
   // A capability result for the replacement reconciles the pending state.
-  await emitMockEvent(page, "engine-event", {
-    kind: 22,
-    code: 0,
-    message: JSON.stringify({ node_id: "plugin", accepts_midi: true, produces_midi: false }),
-  });
+  await emitPluginCapabilities(page, REPLACEMENT_PARAM_IDENTITY, initialRequestToken);
   await expect(midiPort).toBeVisible();
 });
 
 test("MIDI edge channel dialog traps focus, owns shortcuts, closes on Escape, and restores focus", async ({ page }) => {
-  await emitMockEvent(page, "engine-event", {
-    kind: 22,
-    code: 0,
-    message: JSON.stringify({ node_id: "plugin", accepts_midi: true, produces_midi: false }),
-  });
+  await emitPluginCapabilities(page);
   await resetZoomToEdit(page);
 
   const midi = page.locator('.react-flow__node[data-id="midi"]');
@@ -264,11 +313,7 @@ test("the receive lamp stays lit through a stream that reports an unchanging per
 });
 
 test("MIDI out port centers on the card edge, tracks its label, and anchors the edge at its right tip", async ({ page }) => {
-  await emitMockEvent(page, "engine-event", {
-    kind: 22,
-    code: 0,
-    message: JSON.stringify({ node_id: "plugin", accepts_midi: true, produces_midi: false }),
-  });
+  await emitPluginCapabilities(page);
   await resetZoomToEdit(page);
 
   const card = page.locator('.react-flow__node[data-id="midi"] .node-card');
@@ -308,11 +353,7 @@ test("MIDI out port centers on the card edge, tracks its label, and anchors the 
 });
 
 test("semantic plugin MIDI input stays centered on the body left edge", async ({ page }) => {
-  await emitMockEvent(page, "engine-event", {
-    kind: 22,
-    code: 0,
-    message: JSON.stringify({ node_id: "plugin", accepts_midi: true, produces_midi: false }),
-  });
+  await emitPluginCapabilities(page);
   await zoomToOverview(page);
 
   const card = page.locator('.react-flow__node[data-id="plugin"] [data-node-summary]');

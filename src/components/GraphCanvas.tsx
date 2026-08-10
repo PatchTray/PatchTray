@@ -4,7 +4,7 @@ import type {
   PointerEventHandler,
   RefObject,
 } from "react";
-import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   MiniMap,
   ReactFlow,
@@ -20,9 +20,13 @@ import type { PatchNodeData } from "../types";
 import type { FlowInteraction } from "../tutorial/useTutorialBridge";
 import { FloatingToolbar } from "./FloatingToolbar";
 import {
+  GRAPH_BORDER_COMPENSATION_MAX_ZOOM,
+  GRAPH_MAX_ZOOM,
   GRAPH_MIN_ZOOM,
-  GRAPH_OVERVIEW_MAX_ZOOM,
+  GRAPH_WHEEL_ACCELERATION_RESET_MS,
+  GRAPH_ZOOM_TRANSITION_OPTIONS,
   GraphZoomProvider,
+  resolveAcceleratedGraphZoomStep,
   resolveGraphZoomTier,
   type GraphZoomTier,
 } from "./GraphZoomContext";
@@ -30,6 +34,8 @@ import { nodeTypes } from "./PatchNode";
 import { SemanticNodeInspector } from "./SemanticNodeInspector";
 
 type FlowProps = ReactFlowProps<Node<PatchNodeData>, Edge>;
+
+const GRAPH_WHEEL_DELTA_THRESHOLD = 50;
 
 type GraphCanvasProps = {
   flowContainerRef: RefObject<HTMLElement | null>;
@@ -86,6 +92,14 @@ export const GraphCanvas = memo(function GraphCanvas({
 }: GraphCanvasProps) {
   const [zoomTier, setZoomTier] = useState<GraphZoomTier>("edit");
   const reactFlowRef = useRef<ReactFlowInstance<Node<PatchNodeData>, Edge> | null>(null);
+  const wheelDeltaRef = useRef(0);
+  const wheelZoomTargetRef = useRef<number | null>(null);
+  const wheelAccelerationRef = useRef<{
+    direction: "in" | "out" | null;
+    consecutiveSteps: number;
+    lastStepAt: number;
+  }>({ direction: null, consecutiveSteps: 0, lastStepAt: 0 });
+  const wheelIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectedNode = useMemo(() => {
     const selected = nodes.filter((node) => node.selected);
     return selected.length === 1 ? selected[0] : null;
@@ -146,10 +160,99 @@ export const GraphCanvas = memo(function GraphCanvas({
     onInit(instance);
   }, [onInit]);
 
+  useEffect(() => () => {
+    if (wheelIdleTimerRef.current !== null) clearTimeout(wheelIdleTimerRef.current);
+  }, []);
+
+  const handleWheel = useCallback((event: WheelEvent) => {
+    if (!flowInteraction.zoomOnScroll || event.ctrlKey) return;
+
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest(".nowheel, .knob, input, select, textarea, [contenteditable='true']")) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    const container = flowContainerRef.current;
+    const instance = reactFlowRef.current;
+    if (!container || !instance) return;
+
+    const pageScale = Math.max(1, container.clientHeight);
+    const normalizedDelta = event.deltaY * (
+      event.deltaMode === WheelEvent.DOM_DELTA_LINE
+        ? 16
+        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+          ? pageScale
+          : 1
+    );
+    if (normalizedDelta === 0) return;
+
+    if (
+      wheelDeltaRef.current !== 0 &&
+      Math.sign(wheelDeltaRef.current) !== Math.sign(normalizedDelta)
+    ) {
+      wheelDeltaRef.current = 0;
+    }
+    wheelDeltaRef.current += normalizedDelta;
+
+    if (wheelIdleTimerRef.current !== null) clearTimeout(wheelIdleTimerRef.current);
+    wheelIdleTimerRef.current = setTimeout(() => {
+      wheelDeltaRef.current = 0;
+      wheelZoomTargetRef.current = null;
+      wheelAccelerationRef.current = {
+        direction: null,
+        consecutiveSteps: 0,
+        lastStepAt: 0,
+      };
+      wheelIdleTimerRef.current = null;
+    }, GRAPH_WHEEL_ACCELERATION_RESET_MS);
+
+    if (Math.abs(wheelDeltaRef.current) < GRAPH_WHEEL_DELTA_THRESHOLD) return;
+    const direction = wheelDeltaRef.current < 0 ? "in" : "out";
+    wheelDeltaRef.current = 0;
+
+    const viewport = instance.getViewport();
+    const baseZoom = wheelZoomTargetRef.current ?? viewport.zoom;
+    const now = performance.now();
+    const acceleration = wheelAccelerationRef.current;
+    const continuingGesture = acceleration.direction === direction &&
+      now - acceleration.lastStepAt <= GRAPH_WHEEL_ACCELERATION_RESET_MS;
+    const consecutiveSteps = continuingGesture ? acceleration.consecutiveSteps : 0;
+    const nextZoom = resolveAcceleratedGraphZoomStep(baseZoom, direction, consecutiveSteps);
+    wheelAccelerationRef.current = {
+      direction,
+      consecutiveSteps: consecutiveSteps + 1,
+      lastStepAt: now,
+    };
+    wheelZoomTargetRef.current = nextZoom;
+    if (nextZoom === viewport.zoom) return;
+
+    const bounds = container.getBoundingClientRect();
+    const pointerX = event.clientX - bounds.left;
+    const pointerY = event.clientY - bounds.top;
+    const zoomRatio = nextZoom / viewport.zoom;
+    onUserCameraChange();
+    void instance.setViewport({
+      x: pointerX - (pointerX - viewport.x) * zoomRatio,
+      y: pointerY - (pointerY - viewport.y) * zoomRatio,
+      zoom: nextZoom,
+    }, GRAPH_ZOOM_TRANSITION_OPTIONS);
+  }, [flowContainerRef, flowInteraction.zoomOnScroll, onUserCameraChange]);
+
+  useEffect(() => {
+    const container = flowContainerRef.current;
+    if (!container) return;
+    container.addEventListener("wheel", handleWheel, { capture: true, passive: false });
+    return () => container.removeEventListener("wheel", handleWheel, { capture: true });
+  }, [flowContainerRef, handleWheel]);
+
   const handleMove: NonNullable<FlowProps["onMove"]> = useCallback((_, viewport) => {
     const nextTier = resolveGraphZoomTier(viewport.zoom);
     setZoomTier((current) => current === nextTier ? current : nextTier);
-    flowContainerRef.current?.classList.toggle("rf-zoomed-out", viewport.zoom <= GRAPH_OVERVIEW_MAX_ZOOM);
+    flowContainerRef.current?.classList.toggle(
+      "rf-zoomed-out",
+      viewport.zoom <= GRAPH_BORDER_COMPENSATION_MAX_ZOOM,
+    );
   }, [flowContainerRef]);
 
   const graphZoomContext = useMemo(() => ({
@@ -198,7 +301,7 @@ export const GraphCanvas = memo(function GraphCanvas({
       <span id="graph-zoom-help" className="sr-only">
         {zoomTier === "overview"
           ? "Overview mode. Activate a node summary to use its full-size inspector, or press Enter to zoom in for editing."
-          : "Edit mode. Node controls are available inline. Zoom to 60 percent or below for readable summaries and a full-size inspector."}
+          : "Edit mode. Node controls are available inline. Zoom below 50 percent for readable summaries and a full-size inspector."}
       </span>
       <span
         data-graph-inspector-status
@@ -242,7 +345,8 @@ export const GraphCanvas = memo(function GraphCanvas({
           nodesFocusable={false}
           disableKeyboardA11y={true}
           minZoom={GRAPH_MIN_ZOOM}
-          zoomOnScroll={flowInteraction.zoomOnScroll}
+          maxZoom={GRAPH_MAX_ZOOM}
+          zoomOnScroll={false}
           zoomOnPinch={flowInteraction.zoomOnPinch}
           zoomOnDoubleClick={flowInteraction.zoomOnDoubleClick}
           className="bg-transparent"

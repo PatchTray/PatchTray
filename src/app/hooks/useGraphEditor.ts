@@ -13,6 +13,10 @@ import {
 import type { ToastOptions } from "../../components/AppToast";
 import { meterStore } from "../../stores/meterStore";
 import { parameterStore } from "../../stores/parameterStore";
+import {
+  getPluginParamCatalogParams,
+  setPluginParamCatalogPending,
+} from "../../stores/pluginParamCatalogStore";
 import type { ParamPageGrid, PatchNodeData } from "../../types";
 import {
   appendEmptyParamPage,
@@ -206,7 +210,7 @@ export function useGraphEditor(showToast: ShowToast) {
       if (node.data.type !== "plugin") continue;
       removedPluginIds.push(node.id);
       cancelPendingParamsForNodes([node.id]);
-      for (const parameter of node.data.params ?? []) {
+      for (const parameter of getPluginParamCatalogParams(node.id)) {
         const key = `${node.id}:${parameter.id}`;
         parameterStore.remove(key);
         meterStore.unsubscribe(key);
@@ -309,6 +313,31 @@ export function useGraphEditor(showToast: ShowToast) {
     const targetNodeIds = new Set(snapshot.nodes.map((node) => node.id));
     const removedNodes = currentNodes.filter((node) => !targetNodeIds.has(node.id));
     cleanupRemovedPluginNodes(removedNodes);
+    const currentPluginPaths = new Map(
+      currentNodes
+        .filter((node) => node.data.type === "plugin")
+        .map((node) => [node.id, node.data.path] as const),
+    );
+    const replacedPluginIds = snapshot.nodes
+      .filter((node) =>
+        node.data.type === "plugin" &&
+        currentPluginPaths.has(node.id) &&
+        currentPluginPaths.get(node.id) !== node.data.path)
+      .map((node) => node.id);
+    if (replacedPluginIds.length > 0) {
+      resetPluginParamRequestState(replacedPluginIds);
+    }
+    for (const node of snapshot.nodes) {
+      if (
+        node.data.type === "plugin" &&
+        (
+          !currentPluginPaths.has(node.id) ||
+          currentPluginPaths.get(node.id) !== node.data.path
+        )
+      ) {
+        setPluginParamCatalogPending(node.id);
+      }
+    }
     nodesRef.current = snapshot.nodes;
     edgesRef.current = snapshot.edges;
     setNodes(snapshot.nodes);
@@ -453,7 +482,7 @@ export function useGraphEditor(showToast: ShowToast) {
   const pageChange = useCallback((id: string, page: number) => {
     setNodes((current) => current.map((node) => {
       if (node.id !== id) return node;
-      const eligibleCount = filterEligibleNodeParams(node.data.params).length;
+      const eligibleCount = filterEligibleNodeParams(getPluginParamCatalogParams(id)).length;
       const totalPages = resolveTotalParamPages(eligibleCount, node.data.pageCount);
       return {
         ...node,
@@ -503,7 +532,7 @@ export function useGraphEditor(showToast: ShowToast) {
     setNodes((current) => current.map((node) => {
       if (node.id !== id) return node;
       const existing = normalizeParamPages(node.data.paramPages, node.data.paramGrid);
-      const eligibleCount = filterEligibleNodeParams(node.data.params).length;
+      const eligibleCount = filterEligibleNodeParams(getPluginParamCatalogParams(id)).length;
       const { paramPages, pageCount, newPageIndex } = appendEmptyParamPage(
         existing,
         eligibleCount,

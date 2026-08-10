@@ -584,6 +584,27 @@ export async function getMockInvokeLog(page: Page): Promise<Array<{ cmd: string;
   });
 }
 
+/** Current catalog request token for a plugin node, if its base request ran. */
+export async function getLatestMockPluginParamRequestToken(
+  page: Page,
+  nodeId: string,
+): Promise<string | null> {
+  const log = await getMockInvokeLog(page);
+  for (let index = log.length - 1; index >= 0; index -= 1) {
+    const request = log[index];
+    if (
+      request.cmd === "get_plugin_params" &&
+      request.args?.nodeId === nodeId &&
+      !Array.isArray(request.args?.hydrateParamIds)
+    ) {
+      return typeof request.args?.requestToken === "string"
+        ? request.args.requestToken
+        : null;
+    }
+  }
+  return null;
+}
+
 /**
  * Count invocations of one command since the page booted (or since a test
  * replaced the log via `page.evaluate`).

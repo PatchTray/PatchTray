@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Handle, Position, useStoreApi, useUpdateNodeInternals, type Node, type NodeProps } from "@xyflow/react";
 
 import type { PatchNodeData, ParamDescriptor } from "../types";
@@ -8,7 +8,12 @@ import {
   type GraphRenameSelectedEventDetail,
 } from "../app/graphCommands";
 import { requestPluginParams } from "../app/pluginParamRequests";
+import { markPluginParamSkeletonPaint } from "../app/pluginParamDiagnostics";
 import { usePluginParamDiscoveryState } from "../stores/pluginParamDiscoveryStore";
+import {
+  getPluginParamCatalogParams,
+  usePluginParamCatalogState,
+} from "../stores/pluginParamCatalogStore";
 import {
   clampParamPage,
   filterEligibleNodeParams,
@@ -417,10 +422,11 @@ function SemanticPluginActions({ id, data }: { id: string; data: PatchNodeData }
  */
 function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
   const { inspectedNodeId, selectNode, zoomToNode } = useGraphZoom();
+  usePluginParamCatalogState(id);
   const updateNodeInternals = useUpdateNodeInternals();
   const status = describeNodeStatus(data);
   const type = nodeTypeLabel(data.type);
-  const binding = nodeBindingSummary(data);
+  const binding = nodeBindingSummary(data, id);
   const hasAudioInput = data.type === "plugin" || data.type === "output";
   const hasAudioOutput = data.type === "plugin" || data.type === "input";
   const hasMidiOutput = data.type === "midi_input";
@@ -446,7 +452,7 @@ function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
       data-binding-invalid={data.bindingError ? "true" : undefined}
       className={`node-card semantic-node-card relative select-none ${data.bindingError ? "!border-[#ef4444]" : ""}`}
       role="group"
-      aria-label={accessibleNodeLabel(data)}
+      aria-label={accessibleNodeLabel(data, id)}
     >
       {hasMidiOutput && (
         <Handle
@@ -463,7 +469,7 @@ function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
         data-semantic-node-primary
         aria-controls={`semantic-node-inspector-${id}`}
         aria-expanded={inspectedNodeId === id}
-        aria-label={`${accessibleNodeLabel(data)}. Activate to open the inspector, or press Enter to zoom in for editing.`}
+        aria-label={`${accessibleNodeLabel(data, id)}. Activate to open the inspector, or press Enter to zoom in for editing.`}
         title={`${data.label} — press Enter or double-click to zoom in`}
         onClick={(event) => {
           event.stopPropagation();
@@ -701,13 +707,21 @@ function ParamSearchPopover({
 /** Presentation states of the grid-area discovery indicator. */
 type ParamDiscoveryPresentation = "pending" | "error" | "empty" | "idle";
 
+function safePartialDescriptor(param: ParamDescriptor): ParamDescriptor {
+  if (
+    param.isHydrated ||
+    param.discreteOptions.length > 0 ||
+    (param.widgetType !== "Dropdown" && param.widgetType !== "Segmented")
+  ) return param;
+  return { ...param, widgetType: param.stepCount === 1 ? "Toggle" : "Knob" };
+}
+
 /**
  * Grid-area status shown while the plugin's descriptor catalog is absent.
- * It occupies exactly one slot row — the same footprint as the minimal empty
- * grid — so it introduces no layout shift when the catalog lands, and it is
- * pointer-transparent (except the error retry) so the card stays draggable
- * and nothing about the node is blocked or dimmed. Rendered only when no
- * descriptor exists; live controls are never overlaid.
+ * Pending uses the final six-cell 2×3 footprint so controls fill in without a
+ * card-height jump. Terminal empty/error states keep their compact message.
+ * The surface is pointer-transparent except for retry, so the card remains
+ * draggable and existing app controls stay usable.
  */
 function ParamDiscoveryBlock({
   presentation,
@@ -720,18 +734,33 @@ function ParamDiscoveryBlock({
   nodeLabel: string;
   onRetry: () => void;
 }) {
+  if (presentation === "pending") {
+    return (
+      <div
+        className="col-span-2 grid w-full grid-cols-2 gap-x-4 gap-y-3"
+        data-param-discovery="pending"
+        role="status"
+      >
+        <span className="sr-only">discovering parameters…</span>
+        {Array.from({ length: PARAM_GRID_SLOTS }, (_, index) => (
+          <div
+            key={index}
+            aria-hidden="true"
+            data-param-skeleton-cell
+            className="flex h-[104px] w-full items-center justify-center border border-[#e5e5e5]/10 bg-[#0a090d]/60"
+          >
+            <span className="te-discovery-pulse h-10 w-10 rounded-none border border-[#e5e5e5]/10 bg-[#e5e5e5]/5" />
+          </div>
+        ))}
+      </div>
+    );
+  }
   return (
     <div
       className="pointer-events-none col-span-2 flex h-[104px] w-full items-center justify-center"
       data-param-discovery={presentation}
       role={presentation === "error" ? "alert" : "status"}
     >
-      {presentation === "pending" && (
-        <span className="flex items-center gap-2 font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]">
-          <span className="te-discovery-pulse h-1.5 w-1.5 rounded-none bg-[#ff6600]" aria-hidden="true" />
-          discovering parameters…
-        </span>
-      )}
       {presentation === "error" && (
         <span className="flex items-center gap-2 font-mono text-[11px] lowercase tracking-[0.08em]">
           <span className="text-[#ef4444]" title={error}>parameter discovery failed</span>
@@ -800,13 +829,24 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
   // The node-card aria label is derived purely from `data`, which is
   // immutable and replaced wholesale on meaningful state changes. Compute it
   // once per data change and share it across every render branch below.
-  const cardLabel = useMemo(() => accessibleNodeLabel(data), [data]);
+  const cardLabel = useMemo(() => accessibleNodeLabel(data, id), [data, id]);
 
   // Async parameter-discovery lifecycle for this node (idle → pending →
   // ready | error). The store lives outside node data, so a transition
   // re-renders only this node — and only while the catalog is absent does it
   // affect what the parameter grid renders.
   const paramDiscovery = usePluginParamDiscoveryState(id);
+  const paramCatalog = usePluginParamCatalogState(id);
+  const catalogParams = useMemo(
+    () => getPluginParamCatalogParams(id),
+    [id, paramCatalog.revision],
+  );
+
+  useLayoutEffect(() => {
+    if (paramCatalog.status !== "pending") return;
+    const frame = window.requestAnimationFrame(() => markPluginParamSkeletonPaint(id));
+    return () => window.cancelAnimationFrame(frame);
+  }, [id, paramCatalog.status]);
 
   const driverName = data.driverName || (data.driverName === "" ? "" : "No device open");
   const hasDevice = data.driverName && data.driverName !== "No ASIO device open" && data.driverName !== "No audio device open" && data.driverName !== "";
@@ -819,31 +859,17 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
   // Keep all hooks unconditional: input/output nodes use the same component.
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
   const [addingAtIndex, setAddingAtIndex] = useState<number | null>(null);
-  /** Assigned param IDs whose targeted hydration request was rejected. */
-  const [failedParamIds, setFailedParamIds] = useState<ReadonlySet<number>>(() => new Set());
   const { entering: nodeEntering, onAnimationEnd: onNodeAnimationEnd } = useNodeEntrance();
 
   /** The element that opened the add/replace popover; Escape returns focus here. */
   const popoverOriginRef = useRef<HTMLElement | null>(null);
-  /** Assigned IDs this node already asked the engine to deep-hydrate. */
-  const hydrationRequestedRef = useRef<Set<number>>(new Set());
-
-  // Descriptor-driven parameter pipeline. The engine-event lane keeps
-  // `data.params` referentially stable across value-only updates (live values
-  // flow through parameterStore), so keying these memos on descriptor
-  // identity recomputes them only on real descriptor events — never per
-  // knob move.
-  const paramsById = useMemo(() => {
-    const map = new Map<number, ParamDescriptor>();
-    for (const param of data.params ?? []) map.set(param.id, param);
-    return map;
-  }, [data.params]);
+  const paramsById = paramCatalog.byId;
 
   // Eligible params via shared helper (must match App addParamPage counts),
   // in the shared curated-first ordering.
   const orderedParams = useMemo(
-    () => prioritizeCommonNodeParams(filterEligibleNodeParams(data.params)),
-    [data.params],
+    () => prioritizeCommonNodeParams(filterEligibleNodeParams(catalogParams)),
+    [catalogParams],
   );
   const eligibleCount = orderedParams.length;
 
@@ -893,18 +919,21 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
     return slots;
   }, [currentGrid, paramsById]);
 
-  // In normal mode, keep the grid's leading empty slots (they preserve the
-  // user's column/row placement) but remove empty rows after the last active
-  // slot. Configuration mode intentionally shows the complete grid so every
-  // slot remains available for editing. The calculation is row-based and does
-  // not depend on which column contains the last active parameter.
+  // Discovery keeps its stable 2×3 skeleton and configure mode exposes every
+  // drop target. In the settled read view, trim only the empty rows below the
+  // lowest assigned parameter (two columns, with a one-row minimum).
   const visibleSlotCount = useMemo(() => {
     if (data.configureMode) return PARAM_GRID_SLOTS;
-    const lastActiveRow = gridSlots.reduce((lastRow, slot, index) => {
-      return slot ? Math.max(lastRow, Math.floor(index / 2)) : lastRow;
-    }, -1);
-    return Math.max(2, (lastActiveRow + 1) * 2);
-  }, [data.configureMode, gridSlots]);
+    let lastAssignedIndex = -1;
+    for (let index = currentGrid.length - 1; index >= 0; index -= 1) {
+      if (currentGrid[index] !== -1) {
+        lastAssignedIndex = index;
+        break;
+      }
+    }
+    const occupiedRows = Math.floor(Math.max(0, lastAssignedIndex) / 2) + 1;
+    return Math.min(PARAM_GRID_SLOTS, occupiedRows * 2);
+  }, [currentGrid, data.configureMode]);
 
   // A parameter may only be assigned once across the entire node, not once
   // per page. Include both explicitly configured pages and auto-populated
@@ -945,23 +974,6 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
     return `${visibleSlotCount}|${slotIds}`;
   }, [gridSlots, visibleSlotCount]);
 
-  // Hydrate parameter store with current values from descriptors. Value-only
-  // updates must never re-walk the list: the key covers stable descriptor
-  // metadata (IDs + deep-hydration flags) and changes only on descriptor
-  // events, so this stays an initial-hydration step.
-  const paramsHydrationKey = useMemo(() => {
-    if (!data.params) return "";
-    return data.params.map((param) => `${param.id}${param.isHydrated ? "h" : ""}`).join("|");
-  }, [data.params]);
-
-  useEffect(() => {
-    if (!data.params) return;
-    for (const param of data.params) {
-      parameterStore.hydrate(`${id}:${param.id}`, param.currentValueNormalized);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- gated by metadata key, not array identity
-  }, [id, paramsHydrationKey]);
-
   // Cancel any in-flight drag and close the popover when the grid context
   // (mode, page, assignments) changes under the gesture.
   useEffect(() => {
@@ -975,72 +987,13 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
   // not stall on placeholders. requestPluginParams dedupes per node.
   useEffect(() => {
     const missing = currentGrid.filter((paramId) => {
-      if (paramId === -1 || hydrationRequestedRef.current.has(paramId)) return false;
+      if (paramId === -1) return false;
       const descriptor = paramsById.get(paramId);
       return !!descriptor && !descriptor.isHydrated;
     });
     if (missing.length === 0) return;
-    for (const paramId of missing) hydrationRequestedRef.current.add(paramId);
-    void requestPluginParams(id, missing).catch(() => {
-      for (const paramId of missing) hydrationRequestedRef.current.delete(paramId);
-      setFailedParamIds((current) => {
-        const next = new Set(current);
-        for (const paramId of missing) next.add(paramId);
-        return next;
-      });
-    });
+    void requestPluginParams(id, missing).catch(() => {});
   }, [id, currentGrid, paramsById]);
-
-  // Native discovery runs after the accepting invoke has resolved. Its typed
-  // async failure therefore arrives through the lifecycle store, not the
-  // Promise catch above. Convert every partial slot owned by that failed job
-  // into a retry state and release local in-flight markers.
-  useEffect(() => {
-    if (paramDiscovery.status !== "error" || hydrationRequestedRef.current.size === 0) return;
-    const failed: number[] = [];
-    for (const paramId of Array.from(hydrationRequestedRef.current)) {
-      const descriptor = paramsById.get(paramId);
-      if (assignedParamIds.has(paramId) && descriptor && !descriptor.isHydrated) {
-        failed.push(paramId);
-      }
-      hydrationRequestedRef.current.delete(paramId);
-    }
-    if (failed.length === 0) return;
-    setFailedParamIds((current) => {
-      const next = new Set(current);
-      for (const paramId of failed) next.add(paramId);
-      return next;
-    });
-  }, [paramDiscovery.status, assignedParamIds, paramsById]);
-
-  // Local request markers are scoped to an assignment and its current
-  // descriptor. Successful hydration, removal, and catalog invalidation all
-  // make that bookkeeping obsolete; clearing it permits a replacement plugin
-  // that reuses the same partial ParamID to issue a fresh request.
-  useEffect(() => {
-    for (const paramId of Array.from(hydrationRequestedRef.current)) {
-      const descriptor = paramsById.get(paramId);
-      if (!assignedParamIds.has(paramId) || !descriptor || descriptor.isHydrated) {
-        hydrationRequestedRef.current.delete(paramId);
-      }
-    }
-  }, [assignedParamIds, paramsById]);
-
-  // Drop failure markers once the slot is emptied, the id leaves the node, or
-  // a retry lands (descriptor becomes hydrated).
-  useEffect(() => {
-    if (failedParamIds.size === 0) return;
-    let changed = false;
-    const next = new Set<number>();
-    for (const paramId of failedParamIds) {
-      const descriptor = paramsById.get(paramId);
-      const stillFailed =
-        assignedParamIds.has(paramId) && descriptor != null && !descriptor.isHydrated;
-      if (stillFailed) next.add(paramId);
-      else changed = true;
-    }
-    if (changed) setFailedParamIds(next);
-  }, [failedParamIds, assignedParamIds, paramsById]);
 
   // Handles are positioned relative to the node's rendered height. Re-measure
   // once on the next frame — and only for geometry/membership inputs (page,
@@ -1347,23 +1300,9 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
     popoverOriginRef.current = null;
   };
 
-  /** Ask the engine to deep-hydrate one assigned param; failures stay local. */
+  /** Ask the engine to deep-hydrate one assigned parameter. */
   const requestHydration = (paramId: number) => {
-    setFailedParamIds((current) => {
-      if (!current.has(paramId)) return current;
-      const next = new Set(current);
-      next.delete(paramId);
-      return next;
-    });
-    hydrationRequestedRef.current.add(paramId);
-    void requestPluginParams(id, [paramId]).catch(() => {
-      hydrationRequestedRef.current.delete(paramId);
-      setFailedParamIds((current) => {
-        const next = new Set(current);
-        next.add(paramId);
-        return next;
-      });
-    });
+    void requestPluginParams(id, [paramId]).catch(() => {});
   };
 
   const handleDragStart = (e: React.DragEvent, index: number) => {
@@ -1407,9 +1346,8 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
     commitGrid(nextGrid);
   };
 
-  // Occupies the slot immediately (even before deep metadata lands), then
-  // asks the engine to hydrate partial descriptors; the slot renders a
-  // placeholder until the descriptor event completes it.
+  // Occupies the slot immediately, then asks the engine for enrichment while
+  // the metadata-derived fallback control remains usable.
   const handleAddParam = (slotIndex: number, param: ParamDescriptor) => {
     const nextGrid = [...currentGrid];
     nextGrid[slotIndex] = param.id;
@@ -1439,16 +1377,16 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
   // reading hollow without claiming discovery has started; an empty catalog
   // that already landed reads as the empty state even if the lifecycle store
   // has not been marked ready yet.
-  const hasDescriptors = !!data.params && data.params.length > 0;
+  const hasDescriptors = catalogParams.length > 0;
   const discoveryPresentation: ParamDiscoveryPresentation | null = data.pluginLoadFailure
     ? null
     : hasDescriptors
     ? null
-    : paramDiscovery.status === "error"
+    : paramCatalog.status === "error"
       ? "error"
-      : paramDiscovery.status === "pending"
+      : paramCatalog.status === "pending"
         ? "pending"
-        : paramDiscovery.status === "ready" || data.params
+        : paramCatalog.status === "ready"
           ? "empty"
           : "idle";
 
@@ -1608,7 +1546,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           {discoveryPresentation && (
             <ParamDiscoveryBlock
               presentation={discoveryPresentation}
-              error={paramDiscovery.error}
+              error={paramCatalog.error}
               nodeLabel={data.label}
               onRetry={retryParamDiscovery}
             />
@@ -1618,6 +1556,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
               return (
                   <div
                     key={`slot-${index}-${slot.id}`}
+                    data-param-grid-slot={index}
                     draggable={data.configureMode}
                     onDragStart={(e) => handleDragStart(e, index)}
                     onDragEnd={handleDragEnd}
@@ -1668,7 +1607,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                         param={slot}
                         onCommit={(v) => onCommitParam(slot.id, v)}
                       />
-                    ) : failedParamIds.has(slot.id) ? (
+                    ) : paramDiscovery.failedParamIds.has(slot.id) ? (
                       // Assignment is preserved; only the metadata request
                       // failed, so offer a local retry instead of a widget on
                       // incomplete metadata.
@@ -1691,12 +1630,21 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                         </button>
                       </div>
                     ) : (
-                      <span
-                        className="font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]"
+                      <div
+                        className="relative flex h-full w-full items-center justify-center opacity-80"
                         data-param-slot-status="loading"
+                        aria-busy="true"
                       >
-                        loading parameter…
-                      </span>
+                        <ParamWidget
+                          nodeId={id}
+                          param={safePartialDescriptor(slot)}
+                          onCommit={(v) => onCommitParam(slot.id, v)}
+                        />
+                        <span
+                          className="te-discovery-pulse pointer-events-none absolute right-1 top-1 h-1.5 w-1.5 bg-[#ff6600]"
+                          aria-hidden="true"
+                        />
+                      </div>
                     )}
                     {addingAtIndex === index && data.configureMode && (
                       <ParamSearchPopover
@@ -1713,6 +1661,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
               return (
                 <div
                   key={`slot-${index}-empty`}
+                  data-param-grid-slot={index}
                   draggable={data.configureMode}
                   role={data.configureMode ? "button" : undefined}
                   tabIndex={data.configureMode ? 0 : undefined}

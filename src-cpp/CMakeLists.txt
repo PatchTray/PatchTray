@@ -78,6 +78,7 @@ add_library(patchtray_engine STATIC
   src/engine/WindowsRtBoost.cpp
   src/JsonUtils.cpp
   src/ParameterDiscovery.cpp
+  src/ParameterMetadataWorker.cpp
   src/PluginProbe.cpp
   src/PluginEditorWindow.cpp
   src/PluginEditorChildWindow.cpp

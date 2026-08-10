@@ -80,6 +80,42 @@ class ParameterStore {
     }
   }
 
+  /**
+   * Seed a catalog value without replacing a value already owned by the live
+   * parameter stream. Returns true only when the key was initialized.
+   */
+  initializeIfAbsent(key: string, value: number, plain?: string): boolean {
+    if (this.values.has(key)) return false;
+    this.values.set(key, Math.max(0, Math.min(1, value)));
+    if (plain !== undefined) this.plainValues.set(key, plain);
+    this.emit(key);
+    return true;
+  }
+
+  /**
+   * Apply an enrichment value seed without reverting a user or plugin move.
+   * Missing keys are initialized. Existing keys may receive plain text only
+   * while their normalized value still matches the value sampled by native.
+   */
+  seedIfUnchanged(key: string, sampledValue: number, plain?: string): void {
+    const sampled = Math.max(0, Math.min(1, sampledValue));
+    if (!this.values.has(key)) {
+      this.values.set(key, sampled);
+      if (plain !== undefined) this.plainValues.set(key, plain);
+      this.emit(key);
+      return;
+    }
+    if (
+      plain !== undefined &&
+      plain.length > 0 &&
+      this.values.get(key) === sampled &&
+      (this.plainValues.get(key) ?? "") === ""
+    ) {
+      this.plainValues.set(key, plain);
+      this.emit(key);
+    }
+  }
+
   /** Remove a key (e.g. when a plugin node is deleted). */
   remove(key: string): void {
     this.values.delete(key);

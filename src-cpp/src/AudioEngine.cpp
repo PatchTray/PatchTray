@@ -80,6 +80,21 @@ bool is_replaceable_event(std::uint32_t kind) noexcept {
            kind == EVENT_MIDI_ACTIVITY;
 }
 
+#if !defined(NDEBUG)
+std::uint64_t diagnostic_steady_micros() noexcept {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+bool is_plugin_parameter_event(std::uint32_t kind) noexcept {
+    return kind == EVENT_PLUGIN_PARAMS ||
+           kind == EVENT_PLUGIN_PARAM_DISCOVERY ||
+           kind == EVENT_PLUGIN_PARAM_METADATA;
+}
+#endif
+
 bool add_dropped_event_count(Event& event, std::uint64_t count) {
     if (count == 0) {
         return false;
@@ -118,6 +133,9 @@ AudioEngine::Impl::Impl(std::atomic<double>& input_gain_ref, std::atomic<double>
     : input_gain(input_gain_ref),
       output_gain(output_gain_ref),
       audio_callback(telemetry_fifo, io_meter_fifo, input_gain, output_gain) {
+    param_discovery_scheduler =
+        std::make_shared<ParameterDiscoveryScheduler>();
+    param_metadata_worker = std::make_shared<ParameterMetadataWorker>();
     retired_graphs.reserve(safety_limits::kRetiredGraphs);
     plugin_format_manager.addFormat(std::make_unique<juce::VST3PluginFormat>());
 
@@ -163,6 +181,16 @@ AudioEngine::Impl::Impl(std::atomic<double>& input_gain_ref, std::atomic<double>
 
 AudioEngine::Impl::~Impl() {
     alive->store(false, std::memory_order_release);
+    active_graph_build_job.reset();
+    {
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        for (auto& [_, job] : param_discovery_jobs) {
+            if (job) job->cancel();
+        }
+    }
+    if (param_metadata_worker) param_metadata_worker->shutdown();
+    if (param_discovery_scheduler) param_discovery_scheduler->shutdown();
+    param_discovery_jobs.clear();
     for (auto* type : observed_device_types) {
         if (type != nullptr) type->removeListener(this);
     }
@@ -190,6 +218,11 @@ bool AudioEngine::Impl::push_event(Event ev) {
 }
 
 bool AudioEngine::Impl::push_event_locked(Event ev) {
+#if !defined(NDEBUG)
+    if (is_plugin_parameter_event(ev.kind)) {
+        ev.diagnostic_enqueued_at_us = diagnostic_steady_micros();
+    }
+#endif
     const auto erase_queued_event = [this](auto position) {
         const auto erased_index = static_cast<std::size_t>(
             std::distance(evt_queue.begin(), position));
@@ -277,25 +310,80 @@ bool AudioEngine::Impl::push_event_locked(Event ev) {
 
 AuthoritativeBatchResult AudioEngine::Impl::push_authoritative_event_pair(
     Event first, Event second, const std::string& node_id,
+    const PluginHandle& plugin) {
+    std::vector<Event> events;
+    events.reserve(2);
+    events.push_back(std::move(first));
+    events.push_back(std::move(second));
+    return push_authoritative_event_batch(std::move(events), node_id, plugin);
+}
+
+template <std::size_t Capacity>
+bool apply_id_ledger_contains(
+    const std::array<std::uint64_t, Capacity>& ledger, std::size_t count,
+    std::uint64_t request_id) noexcept {
+    const auto bounded_count = std::min(count, Capacity);
+    return std::find(ledger.begin(), ledger.begin() + bounded_count,
+                     request_id) != ledger.begin() + bounded_count;
+}
+
+template <std::size_t Capacity>
+void apply_id_ledger_remember(
+    std::array<std::uint64_t, Capacity>& ledger, std::size_t& count,
+    std::uint64_t request_id) noexcept {
+    static_assert(Capacity != 0);
+    if (apply_id_ledger_contains(ledger, count, request_id)) return;
+    if (count < Capacity) {
+        ledger[count++] = request_id;
+        return;
+    }
+    std::move(ledger.begin() + 1, ledger.end(), ledger.begin());
+    ledger.back() = request_id;
+}
+
+template <std::size_t Capacity>
+bool apply_id_ledger_erase(
+    std::array<std::uint64_t, Capacity>& ledger, std::size_t& count,
+    std::uint64_t request_id) noexcept {
+    const auto bounded_count = std::min(count, Capacity);
+    const auto end = ledger.begin() + bounded_count;
+    const auto it = std::find(ledger.begin(), end, request_id);
+    if (it == end) return false;
+    std::move(it + 1, end, it);
+    --count;
+    ledger[count] = 0;
+    return true;
+}
+
+AuthoritativeBatchResult AudioEngine::Impl::push_authoritative_event_batch(
+    std::vector<Event> events, const std::string& node_id,
     const PluginHandle&) {
+    if (events.empty()) return AuthoritativeBatchResult::Queued;
     std::lock_guard<std::mutex> lock(evt_mutex);
 
     auto payload_limit = safety_limits::kEventPayloadBytes;
 #if defined(PATCHTRAY_NATIVE_TESTS)
     payload_limit = authoritative_batch_payload_limit_for_test;
 #endif
-    if (first.message.size() > payload_limit ||
-        second.message.size() > payload_limit ||
-        first.message.size() >
-            safety_limits::kQueuedEventBytes - second.message.size()) {
+    if (events.size() > safety_limits::kQueuedEvents) {
         ++authoritative_overflow_events;
         overflow_error_pending = true;
         return AuthoritativeBatchResult::PayloadTooLarge;
     }
-
-    const auto batch_bytes = first.message.size() + second.message.size();
+    std::size_t batch_bytes = 0;
+    for (const auto& event : events) {
+        if (event.message.size() > payload_limit ||
+            event.message.size() >
+                safety_limits::kQueuedEventBytes - batch_bytes) {
+            ++authoritative_overflow_events;
+            overflow_error_pending = true;
+            return AuthoritativeBatchResult::PayloadTooLarge;
+        }
+        batch_bytes += event.message.size();
+    }
     const auto batch_fits = [&] {
-        return evt_queue.size() <= safety_limits::kQueuedEvents - 2u &&
+        return evt_queue.size() <=
+                   safety_limits::kQueuedEvents - events.size() &&
                queued_event_bytes <=
                    safety_limits::kQueuedEventBytes - batch_bytes;
     };
@@ -327,18 +415,24 @@ AuthoritativeBatchResult AudioEngine::Impl::push_authoritative_event_pair(
         ++dropped_replaceable_events;
     }
 
-    evt_queue.push_back(std::move(first));
-    queued_event_bytes += evt_queue.back().message.size();
-    evt_queue.push_back(std::move(second));
-    queued_event_bytes += evt_queue.back().message.size();
+    for (auto& event : events) {
+#if !defined(NDEBUG)
+        if (is_plugin_parameter_event(event.kind)) {
+            event.diagnostic_enqueued_at_us = diagnostic_steady_micros();
+        }
+#endif
+        evt_queue.push_back(std::move(event));
+        queued_event_bytes += evt_queue.back().message.size();
+    }
     const auto stale_failure = std::find_if(
         deferred_plugin_param_failures.begin(),
         deferred_plugin_param_failures.end(),
         [&](const DeferredPluginParamFailure& pending) {
             // A successfully queued current catalog supersedes every older
-            // terminal failure for this node, including the outgoing handle
-            // in a replacement lifecycle.
-            return pending.node_id == node_id;
+            // terminal failure for this node. It must not supersede a queued
+            // invalidation: the frontend needs that event before it can accept
+            // a replacement identity's discovering/snapshot batch.
+            return !pending.invalidation && pending.node_id == node_id;
         });
     if (stale_failure != deferred_plugin_param_failures.end()) {
         deferred_plugin_param_failures.erase(stale_failure);
@@ -350,17 +444,54 @@ bool AudioEngine::Impl::push_plugin_param_invalidation(
     Event invalidation, const std::string& node_id,
     const PluginHandle& stale_plugin) {
     std::lock_guard<std::mutex> lock(evt_mutex);
-    if (!push_event_locked(std::move(invalidation))) return false;
-    const auto stale_failure = std::find_if(
+    auto same_invalidation = std::find_if(
         deferred_plugin_param_failures.begin(),
         deferred_plugin_param_failures.end(),
         [&](const DeferredPluginParamFailure& pending) {
-            return pending.node_id == node_id &&
+            return pending.invalidation && pending.node_id == node_id &&
                    same_plugin_owner(pending.plugin, stale_plugin);
         });
-    if (stale_failure != deferred_plugin_param_failures.end()) {
-        deferred_plugin_param_failures.erase(stale_failure);
+
+    if (same_invalidation != deferred_plugin_param_failures.end()) {
+        // A same-handle retry may add a pre-identity request token without
+        // moving its original ordering barrier. Distinct handles are never
+        // coalesced: A -> B -> C must retain both A and B invalidations.
+        same_invalidation->event = std::move(invalidation);
+        return true;
     }
+
+    if (push_event_locked(invalidation)) {
+        const auto stale_error = std::find_if(
+            deferred_plugin_param_failures.begin(),
+            deferred_plugin_param_failures.end(),
+            [&](const DeferredPluginParamFailure& pending) {
+                return !pending.invalidation && pending.node_id == node_id &&
+                       same_plugin_owner(pending.plugin, stale_plugin);
+            });
+        if (stale_error != deferred_plugin_param_failures.end()) {
+            deferred_plugin_param_failures.erase(stale_error);
+        }
+        return true;
+    }
+
+    // Invalidation dominates a deferred error for the same node. Its actual
+    // enqueue attempt defines the replacement FIFO barrier.
+    std::erase_if(deferred_plugin_param_failures,
+                  [&](const DeferredPluginParamFailure& pending) {
+                      return !pending.invalidation &&
+                             pending.node_id == node_id;
+                  });
+    // Rapid replacement can produce several exact identities for one graph
+    // node before the event consumer resumes. Bound that chain by the same
+    // count limit as the main event queue; no processor ownership is retained.
+    if (deferred_plugin_param_failures.size() >=
+        safety_limits::kQueuedEvents) {
+        dbg_log("deferred plugin parameter invalidation bound exceeded");
+        return false;
+    }
+    deferred_plugin_param_failures.push_back(DeferredPluginParamFailure{
+        node_id, std::weak_ptr<HostedPlugin>(stale_plugin), true, true,
+        std::move(invalidation), evt_queue.size()});
     return true;
 }
 
@@ -379,15 +510,16 @@ bool AudioEngine::Impl::defer_plugin_param_failure(
         return false;
     }
 
-    // Callers serialize this with plugin_mutex. Entries for IDs no longer in
-    // the authoritative cache belong to removed graph nodes; frontend node
-    // teardown already releases their coordinator state, so reclaiming them
-    // is not terminal-result eviction. Same-ID replacements remain present
-    // and coalesce by exact weak owner identity below.
+    // Callers serialize this with plugin_mutex. Identity-scoped entries for
+    // IDs no longer in the authoritative cache belong to removed graph nodes;
+    // frontend teardown already releases them. A pre-identity cache-miss is
+    // retained precisely because no cache entry exists.
     std::erase_if(deferred_plugin_param_failures,
                   [this](const DeferredPluginParamFailure& pending) {
-                      return plugin_cache.find(pending.node_id) ==
-                             plugin_cache.end();
+                      return !pending.invalidation &&
+                             pending.identity_scoped &&
+                             plugin_cache.find(pending.node_id) ==
+                                 plugin_cache.end();
                   });
 
     const auto existing = std::find_if(
@@ -397,28 +529,45 @@ bool AudioEngine::Impl::defer_plugin_param_failure(
             return pending.node_id == node_id;
         });
     if (existing != deferred_plugin_param_failures.end()) {
-        if (same_plugin_owner(existing->plugin, plugin)) {
+        if (existing->invalidation) {
+            // The old catalog must be discarded before a later error for the
+            // node can matter; keep the invalidation's earlier FIFO barrier.
+            return true;
+        }
+        if (existing->identity_scoped && plugin != nullptr &&
+            same_plugin_owner(existing->plugin, plugin)) {
             // One terminal error releases every coalesced request for this
             // exact hosted identity; keep the earlier FIFO position.
             return true;
         }
-        // A newer hosted identity owns a distinct request lifecycle. The old
-        // failure is obsolete (replacement publishes invalidation) and must
-        // not terminate the replacement request ahead of its discovering
-        // event, so reinsert it with a fresh barrier at the tail.
+        // A newer hosted identity or pre-identity request owns a distinct
+        // lifecycle. Empty weak handles do not identify a cache-miss request:
+        // node reuse is instead disambiguated by the request_token carried in
+        // the event. Replace the old failure so the latest accepted request
+        // can never be stranded behind a stale token, and give it a fresh
+        // ordering barrier at the tail.
         deferred_plugin_param_failures.erase(existing);
     }
 
-    // Exact current-plugin identities are bounded by the native graph node
-    // limit. Never evict an older terminal result: that would strand the
-    // request it owns. Cache misses are deliberately excluded at the caller,
-    // so arbitrary IDs cannot consume these slots.
-    if (deferred_plugin_param_failures.size() >= safety_limits::kGraphNodes) {
+    // Exact current-plugin identities and accepted cache-miss requests share
+    // the native graph-node bound. Invalidation chains have their own slots,
+    // but the combined lane remains bounded by the main event-queue limit.
+    // Never evict an older terminal result: that would strand its request.
+    const auto deferred_error_count = static_cast<std::size_t>(std::count_if(
+        deferred_plugin_param_failures.begin(),
+        deferred_plugin_param_failures.end(),
+        [](const DeferredPluginParamFailure& pending) {
+            return !pending.invalidation;
+        }));
+    if (deferred_error_count >= safety_limits::kGraphNodes ||
+        deferred_plugin_param_failures.size() >=
+            safety_limits::kQueuedEvents) {
         dbg_log("defer_plugin_param_failure: current-plugin node bound exceeded");
         return false;
     }
     deferred_plugin_param_failures.push_back(DeferredPluginParamFailure{
         std::move(node_id), std::weak_ptr<HostedPlugin>(plugin),
+        plugin != nullptr, false,
         std::move(failure),
         evt_queue.size()});
     return true;
@@ -431,7 +580,7 @@ void AudioEngine::Impl::erase_deferred_plugin_param_failure(
         deferred_plugin_param_failures.begin(),
         deferred_plugin_param_failures.end(),
         [&](const DeferredPluginParamFailure& pending) {
-            return pending.node_id == node_id &&
+            return !pending.invalidation && pending.node_id == node_id &&
                    same_plugin_owner(pending.plugin, plugin);
         });
     if (existing != deferred_plugin_param_failures.end()) {
@@ -469,18 +618,36 @@ bool AudioEngine::Impl::poll_apply_result(ApplyResult& out) noexcept {
     }
 }
 
-void AudioEngine::Impl::register_in_flight_apply(
+bool AudioEngine::Impl::register_in_flight_apply(
     const std::shared_ptr<ApplyTransaction>& transaction) {
-    if (!transaction) return;
+    if (!transaction) return false;
+    bool cancellation_preclaimed = false;
     try {
         std::lock_guard<std::mutex> lock(in_flight_applies_mutex);
+        cancellation_preclaimed = apply_id_ledger_contains(
+            pre_registration_cancelled_apply_ids,
+            pre_registration_cancelled_apply_count, transaction->request_id);
         in_flight_applies.push_back(transaction);
+        if (cancellation_preclaimed) {
+            apply_id_ledger_erase(pre_registration_cancelled_apply_ids,
+                                  pre_registration_cancelled_apply_count,
+                                  transaction->request_id);
+            transaction->cancel_requested.store(true,
+                                                std::memory_order_release);
+        }
+        return cancellation_preclaimed;
     } catch (...) {
         // Registration failure cannot stop the transaction: completion still
         // works through the shared_ptr held by the caller/lambda. Only the
         // shutdown-cancellation sweep would miss it, and Lane B's event-pump
         // shutdown drain is the final orphan-prevention guarantee.
         dbg_log("register_in_flight_apply: FAILED to track transaction");
+        if (cancellation_preclaimed) {
+            transaction->cancel_requested.store(true,
+                                                std::memory_order_release);
+            return true;
+        }
+        return false;
     }
 }
 
@@ -503,6 +670,8 @@ void AudioEngine::Impl::complete_apply_once(
     result.session_generation = transaction->session_generation;
     {
         std::lock_guard<std::mutex> lock(in_flight_applies_mutex);
+        apply_id_ledger_remember(terminal_apply_ids, terminal_apply_count,
+                                 transaction->request_id);
         in_flight_applies.erase(
             std::remove(in_flight_applies.begin(), in_flight_applies.end(),
                         transaction),
@@ -538,6 +707,44 @@ void AudioEngine::Impl::complete_in_flight_apply(std::uint64_t request_id,
     complete_apply_once(transaction, std::move(result));
 }
 
+ApplyCancellationOutcome AudioEngine::Impl::request_apply_cancellation(
+    std::uint64_t request_id) noexcept {
+    try {
+        // The publication boundary takes this mutex before its final
+        // cancellation checkpoint. Therefore a successful request linearizes
+        // either before publication (the job will reject) or after the
+        // publication marker (the terminal result owns completion).
+        std::lock_guard<std::mutex> generation_lock(session_generation_mutex);
+        std::lock_guard<std::mutex> lock(in_flight_applies_mutex);
+        const auto it = std::find_if(
+            in_flight_applies.begin(), in_flight_applies.end(),
+            [request_id](const std::shared_ptr<ApplyTransaction>& transaction) {
+                return transaction && transaction->request_id == request_id;
+            });
+        if (it == in_flight_applies.end()) {
+            if (apply_id_ledger_contains(terminal_apply_ids,
+                                         terminal_apply_count, request_id)) {
+                return ApplyCancellationOutcome::terminal_won;
+            }
+            if (request_id == 0) {
+                return ApplyCancellationOutcome::not_found;
+            }
+            apply_id_ledger_remember(pre_registration_cancelled_apply_ids,
+                                     pre_registration_cancelled_apply_count,
+                                     request_id);
+            return ApplyCancellationOutcome::cancellation_requested;
+        }
+        if ((*it)->completed.load(std::memory_order_acquire) ||
+            (*it)->publication_committed.load(std::memory_order_acquire)) {
+            return ApplyCancellationOutcome::terminal_won;
+        }
+        (*it)->cancel_requested.store(true, std::memory_order_release);
+        return ApplyCancellationOutcome::cancellation_requested;
+    } catch (...) {
+        return ApplyCancellationOutcome::not_found;
+    }
+}
+
 void AudioEngine::Impl::cancel_in_flight_applies_on_shutdown() noexcept {
     std::vector<std::shared_ptr<ApplyTransaction>> pending;
     {
@@ -552,6 +759,7 @@ void AudioEngine::Impl::cancel_in_flight_applies_on_shutdown() noexcept {
              "apply transaction(s) as apply_cancelled",
              pending.size());
     for (auto& transaction : pending) {
+        transaction->cancel_requested.store(true, std::memory_order_release);
         ApplyResult result;
         result.status = ApplyResultStatus::failed;
         result.active_session_available = active_available;
@@ -602,6 +810,15 @@ void AudioEngine::Impl::shutdown_owners_on_message_thread() {
     cancel_in_flight_applies_on_shutdown();
 
     alive->store(false, std::memory_order_release);
+    active_graph_build_job.reset();
+    {
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        for (auto& [_, job] : param_discovery_jobs) {
+            if (job) job->cancel();
+        }
+    }
+    if (param_metadata_worker) param_metadata_worker->shutdown();
+    if (param_discovery_scheduler) param_discovery_scheduler->shutdown();
     param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
     // Cancel any legacy in-flight cadence qualification job and release its
     // temporary session on the message thread, where resetting it is safe.
@@ -1075,6 +1292,13 @@ bool AudioEngine::poll_apply_result(ApplyResult& out) noexcept {
     // whole lifetime of the engine object, and the FFI bridge additionally
     // guards the boundary with try/catch.
     return impl_->poll_apply_result(out);
+}
+
+ApplyCancellationOutcome AudioEngine::cancel_apply(
+    std::uint64_t request_id) noexcept {
+    return impl_ != nullptr
+               ? impl_->request_apply_cancellation(request_id)
+               : ApplyCancellationOutcome::not_found;
 }
 
 bool AudioEngine::is_running() const {

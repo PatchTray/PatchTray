@@ -94,6 +94,13 @@ pub mod ffi {
             out: &mut EngineApplyResult,
         ) -> bool;
 
+        /// Cooperatively cancels an accepted apply transaction. Returns the
+        /// pinned cancellation outcome: 0=requested, 1=publication/terminal
+        /// won, 2=not found. Every accepted request still completes through
+        /// the normal terminal-result queue.
+        #[cxx_name = "engine_cancel_apply"]
+        fn engine_cancel_apply(engine: Pin<&mut AudioEngine>, request_id: u64) -> u8;
+
         /// Whether the engine threads are currently running.
         #[cxx_name = "engine_is_running"]
         fn engine_is_running(engine: &AudioEngine) -> bool;

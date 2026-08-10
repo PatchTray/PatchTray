@@ -690,7 +690,10 @@ export type PatchNodeData = {
    * Navigates to the new page after add.
    */
   onAddParamPage?: (id: string) => void;
-  /** Parameter descriptors for this plugin (Phase 7). */
+  /**
+   * @deprecated Transitional runtime catalog. New events install descriptors
+   * in pluginParamCatalogStore and never write this React Flow node field.
+   */
   params?: ParamDescriptor[];
   /**
    * Page-aware param slot customizations.
