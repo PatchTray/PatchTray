@@ -6,7 +6,7 @@
   "automatic_build_path_includes": [
     ".cloudflare-manual-deploy-only/**"
   ],
-  "automatic_build_policy": "The deliberately unmatched include suppresses push-triggered deployments; protected GitHub environments invoke per-Worker Deploy Hooks.",
+  "automatic_build_policy": "The deliberately unmatched include suppresses push-triggered deployments. Environment-scoped GitHub secrets invoke per-Worker Deploy Hooks; production additionally requires a fresh owner-triggered workflow_dispatch from the immutable release-owner actor ID on main.",
   "projects": [
     {
       "worker": "patchtray-downloads-staging",

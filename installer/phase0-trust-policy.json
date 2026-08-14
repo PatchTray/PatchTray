@@ -86,7 +86,17 @@
     "accountScopedWorkersTokenExposedToGitHub": false,
     "downloadEnvironment": "download-worker-infrastructure",
     "credentialBrokerEnvironment": "release-credential-infrastructure",
-    "activeCommitProofHeader": "X-PatchTray-Deployment-Commit"
+    "activeCommitProofHeader": "X-PatchTray-Deployment-Commit",
+    "productionGate": {
+      "mode": "owner-triggered-workflow-dispatch",
+      "requiredEvent": "workflow_dispatch",
+      "requiredRef": "refs/heads/main",
+      "requiredRunAttempt": "1",
+      "releaseOwnerGithubLoginDiagnostic": "CyR1en",
+      "releaseOwnerGithubActorId": "20752426",
+      "independentReviewer": false,
+      "planConstraint": "The private repository remains on GitHub Free, so production uses a fresh owner-triggered manual dispatch rather than an environment required-reviewer rule."
+    }
   },
   "windowsVmMatrix": [
     {

@@ -54,8 +54,8 @@ npx wrangler deploy --env production
 ```
 
 Direct Wrangler deployment is reserved for approved bootstrap or recovery. The
-normal protected workflow uses staging and production Cloudflare Workers Builds
-Deploy Hooks recorded in `../workers-builds.bootstrap.json`. Each hook can
+normal environment-scoped workflow uses staging and production Cloudflare
+Workers Builds Deploy Hooks recorded in `../workers-builds.bootstrap.json`. Each hook can
 trigger only its associated broker Worker and `main` branch; the account-scoped
 Workers Scripts token remains inside Cloudflare and is never copied to GitHub.
 The workflow waits until `/healthz` reports the exact reviewed commit and then

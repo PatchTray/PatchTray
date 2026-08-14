@@ -32,8 +32,9 @@ npx wrangler deploy --env staging
 npx wrangler deploy --env production
 ```
 
-The protected infrastructure workflow validates both environments, then invokes
-separate Cloudflare Workers Builds Deploy Hooks for staging and production. A
+The environment-scoped infrastructure workflow validates both environments,
+then invokes separate Cloudflare Workers Builds Deploy Hooks for staging and
+production. A
 Deploy Hook is bound to one Worker and branch; GitHub never receives the
 account-scoped Workers Scripts token. The active response is accepted only when
 `X-PatchTray-Deployment-Commit` matches the reviewed GitHub commit.

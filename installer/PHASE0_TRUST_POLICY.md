@@ -109,7 +109,7 @@ generated and signature-tested three separately encrypted keys on
 | `release-credential-infrastructure` | Per-Worker broker Deploy Hooks and approved secret rotation only |
 | `downloads-staging` | Disposable staging proof OIDC identity |
 
-The two infrastructure workflows have different protected environments,
+The two infrastructure workflows have different environment-scoped secrets,
 Cloudflare Deploy Hooks, Worker names, routes, and responsibilities. Cloudflare
 Workers Scripts API tokens are account-scoped, so they are not exposed to
 GitHub. Instead, each GitHub secret is a Workers Builds Deploy Hook tied to one
@@ -120,6 +120,14 @@ can deploy neither Worker family, and an exposed hook for one family cannot
 trigger the other. R2 parent credentials live only as broker Worker secrets;
 release jobs receive locally signed sessions with one bucket, exact paths,
 `PutObject`/`HeadObject`/`GetObject`, and a bounded lifetime.
+
+The private repository remains on GitHub Free, where required environment
+reviewers are unavailable. Each production path therefore accepts only a fresh
+`workflow_dispatch` on `main` whose immutable `github.actor_id` is `20752426`
+(`CyR1en` is diagnostic only). Reruns fail closed and require a new dispatch.
+This is an owner authorization, not independent dual control; adopting an
+independent-review policy later requires a deployment gate that supports it for
+private repositories.
 
 ## VM qualification matrix
 

@@ -1423,7 +1423,7 @@ Revoking a parent credential invalidates its derived temporary credentials.
 
 If the OIDC broker is deferred during bootstrap, the only permitted interim
 fallback is a separate R2 Object Read & Write token scoped to one production
-bucket and stored in its protected GitHub environment. It must not be a global
+bucket and stored in its environment-scoped GitHub secrets. It must not be a global
 Cloudflare API token, must be rotated at least every 90 days, and must be
 replaced by short-lived credentials before general availability.
 
@@ -1441,7 +1441,7 @@ Use these GitHub environments and keep their privileges disjoint:
 
 No single job or runner may receive the Azure Authenticode authority, the Tauri
 updater key, and the feed private key together; the signing work is split into
-the separate protected jobs and environments above (section 14.12). Offline
+the separate environment-scoped jobs above (section 14.12). Offline
 emergency feed and updater recovery private keys exist outside CI entirely and
 appear in no environment. The public delivery Worker and the credential broker
 each have their own deployment identity and token, and no identity may deploy
@@ -1504,7 +1504,7 @@ is accepted.
 
 The release workflow is split into signing, immutable publication, and channel
 promotion jobs. The signing jobs are further split across the separate
-protected environments of section 14.10 so no single runner receives more than
+environment-scoped jobs of section 14.10 so no single runner receives more than
 one signing authority. The promotion job uses a global concurrency group such as
 `production-installer-stable-v1`, with `cancel-in-progress: false`; a group that
 includes the tag name is insufficient because two different version tags could
@@ -1639,8 +1639,13 @@ workflows collectively:
    tests against staging-only data.
 3. Produce separate reviewed diffs of routes, bindings, compatibility dates,
    bucket-lock policy, broker claim allowlists, and requested action scopes.
-4. Require approval in the corresponding protected infrastructure environment
-   before each production deployment.
+4. On the private repository's GitHub Free plan, require a fresh manual
+   `workflow_dispatch` from the designated release owner's immutable GitHub
+   actor ID on `main` before each production deployment. Production reruns and
+   every other actor, event, or ref fail closed. This is a single-owner manual
+   authorization rather than an independently enforced environment review; if
+   PatchTray later requires independent approval, move this gate to a platform
+   that supports required reviewers for private repositories.
 5. Deploy each Worker with a pinned Wrangler version and its own narrowly
    scoped Cloudflare token.
 6. Run production `GET`, `HEAD`, feed-pair, range, cache, TLS, and negative
