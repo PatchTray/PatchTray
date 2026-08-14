@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "npm run types:check && tsc --noEmit && vitest run && npm run test:runtime",
+    "check": "npm run types:check && tsc --noEmit && vitest run --config vitest.config.ts && npm run test:runtime",
     "test:runtime": "wrangler deploy --dry-run --env staging --outdir .wrangler/runtime-test && node test/runtime-contract.mjs",
-    "test": "vitest run",
+    "test": "vitest run --config vitest.config.ts",
     "types": "wrangler types worker-configuration.d.ts --env staging --env-interface DownloadWorkerEnv --include-runtime=false --strict-vars=false",
     "types:check": "wrangler types worker-configuration.d.ts --env staging --env-interface DownloadWorkerEnv --include-runtime=false --strict-vars=false --check"
   },
