@@ -121,6 +121,23 @@ trigger the other. R2 parent credentials live only as broker Worker secrets;
 release jobs receive locally signed sessions with one bucket, exact paths,
 `PutObject`/`HeadObject`/`GetObject`, and a bounded lifetime.
 
+All four Workers Builds tokens use the same tested minimum dashboard policy:
+
+| Resource | Permission | Level | Scope |
+| --- | --- | --- | --- |
+| Account | Workers R2 Storage | Edit | PatchTray Cloudflare account |
+| Account | Workers Scripts | Edit | PatchTray Cloudflare account |
+| Account | Account Settings | Read | PatchTray Cloudflare account |
+| User | Memberships | Read | Current Cloudflare user |
+| User | User Details | Read | Current Cloudflare user |
+| Zone | Workers Routes | Edit | `patchtray.io` only |
+
+Cloudflare cannot restrict Workers Scripts permission to one Worker. The four
+tokens therefore remain separated by Workers Builds project, Worker, Deploy
+Hook, GitHub environment, and exact-commit activation probe. On 2026-08-14,
+each narrowed token completed its corresponding staging or production deploy
+and live probe before Phase 0 was accepted.
+
 The private repository remains on GitHub Free, where required environment
 reviewers are unavailable. Each production path therefore accepts only a fresh
 `workflow_dispatch` on `main` whose immutable `github.actor_id` is `20752426`

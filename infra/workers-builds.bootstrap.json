@@ -7,6 +7,28 @@
     ".cloudflare-manual-deploy-only/**"
   ],
   "automatic_build_policy": "The deliberately unmatched include suppresses push-triggered deployments. Environment-scoped GitHub secrets invoke per-Worker Deploy Hooks; production additionally requires a fresh owner-triggered workflow_dispatch from the immutable release-owner actor ID on main.",
+  "build_token_policy": {
+    "applies_to": [
+      "patchtray-downloads-staging-build",
+      "patchtray-downloads-production-build",
+      "patchtray-release-credentials-staging-build",
+      "patchtray-release-credentials-production-build"
+    ],
+    "account_scope": "The single PatchTray Cloudflare account",
+    "zone_scope": [
+      "patchtray.io"
+    ],
+    "permissions": [
+      "Account:Workers R2 Storage:Edit",
+      "Account:Workers Scripts:Edit",
+      "Account:Account Settings:Read",
+      "User:Memberships:Read",
+      "User:User Details:Read",
+      "Zone:Workers Routes:Edit"
+    ],
+    "custody": "Each token remains only inside its associated Cloudflare Workers Builds project and is never copied to GitHub.",
+    "platform_constraint": "Cloudflare Workers Scripts permission is account-scoped rather than per-Worker; separate tokens, Workers Builds projects, deploy hooks, GitHub environments, and live exact-commit probes provide deployment isolation."
+  },
   "projects": [
     {
       "worker": "patchtray-downloads-staging",
