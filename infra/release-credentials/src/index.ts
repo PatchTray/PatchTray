@@ -154,7 +154,7 @@ export function validateBaseClaims(claims: GitHubClaims, env: Env, now = Math.fl
     throw new BrokerError(403, "identity_not_allowed");
   }
   const legacy = claims.sub?.startsWith("repo:PatchTray/PatchTray-Source:");
-  const immutable = claims.sub?.startsWith(`repo:PatchTray@${OWNER_ID}/repo@${REPOSITORY_ID}:`);
+  const immutable = claims.sub?.startsWith(`repo:PatchTray@${OWNER_ID}/PatchTray-Source@${REPOSITORY_ID}:`);
   if (!legacy && !immutable) throw new BrokerError(403, "identity_not_allowed");
 }
 

@@ -81,8 +81,11 @@ describe("GitHub OIDC policy", () => {
   it("accepts legacy and immutable-ID subject forms only alongside dedicated IDs", () => {
     expect(() => validateBaseClaims(baseClaims(), env(), NOW)).not.toThrow();
     expect(() => validateBaseClaims(baseClaims({
-      sub: `repo:PatchTray@${testing.OWNER_ID}/repo@${testing.REPOSITORY_ID}:ref:refs/tags/v0.5.6`,
+      sub: `repo:PatchTray@${testing.OWNER_ID}/PatchTray-Source@${testing.REPOSITORY_ID}:ref:refs/tags/v0.5.6`,
     }), env(), NOW)).not.toThrow();
+    expect(() => validateBaseClaims(baseClaims({
+      sub: `repo:PatchTray@${testing.OWNER_ID}/repo@${testing.REPOSITORY_ID}:ref:refs/tags/v0.5.6`,
+    }), env(), NOW)).toThrow();
     expect(() => validateBaseClaims(baseClaims({ sub: "repo:PatchTray/PatchTray-Source-Evil:ref:refs/tags/v0.5.6" }), env(), NOW)).toThrow();
   });
 
