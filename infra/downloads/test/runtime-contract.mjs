@@ -69,7 +69,10 @@ try {
   assert(manifest.headers.get("x-patchtray-feed-id") === feedId, "manifest feed ID");
   assert(new Uint8Array(await manifest.arrayBuffer()).length === feedBytes.length, "manifest body");
 
-  const manifestHead = await mf.dispatchFetch("https://download-staging.patchtray.io/installer/v1/manifest.json", { method: "HEAD" });
+  const manifestHead = await mf.dispatchFetch("https://download-staging.patchtray.io/installer/v1/manifest.json", {
+    method: "HEAD",
+    headers: { "Accept-Encoding": "identity" },
+  });
   assert(manifestHead.status === 200, `manifest HEAD status ${manifestHead.status}`);
   assert(manifestHead.headers.get("x-patchtray-feed-id") === feedId, "manifest HEAD feed ID");
   assert(Number(manifestHead.headers.get("content-length")) === feedBytes.length, "manifest HEAD content length");

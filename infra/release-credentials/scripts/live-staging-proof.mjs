@@ -372,7 +372,10 @@ async function verifyPublicFixture() {
   const manifest = await fetch(`${DOWNLOAD}/installer/v1/manifest.json`);
   if (manifest.status !== 200 || manifest.headers.get("x-patchtray-feed-id") !== feedId) throw new Error("Stable manifest feed-ID binding failed.");
   assertBytes(new Uint8Array(await manifest.arrayBuffer()), manifestBytes, "stable manifest");
-  const manifestHead = await fetch(`${DOWNLOAD}/installer/v1/manifest.json`, { method: "HEAD" });
+  const manifestHead = await fetch(`${DOWNLOAD}/installer/v1/manifest.json`, {
+    method: "HEAD",
+    headers: { "Accept-Encoding": "identity" },
+  });
   if (manifestHead.status !== 200 || manifestHead.headers.get("x-patchtray-feed-id") !== feedId || Number(manifestHead.headers.get("content-length")) !== manifestBytes.length) {
     throw new Error("Stable manifest HEAD contract failed.");
   }
