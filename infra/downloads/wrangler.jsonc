@@ -1,0 +1,51 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "patchtray-downloads-local",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-13",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "env": {
+    "staging": {
+      "name": "patchtray-downloads-staging",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [
+        { "pattern": "download-staging.patchtray.io", "custom_domain": true }
+      ],
+      "vars": {
+        "DEPLOYMENT_ENVIRONMENT": "staging",
+        "DEPLOYMENT_COMMIT_SHA": "local-unverified",
+        "CANONICAL_LAUNCHER_KEY": "launcher/v1/86d1eb13752a362434fddbe008005c1d95c0b0dc5dd752245b43ec9bd0aaa827/PatchTrayInstaller.exe"
+      },
+      "r2_buckets": [
+        { "binding": "LAUNCHER_BUCKET", "bucket_name": "patchtray-launcher-staging" },
+        { "binding": "RELEASES_BUCKET", "bucket_name": "patchtray-releases-staging" },
+        { "binding": "CHANNELS_BUCKET", "bucket_name": "patchtray-channels-staging" }
+      ]
+    },
+    "production": {
+      "name": "patchtray-downloads-production",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [
+        { "pattern": "download.patchtray.io", "custom_domain": true }
+      ],
+      "vars": {
+        "DEPLOYMENT_ENVIRONMENT": "production",
+        "DEPLOYMENT_COMMIT_SHA": "local-unverified",
+        "CANONICAL_LAUNCHER_KEY": "UNPUBLISHED_LAUNCHER_V1"
+      },
+      "r2_buckets": [
+        { "binding": "LAUNCHER_BUCKET", "bucket_name": "patchtray-launcher-production" },
+        { "binding": "RELEASES_BUCKET", "bucket_name": "patchtray-releases-production" },
+        { "binding": "CHANNELS_BUCKET", "bucket_name": "patchtray-channels-production" }
+      ]
+    }
+  }
+}

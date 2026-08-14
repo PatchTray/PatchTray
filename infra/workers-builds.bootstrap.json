@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "repository": "PatchTray/PatchTray-Source",
+  "branch": "main",
+  "node_version": "22.23.2",
+  "automatic_build_path_includes": [
+    ".cloudflare-manual-deploy-only/**"
+  ],
+  "automatic_build_policy": "The deliberately unmatched include suppresses push-triggered deployments; protected GitHub environments invoke per-Worker Deploy Hooks.",
+  "projects": [
+    {
+      "worker": "patchtray-downloads-staging",
+      "root_directory": "/infra/downloads",
+      "build_token_name": "patchtray-downloads-staging-build",
+      "build_command": "npm ci --ignore-scripts && npm run check",
+      "deploy_command": "npx wrangler deploy --env staging --var DEPLOYMENT_COMMIT_SHA:$WORKERS_CI_COMMIT_SHA",
+      "deploy_hook_name": "github-download-worker-staging",
+      "github_environment": "download-worker-infrastructure",
+      "github_secret": "STAGING_DEPLOY_HOOK_URL"
+    },
+    {
+      "worker": "patchtray-downloads-production",
+      "root_directory": "/infra/downloads",
+      "build_token_name": "patchtray-downloads-production-build",
+      "build_command": "npm ci --ignore-scripts && npm run check",
+      "deploy_command": "npx wrangler deploy --env production --var DEPLOYMENT_COMMIT_SHA:$WORKERS_CI_COMMIT_SHA",
+      "deploy_hook_name": "github-download-worker-production",
+      "github_environment": "download-worker-infrastructure",
+      "github_secret": "PRODUCTION_DEPLOY_HOOK_URL"
+    },
+    {
+      "worker": "patchtray-release-credentials-staging",
+      "root_directory": "/infra/release-credentials",
+      "build_token_name": "patchtray-release-credentials-staging-build",
+      "build_command": "npm ci --ignore-scripts && npm run check",
+      "deploy_command": "npx wrangler deploy --env staging --var DEPLOYMENT_COMMIT_SHA:$WORKERS_CI_COMMIT_SHA",
+      "deploy_hook_name": "github-release-credential-staging",
+      "github_environment": "release-credential-infrastructure",
+      "github_secret": "STAGING_DEPLOY_HOOK_URL"
+    },
+    {
+      "worker": "patchtray-release-credentials-production",
+      "root_directory": "/infra/release-credentials",
+      "build_token_name": "patchtray-release-credentials-production-build",
+      "build_command": "npm ci --ignore-scripts && npm run check",
+      "deploy_command": "npx wrangler deploy --env production --var DEPLOYMENT_COMMIT_SHA:$WORKERS_CI_COMMIT_SHA",
+      "deploy_hook_name": "github-release-credential-production",
+      "github_environment": "release-credential-infrastructure",
+      "github_secret": "PRODUCTION_DEPLOY_HOOK_URL"
+    }
+  ]
+}

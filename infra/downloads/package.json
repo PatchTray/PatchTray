@@ -1,0 +1,23 @@
+{
+  "name": "@patchtray/downloads-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "npm run types:check && tsc --noEmit && vitest run && npm run test:runtime",
+    "test:runtime": "wrangler deploy --dry-run --env staging --outdir .wrangler/runtime-test && node test/runtime-contract.mjs",
+    "test": "vitest run",
+    "types": "wrangler types worker-configuration.d.ts --env staging --env-interface DownloadWorkerEnv --include-runtime=false --strict-vars=false",
+    "types:check": "wrangler types worker-configuration.d.ts --env staging --env-interface DownloadWorkerEnv --include-runtime=false --strict-vars=false --check"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260813.1",
+    "miniflare": "5.20260811.1-alpha",
+    "typescript": "5.9.3",
+    "vitest": "4.1.10",
+    "wrangler": "4.123.0"
+  },
+  "engines": {
+    "node": ">=22.12 <23"
+  }
+}

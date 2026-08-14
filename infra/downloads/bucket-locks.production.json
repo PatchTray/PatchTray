@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "accountId": "bbf40503411bd5303c04e14eb32ef814",
+  "reviewedAt": "2026-08-13",
+  "buckets": {
+    "patchtray-launcher-production": [
+      { "name": "lock-launcher-v1-indefinite", "prefix": "launcher/v1/", "retention": "indefinite" }
+    ],
+    "patchtray-releases-production": [
+      { "name": "lock-release-artifacts-indefinite", "prefix": "releases/", "retention": "indefinite" },
+      { "name": "lock-feeds-v1-indefinite", "prefix": "feeds/v1/", "retention": "indefinite" },
+      { "name": "lock-release-records-indefinite", "prefix": "records/releases/", "retention": "indefinite" },
+      { "name": "lock-promotion-records-indefinite", "prefix": "records/promotions/", "retention": "indefinite" }
+    ],
+    "patchtray-channels-production": []
+  },
+  "stagingLifecycle": {
+    "ruleName": "expire-staging-objects-after-30-days",
+    "appliesTo": "all objects",
+    "expirationDays": 30,
+    "buckets": [
+      "patchtray-launcher-staging",
+      "patchtray-releases-staging",
+      "patchtray-channels-staging"
+    ]
+  }
+}

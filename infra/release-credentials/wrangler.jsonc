@@ -1,0 +1,63 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "patchtray-release-credentials-local",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-13",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "env": {
+    "staging": {
+      "name": "patchtray-release-credentials-staging",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [
+        { "pattern": "release-auth-staging.patchtray.io", "custom_domain": true }
+      ],
+      "vars": {
+        "DEPLOYMENT_ENVIRONMENT": "staging",
+        "DEPLOYMENT_COMMIT_SHA": "local-unverified",
+        "OIDC_AUDIENCE": "https://release-auth-staging.patchtray.io",
+        "R2_ENDPOINT": "https://bbf40503411bd5303c04e14eb32ef814.r2.cloudflarestorage.com"
+      },
+      "secrets": {
+        "required": [
+          "R2_RELEASES_ACCESS_KEY_ID",
+          "R2_RELEASES_SECRET_ACCESS_KEY",
+          "R2_CHANNELS_ACCESS_KEY_ID",
+          "R2_CHANNELS_SECRET_ACCESS_KEY",
+          "R2_LAUNCHER_ACCESS_KEY_ID",
+          "R2_LAUNCHER_SECRET_ACCESS_KEY"
+        ]
+      }
+    },
+    "production": {
+      "name": "patchtray-release-credentials-production",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [
+        { "pattern": "release-auth.patchtray.io", "custom_domain": true }
+      ],
+      "vars": {
+        "DEPLOYMENT_ENVIRONMENT": "production",
+        "DEPLOYMENT_COMMIT_SHA": "local-unverified",
+        "OIDC_AUDIENCE": "https://release-auth.patchtray.io",
+        "R2_ENDPOINT": "https://bbf40503411bd5303c04e14eb32ef814.r2.cloudflarestorage.com"
+      },
+      "secrets": {
+        "required": [
+          "R2_RELEASES_ACCESS_KEY_ID",
+          "R2_RELEASES_SECRET_ACCESS_KEY",
+          "R2_CHANNELS_ACCESS_KEY_ID",
+          "R2_CHANNELS_SECRET_ACCESS_KEY",
+          "R2_LAUNCHER_ACCESS_KEY_ID",
+          "R2_LAUNCHER_SECRET_ACCESS_KEY"
+        ]
+      }
+    }
+  }
+}

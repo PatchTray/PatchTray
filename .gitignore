@@ -4,6 +4,7 @@ node_modules/
 # Build output
 dist/
 dist-ssr/
+.wrangler/
 *.local
 
 # Local CMake tree for the native test suite:
