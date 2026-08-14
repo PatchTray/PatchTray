@@ -323,19 +323,23 @@ async function putImmutable(client, bucket, key, body, metadata) {
       "github-run-attempt": RUN_ATTEMPT,
     },
   };
+  let created = true;
   try {
     await client.send(new PutObjectCommand(input));
   } catch (error) {
     if (status(error) !== 412) throw error;
+    created = false;
   }
   const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+  const provenanceMatches = created
+    ? head.Metadata?.["github-run-id"] === RUN_ID && head.Metadata?.["github-run-attempt"] === RUN_ATTEMPT
+    : /^\d{1,20}$/.test(head.Metadata?.["github-run-id"] ?? "") && /^[1-9]\d{0,9}$/.test(head.Metadata?.["github-run-attempt"] ?? "");
   if (head.ContentLength !== body.length ||
       head.ContentType !== metadata.contentType ||
       head.CacheControl !== "public, max-age=31536000, immutable" ||
       head.ContentDisposition !== metadata.disposition ||
       head.Metadata?.sha256 !== metadata.sha ||
-      head.Metadata?.["github-run-id"] !== RUN_ID ||
-      head.Metadata?.["github-run-attempt"] !== RUN_ATTEMPT ||
+      !provenanceMatches ||
       (metadata.version && head.Metadata?.["release-version"] !== metadata.version)) {
     throw new Error(`Stored metadata differs for ${key}.`);
   }
