@@ -1,4 +1,5 @@
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
+import { createPhase0LocalSigningMatrix } from "./phase0-local-signing-matrix";
 import { createTemporaryCredentials, RELEASE_ACTIONS, type CredentialPaths } from "./temp-credentials";
 
 const ACCOUNT_ID = "bbf40503411bd5303c04e14eb32ef814";
@@ -75,6 +76,29 @@ export async function handleRequest(request: Request, env: Env, verifyOidc: Oidc
       return new Response(null, { status: 204, headers: securityHeaders() });
     } catch (error) {
       audit("authorization_probe_denied", env);
+      return mapError(error);
+    }
+  }
+
+  if (url.pathname === "/v1/phase0-local-signing-matrix") {
+    if (env.DEPLOYMENT_ENVIRONMENT !== "staging") return errorResponse(404, "not_found");
+    if (request.method !== "POST") return errorResponse(405, "method_not_allowed", { Allow: "POST" });
+    try {
+      const claims = await verifyBearer(request, env, verifyOidc);
+      validateBaseClaims(claims, env);
+      validateRoleIdentity(claims, env, "release-objects", "0.0.0");
+      const matrix = await createPhase0LocalSigningMatrix({
+        endpoint: env.R2_ENDPOINT,
+        accountId: ACCOUNT_ID,
+        parentAccessKeyId: env.R2_RELEASES_ACCESS_KEY_ID,
+        parentSecretAccessKey: env.R2_RELEASES_SECRET_ACCESS_KEY,
+        runId: claims.run_id!,
+        runAttempt: claims.run_attempt!,
+      });
+      audit("phase0_local_signing_matrix_issued", env, claims, "release-objects", 300);
+      return jsonResponse(matrix, 200);
+    } catch (error) {
+      audit("phase0_local_signing_matrix_denied", env);
       return mapError(error);
     }
   }
