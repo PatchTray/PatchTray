@@ -252,13 +252,26 @@ async function serve(
       const headers = new Headers(cached.headers);
       headers.set("X-PatchTray-Cache", "HIT");
       if (isNotModified(request, headers)) return new Response(null, { status: 304, headers });
-      const response = new Response(isHead ? null : cached.body, {
+      const response = new Response(cached.body, {
         status: cached.status,
         statusText: cached.statusText,
         headers,
       });
       return response;
     }
+  }
+
+  if (isHead) {
+    const object = await resolution.bucket.get(resolution.key);
+    if (!object) return errorResponse(resolution.missingIsInfrastructureFault ? 503 : 404, resolution.missingIsInfrastructureFault ? "Feed pair unavailable" : "Not found");
+    if (object.size > resolution.maxBytes || !metadataMatches(object, resolution)) return errorResponse(503, "Stored object is inconsistent");
+    const headers = objectHeaders(object, resolution);
+    if (cacheEligible) headers.set("X-PatchTray-Cache", "MISS");
+    if (isNotModified(request, headers)) return new Response(null, { status: 304, headers });
+    // Workers ignores a manually supplied Content-Length. Returning R2's
+    // fixed-length stream lets the runtime derive the header; the HTTP layer
+    // suppresses the bytes because the incoming request method is HEAD.
+    return new Response(object.body, { status: 200, headers });
   }
 
   const head = await resolution.bucket.head(resolution.key);
@@ -268,7 +281,6 @@ async function serve(
   const commonHeaders = objectHeaders(head, resolution);
   if (cacheEligible) commonHeaders.set("X-PatchTray-Cache", "MISS");
   if (isNotModified(request, commonHeaders)) return new Response(null, { status: 304, headers: commonHeaders });
-  if (isHead) return new Response(null, { status: 200, headers: commonHeaders });
 
   if (rangeHeader) {
     const range = parseRange(rangeHeader, head.size);

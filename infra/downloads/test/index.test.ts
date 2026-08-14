@@ -169,7 +169,7 @@ describe("feed pairing", () => {
       expect(response.status).toBe(200);
       expect(response.headers.get("x-patchtray-feed-id")).toBe(FEED_ID);
       expect(response.headers.get("cache-control")).toBe("no-store");
-      if (method === "HEAD") expect(await response.text()).toBe("");
+      if (method === "HEAD") expect(response.headers.get("content-length")).toBe(String("manifest".length));
     }
   });
 

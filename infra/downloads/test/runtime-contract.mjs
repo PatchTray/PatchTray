@@ -69,6 +69,12 @@ try {
   assert(manifest.headers.get("x-patchtray-feed-id") === feedId, "manifest feed ID");
   assert(new Uint8Array(await manifest.arrayBuffer()).length === feedBytes.length, "manifest body");
 
+  const manifestHead = await mf.dispatchFetch("https://download-staging.patchtray.io/installer/v1/manifest.json", { method: "HEAD" });
+  assert(manifestHead.status === 200, `manifest HEAD status ${manifestHead.status}`);
+  assert(manifestHead.headers.get("x-patchtray-feed-id") === feedId, "manifest HEAD feed ID");
+  assert(Number(manifestHead.headers.get("content-length")) === feedBytes.length, "manifest HEAD content length");
+  assert((await manifestHead.arrayBuffer()).byteLength === 0, "manifest HEAD has no response body");
+
   const signature = await mf.dispatchFetch(`https://download-staging.patchtray.io/installer/v1/manifest.json.sig?feed=${feedId}`);
   assert(signature.status === 200, `signature status ${signature.status}`);
   assert(signature.headers.get("x-patchtray-feed-id") === feedId, "signature feed ID");
