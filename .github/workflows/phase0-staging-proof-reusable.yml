@@ -24,6 +24,4 @@ jobs:
           cache: npm
           cache-dependency-path: infra/release-credentials/package-lock.json
       - run: npm ci --ignore-scripts
-      - name: Diagnose Cloudflare local-signing compatibility
-        run: node scripts/phase0-local-signing-matrix.mjs
       - run: node scripts/live-staging-proof.mjs

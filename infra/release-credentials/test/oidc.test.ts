@@ -243,36 +243,6 @@ describe("HTTP and redaction", () => {
     expect(await response.text()).toBe("");
   });
 
-  it("keeps the temporary local-signing matrix staging-only and OIDC-bound", async () => {
-    const stagingClaims = baseClaims({
-      aud: "https://release-auth-staging.patchtray.io",
-      sub: "repo:PatchTray/PatchTray-Source:ref:refs/heads/main",
-      environment: "downloads-staging",
-      event_name: "workflow_dispatch",
-      ref: "refs/heads/main",
-      ref_type: "branch",
-      job_workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/phase0-staging-proof-reusable.yml@refs/heads/main",
-    });
-    const production = await handleRequest(new Request("https://release-auth.patchtray.io/v1/phase0-local-signing-matrix", {
-      method: "POST", headers: { Authorization: "Bearer token" },
-    }), env(), async () => stagingClaims);
-    expect(production.status).toBe(404);
-
-    const denied = await handleRequest(new Request("https://release-auth-staging.patchtray.io/v1/phase0-local-signing-matrix", {
-      method: "POST", headers: { Authorization: "Bearer token" },
-    }), env("staging"), async () => ({ ...stagingClaims, job_workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/other.yml@refs/heads/main" }));
-    expect(denied.status).toBe(403);
-
-    const allowed = await handleRequest(new Request("https://release-auth-staging.patchtray.io/v1/phase0-local-signing-matrix", {
-      method: "POST", headers: { Authorization: "Bearer token" },
-    }), env("staging"), async () => stagingClaims);
-    expect(allowed.status).toBe(200);
-    const body = await allowed.json() as { bucket: string; key: string; variants: unknown[] };
-    expect(body.bucket).toBe("patchtray-releases-staging");
-    expect(body.key).toBe("phase0-local-signing/123456-1.bin");
-    expect(body.variants.length).toBeGreaterThan(10);
-  });
-
   it("rejects unknown paths and methods", async () => {
     const verifier = async () => baseClaims();
     expect((await handleRequest(new Request("https://release-auth.patchtray.io/v1/r2-credentials"), env(), verifier)).status).toBe(405);
