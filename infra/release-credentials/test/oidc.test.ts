@@ -198,6 +198,7 @@ describe("local R2 credential signing", () => {
     const jwt = atob(credentials.sessionToken).slice(4);
     const payload = decodeJwt(jwt);
     expect(payload.actions).toEqual([...RELEASE_ACTIONS]);
+    expect(payload.scope).toBeUndefined();
     expect(payload.paths).toEqual({ prefixPaths: [], objectPaths: ["stable/v1.json"] });
     expect(payload.exp! - payload.iat!).toBe(300);
     expect(credentials.secretAccessKey).toMatch(/^[a-f0-9]{64}$/);

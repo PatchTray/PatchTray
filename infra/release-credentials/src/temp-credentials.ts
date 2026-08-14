@@ -29,7 +29,6 @@ export async function createTemporaryCredentials(options: {
   const expiresAt = issuedAt + options.ttlSeconds;
   const jwt = await new SignJWT({
     bucket: options.bucket,
-    scope: "object-read-write",
     actions: [...RELEASE_ACTIONS],
     paths: options.paths,
   })
