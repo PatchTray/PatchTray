@@ -290,6 +290,30 @@ jobs:
           toolchain: "1.95.0"
           targets: x86_64-pc-windows-msvc
 
+      - name: Verify disposable SYSTEM execution
+        shell: pwsh
+        run: |
+          $taskName = "PatchTrayEnvProbe-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $marker = Join-Path $env:RUNNER_TEMP "$taskName.txt"
+          $startTime = (Get-Date).AddMinutes(2).ToString("HH:mm")
+          schtasks.exe /Create /TN $taskName /TR "cmd.exe /d /c whoami > $marker" /SC ONCE /ST $startTime /RU SYSTEM /RL HIGHEST /F
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            schtasks.exe /Run /TN $taskName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not (Test-Path -LiteralPath $marker) -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Seconds 1
+            }
+            if (-not (Test-Path -LiteralPath $marker)) { throw "SYSTEM task did not produce its marker" }
+            $identity = (Get-Content -LiteralPath $marker -Raw).Trim()
+            if ($identity -ne "nt authority\system") { throw "Expected SYSTEM identity, got '$identity'" }
+            Write-Host "  [PASS] Disposable task identity: $identity"
+          } finally {
+            schtasks.exe /Delete /TN $taskName /F | Out-Null
+            Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
+          }
+
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
         with:
