@@ -59,6 +59,25 @@ Permission is hereby granted, free of charge...
   assert.match(blocks[1].text, /Permission is hereby granted/);
 });
 
+test("parseCargoAboutOutput preserves decorative license separators", () => {
+  const sample = `${"=".repeat(80)}
+MIT License (MIT)
+${"=".repeat(80)}
+
+Used by:
+  - libloading 0.8.8
+
+The libloading library
+======================
+
+Permission is hereby granted.
+`;
+
+  const blocks = parseCargoAboutOutput(sample);
+  assert.equal(blocks.length, 1);
+  assert.match(blocks[0].text, /======================/);
+});
+
 test("parseCargoAboutOutput fails closed on empty, whitespace, malformed, or partially parsed input", () => {
   // Empty or whitespace
   assert.throws(() => parseCargoAboutOutput(""), /contains no license blocks/);

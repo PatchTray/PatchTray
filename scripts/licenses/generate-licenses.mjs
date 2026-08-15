@@ -210,7 +210,7 @@ export function parseCargoAboutOutput(raw) {
       throw new Error(`License block "${header}" has empty license text`);
     }
 
-    if (/^={10,}/m.test(text) || /^-{10,}/m.test(text) || /\nUsed by:\n/.test(text)) {
+    if (/^(?:={80}|-{80})$/m.test(text) || /\nUsed by:\n/.test(text)) {
       throw new Error(`Malformed separator or unparsed content between blocks: "${header}"`);
     }
 
