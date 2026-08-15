@@ -339,7 +339,7 @@ jobs:
 
           "PATCHTRAY_SIGNED_FIXTURE_DIR=$fixtureDir" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Run environmental and historical trust tests as SYSTEM
+      - name: Run environmental TLS as SYSTEM and historical trust test
         shell: pwsh
         run: |
           $taskName = "PatchTrayEnv-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
@@ -351,7 +351,7 @@ jobs:
           $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
           $logPath = Join-Path $env:RUNNER_TEMP "$taskName.log"
           $resultPath = Join-Path $env:RUNNER_TEMP "$taskName.exit"
-          $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -CargoPath `"$cargoPath`" -WorkspacePath `"$workspacePath`" -FixturePath `"$env:PATCHTRAY_SIGNED_FIXTURE_DIR`" -CargoHome `"$cargoHome`" -RustupHome `"$rustupHome`" -LogPath `"$logPath`" -ResultPath `"$resultPath`""
+          $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -CargoPath `"$cargoPath`" -WorkspacePath `"$workspacePath`" -CargoHome `"$cargoHome`" -RustupHome `"$rustupHome`" -LogPath `"$logPath`" -ResultPath `"$resultPath`""
           $action = New-ScheduledTaskAction -Execute $pwshPath -Argument $arguments
           $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
           $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 25)
@@ -370,6 +370,14 @@ jobs:
           } finally {
             Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $logPath, $resultPath -ErrorAction SilentlyContinue
+          }
+
+          Push-Location -LiteralPath $workspacePath
+          try {
+            cargo test --locked -p patchtray-installer-protocol-harness tests::test_historical_production_signed_payload_environmental -- --exact --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
           }
 
   launcher-gate:
