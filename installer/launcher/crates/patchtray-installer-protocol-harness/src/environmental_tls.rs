@@ -91,10 +91,12 @@ impl ScriptedTlsServer {
         let shutdown_clone = Arc::clone(&shutdown);
         let counters_clone = Arc::clone(&counters);
 
+        eprintln!("PATCHTRAY_ENV_TLS server start");
         let handle = thread::spawn(move || {
             while !shutdown_clone.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((tcp_stream, _addr)) => {
+                        eprintln!("PATCHTRAY_ENV_TLS accepted connection");
                         let _ = tcp_stream.set_nonblocking(false);
                         let _ = tcp_stream.set_read_timeout(Some(Duration::from_secs(10)));
                         let _ = tcp_stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -130,11 +132,13 @@ impl ScriptedTlsServer {
 
 impl Drop for ScriptedTlsServer {
     fn drop(&mut self) {
+        eprintln!("PATCHTRAY_ENV_TLS server drop start");
         self.shutdown.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect("127.0.0.1:443");
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        eprintln!("PATCHTRAY_ENV_TLS server drop complete");
     }
 }
 
@@ -178,6 +182,7 @@ fn handle_tls_connection(
     let method = parts[0];
     let raw_path = parts[1];
     let path = raw_path.split('?').next().unwrap_or(raw_path);
+    eprintln!("PATCHTRAY_ENV_TLS parsed request: method={method:.16} path={path:.128}");
 
     let (status_line, headers, body) = match (method, path) {
         ("GET", "/test/get-success") => (
@@ -500,6 +505,7 @@ pub mod windows_ca {
                 panic!("Failed to add ephemeral test CA to Root store (error: {err})");
             }
 
+            eprintln!("PATCHTRAY_ENV_TLS CA install success");
             Self {
                 h_store,
                 cert_context,
@@ -509,6 +515,7 @@ pub mod windows_ca {
 
     impl Drop for WindowsRootCaGuard {
         fn drop(&mut self) {
+            eprintln!("PATCHTRAY_ENV_TLS CA drop start");
             let already_panicking = std::thread::panicking();
             let delete_error = if self.cert_context.is_null() {
                 None
@@ -532,6 +539,8 @@ pub mod windows_ca {
                 } else {
                     panic!("Failed to clean up ephemeral test CA Root store (error: {error})");
                 }
+            } else {
+                eprintln!("PATCHTRAY_ENV_TLS CA drop complete");
             }
         }
     }
