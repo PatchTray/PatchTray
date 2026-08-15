@@ -1,0 +1,63 @@
+﻿{
+  "schemaVersion": 1,
+  "sourceCommit": "f1bfaa4bfe6dd545614e48a23e4af4190058892d",
+  "sourceRef": "refs/heads/main",
+  "workflowRunId": "31899664388",
+  "workflowRunAttempt": "1",
+  "package": "patchtray-installer-signed-sentinel",
+  "binary": "PatchTrayLauncherSentinel.exe",
+  "version": "0.5.6",
+  "buildEnvironment": {
+    "target": "x86_64-pc-windows-msvc",
+    "profile": "release",
+    "crtLinkage": "static (+crt-static)",
+    "pinnedWindowsSdkVersion": "10.0.22621.0",
+    "pinnedRcExeSha256": "81a1f310dcdd045a33a8f8807fe9ebeb6ccb08ef1949971253d1f1843a6503c0",
+    "rustcVersionVerbose": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: x86_64-pc-windows-msvc\nrelease: 1.95.0\nLLVM version: 22.1.2",
+    "cargoVersion": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+    "runnerMetadata": {
+      "runnerOs": "Windows",
+      "runnerArch": "X64",
+      "imageOs": "windows25",
+      "imageVersion": "20250901215242"
+    },
+    "linkageHardeningStatement": "Compiled with target-feature=+crt-static for full static CRT linkage, /DEPENDENTLOADFLAG:0x800, /PDBALTPATH:%_PDB%, /MANIFEST:EMBED, and resource compilation via pinned Windows SDK 10.0.22621.0 x64 rc.exe."
+  },
+  "sourceFileSha256": {
+    ".github/workflows/launcher-sentinel-sign.yml": "97e9d0787c74175d31d0ea11bd379755617ebb555aac6820ff2c24ce075b5e2f",
+    "installer/launcher/Cargo.toml": "8b9530f53b16fc8fd662e61161a88fa952a0913b67d4f16ec11a2cabb358144a",
+    "installer/launcher/Cargo.lock": "b59f3e3090488aefebc25f9e1250cc1f2558aa184eeea1d885b7323882218114",
+    "installer/launcher/rust-toolchain.toml": "96f6526a15aa278ca152b15ccc535e7e075cce88f0a06a326cffd5c81de46685",
+    "installer/launcher/.cargo/config.toml": "bb61b075c4629740a331e3b98826219507888f4ab957c03d7aa0672a71431859",
+    "installer/launcher/signed-sentinel/Cargo.toml": "2dc2653866b4848f75c66d135b7b2261e48080886ad517a3888f24d43e1e5d67",
+    "installer/launcher/signed-sentinel/build.rs": "7a58b3838eff25f6474a9b8482f4e09df43e3ca49efdf98662433e66f9d9876d",
+    "installer/launcher/signed-sentinel/src/lib.rs": "63151458daf4b5bc9ac7a55cdb4d3080cca96c6d55700e3a061530f8eabfa0df",
+    "installer/launcher/signed-sentinel/src/main.rs": "72d0d34504e01ffa5a7be8a4785cefff2aeb06fac7097a12cc9ef0a98decd9c0",
+    "installer/launcher/signed-sentinel/resources/version.rc": "1a46c6b8d6772c606680e664005d85e33fd79f24db38e06af672c1e5eeda0603",
+    "installer/launcher/signed-sentinel/app.manifest": "603f426e99a9f9425ba593729ad763d486f3321d737c19059dbf82e30ec2b979",
+    "installer/launcher/signed-sentinel/README.md": "6de7a52282eb68fda908f76e71e2cb1258119cc612c0cc0228d1193665908fab"
+  },
+  "unsignedBinarySha256": "38ef654e9aade8cefcadbf55dee900326ee965a896d05b94eb5daf5c9be42ca3",
+  "signedBinarySha256": "a38ba5eae748accd3259cff8212909ad7d15c3764ea04ec132a8ca93876f575a",
+  "signedBinarySizeBytes": 276776,
+  "updaterSignatureSha256": "da7a53cf7b871196a8634ca07046aa278aff069ce4227bfdcb8da0c7232ce1a0",
+  "updaterSignatureSizeBytes": 420,
+  "authenticode": {
+    "status": "Valid",
+    "signerSubject": "CN=Ethan Bacurio, O=Ethan Bacurio, L=Denver, S=CO, C=US, PostalCode=80231",
+    "signerIssuer": "CN=Microsoft ID Verified CS EOC CA 03, O=Microsoft Corporation, C=US",
+    "signerSerialNumber": "330004539C34223448495F8E1900000004539C",
+    "signerNotBefore": "2026-08-14T08:45:05.0000000Z",
+    "signerNotAfter": "2026-08-17T08:45:05.0000000Z",
+    "timestampSignerSubject": "CN=Microsoft Public RSA Time Stamping Authority, OU=nShield TSS ESN:A500-05E0-D947, OU=Microsoft America Operations, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+    "durableIdentityEku": "1.3.6.1.4.1.311.97.1848567.365787176.772005326.780433704"
+  },
+  "updaterKey": {
+    "activeKeyId": "ED033C690E578AE8"
+  },
+  "signingOrder": [
+    "authenticode",
+    "tauri-updater"
+  ],
+  "executionPolicy": "The artifact was built and signed in an isolated manual CI workflow. The artifact was never executed, launched, or published to any public distribution repository."
+}

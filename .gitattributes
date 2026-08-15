@@ -1,0 +1,3 @@
+installer/launcher/signed-sentinel/fixtures/PatchTrayLauncherSentinel.exe binary
+installer/launcher/signed-sentinel/fixtures/PatchTrayLauncherSentinel.exe.sig binary
+installer/launcher/signed-sentinel/fixtures/signing-evidence.json binary
