@@ -174,7 +174,13 @@ if ($peText -notmatch '<requestedExecutionLevel\s+level="asInvoker"\s+uiAccess="
 if ($peText -notmatch '<assemblyIdentity\s+type="win32"\s+name="PatchTray\.Installer"') {
     throw "Embedded manifest is missing assemblyIdentity name='PatchTray.Installer'."
 }
-Write-Output "  [PASS] Embedded manifest: level='asInvoker', name='PatchTray.Installer' verified"
+if ($peText -notmatch '<dpiAwareness[^>]*>PerMonitorV2</dpiAwareness>') {
+    throw "Embedded manifest is missing PerMonitorV2 DPI awareness."
+}
+if ($peText -notmatch '<assemblyIdentity\s+type="win32"\s+name="Microsoft\.Windows\.Common-Controls"\s+version="6\.0\.0\.0"\s+processorArchitecture="amd64"') {
+    throw "Embedded manifest is missing the x64 Common Controls v6 dependency."
+}
+Write-Output "  [PASS] Embedded manifest: asInvoker, PerMonitorV2, and Common Controls v6 verified"
 
 # 7. Embedded Third-Party Notices RCDATA Verification
 $extractorDefinition = @'

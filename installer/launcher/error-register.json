@@ -396,6 +396,15 @@
       "exitCode": 30,
       "description": "Failed to compute the running launcher executable SHA-256 diagnostic.",
       "recoveryGuidance": "Download a fresh installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-912",
+      "name": "LAUNCHER_UI_INITIALIZATION_FAILED",
+      "category": "Internal",
+      "disposition": "fatal",
+      "exitCode": 30,
+      "description": "Failed to initialize the native installer window.",
+      "recoveryGuidance": "Retry or download the installer from https://patchtray.io/download."
     }
   ]
 }

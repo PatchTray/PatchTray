@@ -15,6 +15,7 @@ pub mod generated {
 pub mod lifecycle;
 pub mod process;
 pub mod runtime;
+pub mod ui;
 
 pub use lifecycle::{
     build_runtime_policy, run_production_lifecycle, run_production_lifecycle_with_cancellation,
@@ -25,3 +26,4 @@ pub use runtime::{
     initialize_process_hardening, validate_runtime_platform, Architecture, RuntimePlatform,
     SessionAcquisition, SessionGuard, MINIMUM_WINDOWS_BUILD, SESSION_MUTEX_NAME,
 };
+pub use ui::run_native_launcher;

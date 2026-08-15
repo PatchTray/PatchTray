@@ -11,6 +11,7 @@
 
 use std::io::Read;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,8 +23,8 @@ use patchtray_installer_core::{
     CancellationToken, CanonicalSemver, CleanupSummary, DefaultSleepCollaborator, ExitOutcome,
     FatalErrorCode, FeedEndpoints, FeedId, FeedKeyId, FeedKeyring, JsonLogger, LauncherError,
     LauncherState, LockedPayloadSink, LogPublisherResult, LogVerificationStage, MinisignPublicKey,
-    RedactedDiagnostic, RollbackStore, RunDirectory, RuntimePolicy, StructuredLogEvent,
-    UpdaterKeyring, WarningCode, WinHttpTransport,
+    Progress, RedactedDiagnostic, ResponseSink, RollbackStore, RunDirectory, RuntimePolicy,
+    StructuredLogEvent, UpdaterKeyring, WarningCode, WinHttpTransport,
 };
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -35,6 +36,22 @@ use crate::runtime::{validate_runtime_platform, SessionAcquisition};
 const STATE_ACTIVE: u8 = 0;
 const STATE_CANCEL_WON: u8 = 1;
 const STATE_STARTING_COMMITTED: u8 = 2;
+
+/// Concrete lifecycle updates consumed by the native launcher window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LifecycleNotification {
+    /// The acquisition lifecycle entered a new state.
+    State(LauncherState),
+    /// The current operation's progress changed.
+    Progress(Progress),
+    /// The authenticated payload version and signed byte total were approved.
+    PayloadMetadata {
+        /// Canonical approved payload version.
+        version: String,
+        /// Signed payload size in bytes.
+        total: u64,
+    },
+}
 
 /// Shared thread-safe cancellation controller orchestrating cooperative cancellation
 /// and atomic commit arbitration for the installer lifecycle.
@@ -174,14 +191,16 @@ struct LifecycleStateTracker {
     current_state: LauncherState,
     state_start: Instant,
     logger: JsonLogger,
+    notifications: Option<Sender<LifecycleNotification>>,
 }
 
 impl LifecycleStateTracker {
-    fn new(logger: JsonLogger) -> Self {
+    fn new(logger: JsonLogger, notifications: Option<Sender<LifecycleNotification>>) -> Self {
         Self {
             current_state: LauncherState::Idle,
             state_start: Instant::now(),
             logger,
+            notifications,
         }
     }
 
@@ -204,6 +223,9 @@ impl LifecycleStateTracker {
             to: next,
             duration_ms,
         });
+        if let Some(notifications) = &self.notifications {
+            let _ = notifications.send(LifecycleNotification::State(next));
+        }
     }
 
     fn log_event(&mut self, event: &StructuredLogEvent) {
@@ -253,6 +275,41 @@ impl LifecycleStateTracker {
     }
 }
 
+struct ProgressReportingSink<'a> {
+    inner: &'a mut dyn ResponseSink,
+    total: u64,
+    notifications: Option<&'a Sender<LifecycleNotification>>,
+}
+
+impl ResponseSink for ProgressReportingSink<'_> {
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), FatalErrorCode> {
+        self.inner.write_chunk(chunk)?;
+        self.report();
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), FatalErrorCode> {
+        self.inner.reset()?;
+        self.report();
+        Ok(())
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.inner.bytes_written()
+    }
+}
+
+impl ProgressReportingSink<'_> {
+    fn report(&self) {
+        if let Some(notifications) = self.notifications {
+            let _ = notifications.send(LifecycleNotification::Progress(Progress::Bounded {
+                current: self.inner.bytes_written(),
+                total: self.total,
+            }));
+        }
+    }
+}
+
 /// Computes the SHA-256 digest of a file in bounded streaming form.
 fn compute_file_sha256(path: &std::path::Path) -> Result<[u8; 32], FatalErrorCode> {
     let mut file =
@@ -289,6 +346,54 @@ pub fn run_production_lifecycle() -> Result<ExitOutcome, LauncherError> {
 pub fn run_production_lifecycle_with_cancellation(
     cancellation: LifecycleCancellation,
 ) -> Result<ExitOutcome, LauncherError> {
+    let (logger, boundary) = initialize_attempt()?;
+
+    let session_guard = match SessionAcquisition::acquire() {
+        Ok(SessionAcquisition::Acquired(guard)) => guard,
+        Ok(SessionAcquisition::AlreadyRunning) => {
+            let mut logger = logger;
+            let _ = logger.log_event(&StructuredLogEvent::AttemptTerminal {
+                outcome: ExitOutcome::SecondInstanceActivated,
+                diagnostic: None,
+            });
+            return Ok(ExitOutcome::SecondInstanceActivated);
+        }
+        Err(e) => {
+            let mut logger = logger;
+            let _ = logger.log_event(&StructuredLogEvent::AttemptTerminal {
+                outcome: ExitOutcome::Failure(e),
+                diagnostic: None,
+            });
+            return Err(LauncherError::from_code(e));
+        }
+    };
+
+    let cancellation_worker = cancellation.clone();
+    let builder = std::thread::Builder::new().name("patchtray-acquisition-worker".to_string());
+    let handle = builder
+        .spawn(move || run_acquisition_worker(logger, cancellation_worker, boundary, None))
+        .map_err(|_| LauncherError::from_code(FatalErrorCode::AcquisitionWorkerFailed))?;
+
+    let result = handle
+        .join()
+        .map_err(|_| LauncherError::from_code(FatalErrorCode::AcquisitionWorkerFailed))?;
+
+    drop(session_guard);
+
+    result
+}
+
+/// Runs one fully fresh production attempt on the calling worker thread after the UI thread has
+/// acquired and retained the session mutex.
+pub(crate) fn run_production_attempt_with_notifications(
+    cancellation: LifecycleCancellation,
+    notifications: Sender<LifecycleNotification>,
+) -> Result<ExitOutcome, LauncherError> {
+    let (logger, boundary) = initialize_attempt()?;
+    run_acquisition_worker(logger, cancellation, boundary, Some(notifications))
+}
+
+fn initialize_attempt() -> Result<(JsonLogger, LaunchAttemptBoundary), LauncherError> {
     let attempt_id = AttemptId::generate().map_err(LauncherError::from_code)?;
 
     let launcher_version = CanonicalSemver::parse(generated::LAUNCHER_VERSION)
@@ -328,47 +433,17 @@ pub fn run_production_lifecycle_with_cancellation(
         exe_sha256,
     });
 
-    let session_guard = match SessionAcquisition::acquire() {
-        Ok(SessionAcquisition::Acquired(guard)) => guard,
-        Ok(SessionAcquisition::AlreadyRunning) => {
-            let _ = logger.log_event(&StructuredLogEvent::AttemptTerminal {
-                outcome: ExitOutcome::SecondInstanceActivated,
-                diagnostic: None,
-            });
-            return Ok(ExitOutcome::SecondInstanceActivated);
-        }
-        Err(e) => {
-            let _ = logger.log_event(&StructuredLogEvent::AttemptTerminal {
-                outcome: ExitOutcome::Failure(e),
-                diagnostic: None,
-            });
-            return Err(LauncherError::from_code(e));
-        }
-    };
-
     let boundary = LaunchAttemptBoundary::new(attempt_id);
-
-    let cancellation_worker = cancellation.clone();
-    let builder = std::thread::Builder::new().name("patchtray-acquisition-worker".to_string());
-    let handle = builder
-        .spawn(move || run_acquisition_worker(logger, cancellation_worker, boundary))
-        .map_err(|_| LauncherError::from_code(FatalErrorCode::AcquisitionWorkerFailed))?;
-
-    let result = handle
-        .join()
-        .map_err(|_| LauncherError::from_code(FatalErrorCode::AcquisitionWorkerFailed))?;
-
-    drop(session_guard);
-
-    result
+    Ok((logger, boundary))
 }
 
 fn run_acquisition_worker(
     logger: JsonLogger,
     cancellation: LifecycleCancellation,
     boundary: LaunchAttemptBoundary,
+    notifications: Option<Sender<LifecycleNotification>>,
 ) -> Result<ExitOutcome, LauncherError> {
-    let mut tracker = LifecycleStateTracker::new(logger);
+    let mut tracker = LifecycleStateTracker::new(logger, notifications);
 
     // Initial check: if cancelled before worker execution, abort immediately in Idle state
     if cancellation.is_cancellation_requested() {
@@ -498,6 +573,12 @@ fn run_acquisition_worker(
         declared_size: approved_payload.size(),
         sha256: *approved_payload.sha256_bytes(),
     });
+    if let Some(notifications) = &tracker.notifications {
+        let _ = notifications.send(LifecycleNotification::PayloadMetadata {
+            version: approved_payload.version().to_string(),
+            total: approved_payload.size(),
+        });
+    }
 
     if cancellation.is_cancellation_requested() {
         return Ok(tracker.cancel());
@@ -505,6 +586,12 @@ fn run_acquisition_worker(
 
     // 6. Payload downloading stage
     tracker.transition_to(LauncherState::DownloadingPayload);
+    if let Some(notifications) = &tracker.notifications {
+        let _ = notifications.send(LifecycleNotification::Progress(Progress::Bounded {
+            current: 0,
+            total: approved_payload.size(),
+        }));
+    }
 
     let appdata = match get_known_folder_local_appdata() {
         Ok(a) => a,
@@ -525,11 +612,16 @@ fn run_acquisition_worker(
         Err(e) => return Err(tracker.fail(e, None)),
     };
 
+    let mut progress_sink = ProgressReportingSink {
+        inner: &mut payload_sink,
+        total: approved_payload.size(),
+        notifications: tracker.notifications.as_ref(),
+    };
     if let Err(err) = patchtray_installer_core::fetch_payload(
         &transport,
         &approved_payload,
         &policy,
-        &mut payload_sink,
+        &mut progress_sink,
         cancellation.token(),
         &sleep_collaborator,
     ) {
@@ -774,7 +866,7 @@ mod tests {
         let attempt_id = AttemptId::generate().unwrap();
         let ver = CanonicalSemver::parse("1.0.0").unwrap();
         let logger = JsonLogger::disabled(attempt_id, ver);
-        let mut tracker = LifecycleStateTracker::new(logger);
+        let mut tracker = LifecycleStateTracker::new(logger, None);
 
         assert_eq!(tracker.current_state, LauncherState::Idle);
 
@@ -796,11 +888,61 @@ mod tests {
     }
 
     #[test]
+    fn test_lifecycle_notifications_and_bounded_progress() {
+        let attempt_id = AttemptId::generate().unwrap();
+        let ver = CanonicalSemver::parse("1.0.0").unwrap();
+        let logger = JsonLogger::disabled(attempt_id, ver);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tracker = LifecycleStateTracker::new(logger, Some(tx.clone()));
+
+        tracker.transition_to(LauncherState::CheckingFeed);
+        assert_eq!(
+            rx.recv().unwrap(),
+            LifecycleNotification::State(LauncherState::CheckingFeed)
+        );
+
+        let mut inner = patchtray_installer_core::InMemorySink::new(
+            8,
+            FatalErrorCode::PayloadStorageWriteFailed,
+        );
+        let mut sink = ProgressReportingSink {
+            inner: &mut inner,
+            total: 4,
+            notifications: Some(&tx),
+        };
+        sink.write_chunk(b"ab").unwrap();
+        sink.write_chunk(b"cd").unwrap();
+        sink.reset().unwrap();
+
+        assert_eq!(
+            rx.recv().unwrap(),
+            LifecycleNotification::Progress(Progress::Bounded {
+                current: 2,
+                total: 4
+            })
+        );
+        assert_eq!(
+            rx.recv().unwrap(),
+            LifecycleNotification::Progress(Progress::Bounded {
+                current: 4,
+                total: 4
+            })
+        );
+        assert_eq!(
+            rx.recv().unwrap(),
+            LifecycleNotification::Progress(Progress::Bounded {
+                current: 0,
+                total: 4
+            })
+        );
+    }
+
+    #[test]
     fn test_lifecycle_state_tracker_cancellation() {
         let attempt_id = AttemptId::generate().unwrap();
         let ver = CanonicalSemver::parse("1.0.0").unwrap();
         let logger = JsonLogger::disabled(attempt_id, ver);
-        let mut tracker = LifecycleStateTracker::new(logger);
+        let mut tracker = LifecycleStateTracker::new(logger, None);
 
         tracker.transition_to(LauncherState::CheckingFeed);
         let outcome = tracker.cancel();
@@ -813,7 +955,7 @@ mod tests {
         let attempt_id = AttemptId::generate().unwrap();
         let ver = CanonicalSemver::parse("1.0.0").unwrap();
         let logger = JsonLogger::disabled(attempt_id, ver);
-        let mut tracker = LifecycleStateTracker::new(logger);
+        let mut tracker = LifecycleStateTracker::new(logger, None);
 
         assert_eq!(tracker.current_state, LauncherState::Idle);
         let outcome = tracker.cancel();
@@ -833,7 +975,7 @@ mod tests {
             let attempt_id = AttemptId::generate().unwrap();
             let ver = CanonicalSemver::parse("1.0.0").unwrap();
             let logger = JsonLogger::disabled(attempt_id, ver);
-            let mut tracker = LifecycleStateTracker::new(logger);
+            let mut tracker = LifecycleStateTracker::new(logger, None);
 
             match stage {
                 LauncherState::CheckingFeed => {
@@ -862,7 +1004,7 @@ mod tests {
         let attempt_id = AttemptId::generate().unwrap();
         let ver = CanonicalSemver::parse("1.0.0").unwrap();
         let logger = JsonLogger::disabled(attempt_id, ver);
-        let mut tracker = LifecycleStateTracker::new(logger);
+        let mut tracker = LifecycleStateTracker::new(logger, None);
 
         tracker.transition_to(LauncherState::CheckingFeed);
         tracker.transition_to(LauncherState::DownloadingPayload);
@@ -893,7 +1035,7 @@ mod tests {
 
         let boundary = LaunchAttemptBoundary::new(attempt_id);
         let outcome =
-            run_acquisition_worker(logger, cancellation, boundary).expect("Worker execution");
+            run_acquisition_worker(logger, cancellation, boundary, None).expect("Worker execution");
         assert_eq!(outcome, ExitOutcome::UserCancelled);
     }
 

@@ -31,7 +31,7 @@ fn main() -> ExitCode {
     let action = handle_arguments(&args_os);
     match action {
         ProductionAction::Outcome(outcome) => ExitCode::from(outcome.exit_code() as u8),
-        ProductionAction::RunAcquisition => match patchtray_installer::run_production_lifecycle() {
+        ProductionAction::RunAcquisition => match patchtray_installer::run_native_launcher() {
             Ok(outcome) => ExitCode::from(outcome.exit_code() as u8),
             Err(err) => {
                 eprintln!("{err}");
