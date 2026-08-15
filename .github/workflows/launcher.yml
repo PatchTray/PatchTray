@@ -290,30 +290,6 @@ jobs:
           toolchain: "1.95.0"
           targets: x86_64-pc-windows-msvc
 
-      - name: Verify disposable SYSTEM execution
-        shell: pwsh
-        run: |
-          $taskName = "PatchTrayEnvProbe-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          $marker = Join-Path $env:RUNNER_TEMP "$taskName.txt"
-          $startTime = (Get-Date).AddMinutes(2).ToString("HH:mm")
-          schtasks.exe /Create /TN $taskName /TR "cmd.exe /d /c whoami > $marker" /SC ONCE /ST $startTime /RU SYSTEM /RL HIGHEST /F
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          try {
-            schtasks.exe /Run /TN $taskName
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $deadline = (Get-Date).AddSeconds(30)
-            while (-not (Test-Path -LiteralPath $marker) -and (Get-Date) -lt $deadline) {
-              Start-Sleep -Seconds 1
-            }
-            if (-not (Test-Path -LiteralPath $marker)) { throw "SYSTEM task did not produce its marker" }
-            $identity = (Get-Content -LiteralPath $marker -Raw).Trim()
-            if ($identity -ne "nt authority\system") { throw "Expected SYSTEM identity, got '$identity'" }
-            Write-Host "  [PASS] Disposable task identity: $identity"
-          } finally {
-            schtasks.exe /Delete /TN $taskName /F | Out-Null
-            Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
-          }
-
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
         with:
@@ -363,23 +339,38 @@ jobs:
 
           "PATCHTRAY_SIGNED_FIXTURE_DIR=$fixtureDir" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Prepare ephemeral CurrentUser Root store
-        working-directory: installer/launcher
+      - name: Run environmental and historical trust tests as SYSTEM
         shell: pwsh
         run: |
-          $storeName = "PatchTrayEphemeral-$((New-Guid).ToString('N'))"
-          $storePath = Join-Path $env:RUNNER_TEMP "$storeName.sto"
-          cargo run --locked -p patchtray-installer-protocol-harness -- --register-ephemeral-root-store $storeName $storePath
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "PATCHTRAY_EPHEMERAL_ROOT_STORE_NAME=$storeName" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "PATCHTRAY_EPHEMERAL_ROOT_STORE_PATH=$storePath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $taskName = "PatchTrayEnv-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $scriptPath = (Resolve-Path -LiteralPath "installer/launcher/scripts/run-environmental-tests.ps1").Path
+          $workspacePath = (Resolve-Path -LiteralPath "installer/launcher").Path
+          $cargoPath = (Get-Command cargo.exe).Source
+          $pwshPath = (Get-Command pwsh.exe).Source
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          $logPath = Join-Path $env:RUNNER_TEMP "$taskName.log"
+          $resultPath = Join-Path $env:RUNNER_TEMP "$taskName.exit"
+          $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -CargoPath `"$cargoPath`" -WorkspacePath `"$workspacePath`" -FixturePath `"$env:PATCHTRAY_SIGNED_FIXTURE_DIR`" -CargoHome `"$cargoHome`" -RustupHome `"$rustupHome`" -LogPath `"$logPath`" -ResultPath `"$resultPath`""
+          $action = New-ScheduledTaskAction -Execute $pwshPath -Argument $arguments
+          $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+          $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 25)
 
-      - name: Run environmental and historical trust tests
-        working-directory: installer/launcher
-        run: |
-          cargo test --locked -p patchtray-installer-protocol-harness tests::test_real_winhttp_local_https_environmental -- --exact --ignored --nocapture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p patchtray-installer-protocol-harness tests::test_historical_production_signed_payload_environmental -- --exact --ignored --nocapture
+          try {
+            Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+            Start-ScheduledTask -TaskName $taskName
+            $deadline = (Get-Date).AddMinutes(25)
+            while (-not (Test-Path -LiteralPath $resultPath) -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Seconds 2
+            }
+            if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath }
+            if (-not (Test-Path -LiteralPath $resultPath)) { throw "SYSTEM environmental tests timed out" }
+            $exitCode = [int](Get-Content -LiteralPath $resultPath -Raw)
+            if ($exitCode -ne 0) { throw "SYSTEM environmental tests failed with exit code $exitCode" }
+          } finally {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $logPath, $resultPath -ErrorAction SilentlyContinue
+          }
 
   launcher-gate:
     name: Launcher Gate

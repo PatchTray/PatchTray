@@ -444,115 +444,15 @@ fn handle_tls_connection(
 
 #[cfg(windows)]
 pub mod windows_ca {
-    use std::fs::OpenOptions;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
-    use std::path::{Path, PathBuf};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Security::Cryptography::*;
-
-    pub const STORE_NAME_ENV: &str = "PATCHTRAY_EPHEMERAL_ROOT_STORE_NAME";
-    pub const STORE_PATH_ENV: &str = "PATCHTRAY_EPHEMERAL_ROOT_STORE_PATH";
-
-    /// Registers the file-backed Root sibling before the TLS test process starts.
-    pub fn register_ephemeral_root_store(
-        physical_name: &str,
-        store_path: &Path,
-    ) -> Result<(), String> {
-        if physical_name.is_empty() || physical_name.contains(['\\', '\0']) {
-            return Err("ephemeral physical store name is invalid".to_string());
-        }
-        if !store_path.is_absolute() {
-            return Err("ephemeral physical store path must be absolute".to_string());
-        }
-
-        let store_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(store_path)
-            .map_err(|error| format!("failed to create ephemeral certificate store: {error}"))?;
-
-        let memory_store = unsafe { CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, null()) };
-        if memory_store.is_null() {
-            let error = unsafe { GetLastError() };
-            drop(store_file);
-            let _ = std::fs::remove_file(store_path);
-            return Err(format!(
-                "failed to create empty certificate store (error: {error})"
-            ));
-        }
-        let saved = unsafe {
-            CertSaveStore(
-                memory_store,
-                0,
-                CERT_STORE_SAVE_AS_STORE,
-                CERT_STORE_SAVE_TO_FILE,
-                store_file.as_raw_handle(),
-                0,
-            )
-        };
-        let save_error = (saved == 0).then(|| unsafe { GetLastError() });
-        let closed = unsafe { CertCloseStore(memory_store, 0) };
-        let close_error = (closed == 0).then(|| unsafe { GetLastError() });
-        drop(store_file);
-        if let Some(error) = save_error.or(close_error) {
-            let _ = std::fs::remove_file(store_path);
-            return Err(format!(
-                "failed to initialize serialized certificate store (error: {error})"
-            ));
-        }
-
-        let root_w: Vec<u16> = "Root\0".encode_utf16().collect();
-        let physical_name_w: Vec<u16> = format!("{physical_name}\0").encode_utf16().collect();
-        let mut store_path_w: Vec<u16> = store_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let store_info = CERT_PHYSICAL_STORE_INFO {
-            cbSize: std::mem::size_of::<CERT_PHYSICAL_STORE_INFO>() as u32,
-            pszOpenStoreProvider: CERT_STORE_PROV_FILENAME_W as *mut u8,
-            dwOpenEncodingType: X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-            dwOpenFlags: CERT_FILE_STORE_COMMIT_ENABLE_FLAG,
-            OpenParameters: CRYPT_INTEGER_BLOB {
-                cbData: (store_path_w.len() * std::mem::size_of::<u16>()) as u32,
-                pbData: store_path_w.as_mut_ptr().cast(),
-            },
-            dwFlags: CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG,
-            dwPriority: 1,
-        };
-        let registered = unsafe {
-            CertRegisterPhysicalStore(
-                root_w.as_ptr().cast(),
-                CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_CREATE_NEW_FLAG,
-                physical_name_w.as_ptr(),
-                &store_info,
-                null(),
-            )
-        };
-        if registered != 0 {
-            return Ok(());
-        }
-
-        let error = unsafe { GetLastError() };
-        let remove_error = std::fs::remove_file(store_path).err();
-        Err(format!(
-            "failed to register ephemeral certificate store (error: {error}){}",
-            remove_error
-                .map(|error| format!("; failed to remove store file: {error}"))
-                .unwrap_or_default()
-        ))
-    }
 
     /// RAII Guard that installs an ephemeral CA certificate DER into CurrentUser\Root
     /// and guarantees its deletion when dropped, even on panic unwind.
     pub struct WindowsRootCaGuard {
         h_store: HCERTSTORE,
         cert_context: *mut CERT_CONTEXT,
-        physical_name_w: Vec<u16>,
-        store_path: PathBuf,
-        registered: bool,
     }
 
     impl WindowsRootCaGuard {
@@ -568,43 +468,25 @@ pub mod windows_ca {
                 );
             }
 
-            let physical_name = std::env::var(STORE_NAME_ENV).unwrap_or_else(|_| {
-                panic!("Environmental test gated: {STORE_NAME_ENV} is required")
-            });
-            let store_path = std::env::var_os(STORE_PATH_ENV)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    panic!("Environmental test gated: {STORE_PATH_ENV} is required")
-                });
-            let physical_name_w: Vec<u16> = format!("{physical_name}\0").encode_utf16().collect();
-            let store_path_w: Vec<u16> = store_path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-
-            let mut guard = Self {
-                h_store: null_mut(),
-                cert_context: null_mut(),
-                physical_name_w,
-                store_path,
-                registered: true,
-            };
-
+            let root_w: Vec<u16> = "Root\0".encode_utf16().collect();
             let h_store = unsafe {
                 CertOpenStore(
-                    CERT_STORE_PROV_FILENAME_W,
-                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    CERT_STORE_PROV_SYSTEM_REGISTRY_W,
                     0,
-                    CERT_FILE_STORE_COMMIT_ENABLE_FLAG | CERT_STORE_OPEN_EXISTING_FLAG,
-                    store_path_w.as_ptr().cast(),
+                    0,
+                    CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_UNPROTECTED_FLAG,
+                    root_w.as_ptr().cast(),
                 )
             };
             if h_store.is_null() {
                 let err = unsafe { GetLastError() };
-                panic!("Failed to open serialized test Root store (error: {err})");
+                panic!("Failed to open CurrentUser Root store (error: {err})");
             }
-            guard.h_store = h_store;
+
+            let mut guard = Self {
+                h_store,
+                cert_context: null_mut(),
+            };
 
             let mut cert_context: *mut CERT_CONTEXT = null_mut();
             let added = unsafe {
@@ -622,12 +504,7 @@ pub mod windows_ca {
             }
             if added == 0 || cert_context.is_null() {
                 let err = unsafe { GetLastError() };
-                panic!("Failed to add ephemeral test CA to serialized Root store (error: {err})");
-            }
-
-            if unsafe { CertControlStore(h_store, 0, CERT_STORE_CTRL_COMMIT, null()) } == 0 {
-                let err = unsafe { GetLastError() };
-                panic!("Failed to commit ephemeral test CA store (error: {err})");
+                panic!("Failed to add ephemeral test CA to CurrentUser Root store (error: {err})");
             }
 
             if unsafe { CertResyncCertificateChainEngine(0) } == 0 {
@@ -665,41 +542,7 @@ pub mod windows_ca {
             }
 
             if unsafe { CertResyncCertificateChainEngine(0) } == 0 {
-                errors.push(format!("pre-unregister chain resync failed: {}", unsafe {
-                    GetLastError()
-                }));
-            }
-
-            let mut unregistered = !self.registered;
-            if self.registered {
-                let root_w: Vec<u16> = "Root\0".encode_utf16().collect();
-                let result = unsafe {
-                    CertUnregisterPhysicalStore(
-                        root_w.as_ptr().cast(),
-                        CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_DELETE_FLAG,
-                        self.physical_name_w.as_ptr(),
-                    )
-                };
-                if result == 0 {
-                    errors.push(format!("unregister physical store failed: {}", unsafe {
-                        GetLastError()
-                    }));
-                } else {
-                    self.registered = false;
-                    unregistered = true;
-                }
-            }
-
-            if unregistered {
-                match std::fs::remove_file(&self.store_path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => errors.push(format!("remove store file failed: {error}")),
-                }
-            }
-
-            if unsafe { CertResyncCertificateChainEngine(0) } == 0 {
-                errors.push(format!("post-unregister chain resync failed: {}", unsafe {
+                errors.push(format!("chain resync failed: {}", unsafe {
                     GetLastError()
                 }));
             }
