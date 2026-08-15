@@ -577,6 +577,11 @@ pub mod windows_ca {
                     panic!("Environmental test gated: {STORE_PATH_ENV} is required")
                 });
             let physical_name_w: Vec<u16> = format!("{physical_name}\0").encode_utf16().collect();
+            let store_path_w: Vec<u16> = store_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
 
             let mut guard = Self {
                 h_store: null_mut(),
@@ -586,19 +591,18 @@ pub mod windows_ca {
                 registered: true,
             };
 
-            let root_w: Vec<u16> = "Root\0".encode_utf16().collect();
             let h_store = unsafe {
                 CertOpenStore(
-                    CERT_STORE_PROV_SYSTEM_W,
+                    CERT_STORE_PROV_FILENAME_W,
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
                     0,
-                    0,
-                    CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_UNPROTECTED_FLAG,
-                    root_w.as_ptr().cast(),
+                    CERT_FILE_STORE_COMMIT_ENABLE_FLAG | CERT_STORE_OPEN_EXISTING_FLAG,
+                    store_path_w.as_ptr().cast(),
                 )
             };
             if h_store.is_null() {
                 let err = unsafe { GetLastError() };
-                panic!("Failed to open logical CurrentUser Root store (error: {err})");
+                panic!("Failed to open serialized test Root store (error: {err})");
             }
             guard.h_store = h_store;
 
@@ -618,7 +622,12 @@ pub mod windows_ca {
             }
             if added == 0 || cert_context.is_null() {
                 let err = unsafe { GetLastError() };
-                panic!("Failed to add ephemeral test CA to logical Root store (error: {err})");
+                panic!("Failed to add ephemeral test CA to serialized Root store (error: {err})");
+            }
+
+            if unsafe { CertControlStore(h_store, 0, CERT_STORE_CTRL_COMMIT, null()) } == 0 {
+                let err = unsafe { GetLastError() };
+                panic!("Failed to commit ephemeral test CA store (error: {err})");
             }
 
             if unsafe { CertResyncCertificateChainEngine(0) } == 0 {
