@@ -446,6 +446,7 @@ fn handle_tls_connection(
 pub mod windows_ca {
     use std::fs::OpenOptions;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::GetLastError;
@@ -466,11 +467,41 @@ pub mod windows_ca {
             return Err("ephemeral physical store path must be absolute".to_string());
         }
 
-        OpenOptions::new()
+        let store_file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(store_path)
             .map_err(|error| format!("failed to create ephemeral certificate store: {error}"))?;
+
+        let memory_store = unsafe { CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, null()) };
+        if memory_store.is_null() {
+            let error = unsafe { GetLastError() };
+            drop(store_file);
+            let _ = std::fs::remove_file(store_path);
+            return Err(format!(
+                "failed to create empty certificate store (error: {error})"
+            ));
+        }
+        let saved = unsafe {
+            CertSaveStore(
+                memory_store,
+                0,
+                CERT_STORE_SAVE_AS_STORE,
+                CERT_STORE_SAVE_TO_FILE,
+                store_file.as_raw_handle(),
+                0,
+            )
+        };
+        let save_error = (saved == 0).then(|| unsafe { GetLastError() });
+        let closed = unsafe { CertCloseStore(memory_store, 0) };
+        let close_error = (closed == 0).then(|| unsafe { GetLastError() });
+        drop(store_file);
+        if let Some(error) = save_error.or(close_error) {
+            let _ = std::fs::remove_file(store_path);
+            return Err(format!(
+                "failed to initialize serialized certificate store (error: {error})"
+            ));
+        }
 
         let root_w: Vec<u16> = "Root\0".encode_utf16().collect();
         let physical_name_w: Vec<u16> = format!("{physical_name}\0").encode_utf16().collect();
