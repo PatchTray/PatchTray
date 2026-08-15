@@ -463,14 +463,14 @@ pub mod windows_ca {
                 );
             }
 
-            // Open CurrentUser Root store
+            // Open or create the writable CurrentUser Root store on clean runner profiles.
             let root_w: Vec<u16> = "Root\0".encode_utf16().collect();
             let h_store = unsafe {
                 CertOpenStore(
                     CERT_STORE_PROV_SYSTEM_W,
                     0,
                     0,
-                    CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_OPEN_EXISTING_FLAG,
+                    CERT_SYSTEM_STORE_CURRENT_USER,
                     root_w.as_ptr() as *const _,
                 )
             };
