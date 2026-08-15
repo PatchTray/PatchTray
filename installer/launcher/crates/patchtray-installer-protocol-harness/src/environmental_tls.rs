@@ -502,8 +502,8 @@ pub mod windows_ca {
                 .collect();
             let store_info = CERT_PHYSICAL_STORE_INFO {
                 cbSize: std::mem::size_of::<CERT_PHYSICAL_STORE_INFO>() as u32,
-                // This field is persisted as REG_SZ, so use the provider's string name.
-                pszOpenStoreProvider: sz_CERT_STORE_PROV_FILENAME_W as *mut u8,
+                // Use the SDK's predefined Unicode filename provider selector.
+                pszOpenStoreProvider: CERT_STORE_PROV_FILENAME_W as *mut u8,
                 dwOpenEncodingType: X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
                 dwOpenFlags: CERT_FILE_STORE_COMMIT_ENABLE_FLAG,
                 OpenParameters: CRYPT_INTEGER_BLOB {
