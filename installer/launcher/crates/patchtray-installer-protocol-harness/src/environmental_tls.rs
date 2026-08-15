@@ -470,7 +470,7 @@ pub mod windows_ca {
                     CERT_STORE_PROV_SYSTEM_REGISTRY_W,
                     0,
                     0,
-                    CERT_SYSTEM_STORE_CURRENT_USER,
+                    CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_UNPROTECTED_FLAG,
                     root_w.as_ptr() as *const _,
                 )
             };
