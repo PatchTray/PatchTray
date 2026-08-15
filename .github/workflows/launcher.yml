@@ -275,7 +275,7 @@ jobs:
   launcher-disposable-environmental:
     name: Disposable environmental WinHTTP TLS tests
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
