@@ -343,6 +343,7 @@ jobs:
         working-directory: installer/launcher
         run: |
           cargo test -p patchtray-installer-protocol-harness tests::test_real_winhttp_local_https_environmental -- --exact --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p patchtray-installer-protocol-harness tests::test_historical_production_signed_payload_environmental -- --exact --ignored --nocapture
 
   launcher-gate:

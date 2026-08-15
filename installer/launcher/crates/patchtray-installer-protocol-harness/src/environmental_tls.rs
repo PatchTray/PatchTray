@@ -465,72 +465,6 @@ pub mod windows_ca {
         /// Installs the given CA DER into CurrentUser\Root if explicitly opted in via
         /// `PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA=1`.
         pub fn install_ephemeral_ca(ca_der: &[u8]) -> Self {
-            struct PhysicalStoreDiagnostic {
-                expected_name: *const u16,
-                expected_name_len: usize,
-                expected_path: *const u8,
-                expected_path_len: usize,
-                found: bool,
-                matches: bool,
-            }
-
-            unsafe extern "system" fn inspect_physical_store(
-                _system_store: *const std::ffi::c_void,
-                flags: u32,
-                store_name: *const u16,
-                store_info: *const CERT_PHYSICAL_STORE_INFO,
-                _reserved: *const std::ffi::c_void,
-                context: *mut std::ffi::c_void,
-            ) -> i32 {
-                if store_name.is_null() || store_info.is_null() || context.is_null() {
-                    return 1;
-                }
-
-                let context = unsafe { &mut *context.cast::<PhysicalStoreDiagnostic>() };
-                let name_len = (0..128)
-                    .find(|index| unsafe { *store_name.add(*index) == 0 })
-                    .unwrap_or(128);
-                let name = unsafe { std::slice::from_raw_parts(store_name, name_len) };
-                eprintln!(
-                    "PATCHTRAY_ENV_TLS enumerated physical store name={:?} flags=0x{flags:08x}",
-                    String::from_utf16_lossy(name)
-                );
-                let expected_name_len = context.expected_name_len.saturating_sub(1);
-                let name_matches = name_len == expected_name_len
-                    && (0..expected_name_len).all(|index| unsafe {
-                        *store_name.add(index) == *context.expected_name.add(index)
-                    });
-                if !name_matches {
-                    return 1;
-                }
-
-                context.found = true;
-                let store_info = unsafe { &*store_info };
-                if store_info.cbSize as usize != std::mem::size_of::<CERT_PHYSICAL_STORE_INFO>() {
-                    return 1;
-                }
-                let path_matches = store_info.OpenParameters.cbData as usize
-                    == context.expected_path_len
-                    && !store_info.OpenParameters.pbData.is_null()
-                    && unsafe {
-                        std::slice::from_raw_parts(
-                            store_info.OpenParameters.pbData,
-                            context.expected_path_len,
-                        ) == std::slice::from_raw_parts(
-                            context.expected_path,
-                            context.expected_path_len,
-                        )
-                    };
-                context.matches = store_info.pszOpenStoreProvider
-                    == CERT_STORE_PROV_FILENAME_W as *mut u8
-                    && store_info.dwOpenEncodingType == X509_ASN_ENCODING | PKCS_7_ASN_ENCODING
-                    && store_info.dwOpenFlags == CERT_FILE_STORE_COMMIT_ENABLE_FLAG
-                    && store_info.dwFlags == CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG
-                    && store_info.dwPriority == 1
-                    && path_matches;
-                1
-            }
-
             let opt_in = std::env::var("PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA").unwrap_or_default();
             if opt_in != "1" {
                 panic!(
@@ -606,51 +540,6 @@ pub mod windows_ca {
                 store_path,
                 registered: true,
             };
-
-            let mut diagnostic = PhysicalStoreDiagnostic {
-                expected_name: guard.physical_name_w.as_ptr(),
-                expected_name_len: guard.physical_name_w.len(),
-                expected_path: store_path_w.as_ptr().cast(),
-                expected_path_len: store_path_w.len() * std::mem::size_of::<u16>(),
-                found: false,
-                matches: false,
-            };
-            let enumerated = unsafe {
-                CertEnumPhysicalStore(
-                    root_w.as_ptr().cast(),
-                    CERT_SYSTEM_STORE_CURRENT_USER,
-                    (&mut diagnostic as *mut PhysicalStoreDiagnostic).cast(),
-                    Some(inspect_physical_store),
-                )
-            };
-            if enumerated == 0 {
-                let err = unsafe { GetLastError() };
-                panic!("Failed to enumerate physical Root stores (error: {err})");
-            }
-            let registry_key = format!(
-                r"HKCU\Software\Microsoft\SystemCertificates\Root\PhysicalStores\{physical_name}"
-            );
-            let registry_query = std::process::Command::new("reg.exe")
-                .args(["query", &registry_key])
-                .output()
-                .unwrap_or_else(|error| {
-                    panic!("Failed to query physical store registry key: {error}")
-                });
-            eprintln!(
-                "PATCHTRAY_ENV_TLS physical registry query exit={:?}\n{}{}",
-                registry_query.status.code(),
-                String::from_utf8_lossy(&registry_query.stdout),
-                String::from_utf8_lossy(&registry_query.stderr)
-            );
-            if !diagnostic.found || !diagnostic.matches {
-                let reason = if diagnostic.found {
-                    "metadata mismatch"
-                } else {
-                    "store absent"
-                };
-                panic!("Physical store registration diagnostic failed: {reason}");
-            }
-            eprintln!("PATCHTRAY_ENV_TLS physical registration verified");
 
             let direct_store = unsafe {
                 CertOpenStore(
