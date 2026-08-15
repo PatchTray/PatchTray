@@ -14,6 +14,7 @@ name: Sign Sentinel (Manual Gate C Handoff)
 #    - Triggered solely via `workflow_dispatch`.
 #    - Requires the exact confirmation phrase `SIGN BENIGN SENTINEL`. Fails closed
 #      before any build or signing operation if the input is incorrect.
+#    - Requires a fresh designated-owner dispatch from `refs/heads/main`.
 # 2. Strict Privilege Boundary:
 #    - Bound to protected GitHub environment `production-signing`.
 #    - Minimal permissions: `contents: read`, `id-token: write` (required for Azure OIDC).
@@ -82,6 +83,16 @@ jobs:
         with:
           node-version: "22"
           cache: npm
+
+      - name: Require a fresh owner-triggered main dispatch
+        env:
+          DEPLOYMENT_TARGET: production
+          DEPLOYMENT_EVENT: ${{ github.event_name }}
+          DEPLOYMENT_REF: ${{ github.ref }}
+          DEPLOYMENT_ACTOR_ID: ${{ github.actor_id }}
+          DEPLOYMENT_ACTOR: ${{ github.actor }}
+          DEPLOYMENT_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: node infra/scripts/require-production-owner.mjs
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # pinned stable snapshot

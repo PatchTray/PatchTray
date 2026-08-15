@@ -214,7 +214,18 @@ jobs:
 
       - name: Workspace core and codegen tests
         working-directory: installer/launcher
-        run: cargo test --workspace --locked -- --test-threads=1
+        run: |
+          Remove-Item -LiteralPath target/phase1-evidence/capability-gate.jsonl -ErrorAction SilentlyContinue
+          cargo test --workspace --locked -- --test-threads=1
+
+      - name: Upload capability-gate evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: phase1-capability-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: installer/launcher/target/phase1-evidence/capability-gate.jsonl
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Production and harness cargo check
         working-directory: installer/launcher

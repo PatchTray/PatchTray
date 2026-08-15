@@ -406,10 +406,14 @@ dependencies = [
 name = "patchtray-installer-process-harness"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "hex",
+ "patchtray-installer",
  "patchtray-installer-core",
  "semver",
  "serde_json",
  "sha2",
+ "time",
  "windows-sys 0.59.0",
 ]
 
