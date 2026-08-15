@@ -73,6 +73,7 @@ jobs:
             '^installer/',
             '^docs/evergreen-online-installer-spec\.md',
             '^scripts/licenses/',
+            '^\.gitattributes$',
             '^\.github/workflows/launcher\.yml',
             '^src-tauri/tauri\.conf\.json',
             '^THIRD_PARTY_NOTICES\.txt',
