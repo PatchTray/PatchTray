@@ -448,7 +448,7 @@ pub mod windows_ca {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Security::Cryptography::*;
 
-    /// RAII Guard that installs an ephemeral CA certificate DER into CurrentUser\Root
+    /// RAII Guard that installs an ephemeral CA certificate DER into LocalMachine\Root
     /// and guarantees its deletion when dropped, even on panic unwind.
     pub struct WindowsRootCaGuard {
         h_store: HCERTSTORE,
@@ -456,14 +456,14 @@ pub mod windows_ca {
     }
 
     impl WindowsRootCaGuard {
-        /// Installs the given CA DER into CurrentUser\Root if explicitly opted in via
+        /// Installs the given CA DER into LocalMachine\Root if explicitly opted in via
         /// `PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA=1`.
         pub fn install_ephemeral_ca(ca_der: &[u8]) -> Self {
             let opt_in = std::env::var("PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA").unwrap_or_default();
             if opt_in != "1" {
                 panic!(
                     "Environmental test gated: PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA=1 is required \
-                    to install ephemeral test root CA in CurrentUser\\Root. To run this ignored \
+                    to install ephemeral test root CA in LocalMachine\\Root. To run this ignored \
                     test safely in a disposable environment, set PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA=1."
                 );
             }
@@ -474,13 +474,13 @@ pub mod windows_ca {
                     CERT_STORE_PROV_SYSTEM_REGISTRY_W,
                     0,
                     0,
-                    CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_UNPROTECTED_FLAG,
+                    CERT_SYSTEM_STORE_LOCAL_MACHINE,
                     root_w.as_ptr().cast(),
                 )
             };
             if h_store.is_null() {
                 let err = unsafe { GetLastError() };
-                panic!("Failed to open CurrentUser Root store (error: {err})");
+                panic!("Failed to open LocalMachine Root store (error: {err})");
             }
 
             let mut guard = Self {
@@ -504,7 +504,7 @@ pub mod windows_ca {
             }
             if added == 0 || cert_context.is_null() {
                 let err = unsafe { GetLastError() };
-                panic!("Failed to add ephemeral test CA to CurrentUser Root store (error: {err})");
+                panic!("Failed to add ephemeral test CA to LocalMachine Root store (error: {err})");
             }
 
             if unsafe { CertResyncCertificateChainEngine(0) } == 0 {
