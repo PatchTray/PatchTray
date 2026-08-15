@@ -467,7 +467,7 @@ pub mod windows_ca {
             let root_w: Vec<u16> = "Root\0".encode_utf16().collect();
             let h_store = unsafe {
                 CertOpenStore(
-                    CERT_STORE_PROV_SYSTEM_W,
+                    CERT_STORE_PROV_SYSTEM_REGISTRY_W,
                     0,
                     0,
                     CERT_SYSTEM_STORE_CURRENT_USER,
