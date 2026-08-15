@@ -476,7 +476,7 @@ pub mod windows_ca {
 
             unsafe extern "system" fn inspect_physical_store(
                 _system_store: *const std::ffi::c_void,
-                _flags: u32,
+                flags: u32,
                 store_name: *const u16,
                 store_info: *const CERT_PHYSICAL_STORE_INFO,
                 _reserved: *const std::ffi::c_void,
@@ -487,9 +487,19 @@ pub mod windows_ca {
                 }
 
                 let context = unsafe { &mut *context.cast::<PhysicalStoreDiagnostic>() };
-                let name_matches = (0..context.expected_name_len).all(|index| unsafe {
-                    *store_name.add(index) == *context.expected_name.add(index)
-                });
+                let name_len = (0..128)
+                    .find(|index| unsafe { *store_name.add(*index) == 0 })
+                    .unwrap_or(128);
+                let name = unsafe { std::slice::from_raw_parts(store_name, name_len) };
+                eprintln!(
+                    "PATCHTRAY_ENV_TLS enumerated physical store name={:?} flags=0x{flags:08x}",
+                    String::from_utf16_lossy(name)
+                );
+                let expected_name_len = context.expected_name_len.saturating_sub(1);
+                let name_matches = name_len == expected_name_len
+                    && (0..expected_name_len).all(|index| unsafe {
+                        *store_name.add(index) == *context.expected_name.add(index)
+                    });
                 if !name_matches {
                     return 1;
                 }
@@ -617,6 +627,21 @@ pub mod windows_ca {
                 let err = unsafe { GetLastError() };
                 panic!("Failed to enumerate physical Root stores (error: {err})");
             }
+            let registry_key = format!(
+                r"HKCU\Software\Microsoft\SystemCertificates\Root\Physical Stores\{physical_name}"
+            );
+            let registry_query = std::process::Command::new("reg.exe")
+                .args(["query", &registry_key])
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!("Failed to query physical store registry key: {error}")
+                });
+            eprintln!(
+                "PATCHTRAY_ENV_TLS physical registry query exit={:?}\n{}{}",
+                registry_query.status.code(),
+                String::from_utf8_lossy(&registry_query.stdout),
+                String::from_utf8_lossy(&registry_query.stderr)
+            );
             if !diagnostic.found || !diagnostic.matches {
                 let reason = if diagnostic.found {
                     "metadata mismatch"
