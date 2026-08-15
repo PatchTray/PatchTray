@@ -341,7 +341,9 @@ jobs:
 
       - name: Run environmental and historical trust tests
         working-directory: installer/launcher
-        run: cargo test -p patchtray-installer-protocol-harness -- --ignored --test-threads=1 --nocapture
+        run: |
+          cargo test -p patchtray-installer-protocol-harness tests::test_real_winhttp_local_https_environmental -- --exact --ignored --nocapture
+          cargo test -p patchtray-installer-protocol-harness tests::test_historical_production_signed_payload_environmental -- --exact --ignored --nocapture
 
   launcher-gate:
     name: Launcher Gate

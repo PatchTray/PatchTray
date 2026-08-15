@@ -628,7 +628,7 @@ pub mod windows_ca {
                 panic!("Failed to enumerate physical Root stores (error: {err})");
             }
             let registry_key = format!(
-                r"HKCU\Software\Microsoft\SystemCertificates\Root\Physical Stores\{physical_name}"
+                r"HKCU\Software\Microsoft\SystemCertificates\Root\PhysicalStores\{physical_name}"
             );
             let registry_query = std::process::Command::new("reg.exe")
                 .args(["query", &registry_key])
