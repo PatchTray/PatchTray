@@ -465,6 +465,62 @@ pub mod windows_ca {
         /// Installs the given CA DER into CurrentUser\Root if explicitly opted in via
         /// `PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA=1`.
         pub fn install_ephemeral_ca(ca_der: &[u8]) -> Self {
+            struct PhysicalStoreDiagnostic {
+                expected_name: *const u16,
+                expected_name_len: usize,
+                expected_path: *const u8,
+                expected_path_len: usize,
+                found: bool,
+                matches: bool,
+            }
+
+            unsafe extern "system" fn inspect_physical_store(
+                _system_store: *const std::ffi::c_void,
+                _flags: u32,
+                store_name: *const u16,
+                store_info: *const CERT_PHYSICAL_STORE_INFO,
+                _reserved: *const std::ffi::c_void,
+                context: *mut std::ffi::c_void,
+            ) -> i32 {
+                if store_name.is_null() || store_info.is_null() || context.is_null() {
+                    return 1;
+                }
+
+                let context = unsafe { &mut *context.cast::<PhysicalStoreDiagnostic>() };
+                let name_matches = (0..context.expected_name_len).all(|index| unsafe {
+                    *store_name.add(index) == *context.expected_name.add(index)
+                });
+                if !name_matches {
+                    return 1;
+                }
+
+                context.found = true;
+                let store_info = unsafe { &*store_info };
+                if store_info.cbSize as usize != std::mem::size_of::<CERT_PHYSICAL_STORE_INFO>() {
+                    return 1;
+                }
+                let path_matches = store_info.OpenParameters.cbData as usize
+                    == context.expected_path_len
+                    && !store_info.OpenParameters.pbData.is_null()
+                    && unsafe {
+                        std::slice::from_raw_parts(
+                            store_info.OpenParameters.pbData,
+                            context.expected_path_len,
+                        ) == std::slice::from_raw_parts(
+                            context.expected_path,
+                            context.expected_path_len,
+                        )
+                    };
+                context.matches = store_info.pszOpenStoreProvider
+                    == CERT_STORE_PROV_FILENAME_W as *mut u8
+                    && store_info.dwOpenEncodingType == X509_ASN_ENCODING | PKCS_7_ASN_ENCODING
+                    && store_info.dwOpenFlags == CERT_FILE_STORE_COMMIT_ENABLE_FLAG
+                    && store_info.dwFlags == CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG
+                    && store_info.dwPriority == 1
+                    && path_matches;
+                1
+            }
+
             let opt_in = std::env::var("PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA").unwrap_or_default();
             if opt_in != "1" {
                 panic!(
@@ -533,7 +589,6 @@ pub mod windows_ca {
                 );
             }
 
-            // Registration persists the provider data, so the path buffer can now be dropped.
             let mut guard = Self {
                 h_store: null_mut(),
                 cert_context: null_mut(),
@@ -541,6 +596,56 @@ pub mod windows_ca {
                 store_path,
                 registered: true,
             };
+
+            let mut diagnostic = PhysicalStoreDiagnostic {
+                expected_name: guard.physical_name_w.as_ptr(),
+                expected_name_len: guard.physical_name_w.len(),
+                expected_path: store_path_w.as_ptr().cast(),
+                expected_path_len: store_path_w.len() * std::mem::size_of::<u16>(),
+                found: false,
+                matches: false,
+            };
+            let enumerated = unsafe {
+                CertEnumPhysicalStore(
+                    root_w.as_ptr().cast(),
+                    CERT_SYSTEM_STORE_CURRENT_USER,
+                    (&mut diagnostic as *mut PhysicalStoreDiagnostic).cast(),
+                    Some(inspect_physical_store),
+                )
+            };
+            if enumerated == 0 {
+                let err = unsafe { GetLastError() };
+                panic!("Failed to enumerate physical Root stores (error: {err})");
+            }
+            if !diagnostic.found || !diagnostic.matches {
+                let reason = if diagnostic.found {
+                    "metadata mismatch"
+                } else {
+                    "store absent"
+                };
+                panic!("Physical store registration diagnostic failed: {reason}");
+            }
+            eprintln!("PATCHTRAY_ENV_TLS physical registration verified");
+
+            let direct_store = unsafe {
+                CertOpenStore(
+                    CERT_STORE_PROV_FILENAME_W,
+                    0,
+                    0,
+                    CERT_FILE_STORE_COMMIT_ENABLE_FLAG,
+                    store_path_w.as_ptr().cast(),
+                )
+            };
+            if direct_store.is_null() {
+                let err = unsafe { GetLastError() };
+                panic!("Direct backing store open failed (error: {err})");
+            }
+            if unsafe { CertCloseStore(direct_store, 0) } == 0 {
+                let err = unsafe { GetLastError() };
+                panic!("Direct backing store close failed (error: {err})");
+            }
+            eprintln!("PATCHTRAY_ENV_TLS backing store direct-open success");
+
             let physical_store_w: Vec<u16> =
                 format!("Root\\{physical_name}\0").encode_utf16().collect();
             let h_store = unsafe {
@@ -552,7 +657,6 @@ pub mod windows_ca {
                     physical_store_w.as_ptr().cast(),
                 )
             };
-
             if h_store.is_null() {
                 let err = unsafe { GetLastError() };
                 panic!("Failed to open ephemeral physical cert store (error: {err})");
@@ -573,7 +677,6 @@ pub mod windows_ca {
             if !cert_context.is_null() {
                 guard.cert_context = cert_context;
             }
-
             if added == 0 || cert_context.is_null() {
                 let err = unsafe { GetLastError() };
                 panic!("Failed to add ephemeral test CA to physical Root store (error: {err})");
