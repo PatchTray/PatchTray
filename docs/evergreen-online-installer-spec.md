@@ -2206,12 +2206,16 @@ Integration testing uses isolated workspace harness packages rather than test
 hooks in production code:
 
 - **`patchtray-installer-protocol-harness`**: Executes against a local HTTPS test
-  server using an ephemeral `CurrentUser` test CA in disposable test environments
+  server using an ephemeral `LocalMachine` test CA on disposable Windows runners
   only (the production binary never runs while the test CA is installed). The real
   environmental TLS harness creates an in-memory CA and leaf certificate, hosts a rustls
-  loopback server on port 443, and installs the CA into `CurrentUser\Root` under RAII
+  loopback server on port 443, and installs the CA into `LocalMachine\Root` under RAII
   cleanup strictly under explicit disposable-runner opt-in
-  (`PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA=1`).
+  (`PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA=1`). The workflow runs this test in a bounded
+  one-shot scheduled task as `SYSTEM`, verifies that identity, deletes the exact
+  returned certificate context, closes the store, and resynchronizes the chain engine.
+  Historical signed-payload verification runs afterward under the normal disposable
+  runner account so its user-scoped secure-storage ACL contract remains representative.
   Tests cover:
   - valid feed and payload acquisition over real WinHTTP TLS;
   - automatic proxy policy behavior;
@@ -2263,10 +2267,10 @@ The verification suite is structured into two mandatory tiers:
 
 - **Deterministic Windows PR tier**: Fast, hermetic unit tests, harness tests,
   and sentinel positive-control tests that run on every pull request. Ordinary PR
-  and local test runs do not install a root certificate into `CurrentUser\Root`.
+  and local test runs do not install a root certificate into `LocalMachine\Root`.
 - **Scheduled / pre-freeze environmental tier**: Full HTTPS fault matrix, real
-  TLS environmental tests (executing the in-memory CA / `CurrentUser\Root` loopback 443
-  harness on disposable runners), network latency simulations, active OS call
+  TLS environmental tests (executing the in-memory CA / `LocalMachine\Root` loopback 443
+  harness as `SYSTEM` on disposable runners), network latency simulations, active OS call
   cancellation timeouts, and multi-snapshot VM execution. Scheduled and manual
   workflows own execution of this environmental tier.
 
@@ -2508,7 +2512,9 @@ Implement:
 - single-instance session-local mutex coordination and deferred marker cleanup with inventory-before-delete;
 - structured JSONL logging with warning-only initialization, protected log file descriptors, and fallible OS-RNG-only attempt correlation IDs distinct from directory paths;
 - production build verification enforcing effective static CRT (`+crt-static`), pinned resource compiler `rc.exe` (Windows 11 SDK 10.0.22621.0 x64), PE CI embedded notices `RCDATA` byte-comparison, `/DEPENDENTLOADFLAG:0x800`, native version `1.0.0`, production-only manifest/notices PE resources, and zero harness identity;
-- real environmental HTTPS test harness using in-memory CA + rustls loopback 443 + `CurrentUser\Root` RAII under explicit disposable-runner opt-in; and
+- real environmental HTTPS test harness using in-memory CA + rustls loopback 443 +
+  `LocalMachine\Root` RAII inside a bounded one-shot `SYSTEM` scheduled task under
+  explicit disposable-runner opt-in; and
 - real unpublished production composition.
 
 Extend the license tooling to generate a launcher-production-specific embedded
@@ -2522,6 +2528,37 @@ if `cargo-about` output is partially or unparseably consumed (section 7.2).
 both pass, providing objective evidence via the positive control sentinel and
 negative test suite that every negative case stayed outside the `CreateProcessW`
 boundary.
+
+#### Phase 1 qualification record (2026-08-15)
+
+- Gate C technical review: **PASS**. The immutable benign sentinel was signed by
+  manual run `31899664388` from source `f1bfaa4bfe6dd545614e48a23e4af4190058892d`.
+  Its committed EXE SHA-256 is
+  `a38ba5eae748accd3259cff8212909ad7d15c3764ea04ec132a8ca93876f575a`
+  and updater-signature SHA-256 is
+  `da7a53cf7b871196a8634ca07046aa278aff069ce4227bfdcb8da0c7232ce1a0`.
+- Exact-source manual qualification run `31909947585` passed at
+  `67c05cd9ad08f6c1d35552e2c95fbb230054fcf8`: deterministic job
+  `95073434685`, disposable environmental job `95073415535`, and fail-closed
+  gate job `95073539943` all succeeded.
+- Capability artifact `9253380180` has archive digest
+  `sha256:9a0c62b838ab8b4f4f2a57939fcea65057005b52a7606124161281821f712344`.
+  Its 23-row JSONL evidence has SHA-256
+  `d58c39e2452a75beabae6f24a5f0dfbfe693abfbf3f8961b88a32063c8e89364`
+  and proves the positive `1/1/1` handoff/call/success boundary, twenty
+  trust/policy `0/0/0` negatives, preflight `1/0/0`, native failure `1/1/0`,
+  exact terminal results, worker quiescence, sentinel observation, and cleanup.
+- Gate D qualification: **PASS**. The
+  deterministic tier passed 272 tests with two intentional environmental tests
+  ignored, release-form PE/notices/license/CLI checks passed, and the two ignored
+  tests then passed in the disposable environmental tier.
+- Recorded limitations: the wrong-publisher case uses the correctly signed
+  sentinel with an intentionally mismatched expected durable EKU rather than a
+  separately signed foreign-publisher executable; mutation/rename/delete/replacement
+  cases rely on OS handle denial and continue toward finalization if that denial
+  regresses; worker quiescence is asserted synchronously by the capability harness.
+  Phase 2 still owns live Burn/UAC/ARP/UI behavior, and Phase 4 still owns the
+  signed clean-VM matrix and publication acceptance.
 
 ### Phase 2 — UX and Burn handoff
 
