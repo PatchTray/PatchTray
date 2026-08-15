@@ -447,7 +447,7 @@ pub mod windows_ca {
     /// and guarantees its deletion when dropped, even on panic unwind.
     pub struct WindowsRootCaGuard {
         h_store: HCERTSTORE,
-        sha1_thumbprint: [u8; 20],
+        cert_context: *mut CERT_CONTEXT,
     }
 
     impl WindowsRootCaGuard {
@@ -500,77 +500,38 @@ pub mod windows_ca {
                 panic!("Failed to add ephemeral test CA to Root store (error: {err})");
             }
 
-            // Retrieve SHA1 thumbprint from the context
-            let mut sha1_thumbprint = [0u8; 20];
-            let mut prop_len = 20u32;
-            let prop_ok = unsafe {
-                CertGetCertificateContextProperty(
-                    cert_context,
-                    CERT_SHA1_HASH_PROP_ID,
-                    sha1_thumbprint.as_mut_ptr() as *mut _,
-                    &mut prop_len,
-                )
-            };
-
-            if prop_ok == 0 {
-                let err = unsafe { GetLastError() };
-                unsafe {
-                    CertDeleteCertificateFromStore(cert_context);
-                    CertCloseStore(h_store, 0);
-                }
-                panic!("Failed to get SHA1 hash of added test CA (error: {err})");
-            }
-
-            unsafe {
-                CertFreeCertificateContext(cert_context);
-            }
-
             Self {
                 h_store,
-                sha1_thumbprint,
+                cert_context,
             }
-        }
-
-        pub fn sha1_thumbprint(&self) -> &[u8; 20] {
-            &self.sha1_thumbprint
         }
     }
 
     impl Drop for WindowsRootCaGuard {
         fn drop(&mut self) {
-            if !self.h_store.is_null() {
-                // Find and delete all matching certs by SHA1 thumbprint
-                let hash_blob = CRYPT_INTEGER_BLOB {
-                    cbData: self.sha1_thumbprint.len() as u32,
-                    pbData: self.sha1_thumbprint.as_mut_ptr(),
-                };
+            let already_panicking = std::thread::panicking();
+            let delete_error = if self.cert_context.is_null() {
+                None
+            } else {
+                let deleted = unsafe { CertDeleteCertificateFromStore(self.cert_context) };
+                self.cert_context = null_mut();
+                (deleted == 0).then(|| unsafe { GetLastError() })
+            };
 
-                loop {
-                    let found_ctx = unsafe {
-                        CertFindCertificateInStore(
-                            self.h_store,
-                            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-                            0,
-                            CERT_FIND_HASH,
-                            &hash_blob as *const _ as *const _,
-                            null_mut(),
-                        )
-                    };
-
-                    if found_ctx.is_null() {
-                        break;
-                    }
-
-                    // CertDeleteCertificateFromStore deletes the cert and frees the context
-                    unsafe {
-                        CertDeleteCertificateFromStore(found_ctx);
-                    }
-                }
-
-                unsafe {
-                    CertCloseStore(self.h_store, 0);
-                }
+            let close_error = if self.h_store.is_null() {
+                None
+            } else {
+                let closed = unsafe { CertCloseStore(self.h_store, 0) };
                 self.h_store = null_mut();
+                (closed == 0).then(|| unsafe { GetLastError() })
+            };
+
+            if let Some(error) = delete_error.or(close_error) {
+                if already_panicking {
+                    eprintln!("Failed to clean up ephemeral test CA Root store (error: {error})");
+                } else {
+                    panic!("Failed to clean up ephemeral test CA Root store (error: {error})");
+                }
             }
         }
     }
