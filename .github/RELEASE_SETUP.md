@@ -24,9 +24,13 @@ assets, and creates the matching public release in `PatchTray/PatchTray`. No
 source code is copied to the public repository.
 
 The public release contains `PatchTraySetup.exe`, the MSI,
-`PatchTraySetup.exe.sig`, `latest.json`, and `SHA256SUMS.txt`.
-`PatchTraySetup.exe` is the recommended interactive installer and the updater
-target; the MSI remains available for enterprise `msiexec /qn` deployment.
+`PatchTraySetup.exe.sig`, `latest.json`, `installer-manifest-v1.json`, its
+detached feed signature, and `SHA256SUMS.txt`. After the Phase 4 launcher freeze,
+normal release staging also downloads the checksum-pinned canonical
+`PatchTrayInstaller.exe`; it is the recommended interactive installer at
+`https://download.patchtray.io/PatchTrayInstaller.exe`. The versioned
+`PatchTraySetup.exe` remains the offline installer and updater target, and the
+MSI remains available for enterprise `msiexec /qn` deployment.
 Azure Artifact Signing Authenticode-signs the installed Tauri executable, the
 custom managed bootstrapper assembly, the MSI, the detached Burn engine, and
 the final bootstrapper. CI also verifies that every other PE in the
@@ -68,11 +72,13 @@ repository:
 | `PATCHTRAY_RELEASES_TOKEN` | Fine-grained personal access token limited to `PatchTray/PatchTray`, with repository **Contents: Read and write** permission. A GitHub App installation token with equivalent access can replace it later. |
 | `TAURI_SIGNING_PRIVATE_KEY` | Existing Tauri updater private-key content. Do not generate or commit it here. |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password for that updater key; an empty secret is valid only for an unencrypted key. |
+| `INSTALLER_FEED_SIGNING_PRIVATE_KEY` | Active installer-feed private key, available only to the `production-feed-signing` environment. It is distinct from the updater key. |
+| `INSTALLER_FEED_SIGNING_PRIVATE_KEY_PASSWORD` | Password for the active installer-feed key; an empty secret is valid only for an unencrypted key. |
 
 The automatic `GITHUB_TOKEN` belongs to the private source repository and
 cannot publish to another repository. The workflow therefore uses
 `PATCHTRAY_RELEASES_TOKEN` only for validating and creating the public release.
-It never exposes the updater private key or release token as an artifact.
+It never exposes either signing key or the release token as an artifact.
 
 **The organization move invalidates the old token.** A fine-grained token is
 issued against a single *resource owner*. `PATCHTRAY_RELEASES_TOKEN` was issued
@@ -96,7 +102,7 @@ missed rotation costs a failed tag rather than a partial release.
 
 ## Azure Artifact Signing configuration
 
-The `production-signing` environment must expose these repository/environment
+The `production-authenticode` environment must expose these repository/environment
 variables:
 
 | Name | Value |
@@ -170,6 +176,78 @@ either switch preserves the normal local one-shot build.
 
 ## Publishing
 
+### Evergreen feed authority and order
+
+Release authority is split across jobs and GitHub environments. Do not copy a
+private key or Cloudflare parent credential between them:
+
+| Environment | Sole release authority |
+| --- | --- |
+| `production-authenticode` | Azure Artifact Signing OIDC variables |
+| `production-updater-signing` | `TAURI_SIGNING_PRIVATE_KEY` and its password |
+| `production-feed-signing` | `INSTALLER_FEED_SIGNING_PRIVATE_KEY` and its password |
+| `production-downloads` | GitHub OIDC permission to request short-lived, exact-path R2 sessions |
+| `launcher-freeze` | The separately approved canonical-launcher ceremony |
+
+The normal order is Authenticode build/signing, updater signing, deterministic
+feed generation, distinct feed signing, launcher-parser acceptance, canonical
+launcher fetch/hash enforcement, immutable R2 publication, public byte
+verification, GitHub release verification, immutable promotion record, then a
+conditional stable-pointer write and a full public feed/payload verification
+through the production launcher parser. `latest.json` must still target the versioned
+`PatchTraySetup.exe`; it must never target the evergreen launcher.
+
+`publish-installer-r2-reusable.yml` obtains R2 credentials through GitHub OIDC
+from `https://release-auth.patchtray.io/v1/r2-credentials`. Credentials are
+masked, kept only in the publishing process, scoped to one bucket and exact
+paths, and expire after the bounded role TTL. Long-lived R2 credentials do not
+belong in GitHub. Immutable uploads use `If-None-Match: *`; an existing object is
+accepted only after metadata and downloaded bytes match exactly. Stable
+promotion uses the global `production-installer-stable-v1` concurrency group and
+an ETag precondition, never last-writer-wins.
+
+`workflow_dispatch` on `phase3-feed-rehearsal.yml` is the non-publishing Phase 3
+gate. It uses the immutable signed Phase 1 sentinel to produce and sign a
+production-shaped feed, validates the exact bytes with the production launcher
+parser, and retains an artifact. It has no GitHub-release or R2 mutation path.
+
+The canonical launcher record will be checked in at
+`installer/canonical-launcher-v1.json` by Phase 4. Tag-driven staging fails if
+that record is missing, malformed, or its first-party download differs in size
+or SHA-256. `infra/downloads/wrangler.jsonc` must remain
+`UNPUBLISHED_LAUNCHER_V1` until the same Phase 4 approval maps the stable route to
+the reviewed content-addressed launcher key.
+
+### Refresh, rollback, and incident runbooks
+
+- **Feed refresh:** the scheduled wrapper runs at least weekly. It downloads the
+  current content-addressed feed and bundle, repeats launcher feed, updater,
+  Authenticode, publisher, hash, size, and ProductVersion verification, changes
+  only feed timestamps/ID, signs with the active feed key, publicly verifies the
+  new pair, then conditionally promotes it. A failure leaves the current pointer
+  unchanged.
+- **Launcher freeze:** use only the manual Phase 4 freeze workflow and
+  `launcher-freeze` environment. Sign one candidate once, complete the signed VM
+  matrix on those exact bytes, upload the content-addressed object, re-download
+  every mirror, and check in its canonical record. A rejected candidate is a new
+  generation candidate; do not rebuild and reuse the identity.
+- **Rollback:** ordinary automation never promotes an equal/lower release.
+  Restoring a prior pointer requires an explicitly approved incident procedure
+  and helps only clients that have not recorded a higher version. The normal fix
+  for a distributed bad release is a strictly higher corrected version. Never
+  overwrite or delete immutable release/feed objects.
+- **Signing-key incident:** stop feed publication, preserve signed artifacts and
+  audit records, remove the active feed key from CI, and use the offline emergency
+  key only through an approved incident. Suspected updater-key compromise stops
+  all releases and requires a separately planned client trust transition.
+- **R2/broker incident:** freeze promotion, revoke all release/channel parent
+  credentials, redeploy reviewed broker code, and audit immutable objects plus
+  promotion records. Never fall back to the public Worker or a dashboard upload.
+- **Azure reactivation:** the Phase 2 implementation is complete, but signed
+  Burn/UAC/ARP qualification remains deferred while the paid subscription is
+  disabled. Re-run the signing rehearsal after Azure reports it active; open a
+  support case only if it remains disabled beyond Azure's reactivation window.
+
 Commit matching application versions, then push the stable tag to the private
 source remote:
 
@@ -205,8 +283,8 @@ The Store build must use the same split sequence as CI: `tauri build
 --no-bundle --no-sign`, then run `tauri bundle --bundles msi` with both the
 release signing overlay and the Store configuration merged in. Do not pass
 `--no-sign` to the bundle command; Tauri must run the custom signing hook after
-patching `patchtray.exe`. Submit an immutable, versioned HTTPS URL and configure
-`/quiet` as the Burn silent-install argument.
+patching `patchtray.exe`. Submit an immutable, versioned HTTPS URL and keep the
+committed Burn updater argument at `/passive`.
 
 ## Existing-install migration warning
 

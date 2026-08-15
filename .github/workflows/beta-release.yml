@@ -27,11 +27,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    name: Build signed Windows beta
+  build-authenticode:
+    name: Build Authenticode-signed Windows release
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 100
-    environment: production-signing
+    environment: production-authenticode
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
     env:
       CARGO_TERM_COLOR: always
       RELEASE_REPOSITORY: PatchTray/PatchTray
@@ -109,6 +112,7 @@ jobs:
         run: node --test scripts/release/*.test.mjs scripts/licenses/*.test.mjs
 
       - name: Validate tag and prepare release config
+        id: release
         shell: pwsh
         env:
           INPUT_VERSION: ${{ inputs.version }}
@@ -136,6 +140,8 @@ jobs:
           "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
           "TAURI_CONFIG_OVERLAY=$overlay" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       # Tauri normally compiles and bundles in one command. Split those phases
       # so Azure authentication and signing tools can be prepared before Tauri
@@ -410,33 +416,219 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed: $artifact" }
           }
 
-      - name: Sign bootstrapper for Tauri updates
+      - name: Stage Authenticode outputs
+        shell: pwsh
+        run: |
+          $msi = @(Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/msi" -Filter "*.msi" -File -Recurse)
+          if ($msi.Count -ne 1) { throw "Expected exactly one signed MSI, found $($msi.Count)." }
+          New-Item -ItemType Directory -Path "release-input/msi" -Force | Out-Null
+          Copy-Item -LiteralPath "installer/PatchTraySetup.exe" -Destination "release-input/PatchTraySetup.exe"
+          Copy-Item -LiteralPath $msi[0].FullName -Destination "release-input/msi/$($msi[0].Name)"
+
+      - name: Upload Authenticode outputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: patchtray-${{ env.RELEASE_VERSION }}-authenticode
+          path: release-input/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-updater:
+    name: Sign updater metadata
+    needs: build-authenticode
+    runs-on: windows-2025
+    timeout-minutes: 20
+    environment: production-updater-signing
+    env:
+      RELEASE_REPOSITORY: PatchTray/PatchTray
+      RELEASE_VERSION: ${{ needs.build-authenticode.outputs.version }}
+      RELEASE_TAG: ${{ needs.build-authenticode.outputs.tag }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install release dependencies
+        run: npm ci
+
+      - name: Download Authenticode outputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: patchtray-${{ env.RELEASE_VERSION }}-authenticode
+          path: release-input
+
+      - name: Sign bundle for Tauri updates
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          npm run tauri -- signer sign (Resolve-Path installer/PatchTraySetup.exe).Path
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "installer/PatchTraySetup.exe.sig")) {
+          npm run tauri -- signer sign (Resolve-Path "release-input/PatchTraySetup.exe").Path
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "release-input/PatchTraySetup.exe.sig")) {
             throw "Failed to create the Tauri updater signature."
           }
 
-      - name: Stage release assets
+      - name: Stage updater assets and unsigned installer feed
         shell: pwsh
         run: |
           node scripts/release/stage-release.mjs `
             --channel production `
             --version $env:RELEASE_VERSION `
             --tag $env:RELEASE_TAG `
-            --bundle-dir src-tauri/target/release/bundle/msi `
-            --bootstrapper installer/PatchTraySetup.exe `
+            --bundle-dir release-input/msi `
+            --bootstrapper release-input/PatchTraySetup.exe `
             --output-dir release `
             --server-url $env:GITHUB_SERVER_URL `
             --repository $env:RELEASE_REPOSITORY
 
-      # Retained for every run, so a rehearsal leaves something inspectable and
-      # a real release keeps a copy of exactly what was published.
-      - name: Upload staged assets
+          $now = [DateTime]::UtcNow
+          $published = $now.ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $expires = $now.AddDays(90).ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $productVersion = (Get-Item -LiteralPath "release-input/PatchTraySetup.exe").VersionInfo.ProductVersion
+          node scripts/release/generate-installer-feed.mjs `
+            --bundle release-input/PatchTraySetup.exe `
+            --signature release-input/PatchTraySetup.exe.sig `
+            --version $env:RELEASE_VERSION `
+            --verified-product-version $productVersion `
+            --published-at $published `
+            --expires-at $expires `
+            --output release/installer-manifest-v1.json
+
+          $latest = Get-Content -LiteralPath "release/latest.json" -Raw | ConvertFrom-Json
+          $feed = Get-Content -LiteralPath "release/installer-manifest-v1.json" -Raw | ConvertFrom-Json
+          if ($latest.platforms.'windows-x86_64'.signature -cne $feed.payload.updater_signature -or
+              -not $latest.platforms.'windows-x86_64'.url.EndsWith('/PatchTraySetup.exe')) {
+            throw "latest.json and installer feed do not identify the same Burn bundle."
+          }
+
+      - name: Upload updater-signed release inputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: patchtray-${{ env.RELEASE_VERSION }}-updater-signed
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-feed:
+    name: Sign installer feed
+    needs: [build-authenticode, sign-updater]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    environment: production-feed-signing
+    env:
+      RELEASE_VERSION: ${{ needs.build-authenticode.outputs.version }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install release dependencies
+        run: npm ci
+
+      - name: Download updater-signed inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: patchtray-${{ env.RELEASE_VERSION }}-updater-signed
+          path: release
+
+      - name: Sign exact installer feed bytes
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.INSTALLER_FEED_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.INSTALLER_FEED_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npm run tauri -- signer sign (Resolve-Path "release/installer-manifest-v1.json").Path
+          if ($LASTEXITCODE -ne 0) { throw "Installer feed signing failed." }
+          Move-Item -LiteralPath "release/installer-manifest-v1.json.sig" -Destination "$env:RUNNER_TEMP/feed-signature.tauri"
+          node scripts/release/decode-feed-signature.mjs `
+            --input "$env:RUNNER_TEMP/feed-signature.tauri" `
+            --output "release/installer-manifest-v1.json.sig"
+          node scripts/release/write-checksums.mjs --directory release
+
+      - name: Upload fully signed release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: patchtray-${{ env.RELEASE_VERSION }}-signed
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+  stage-release:
+    name: Validate and stage signed release
+    needs: [build-authenticode, sign-feed]
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      RELEASE_VERSION: ${{ needs.build-authenticode.outputs.version }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Set up launcher Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # pinned stable snapshot
+        with:
+          toolchain: 1.95.0
+
+      - name: Install release dependencies
+        run: npm ci
+
+      - name: Download fully signed release
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: patchtray-${{ env.RELEASE_VERSION }}-signed
+          path: release
+
+      - name: Validate exact feed with the production launcher parser
+        shell: pwsh
+        working-directory: installer/launcher
+        run: |
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          cargo run `
+            --locked `
+            -p patchtray-installer `
+            --example validate_feed `
+            -- ../../release/installer-manifest-v1.json ../../release/installer-manifest-v1.json.sig $now
+
+      - name: Fetch checksum-pinned canonical launcher
+        if: ${{ github.event_name == 'push' }}
+        run: >-
+          node scripts/release/fetch-canonical-launcher.mjs
+          --record installer/canonical-launcher-v1.json
+          --output release/PatchTrayInstaller.exe
+
+      - name: Generate immutable release record
+        shell: pwsh
+        run: |
+          $msi = @(Get-ChildItem -LiteralPath "release" -Filter "*.msi" -File)
+          if ($msi.Count -ne 1) { throw "Expected exactly one staged MSI, found $($msi.Count)." }
+          node scripts/release/generate-release-record.mjs `
+            --version $env:RELEASE_VERSION `
+            --bundle release/PatchTraySetup.exe `
+            --updater-signature release/PatchTraySetup.exe.sig `
+            --msi $msi[0].FullName `
+            --feed release/installer-manifest-v1.json `
+            --github-run-id $env:GITHUB_RUN_ID `
+            --github-run-attempt $env:GITHUB_RUN_ATTEMPT `
+            --output release/release-record.json
+          node scripts/release/write-checksums.mjs --directory release
+
+      - name: Upload final staged release
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: patchtray-${{ env.RELEASE_VERSION }}-staged
@@ -444,27 +636,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # Publishing is gated on the event, not on an input: a workflow_dispatch
-      # run can never create a release, however it is configured.
-      - name: Create public GitHub release
-        if: ${{ github.event_name == 'push' }}
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.PATCHTRAY_RELEASES_TOKEN }}
-        run: |
-          $assets = @(Get-ChildItem -LiteralPath "release" -File | ForEach-Object { $_.FullName })
-
-          # Single-quoted here-string: the backtick is PowerShell's escape
-          # character, so an interpolating @"..."@ silently strips the markdown
-          # code formatting instead of emitting it.
-          $notes = @'
-          Digitally signed Windows beta build.
-
-          **Download `PatchTraySetup.exe`** — the recommended installer.
-          The `.msi` is published for enterprise deployment (`msiexec /qn`).
-          '@
-          gh release create $env:RELEASE_TAG @assets `
-            --repo $env:RELEASE_REPOSITORY `
-            --title "PatchTray $env:RELEASE_TAG (Beta)" `
-            --notes $notes `
-            --latest
+  publish:
+    name: Publish or rehearse immutable release
+    needs: [build-authenticode, stage-release]
+    uses: ./.github/workflows/publish-installer-r2-reusable.yml
+    with:
+      version: ${{ needs.build-authenticode.outputs.version }}
+      tag: ${{ needs.build-authenticode.outputs.tag }}
+      artifact-name: patchtray-${{ needs.build-authenticode.outputs.version }}-staged
+      publish: ${{ github.event_name == 'push' }}
+    secrets:
+      release-token: ${{ secrets.PATCHTRAY_RELEASES_TOKEN }}

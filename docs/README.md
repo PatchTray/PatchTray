@@ -32,7 +32,7 @@ document or automated test.
 ## Installer and release
 
 - [`evergreen-online-installer-spec.md`](evergreen-online-installer-spec.md) —
-  proposed immutable browser-facing launcher, signed-feed and payload trust
+  canonical immutable browser-facing launcher, signed-feed and payload trust
   model, Cloudflare R2/Worker delivery, direct CI publication, migration, and
   production acceptance contract.
 - [`burn-bootstrapper-installer-plan.md`](burn-bootstrapper-installer-plan.md) —

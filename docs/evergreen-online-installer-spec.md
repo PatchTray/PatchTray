@@ -2571,6 +2571,23 @@ boundary.
 **Gate:** local and VM runs match direct Burn behavior from the consent screen
 onward.
 
+#### Phase 2 qualification record (2026-08-15)
+
+- Implementation is complete at `46af69e`: native Win32/DPI progress and error
+  UI, Cancel/Retry/Close, single-instance activation, and the argument-free Burn
+  handoff are covered by the launcher suite. Local verification passed 275 tests
+  with two intentional environmental tests ignored, and launcher CI run
+  `31913108328` passed.
+- Live signed Burn/UAC/ARP qualification is deferred only by the disabled Azure
+  subscription. The Artifact Signing account/profile and profile-scoped signer
+  role remain valid, but rehearsal run `31913226398` received HTTP 403 at the
+  signing step. The related invoice is paid with no balance due; Azure documents
+  that reactivation can take up to 24 hours.
+- Recheck condition: after Azure reports the subscription active, rerun the
+  signing rehearsal and complete the consent-screen-onward VM matrix before the
+  Phase 4 signed-production acceptance gate. No support case is required unless
+  the subscription remains disabled after that reactivation window.
+
 ### Phase 3 — Feed and release automation
 
 Add:

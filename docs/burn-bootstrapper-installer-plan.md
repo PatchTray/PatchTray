@@ -1,5 +1,13 @@
 # Burn Bootstrapper Installer Plan
 
+> **Current authority:**
+> [`evergreen-online-installer-spec.md`](evergreen-online-installer-spec.md)
+> supersedes this historical plan for public download naming and updater
+> arguments. `PatchTrayInstaller.exe` is the recommended online installer,
+> `PatchTraySetup.exe` remains the versioned offline/OTA payload,
+> `latest.json` continues to target that bundle, and the committed updater
+> argument is `/passive`.
+
 ## Objective
 
 Replace the bare Tauri MSI as the primary download with a branded, fully custom-rendered installer, without giving up any MSI capability: transactional rollback, Add/Remove Programs registration, repair, major-upgrade detection, and silent `msiexec /qn` deployment.

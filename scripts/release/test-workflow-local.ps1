@@ -43,7 +43,14 @@ if (-not (Test-Path -LiteralPath $actionlintPath -PathType Leaf)) {
 Push-Location $repoRoot
 try {
     Write-Host "Linting GitHub Actions workflow..."
-    & $actionlintPath ".github/workflows/beta-release.yml"
+    $releaseWorkflows = @(
+        ".github/workflows/beta-release.yml",
+        ".github/workflows/phase3-feed-rehearsal.yml",
+        ".github/workflows/publish-installer-r2-reusable.yml",
+        ".github/workflows/refresh-installer-feed.yml",
+        ".github/workflows/refresh-installer-feed-reusable.yml"
+    )
+    & $actionlintPath @releaseWorkflows
     if ($LASTEXITCODE -ne 0) {
         throw "actionlint failed with exit code $LASTEXITCODE."
     }
