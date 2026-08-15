@@ -214,7 +214,7 @@ jobs:
 
       - name: Workspace core and codegen tests
         working-directory: installer/launcher
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked -- --test-threads=1
 
       - name: Production and harness cargo check
         working-directory: installer/launcher
