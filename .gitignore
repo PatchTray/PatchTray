@@ -10,6 +10,7 @@ dist-ssr/
 # Local CMake tree for the native test suite:
 # cmake -S src-cpp -B build-tests -DPATCHTRAY_BUILD_TESTS=ON
 build-tests/
+installer/launcher/target/
 
 # Local release/signing secrets. Keep private keys in this dedicated directory.
 .signing/**/*.key

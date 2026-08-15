@@ -1,0 +1,16 @@
+[package]
+name = "patchtray-installer-signed-sentinel"
+version = "0.5.6"
+edition = "2021"
+rust-version = "1.95.0"
+publish = false
+
+[lib]
+name = "patchtray_installer_signed_sentinel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "PatchTrayLauncherSentinel"
+path = "src/main.rs"
+
+[dependencies]

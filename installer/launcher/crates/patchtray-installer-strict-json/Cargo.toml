@@ -1,0 +1,10 @@
+[package]
+name = "patchtray-installer-strict-json"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95.0"
+publish = false
+
+[dependencies]
+serde = { version = "=1.0.228", default-features = false, features = ["alloc"] }
+serde_json = { version = "=1.0.150", default-features = false, features = ["alloc"] }

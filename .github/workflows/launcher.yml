@@ -1,0 +1,388 @@
+name: Launcher CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: launcher-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-changes:
+    name: Detect launcher changes
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 10
+    outputs:
+      relevant: ${{ steps.filter.outputs.relevant }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Check changed files
+        id: filter
+        shell: pwsh
+        run: |
+          $event = "${{ github.event_name }}"
+          $before = "${{ github.event.before }}"
+          $baseSha = "${{ github.event.pull_request.base.sha }}"
+          $headSha = "${{ github.sha }}"
+
+          Write-Host "Event: $event"
+          Write-Host "Head SHA: $headSha"
+
+          $changedFiles = @()
+          $gitSuccess = $false
+
+          try {
+            if ($event -eq 'pull_request' -and -not [string]::IsNullOrWhiteSpace($baseSha)) {
+              Write-Host "Evaluating PR diff against base SHA: $baseSha"
+              $changedFiles = @(git diff --name-only "$baseSha" "$headSha")
+              if ($LASTEXITCODE -eq 0) { $gitSuccess = $true }
+            } elseif (-not [string]::IsNullOrWhiteSpace($before) -and $before -ne '0000000000000000000000000000000000000000') {
+              Write-Host "Evaluating push diff between $before and $headSha"
+              $changedFiles = @(git diff --name-only "$before" "$headSha")
+              if ($LASTEXITCODE -eq 0) { $gitSuccess = $true }
+            } else {
+              Write-Host "No valid base/before SHA found; checking HEAD commit diff-tree"
+              $changedFiles = @(git diff-tree --no-commit-id --name-only -r "$headSha")
+              if ($LASTEXITCODE -eq 0) { $gitSuccess = $true }
+            }
+          } catch {
+            Write-Host "Git diff exception: $_"
+            $gitSuccess = $false
+          }
+
+          if (-not $gitSuccess -or $changedFiles.Count -eq 0) {
+            Write-Host "Git change detection failed or produced unusable output; failing closed to relevant=true"
+            "relevant=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+
+          $patterns = @(
+            '^installer/',
+            '^docs/evergreen-online-installer-spec\.md',
+            '^scripts/licenses/',
+            '^\.github/workflows/launcher\.yml',
+            '^src-tauri/tauri\.conf\.json',
+            '^THIRD_PARTY_NOTICES\.txt',
+            '^src/data/licenses\.'
+          )
+
+          $isRelevant = $false
+          foreach ($file in $changedFiles) {
+            foreach ($pattern in $patterns) {
+              if ($file -match $pattern) {
+                Write-Host "Matched relevant file: $file (pattern: $pattern)"
+                $isRelevant = $true
+                break
+              }
+            }
+            if ($isRelevant) { break }
+          }
+
+          if ($isRelevant) {
+            Write-Host "Launcher-relevant changes detected."
+            "relevant=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "No launcher-relevant changes detected."
+            "relevant=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+  launcher-build-and-test:
+    name: Build and test launcher workspace
+    needs: [detect-changes]
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.detect-changes.outputs.relevant == 'true'
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Enable long paths for Git dependencies
+        shell: pwsh
+        run: git config --global core.longpaths true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # pinned stable snapshot
+        with:
+          toolchain: "1.95.0"
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+        with:
+          workspaces: "./installer/launcher -> target"
+          shared-key: launcher
+          cache-on-failure: true
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@41049aa56687c35e0afa74eed4f09cec4f9afabf # v2
+        with:
+          tool: cargo-about@0.9.1
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Verify Phase 0 trust keys
+        shell: pwsh
+        run: ./installer/trust-fixtures/verify-phase0-keys.ps1
+
+      - name: Run license script unit tests
+        run: node --test scripts/licenses/*.test.mjs
+
+      - name: Read-only cargo-about launcher notice check
+        run: node scripts/licenses/generate-licenses.mjs --check-launcher --require-tools
+
+      - name: Check launcher Rust formatting
+        working-directory: installer/launcher
+        run: cargo fmt --all -- --check
+
+      - name: Verify launcher workspace metadata topology
+        working-directory: installer/launcher
+        shell: pwsh
+        run: |
+          $metaJson = cargo metadata --locked --filter-platform x86_64-pc-windows-msvc --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with exit code $LASTEXITCODE" }
+          $meta = $metaJson | ConvertFrom-Json
+
+          # 1. Assert workspace default members contains ONLY patchtray-installer
+          $defaultMembers = @($meta.workspace_default_members)
+          if ($defaultMembers.Count -ne 1) {
+            throw "Expected exactly 1 default workspace member, found $($defaultMembers.Count): $($defaultMembers -join ', ')"
+          }
+          $defaultMemberId = $defaultMembers[0]
+          $defaultPkg = $meta.packages | Where-Object { $_.id -eq $defaultMemberId }
+          if (-not $defaultPkg -or $defaultPkg.name -ne 'patchtray-installer') {
+            throw "Expected default member 'patchtray-installer', found '$($defaultPkg.name)' (ID: $defaultMemberId)"
+          }
+          Write-Host "  [PASS] Workspace default member is solely 'patchtray-installer'"
+
+          # 2. Assert production dependency closure has no normal dependency on either harness
+          $nodes = @{}
+          foreach ($n in $meta.resolve.nodes) {
+            $nodes[$n.id] = $n
+          }
+          $visited = [System.Collections.Generic.HashSet[string]]::new()
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          $queue.Enqueue($defaultPkg.id)
+          [void]$visited.Add($defaultPkg.id)
+
+          while ($queue.Count -gt 0) {
+            $currId = $queue.Dequeue()
+            $currNode = $nodes[$currId]
+            if (-not $currNode -or -not $currNode.deps) { continue }
+            foreach ($dep in $currNode.deps) {
+              $isNormal = $dep.dep_kinds | Where-Object { $null -eq $_.kind }
+              if ($isNormal) {
+                if ($visited.Add($dep.pkg)) {
+                  $queue.Enqueue($dep.pkg)
+                }
+              }
+            }
+          }
+
+          $pkgById = @{}
+          foreach ($p in $meta.packages) { $pkgById[$p.id] = $p }
+          foreach ($vId in $visited) {
+            $p = $pkgById[$vId]
+            if ($p.name -match 'harness' -or $p.name -eq 'patchtray-installer-signed-sentinel') {
+              throw "Forbidden test or sentinel package in production closure: $($p.name)"
+            }
+          }
+          Write-Host "  [PASS] Production closure is isolated from test harnesses and the signed sentinel"
+
+      - name: Workspace core and codegen tests
+        working-directory: installer/launcher
+        run: cargo test --workspace --locked
+
+      - name: Production and harness cargo check
+        working-directory: installer/launcher
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Build production release binary
+        working-directory: installer/launcher
+        run: cargo build --release --locked -p patchtray-installer --bin PatchTrayInstaller --target x86_64-pc-windows-msvc
+
+      - name: Verify Launcher PE properties and security flags
+        shell: pwsh
+        run: ./installer/launcher/scripts/verify-launcher-pe.ps1 -ExecutablePath installer/launcher/target/x86_64-pc-windows-msvc/release/PatchTrayInstaller.exe
+
+      - name: Verify launcher CLI exit contract
+        shell: pwsh
+        run: |
+          $exe = "installer/launcher/target/x86_64-pc-windows-msvc/release/PatchTrayInstaller.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Executable not found at $exe" }
+
+          # Note: Bare execution performs live production feed acquisition and is covered by unit/harness tests (not run bare in CI).
+
+          # 1. Exact --help -> 0
+          $p1 = Start-Process $exe -ArgumentList "--help" -NoNewWindow -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "--help expected exit code 0, got $($p1.ExitCode)" }
+          Write-Host "  [PASS] --help exit code: 0"
+
+          # 2. Exact --version -> 0
+          $p2 = Start-Process $exe -ArgumentList "--version" -NoNewWindow -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "--version expected exit code 0, got $($p2.ExitCode)" }
+          Write-Host "  [PASS] --version exit code: 0"
+
+          # 3. Short alias -h -> 2
+          $p3 = Start-Process $exe -ArgumentList "-h" -NoNewWindow -Wait -PassThru
+          if ($p3.ExitCode -ne 2) { throw "-h expected exit code 2, got $($p3.ExitCode)" }
+          Write-Host "  [PASS] -h alias exit code: 2"
+
+          # 4. Short alias -v -> 2
+          $p4 = Start-Process $exe -ArgumentList "-v" -NoNewWindow -Wait -PassThru
+          if ($p4.ExitCode -ne 2) { throw "-v alias exit code 2, got $($p4.ExitCode)" }
+          Write-Host "  [PASS] -v alias exit code: 2"
+
+          # 5. Unknown argument -> 2
+          $p5 = Start-Process $exe -ArgumentList "--unknown-flag" -NoNewWindow -Wait -PassThru
+          if ($p5.ExitCode -ne 2) { throw "--unknown-flag expected exit code 2, got $($p5.ExitCode)" }
+          Write-Host "  [PASS] --unknown-flag exit code: 2"
+
+  launcher-disposable-environmental:
+    name: Disposable environmental WinHTTP TLS tests
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # pinned stable snapshot
+        with:
+          toolchain: "1.95.0"
+          targets: x86_64-pc-windows-msvc
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+        with:
+          workspaces: "./installer/launcher -> target"
+          shared-key: launcher
+          cache-on-failure: true
+
+      - name: Download historical production release fixtures
+        shell: pwsh
+        run: |
+          $fixtureDir = Join-Path $env:RUNNER_TEMP "signed-fixtures"
+          New-Item -ItemType Directory -Path $fixtureDir -Force | Out-Null
+
+          $assets = @(
+            @{
+              Name = "PatchTraySetup-v0.5.4.exe"
+              Uri = "https://github.com/PatchTray/PatchTray/releases/download/v0.5.4/PatchTraySetup.exe"
+              ExpectedSha256 = "bee598059d8287a3dce1b5568ce0b16065737f104b901cc4608cc6dd90aeb883"
+            },
+            @{
+              Name = "PatchTraySetup-v0.5.4.exe.sig"
+              Uri = "https://github.com/PatchTray/PatchTray/releases/download/v0.5.4/PatchTraySetup.exe.sig"
+              ExpectedSha256 = "302b57d323496fae4d15e6396ac3ced8639aca0630f635ca6047311d561b4d6a"
+            },
+            @{
+              Name = "PatchTraySetup-v0.5.5.exe"
+              Uri = "https://github.com/PatchTray/PatchTray/releases/download/v0.5.5/PatchTraySetup.exe"
+              ExpectedSha256 = "b1237d96e0e033c96208f110be66bc2158918c71ac658e89e74c5977d263bdb7"
+            },
+            @{
+              Name = "PatchTraySetup-v0.5.5.exe.sig"
+              Uri = "https://github.com/PatchTray/PatchTray/releases/download/v0.5.5/PatchTraySetup.exe.sig"
+              ExpectedSha256 = "d3c1b4233165d1707bef3d466c3c874d424d8759c864739bcb39276dc6cc5a0f"
+            }
+          )
+
+          foreach ($asset in $assets) {
+            $destPath = Join-Path $fixtureDir $asset.Name
+            Write-Host "Downloading $($asset.Uri) -> $destPath"
+            Invoke-WebRequest -Uri $asset.Uri -OutFile $destPath
+            $actualHash = (Get-FileHash -Path $destPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $asset.ExpectedSha256.ToLowerInvariant()) {
+              throw "SHA256 mismatch for $($asset.Name): expected $($asset.ExpectedSha256), got $actualHash"
+            }
+            Write-Host "  [PASS] Verified SHA256 for $($asset.Name): $actualHash"
+          }
+
+          "PATCHTRAY_SIGNED_FIXTURE_DIR=$fixtureDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Run environmental and historical trust tests
+        working-directory: installer/launcher
+        run: cargo test -p patchtray-installer-protocol-harness -- --ignored --test-threads=1
+
+  launcher-gate:
+    name: Launcher Gate
+    needs: [detect-changes, launcher-build-and-test, launcher-disposable-environmental]
+    if: always()
+    runs-on: blacksmith-4vcpu-windows-2025
+    steps:
+      - name: Evaluate launcher gate status
+        shell: pwsh
+        run: |
+          $eventName = "${{ github.event_name }}"
+          $relevant = "${{ needs.detect-changes.outputs.relevant }}"
+          $ciResult = "${{ needs.launcher-build-and-test.result }}"
+          $envResult = "${{ needs.launcher-disposable-environmental.result }}"
+
+          Write-Host "Event: $eventName"
+          Write-Host "detect-changes relevant: $relevant"
+          Write-Host "launcher-build-and-test result: $ciResult"
+          Write-Host "launcher-disposable-environmental result: $envResult"
+
+          $isQualification = ($eventName -eq 'schedule' -or $eventName -eq 'workflow_dispatch')
+
+          if ($isQualification) {
+            Write-Host "Evaluating qualification run ($eventName): requiring build-and-test and environmental success."
+            if ($ciResult -ne 'success') {
+              Write-Error "Launcher build and test did not succeed (result: '$ciResult')."
+              exit 1
+            }
+            if ($envResult -ne 'success') {
+              Write-Error "Launcher disposable environmental tests did not succeed (result: '$envResult')."
+              exit 1
+            }
+            Write-Host "Launcher qualification CI passed successfully."
+            exit 0
+          }
+
+          if ($relevant -eq 'false') {
+            Write-Host "Launcher checks skipped (no launcher-relevant files modified on $eventName)."
+            exit 0
+          }
+
+          if ($relevant -eq 'true') {
+            if ($ciResult -ne 'success') {
+              Write-Error "Launcher build and test failed or was cancelled (result: '$ciResult')."
+              exit 1
+            }
+            if ($envResult -ne 'skipped' -and $envResult -ne 'success') {
+              Write-Error "Launcher environmental tests failed (result: '$envResult')."
+              exit 1
+            }
+            Write-Host "Launcher CI passed successfully."
+            exit 0
+          }
+
+          Write-Error "Unknown or unhandled change detection output (relevant: '$relevant'). Failing closed."
+          exit 1

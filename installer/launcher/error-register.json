@@ -1,0 +1,401 @@
+{
+  "schemaVersion": 1,
+  "errors": [
+    {
+      "id": "PTI-001",
+      "name": "INVALID_COMMAND_ARGUMENTS",
+      "category": "CLI",
+      "disposition": "fatal",
+      "exitCode": 2,
+      "description": "Invalid or unrecognized command-line arguments provided.",
+      "recoveryGuidance": "Run with --help to view supported arguments."
+    },
+    {
+      "id": "PTI-101",
+      "name": "FEED_NETWORK_CONNECT_FAILED",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 20,
+      "description": "Failed to connect to the installer update feed server.",
+      "recoveryGuidance": "Check your internet connection and retry, or download the installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-102",
+      "name": "FEED_HTTP_STATUS_UNSUCCESSFUL",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 20,
+      "description": "Installer feed server returned an unsuccessful HTTP status code.",
+      "recoveryGuidance": "Retry later or download the installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-103",
+      "name": "FEED_MANIFEST_SCHEMA_INVALID",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "Installer feed manifest is malformed or failed schema validation.",
+      "recoveryGuidance": "Download the verified offline installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-104",
+      "name": "FEED_SIGNATURE_VERIFICATION_FAILED",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "Installer feed digital signature could not be verified against compiled keys.",
+      "recoveryGuidance": "Download the verified offline installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-105",
+      "name": "FEED_MANIFEST_STALE",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "Installer feed manifest timestamp is stale or expired.",
+      "recoveryGuidance": "Check system clock settings and retry, or download the installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-106",
+      "name": "FEED_CLOCK_SKEW_DETECTED",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "System clock indicates potential time rollback or excessive clock skew.",
+      "recoveryGuidance": "Verify system time and date settings, then retry."
+    },
+    {
+      "id": "PTI-107",
+      "name": "FEED_POLICY_UNAPPROVED_VERSION",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "Installer feed contains an unapproved version or URL policy violation.",
+      "recoveryGuidance": "Download the verified installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-108",
+      "name": "FEED_ID_HEADER_INVALID",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "Installer feed response missing or malformed X-PatchTray-Feed-Id header syntax.",
+      "recoveryGuidance": "Retry or download the installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-109",
+      "name": "FEED_SIGNATURE_ENVELOPE_INVALID",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "Installer feed digital signature envelope format is malformed or invalid.",
+      "recoveryGuidance": "Download the verified offline installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-110",
+      "name": "FEED_ROLLBACK_DETECTED",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "Installer feed payload version is lower than the highest previously verified version.",
+      "recoveryGuidance": "Download the latest verified installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-111",
+      "name": "FEED_ID_HASH_MISMATCH",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "Installer feed manifest checksum does not match X-PatchTray-Feed-Id header.",
+      "recoveryGuidance": "Retry or download the installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-112",
+      "name": "FEED_REDIRECT_POLICY_VIOLATION",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "Feed request redirect policy violation, loop, or maximum hop limit exceeded.",
+      "recoveryGuidance": "Download the verified installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-113",
+      "name": "FEED_CONTENT_ENCODING_UNSUPPORTED",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "Installer feed server returned an unsupported Content-Encoding.",
+      "recoveryGuidance": "Download the verified installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-114",
+      "name": "ROLLBACK_STATE_MALFORMED",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 21,
+      "description": "Rollback version history in registry contains invalid schema or malformed version data.",
+      "recoveryGuidance": "Download the latest verified installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-115",
+      "name": "FEED_TRANSPORT_CONFIG_FAILED",
+      "category": "Feed",
+      "disposition": "fatal",
+      "exitCode": 20,
+      "description": "Feed WinHTTP transport option or header configuration failed.",
+      "recoveryGuidance": "Download the verified offline installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-201",
+      "name": "PAYLOAD_NETWORK_DOWNLOAD_FAILED",
+      "category": "Payload",
+      "disposition": "fatal",
+      "exitCode": 22,
+      "description": "Failed to download installer payload bundle from server.",
+      "recoveryGuidance": "Check your internet connection and retry."
+    },
+    {
+      "id": "PTI-202",
+      "name": "PAYLOAD_STORAGE_WRITE_FAILED",
+      "category": "Payload",
+      "disposition": "fatal",
+      "exitCode": 22,
+      "description": "Failed to write payload to secure temporary storage.",
+      "recoveryGuidance": "Ensure sufficient free disk space and write permissions, then retry."
+    },
+    {
+      "id": "PTI-203",
+      "name": "PAYLOAD_SIZE_MISMATCH",
+      "category": "Payload",
+      "disposition": "fatal",
+      "exitCode": 23,
+      "description": "Downloaded payload size does not match feed manifest specification.",
+      "recoveryGuidance": "Retry download or visit https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-204",
+      "name": "PAYLOAD_HASH_MISMATCH",
+      "category": "Payload",
+      "disposition": "fatal",
+      "exitCode": 23,
+      "description": "Downloaded payload SHA-256 hash does not match feed manifest.",
+      "recoveryGuidance": "Retry download or visit https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-205",
+      "name": "PAYLOAD_UPDATER_SIGNATURE_INVALID",
+      "category": "Payload",
+      "disposition": "fatal",
+      "exitCode": 23,
+      "description": "Payload Minisign updater signature verification failed.",
+      "recoveryGuidance": "Download the verified offline installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-206",
+      "name": "PAYLOAD_APP_VERSION_UNSUPPORTED",
+      "category": "Payload",
+      "disposition": "fatal",
+      "exitCode": 23,
+      "description": "Payload version is below the compiled minimum supported application floor.",
+      "recoveryGuidance": "Download the latest installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-207",
+      "name": "AUTHENTICODE_VERIFICATION_FAILED",
+      "category": "Payload",
+      "disposition": "fatal",
+      "exitCode": 24,
+      "description": "Payload Authenticode digital signature verification failed.",
+      "recoveryGuidance": "Download the verified offline installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-208",
+      "name": "PUBLISHER_IDENTITY_MISMATCH",
+      "category": "Payload",
+      "disposition": "fatal",
+      "exitCode": 24,
+      "description": "Payload certificate durable publisher identity EKU does not match policy.",
+      "recoveryGuidance": "Download the verified offline installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-209",
+      "name": "PAYLOAD_TRANSPORT_CONFIG_FAILED",
+      "category": "Payload",
+      "disposition": "fatal",
+      "exitCode": 22,
+      "description": "Payload WinHTTP transport option or header configuration failed.",
+      "recoveryGuidance": "Download the verified offline installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-301",
+      "name": "STORAGE_DACL_INIT_FAILED",
+      "category": "Filesystem",
+      "disposition": "fatal",
+      "exitCode": 22,
+      "description": "Failed to initialize secure working directory with restricted DACL permissions.",
+      "recoveryGuidance": "Ensure user profile permissions are intact, then retry."
+    },
+    {
+      "id": "PTI-302",
+      "name": "LOG_INITIALIZATION_FAILED",
+      "category": "Logging",
+      "disposition": "warning",
+      "exitCode": null,
+      "description": "Failed to initialize structured JSONL logger in local app data.",
+      "recoveryGuidance": "Logging is disabled; installer operation will continue."
+    },
+    {
+      "id": "PTI-303",
+      "name": "PROCESS_CREATION_FAILED",
+      "category": "Process",
+      "disposition": "fatal",
+      "exitCode": 26,
+      "description": "Failed to spawn verified installer bundle process.",
+      "recoveryGuidance": "Retry the operation or download the offline installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-304",
+      "name": "STORAGE_REPARSE_POINT_DETECTED",
+      "category": "Filesystem",
+      "disposition": "fatal",
+      "exitCode": 22,
+      "description": "Reparse point or symlink detected in installer storage path hierarchy.",
+      "recoveryGuidance": "Ensure installer storage directories are located on standard local NTFS volumes."
+    },
+    {
+      "id": "PTI-305",
+      "name": "DEFERRED_CLEANUP_WARNING",
+      "category": "Filesystem",
+      "disposition": "warning",
+      "exitCode": null,
+      "description": "Deferred cleanup encountered locked, mismatched, or invalid files in temporary storage.",
+      "recoveryGuidance": "Temporary files will be retried during subsequent installer launches."
+    },
+    {
+      "id": "PTI-306",
+      "name": "ROLLBACK_READ_WARNING",
+      "category": "Rollback",
+      "disposition": "warning",
+      "exitCode": null,
+      "description": "Failed to read rollback version history from system registry.",
+      "recoveryGuidance": "Installer will continue with acquisition."
+    },
+    {
+      "id": "PTI-307",
+      "name": "ROLLBACK_WRITE_WARNING",
+      "category": "Rollback",
+      "disposition": "warning",
+      "exitCode": null,
+      "description": "Failed to commit verified version record to rollback registry.",
+      "recoveryGuidance": "Installer will continue with execution."
+    },
+    {
+      "id": "PTI-308",
+      "name": "LOG_WRITE_WARNING",
+      "category": "Logging",
+      "disposition": "warning",
+      "exitCode": null,
+      "description": "Failed to append structured event line to installer log file.",
+      "recoveryGuidance": "Logging is non-fatal; installer operation will continue."
+    },
+    {
+      "id": "PTI-901",
+      "name": "UNSUPPORTED_OS_VERSION",
+      "category": "Environment",
+      "disposition": "fatal",
+      "exitCode": 25,
+      "description": "Operating system version is older than minimum supported build (Windows 10 Build 19044).",
+      "recoveryGuidance": "Upgrade to Windows 10 Version 21H2 (Build 19044) or Windows 11."
+    },
+    {
+      "id": "PTI-902",
+      "name": "UNSUPPORTED_ARCHITECTURE",
+      "category": "Environment",
+      "disposition": "fatal",
+      "exitCode": 25,
+      "description": "CPU architecture is not supported (requires x86_64).",
+      "recoveryGuidance": "Run on a 64-bit x86_64 Windows system."
+    },
+    {
+      "id": "PTI-903",
+      "name": "UNSUPPORTED_LAUNCHER_VERSION",
+      "category": "Environment",
+      "disposition": "fatal",
+      "exitCode": 25,
+      "description": "Launcher version is not supported by current trust policy.",
+      "recoveryGuidance": "Download the updated installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-904",
+      "name": "COMPILED_POLICY_INCONSISTENCY",
+      "category": "Internal",
+      "disposition": "fatal",
+      "exitCode": 30,
+      "description": "Internal compiled policy consistency check failed.",
+      "recoveryGuidance": "Download a fresh installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-905",
+      "name": "SESSION_MUTEX_ACQUISITION_FAILED",
+      "category": "Internal",
+      "disposition": "fatal",
+      "exitCode": 30,
+      "description": "Failed to create or acquire session instance mutex.",
+      "recoveryGuidance": "Close any running installer instances and retry."
+    },
+    {
+      "id": "PTI-906",
+      "name": "ATTEMPT_ID_RANDOMNESS_FAILED",
+      "category": "Internal",
+      "disposition": "fatal",
+      "exitCode": 30,
+      "description": "Failed to acquire cryptographically secure randomness from the operating system.",
+      "recoveryGuidance": "Retry the operation or verify system cryptographic service availability."
+    },
+    {
+      "id": "PTI-907",
+      "name": "FINALIZATION_MUTEX_FAILED",
+      "category": "Internal",
+      "disposition": "fatal",
+      "exitCode": 30,
+      "description": "Failed to create or acquire user-scoped finalization mutex.",
+      "recoveryGuidance": "Close any running installer instances and retry."
+    },
+    {
+      "id": "PTI-908",
+      "name": "STORAGE_RANDOMNESS_FAILED",
+      "category": "Internal",
+      "disposition": "fatal",
+      "exitCode": 30,
+      "description": "Failed to acquire cryptographically secure randomness for temporary storage directory.",
+      "recoveryGuidance": "Retry the operation or verify system cryptographic service availability."
+    },
+    {
+      "id": "PTI-909",
+      "name": "PROCESS_DLL_HARDENING_FAILED",
+      "category": "Internal",
+      "disposition": "fatal",
+      "exitCode": 30,
+      "description": "Failed to establish process-wide System32-only DLL search policy.",
+      "recoveryGuidance": "Download a fresh installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-910",
+      "name": "ACQUISITION_WORKER_FAILED",
+      "category": "Internal",
+      "disposition": "fatal",
+      "exitCode": 30,
+      "description": "Failed to start or join the synchronous acquisition worker thread.",
+      "recoveryGuidance": "Retry or download a fresh installer from https://patchtray.io/download."
+    },
+    {
+      "id": "PTI-911",
+      "name": "LAUNCHER_EXECUTABLE_HASH_FAILED",
+      "category": "Internal",
+      "disposition": "fatal",
+      "exitCode": 30,
+      "description": "Failed to compute the running launcher executable SHA-256 diagnostic.",
+      "recoveryGuidance": "Download a fresh installer from https://patchtray.io/download."
+    }
+  ]
+}

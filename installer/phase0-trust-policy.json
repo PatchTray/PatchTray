@@ -60,6 +60,20 @@
       "rotationTrigger": "New launcher generation, suspected disclosure, or completed emergency use"
     },
     {
+      "purpose": "updater-active",
+      "keyId": "ED033C690E578AE8",
+      "status": "active",
+      "generatedAt": null,
+      "importedAt": "2026-08-14T00:42:45Z",
+      "format": "tauri-minisign-v1",
+      "publicKeyFile": "installer/trust-fixtures/keys/updater-active.pub",
+      "publicKey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVEMDMzQzY5MEU1NzhBRTgKUldUb2lsY09hVHdEN1U2OUM2UEJVdnpoUzJEVytneEVNeVV1VTJwR1dCdm95bXQ5MGZodHA3YUYK",
+      "privateKeyStorage": "Protected production-updater-signing GitHub environment plus a DPAPI-encrypted operator recovery copy outside the repository",
+      "ciSecret": "TAURI_SIGNING_PRIVATE_KEY",
+      "passwordSecret": "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+      "rotationTrigger": "Planned updater trust transition or suspected disclosure"
+    },
+    {
       "purpose": "updater-recovery",
       "keyId": "C697C4189A26B73A",
       "status": "dormant-offline",

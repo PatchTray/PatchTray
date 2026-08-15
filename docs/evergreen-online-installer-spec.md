@@ -2,13 +2,13 @@
 
 **Status:** Proposed
 
-**Target:** Windows x64
+**Target:** Windows x64 (Windows 10 Version 21H2 Build 19044 or newer; ARM64 excluded for v1)
 
 **Public artifact:** `PatchTrayInstaller.exe`
 
 **Versioned install payload:** `PatchTraySetup.exe`
 
-**Last updated:** 2026-08-12
+**Last updated:** 2026-08-14
 
 ## 1. Decision
 
@@ -125,7 +125,9 @@ bundle. Store distribution remains a separate channel.
 | Delivery Worker | Read-only Cloudflare Worker that exposes the approved public URL surface and reads private R2 buckets. |
 | Updater signature | The existing Tauri/Minisign signature over the exact versioned bundle bytes. |
 | Canonical launcher | The one signed and timestamped byte sequence approved for public distribution for a launcher generation. |
-| Handoff | Successful creation of the verified versioned Burn process. It does not mean installation has completed. |
+| VerifiedPayload | The opaque, single-use, non-`Clone` capability minted at the atomic `StartingInstaller` commit point. It encapsulates the loader-compatible locked payload file handle (handle C in the identity-bearing A→B→C chain, denying future shared write/delete with DELETE access), verified payload path, and verified cryptographic identity held through `CreateProcessW`. |
+| Handoff | Successful creation of the verified versioned Burn process by consuming the `VerifiedPayload` capability. It does not mean installation has completed. |
+| Cancelling | A transient nonterminal state where user cancellation intent is registered, all controls are disabled, and the single synchronous acquisition worker drains cleanly to a safe boundary upon return or timeout of the active OS call before resource cleanup and transition to `Cancelled`. |
 
 ## 6. Architecture
 
@@ -168,12 +170,17 @@ Existing Tauri OTA updater -> versioned PatchTraySetup.exe
 The stable launcher owns only:
 
 - single-instance coordination;
-- feed download and validation;
-- payload download and cryptographic verification;
-- a small acquisition progress/error UI;
-- secure temporary storage;
-- starting the verified versioned bundle; and
+- feed download and strict validation;
+- payload acquisition, identity-bearing A→B→C handle locking, and the cryptographic capability chain;
+- a small native acquisition progress/error UI;
+- secure temporary storage and deferred cleanup of marked directories;
+- starting the verified versioned bundle through `CreateProcessW` under a canonical child environment; and
 - local diagnostic logging.
+
+Within launcher development, the implementation boundary between Phase 1 and Phase 2 is strictly defined:
+
+- **Phase 1 owns**: the real `CreateProcessW` execution boundary, the opaque typed capability chain (`VerifiedPayload`), nonvisual cancellation with worker drain bounded by configured active OS call timeouts, session-local acquisition mutex coordination, user-wide rollback finalization locking, marker file cleanup, log retention, controlled-process proof via positive sentinel control, and a real unpublished production composition.
+- **Phase 2 owns**: the accessible native Win32/DPI UI, interactive Cancel/Retry/activation wiring, and live Burn/UAC/ARP/maintenance acceptance on the full VM matrix.
 
 The versioned Burn bundle continues to own:
 
@@ -243,15 +250,20 @@ the other's name.
 
 Launcher v1 has these fixed properties:
 
-- Windows GUI subsystem executable;
-- x86-64 target;
-- `asInvoker` requested execution level;
+- Windows GUI subsystem executable (`/SUBSYSTEM:WINDOWS`);
+- x86-64 target (`x86_64-pc-windows-msvc`, Windows 10 Version 21H2 Build 19044 or newer; ARM64 excluded in v1);
+- Maximum signed executable size capped at 5,000,000 bytes (5 MB decimal);
+- `asInvoker` requested execution level in embedded manifest;
 - no compatibility setting that implicitly requests elevation;
 - no external runtime requirement;
 - no mutable sidecar configuration required to start;
 - no plugins, scripting host, WebView, or dynamic code loading;
-- one embedded PatchTray icon and native version resource;
-- one compiled launcher semantic version; and
+- one embedded PatchTray icon and native PE version resource (`1.0.0`);
+- one embedded read-only PE resource containing launcher-specific third-party notices (section 7.2);
+- linker configuration carrying `/DEPENDENTLOADFLAG:0x800` (`LOAD_LIBRARY_SEARCH_SYSTEM32`);
+- statically linked MSVC CRT (`target-feature=+crt-static`), with production builds failing if static CRT linkage is not effective;
+- production package `patchtray-installer` compiling binary `PatchTrayInstaller.exe` with zero test or harness identity;
+- one compiled launcher semantic version (`1.0.0`); and
 - compiled feed URL, public verification keys, URL policy, and publisher policy.
 
 The launcher version describes the acquisition protocol implementation, not the
@@ -259,35 +271,86 @@ PatchTray application version.
 
 ### 7.2 Implementation technology
 
-Launcher v1 will be a standalone native Rust crate under
-`installer/launcher/`, targeting `x86_64-pc-windows-msvc`. It will use Windows
-APIs for networking, process creation, signature validation, filesystem
-security, DPI, and its native window.
+Launcher v1 is implemented as an isolated Cargo workspace beneath
+`installer/launcher/`, targeting `x86_64-pc-windows-msvc`. The workspace isolates
+production binary logic from test harnesses and ensures no test-only trust hooks
+or key injection can contaminate the production target:
+
+- `patchtray-installer-codegen`: Build-time code generator and contract library.
+  It reads `installer/phase0-trust-policy.json` and `installer/launcher/error-register.json`,
+  enforces global duplicate-key rejection, canonical envelope formatting, and exact
+  purpose/status/format bindings, and emits compiled trust constants, verification tables,
+  fingerprint evidence, and the opaque generated error authority API.
+- `patchtray-installer-core`: Shared core library consuming codegen contracts, containing
+  strict JSON/envelope parsers, cryptographic verifiers, capability-chain types, the state machine,
+  Windows storage/DACL helpers, child environment allowlist logic, warning-only logging, and
+  the synchronous WinHTTP client wrapper.
+- `patchtray-installer`: The explicit production package and default workspace
+  member, compiling the canonical `PatchTrayInstaller.exe` binary (native version `1.0.0`). Production
+  freeze names this exact package, binary, and target (`x86_64-pc-windows-msvc`). It exposes no feature,
+  environment variable, registry key, or sidecar that alters trust roots or endpoints, and carries no
+  test/harness identity. It is the sole production package that imports Windows process-creation APIs
+  (`CreateProcessW`). Its entry point returns normally so Rust RAII cleanup handlers run.
+- `patchtray-installer-protocol-harness`: Separate package compiling test binaries
+  to validate WinHTTP transport, proxying, redirect policy, retry budgets,
+  chunking, and cancellation drain against local HTTPS servers.
+- `patchtray-installer-process-harness`: Separate package compiling test binaries
+  to validate the layered process gate, child environment allowlist, handle
+  inheritance denial, token inspection, and TOCTOU defenses.
 
 The launcher must not use Tauri or ship WebView2. It must not use the existing
 self-contained WPF Burn bootstrapper payload because doing so would turn the
 small acquisition launcher into another large framework bundle.
 
-Required build characteristics:
+Required build and governance characteristics:
 
-- committed `Cargo.lock`;
-- pinned direct dependency versions;
-- release profile with link-time optimization and `panic = "abort"`;
-- debug symbols excluded from the public executable but archived privately;
-- Windows GUI subsystem entry point;
-- statically linked MSVC CRT (or equivalent) so the launcher declares no VC
-  redistributable runtime dependency on the target system;
-- no network library that requires OpenSSL or a separately shipped DLL;
-- no dependency that executes build-time downloaded code outside Cargo's normal
-  locked dependency resolution; and
-- a crate tree that is inventoried by the THIRD_PARTY_NOTICES/license CI, which
-  currently generates Rust notices only for `src-tauri` and must be extended to
-  cover `installer/launcher` before launcher freeze (section 14.4).
+- **Exact toolchain**: Pinned via a launcher-scoped toolchain file
+  (`installer/launcher/rust-toolchain.toml`, pinned to Rust/Cargo 1.95.0 MSVC).
+- **Exact dependency pinning**: Pinned direct dependency versions and committed
+  `installer/launcher/Cargo.lock`.
+- **Dependency direction**: Auditability-first pure-Rust or OS-backed
+  dependencies. Use `windows-sys` wrapped behind purpose-built RAII types. Use a
+  maintained Minisign/Ed25519 verifier with a strict envelope pre-parser.
+  No Tokio or async runtime; networking executes synchronously on a single
+  acquisition worker thread.
+- **Compiler and linker flags**: Release profile with Link-Time Optimization
+  (`lto = true`), `codegen-units = 1`, `panic = "abort"`, and statically linked
+  MSVC CRT (`target-feature=+crt-static`) so the launcher declares no VC
+  redistributable runtime dependency on the target system. The production build
+  must fail if static CRT configuration is not effective. The resource compiler
+  (`rc.exe`) is pinned to an explicit reviewed Windows SDK x64 version (Windows 11
+  SDK 10.0.22621.0 x64) and records tool evidence during the build.
+- **Symbol custody**: Debug symbols (PDB) are generated from the exact link step
+  with compiler path remapping (`/remap-path-prefix`), excluded from the public
+  executable, and archived with private lifetime custody in a dedicated
+  object-locked `patchtray-symbols-private` R2 bucket (with no public Worker
+  binding; section 14.6).
+- **Provenance and reproducibility**: Build provenance generation is mandatory;
+  unsigned byte reproducibility is measured and recorded during freeze.
+- **DLL loading hardening**:
+  - Linker configuration `/DEPENDENTLOADFLAG:0x800` (`LOAD_LIBRARY_SEARCH_SYSTEM32`);
+  - Earliest entry-point invocation of `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`;
+  - Imported-DLL qualification against a clean snapshot of Windows 10 Build 19044;
+  - Any dynamic library loading uses absolute paths rooted in `%SystemRoot%\System32`;
+  - Process mitigation policy enabled where supported, with no blanket
+    `MicrosoftSignedOnly` mitigation that would break legitimate third-party
+    accessibility tools, screen readers, display drivers, or static CRT.
+- **No network runtime library dependencies**: No network library that requires
+  OpenSSL or a separately shipped DLL; WinHTTP using the operating system's
+  Schannel policy is the sole network backend.
+- **License notices**: Embed launcher-specific third-party notices as a
+  read-only PE resource, and publish an identical standalone notice asset during
+  freeze. The license tooling must produce a launcher-production-specific embedded
+  notice asset from `about.hbs` filtered for target `x86_64-pc-windows-msvc`, exact
+  package name and version, based on the exact target/package-selected normal dependency
+  graph (`cargo tree --edges normal`), avoiding test-harness feature unification,
+  using locked `cargo-about 0.9.1` with no name-only fallback, and must fail closed if
+  `cargo-about` output is partially or unparseably consumed; required CI extracts the
+  embedded `RCDATA` resource from the compiled PE and byte-compares it directly against
+  the standalone notice asset across the `installer/launcher` workspace.
 
-WinHTTP using the operating system's Schannel policy is the preferred network
-backend. `WinVerifyTrust` with `WINTRUST_ACTION_GENERIC_VERIFY_V2` is the
-required Authenticode trust decision, applied with the fixed semantics of
-section 9.4.
+`WinVerifyTrust` with `WINTRUST_ACTION_GENERIC_VERIFY_V2` is the required
+Authenticode trust decision, applied with the fixed semantics of section 9.4.
 
 ### 7.3 Immutability rules
 
@@ -424,7 +487,7 @@ Field requirements:
 | `channel` | String exactly `stable`. The consumer launcher never follows beta or prerelease feeds. |
 | `published_at` | RFC 3339 UTC timestamp ending in `Z`. |
 | `expires_at` | RFC 3339 UTC timestamp ending in `Z`, later than `published_at` and no more than 92 days later. This 92-day figure is the parser's hard maximum; the publication policy is 90 days (section 8.4). |
-| `minimum_launcher_version` | Stable semantic version. If newer than the running launcher, the launcher refuses acquisition and directs the user to the fixed PatchTray download page. |
+| `minimum_launcher_version` | Stable semantic version. If newer than the running launcher, the launcher refuses acquisition and directs the user to the fixed PatchTray download page at `https://patchtray.io/download`. |
 | `payload.architecture` | String exactly `x86_64` for launcher v1. |
 | `payload.version` | Stable semantic version with no prerelease or build component. |
 | `payload.url` | Absolute HTTPS URL satisfying the compiled URL policy. |
@@ -436,9 +499,11 @@ The parser must reject:
 
 - invalid UTF-8;
 - a byte-order mark;
-- duplicate JSON object keys at any level; a parser or pre-deserialization
-  wrapper must detect duplicates before normal deserialization because
-  last-wins deserialization is nonconforming (section 18.1);
+- duplicate JSON object keys globally at any level, using semantic validation
+  on decoded property names (rejecting duplicates even when escaped equivalents
+  such as `\u0061` versus `a` are used) across all object levels including nested
+  and unknown fields, detected via pre-deserialization checks before serde deserialization
+  because last-wins deserialization is nonconforming (section 18.1);
 - non-integer numeric encodings for integer fields;
 - missing required fields;
 - `null` in place of a required value;
@@ -448,60 +513,115 @@ The parser must reject:
 - an unknown schema version;
 - a non-stable or non-canonical semantic version;
 - unknown `architecture` or `channel` values; and
-- control characters or NULs in strings; and
+- control characters or NULs in strings (with horizontal tab `0x09` permitted only
+  within the line 3 trusted-comment body of decoded Minisign envelopes, because
+  Tauri CLI emits `timestamp:<unix>\tfile:<name>`, while horizontal tabs remain
+  forbidden in line 1 untrusted comment and base64 lines, and all other control
+  characters and NULs are rejected across all lines); and
 - `payload.updater_signature` that is empty, is not canonical standard Base64
   (strict alphabet, canonical padding, no whitespace), does not decode to valid
   UTF-8, or whose decoding is not exactly the four-line Minisign envelope with
   LF line endings, one trailing LF, no trailing data, and no larger than 8 KiB.
 
-Unknown fields may be ignored only after the exact schema version is accepted.
-They must never affect URL selection, process arguments, paths, or verification.
+Unknown schema-v1 fields are globally validated for valid JSON structure, string/numeric
+bounds, and nesting limits before they are ignored. They must never affect URL selection,
+process arguments, working directory, file paths, or verification logic.
 
-### 8.3 Feed signature
+### 8.3 Feed signature and runtime trust authority
 
 `manifest.json.sig` is a detached Minisign-compatible signature over the exact
 downloaded `manifest.json` bytes. It uses a launcher-feed signing key distinct
 from the Tauri updater payload key.
 
-Launcher v1 embeds:
+The canonical runtime trust authority for the launcher build is defined in
+`installer/phase0-trust-policy.json`. That checked-in record defines:
 
-- the active feed public key;
-- an offline emergency feed public key;
-- the accepted key identifiers; and
-- no private or symmetric key material.
+- the active feed public key and offline emergency feed public key (generated
+  during the Phase 0 key ceremony);
+- the active Tauri updater public key (which is pre-existing with unknown original
+  generation date, imported and registered at Phase 0, matching `src-tauri/tauri.conf.json`
+  byte-for-byte and sharing its exact derived key ID) and a dormant recovery updater
+  public key (generated during the Phase 0 key ceremony);
+- exact four-purpose/status/format/path bindings across purpose (`feed`, `updater`),
+  status (`active`, `emergency`, `recovery`), format (`minisign`), and canonical key bytes/paths,
+  where exact verification-key files are strictly the canonical Base64 token plus exactly one
+  trailing LF (`0x0A`) with zero trim tolerance;
+- the accepted key identifiers;
+- the minimum supported payload version floor (0.5.6); and
+- the minimum supported Windows build (19044).
 
-The active private feed key is stored in the protected `production-feed-signing` CI
-environment. The emergency private key is generated before launcher freeze,
-kept offline, and is not present in GitHub or Azure. A feed signature from
-either compiled public key is acceptable. Every accepted signature records its
-key identifier in the local log.
+A deterministic, offline build-time policy generator in `patchtray-installer-codegen`
+reads `installer/phase0-trust-policy.json` and `installer/launcher/error-register.json`,
+rejects duplicate JSON keys globally with semantic decoded-name comparison, validates exact
+four-purpose/status/format/path bindings and canonical key bytes, and emits compiled Rust constants,
+verification tables, fingerprint evidence, and the opaque registered error authority into the
+workspace packages. The generated error authority emits distinct closed types for fatal error
+codes and warning codes, ensuring warning codes cannot enter fatal error events, and binds each
+registered invariant to its mapped exit code so all process failure exits derive directly from
+generated metadata. Build scripts must never execute shell commands, access the network, or embed
+staging/custody credentials. The established Tauri updater signing secrets in GitHub Actions are
+`TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (held in the `production-updater-signing`
+CI environment). The active private feed key is stored in the protected `production-feed-signing` CI
+environment. The emergency private feed key and recovery updater private key are kept offline outside GitHub and Azure.
+
+A feed signature from either compiled feed public key is acceptable. Every accepted
+signature records its key identifier in the local log.
 
 The implementation must use a maintained Minisign/Ed25519 verifier and fixtures
-produced by the same signing CLI used in release automation. It must not
+produced by the same signing CLI used in release automation (such as Tauri CLI 2.11.4 / Minisign).
+Actual Tauri CLI 2.11.4 detached signature envelopes decode with the `ED` magic prefix
+`[0x45, 0x44]`, while the public-key format remains `Ed` `[0x45, 0x64]`. A horizontal
+tab is permitted only in the line 3 trusted-comment body because Tauri emits
+`timestamp:<unix>\tfile:<name>`; tabs remain forbidden in line 1 and Base64 lines, and
+all other control characters are rejected. Minisign and updater signature fixtures are
+fixed committed external-CLI outputs rather than byte-reproducible regeneration because
+signing timestamps and nonces vary across invocations. The implementation must not
 implement Ed25519 or the Minisign envelope format from scratch.
 
 ### 8.4 Freshness and rollback policy
 
-Launcher v1 compiles a minimum acceptable PatchTray payload version equal to
-the current stable release at launcher freeze.
+Launcher v1 compiles a minimum acceptable PatchTray payload version floor
+(0.5.6) equal to the current stable release at launcher freeze.
 
 After feed signature verification, the launcher rejects a feed when:
 
-- `payload.version` is lower than the compiled minimum;
+- `payload.version` is lower than the compiled minimum floor;
 - `payload.version` is lower than the highest successfully verified version
   recorded for this Windows user;
 - local time is more than 24 hours before `published_at`, which rejects
   substantially behind clocks while tolerating ordinary clock skew; or
 - local time is more than 24 hours after `expires_at`.
 
-The highest verified version is stored under a launcher-specific HKCU registry
-key only after the signed feed, payload signatures, and bundle version have all
-been verified. The launcher attempts that write after full verification and
-before handoff. If the write fails for access or policy reasons, the launcher
-logs a stable warning and continues the handoff; persisted rollback protection
-is explicitly best-effort for sessions where the HKCU write fails, and the
-condition is a diagnostic, never a fatal Error screen. The launcher never
-permits a command-line downgrade override.
+Rollback state is stored as append-only per-version records under the launcher
+registry key `HKCU\Software\PatchTray\Installer\v1\Versions`. The rollback evaluation
+rules are:
+
+- **Missing state**: Treated as first run; any valid signed feed at or above the
+  compiled version floor is accepted.
+- **Rollback guard and concurrency**: During initial feed evaluation (Phase B), the
+  rollback guard acquires a short synchronization lock under an internally derived
+  current-user Global mutex (`Global\PatchTrayInstaller-Finalize-<UserSID>`) and
+  re-reads the highest recorded version to enforce rollback freshness without
+  racing concurrent launcher instances.
+- **Append deferred to StartingInstaller**: Writing/appending a new version record
+  does not occur during Phase B feed evaluation; it remains strictly deferred to
+  Phase C `StartingInstaller` after all verified-candidate rechecks (updater signature,
+  WinVerifyTrust, durable EKU, and ProductVersion normalization) succeed. This prevents
+  committing a bare or unverified version before full payload verification.
+- **Access or policy read failure**: The launcher logs a diagnostic warning and
+  proceeds using the compiled floor (best effort).
+- **Malformed or unknown schema**: If the rollback registry key exists but contains
+  malformed data or an unsupported schema, the launcher fails closed.
+- **Write failure**: The launcher attempts to record the new version during the
+  final verification commit before handoff. If the write fails due to permissions
+  or policy, the launcher logs a warning and proceeds with handoff (best effort).
+- **Finalization lock**: The launcher acquires the short user-wide cross-session
+  synchronization lock during the atomic `StartingInstaller` commit point to
+  re-read the highest recorded version, commit the newly verified version record,
+  mint the `VerifiedPayload` capability, and proceed to process launch without
+  concurrent runs racing to lower state.
+
+The launcher never permits a command-line downgrade override.
 
 Feed metadata expires 90 days after publication; this is the publication
 policy, while the parser's hard maximum for `expires_at - published_at` is 92
@@ -529,7 +649,8 @@ The feed and payload requests must:
 - disable automatic redirect following or intercept each redirect before the
   next request is sent, validating every hop for HTTPS, allowlisted host,
   port, and IP policy before it is contacted;
-- follow at most five redirects per request;
+- follow at most five redirects per request, sharing a single retry budget
+  (up to two retries total) across the entire redirect chain;
 - reject HTTPS-to-HTTP redirects; and
 - resolve each contacted host through normal OS DNS and TLS validation.
 
@@ -549,6 +670,49 @@ proxy requires an authentication scheme the launcher cannot use under OS
 policy, acquisition fails with a stable network error whose recovery copy
 points to the offline installer or the local administrator.
 
+Execution and threading model:
+
+- Acquisition runs on a single dedicated, synchronous WinHTTP worker thread;
+  no Tokio or async runtime is used.
+- Semantic events are dispatched synchronously from the worker to the UI thread.
+- **Cancellation**: Immediate user intent transitions the UI state to `Cancelling`
+  and registers cancellation intent; no process launch occurs once cancellation intent
+  is registered. Cancellation intent is checked immediately after any native WinHTTP
+  call returns before error classification, ensuring user cancellation strictly supersedes
+  transport errors. The synchronous WinHTTP worker thread alone closes open WinHTTP request
+  and connection handles only after the currently active OS/WinHTTP call returns or
+  times out (subject to the configured 10s connect, 30s metadata response, or 60s payload
+  idle timeout). Open handles are never closed asynchronously or out-of-order across threads,
+  and no fixed cancellation drain duration is promised (the worker drains upon return or timeout
+  of the active call). The UI remains in `Cancelling` with all controls
+  disabled until the worker thread exits the active call, cleans up resources, and transitions
+  to `Cancelled` (exit code 10). No Retry action is permitted while the worker is draining;
+  Retry becomes available only after reaching `Error`. User cancellation strictly wins over
+  any eventual transport error encountered during drain.
+- **User Retry**: A user-initiated Retry creates a completely fresh attempt from
+  scratch, performing a new feed query, creating a new temporary directory,
+  opening fresh file handles, and generating a new capability chain. Version 1
+  does not attempt partial download resumption or byte-range patching.
+
+Transaction budgets and timeouts:
+
+- 5-minute total metadata transaction budget (covering feed manifest, feed
+  signature, and any bounded transport retries);
+- 60-minute total payload transaction budget (covering full payload acquisition
+  and any bounded transport retries);
+- 10-second TCP connection timeout;
+- 30-second metadata response timeout;
+- 60-second payload idle timeout;
+- Active native WinHTTP timeouts (connect, send, receive/idle) are dynamically
+  clamped to the remaining monotonic total transaction budget before send,
+  response receipt, availability queries, and body reads, so trickled bytes do
+  not restart the transaction budget;
+- `Retry-After` header values on HTTP 429 are accepted in either canonical delta
+  seconds or HTTP IMF-fixdate format (RFC 7231 / RFC 9110), clamped to a maximum
+  of 30 seconds;
+- maximum 500,000,000-byte (500 MB decimal) payload size in launcher v1,
+  safely below the documented 512 MB Worker Cache API limit (section 14.8).
+
 Required request behavior:
 
 - GET and HEAD only;
@@ -558,20 +722,21 @@ Required request behavior:
   whose `Content-Encoding` is not `identity` or absent, so signed byte and
   size checks are unambiguous;
 - fixed `User-Agent` containing only product and launcher version;
-- 10-second connection timeout for metadata;
-- 30-second metadata response timeout;
-- 60-second payload idle timeout;
-- maximum 500,000,000-byte (500 MB decimal) payload size in launcher v1,
-  safely below the documented 512 MB Worker Cache API limit (section 14.8);
 - no retry for signature, hash, publisher, schema, expiry, freshness, version,
   or policy failures; a feed/signature cryptographic mismatch is never treated
   as an atomic-publication race;
-- retry only for defined transient transport conditions: HTTP 429 (honoring
-  `Retry-After` when present), connection resets, transient 5xx responses, and
-  the Worker's `503` pair-consistency fault for a missing content-addressed
-  manifest or signature (section 8.1), up to two retries each;
-- bounded exponential backoff with jitter on every retry;
-- cancellation that closes outstanding WinHTTP handles promptly; and
+- transport retries (up to two retries within a single request, shared across the
+  entire redirect chain) only for defined transient transport conditions: HTTP 429
+  (honoring clamped `Retry-After`), connection resets, transient 5xx responses, and the
+  Worker's `503` pair-consistency fault for a missing content-addressed manifest or
+  signature (section 8.1);
+- bounded exponential backoff with jitter on every transport retry;
+- when querying response headers, only a confirmed header-not-found status
+  (`ERROR_WINHTTP_HEADER_NOT_FOUND`) is treated as header absence; all other header query
+  failures fail closed as transport errors; and
+- HEAD and non-200 responses are never drained into a sink; their fresh per-request
+  WinHTTP handles are closed promptly rather than performing attacker-controlled
+  body reads for connection reuse; and
 - a non-identity `Content-Encoding` treated as a size/encoding failure, never
   as a hint to decode differently.
 
@@ -587,61 +752,139 @@ and treats that condition as a size failure.
 
 ## 9. Payload acquisition and verification
 
-### 9.1 Temporary directory
+### 9.1 Temporary directory and filesystem boundaries
 
-Each run creates a cryptographically random directory beneath:
+Each run resolves `%LOCALAPPDATA%` through the Windows Known Folder API
+(`FOLDERID_LocalAppData`) and creates a cryptographically random directory beneath:
 
 ```text
 %LOCALAPPDATA%\PatchTray\Installer\Temp\<random-id>\
 ```
 
-The directory DACL grants access only to the current user SID, `SYSTEM`, and
-`Administrators`; inherited write access from broader principals is removed.
-The directory also receives a Medium mandatory-integrity label so
-low-integrity processes cannot write into it. It contains a launcher-owned
-marker file identifying it as created by launcher v1, which deferred cleanup
-requires (section 11). The payload path is fixed by the launcher as
-`PatchTraySetup.exe`. A filename from a URL or HTTP header is never used.
+Attempt correlation IDs generated for logging and diagnostics are opaque values
+generated strictly via fallible OS cryptographic RNG (`BCryptGenRandom`). If OS RNG
+fails, the launcher raises a named registered internal failure code (`PTI-9xx`).
+There is no fallback to timestamps or clocks, no `Default` trait implementation,
+and no arbitrary or unseeded constructor. Correlation IDs are explicitly distinct
+from secure temporary directory names to prevent path leakage or structural coupling.
 
-The download initially uses `PatchTraySetup.exe.part`, opened with create-new
-semantics and without shared write or delete access. The launcher computes
-SHA-256 while streaming, flushes the completed file, checks its final size,
-then atomically renames it to `PatchTraySetup.exe` within the same directory.
+Filesystem security controls:
 
-The launcher never executes a partial file.
+- **Protected DACL**: The directory DACL grants access exclusively to the current
+  user SID, `SYSTEM`, and `Administrators`; inherited write access from broader
+  principals is explicitly stripped at directory creation.
+- **Mandatory Integrity Control (MIC)**: Launcher-owned directories (`Temp/<random-id>/`,
+  `Logs/`) receive a Medium integrity label with both
+  `SYSTEM_MANDATORY_LABEL_NO_WRITE_UP` (no-write-up) and `SYSTEM_MANDATORY_LABEL_NO_READ_UP`
+  (no-read-up) before any files are created or written, preventing low-integrity
+  sandboxed processes from modifying, reading, or injecting files.
+- **Protected file descriptors**: Marker (`.pti-owner`), payload (`PatchTraySetup.exe.part`),
+  and log files receive explicit protected file descriptors and security attributes
+  before writing.
+- **No-follow retained handles**: The launcher opens and holds no-follow handles
+  (using `FILE_FLAG_OPEN_REPARSE_POINT` / refusing symlink and junction traversal)
+  to bind security checks, locked payload lifetime, and deferred cleanup.
+- **Reparse point rejection**: The launcher verifies the temporary directory and
+  all parent paths are not reparse points (symlinks or NTFS junctions) and refuses
+  to follow them.
+- **Marker file**: A launcher-owned marker file (`.pti-owner`) is written at creation,
+  identifying the directory as created by launcher v1 for deferred cleanup (section 11).
+- **Identity-bearing A→B→C handle locking**: The Windows process loader (`CreateProcessW`)
+  cannot create an executable image section while any open handle on the target file
+  possesses write desired access (`GENERIC_WRITE` / `FILE_WRITE_DATA`). To preserve an
+  unbroken identity-bearing lock without claiming a single writable download handle
+  survives through execution, the launcher employs an overlapping three-stage handle
+  sequence (`A → B → C`):
+  1. *Sink handle A (`LockedPayloadSink`)*: Opened with create-new semantics, no-follow
+     flags, `GENERIC_READ | GENERIC_WRITE | DELETE` desired access, and `FILE_SHARE_READ`
+     sharing mode (denying shared write and shared delete access to any other process).
+     Handle A is held during streaming payload download, atomic rename from
+     `PatchTraySetup.exe.part` to `PatchTraySetup.exe`, initial streaming SHA-256 digest
+     computation, and initial unique volume `FileId` capture.
+  2. *Overlapping ReOpenFile transition (`A → B → C`)*:
+     - Open handle B via `ReOpenFile` on handle A with read desired access
+       (`GENERIC_READ | SYNCHRONIZE`) and permissive sharing (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`).
+     - Close handle A, releasing write desired access while handle B maintains continuous
+       identity-bearing open file state.
+     - Open handle C via `ReOpenFile` on handle B with read and delete desired access
+       (`GENERIC_READ | DELETE | SYNCHRONIZE`) and restrictive `FILE_SHARE_READ` sharing
+       mode only (denying future shared write and shared delete).
+     - Close bridge handle B.
+     - DACL, MIC, reparse point rejection, and unique volume `FileId` checks are enforced
+       at each stage to ensure no identity change. Bridge handle B exists solely as a brief
+       in-memory transition step; arbitrary same-user medium-integrity processes, local
+       administrators, and SYSTEM are explicitly outside the threat model.
+  3. *Path-to-handle rebinding*: The final renamed payload path is bound back to handle C
+     by opening a no-follow handle for metadata and asserting identical volume `FileId`
+     and security descriptors, followed by rereading exact file size and SHA-256 hash
+     directly over handle C.
+  4. *Retained locked handle C*: Handle C has no write desired access (ensuring loader
+     compatibility), denies future shared write/delete (`FILE_SHARE_READ` sharing), retains
+     `DELETE` desired access to support disposition cleanup on failure or cancellation, and
+     is held continuously by `LockedPayload`, `VerifiedCandidate`, and `VerifiedPayload`
+     throughout Authenticode verification, PE parsing, updater signature verification,
+     rollback finalization, and `CreateProcessW`.
+- **Atomic rename**: After streaming SHA-256 computation, flush, and size verification,
+  the file is atomically renamed from `PatchTraySetup.exe.part` to `PatchTraySetup.exe`
+  within the same directory using handle A before transitioning to handle C.
 
-### 9.2 Mandatory verification order
+The launcher never executes a partial or unverified file.
 
-All of these checks must pass in order before process creation:
+**Windows-user threat boundary**: The launcher's filesystem and registry protections
+defend against hostile network actors, malformed payloads, low-integrity processes,
+and cross-process race conditions. Arbitrary medium-integrity code already running
+under the same Windows user account, local administrators, SYSTEM, and kernel
+compromise are explicitly outside the guarantee, as any process running with the
+user's token inherently possesses rights to access user-owned files and HKCU keys.
 
-1. Verify the detached feed signature.
-2. Parse and validate the feed schema and freshness policy.
-3. Validate the signed payload URL policy, size, hash syntax, and version.
-4. Download the payload into the private temporary directory.
-5. Verify exact file size against the signed manifest.
-6. Verify SHA-256 against the signed manifest using constant-time byte
-   comparison for the digest.
-7. Verify the embedded `updater_signature` over the exact payload bytes using
-   the compiled Tauri updater public-key ring.
-8. Call `WinVerifyTrust` with `WINTRUST_ACTION_GENERIC_VERIFY_V2` using the
-   fixed semantics of section 9.4, off the UI thread.
-9. Derive the signer identity from the state data returned by that accepted
-   trust decision (never by independently parsing an unverified signature) and
-   compare it with the compiled expected PatchTray publisher policy.
-10. Read and normalize the bundle's verified Windows ProductVersion, authored
-    from the Burn Bundle Version, and require its normalized stable
-    three-part semantic version to equal `payload.version`.
-11. Recheck the file's size and SHA-256 immediately before process creation.
-12. Start that exact path with no manifest-controlled arguments.
+### 9.2 Staged capability chain and verification order
 
-A failure at any step deletes the partial or completed payload when possible,
-records a local diagnostic, and does not call `CreateProcess`, `ShellExecute`,
+To prevent TOCTOU races, bypassing verification steps, or forging payload paths,
+the core architecture enforces an unforgeable, typed capability chain:
+
+1. `AuthenticatedFeed`: Produced after the detached feed signature is verified
+   against the compiled feed public-key ring, and the schema, timestamps, and
+   freshness policies pass.
+2. `ApprovedPayload`: Derived from `AuthenticatedFeed`, approving the payload HTTPS URL
+   policy, version floor, size cap, and SHA-256 hash syntax.
+3. `LockedPayload`: Produced once the payload is fully downloaded into the secure
+   temporary directory, successfully transitioned through the identity-bearing A→B→C
+   handle sequence, holding loader-compatible handle C (denying shared write/delete),
+   with the payload path rebound by FileId, and exact file size and constant-time SHA-256
+   digest verified over handle C.
+4. `VerifiedCandidate`: Produced after verifying the Tauri updater signature over the
+   locked payload mapping, executing `WinVerifyTrust` over handle C off the UI thread,
+   deriving and matching the production Artifact Signing durable identity EKU, and
+   normalizing and matching the bundle's ProductVersion.
+5. `VerifiedPayload`: An opaque, single-use, non-`Clone` capability minted at the
+   atomic `StartingInstaller` commit point. It encapsulates the loader-compatible locked
+   payload handle C (denying future shared write/delete with DELETE cleanup support),
+   the rebound verified file path, and the verified cryptographic identity held through
+   `CreateProcessW`.
+
+**Atomic StartingInstaller commit point**: Immediately prior to process launch,
+the launcher enters the `StartingInstaller` state and performs final atomic validation:
+
+- Acquires the short user-wide cross-session finalization lock;
+- Re-reads and enforces rollback freshness against the current registry state;
+- Rebinds the verified path to handle C and rechecks file size and SHA-256 over handle C;
+- Commits the append-only rollback record to HKCU (best effort);
+- Mints the single-use `VerifiedPayload` capability.
+
+**Sole process execution boundary**: Only the process module (`process.rs` in the
+production `patchtray-installer` package) may import Windows process-creation APIs
+(`CreateProcessW`). The execution function accepts solely the opaque `VerifiedPayload`
+capability, consuming it by value to guarantee that process creation cannot be
+invoked without full, unbroken verification.
+
+A failure at any step deletes the temporary directory and files when possible,
+records a local diagnostic, and halts without calling `CreateProcessW`, `ShellExecute`,
 `msiexec`, PowerShell, or a command interpreter.
 
-For step 10, the launcher accepts only a canonical `major.minor.patch` text
-form or a numeric `major.minor.patch.0` form: the fourth component must be
+For ProductVersion normalization, the launcher accepts only a canonical `major.minor.patch`
+text form or a numeric `major.minor.patch.0` form: the fourth component must be
 zero when present, and comparison uses the normalized stable three-part
-semantic version against `payload.version`. Release tooling must validate the
+semantic version against `payload.version`. Release tooling validates the
 same rule against the bundle before generating the feed (section 14.2).
 
 ### 9.3 Tauri updater signature
@@ -787,72 +1030,125 @@ Starting
               -> StartingInstaller
                   -> HandedOff
 
-Any nonterminal state -> Cancelled
-Any fallible state     -> Error -> Retry -> Checking
+Checking / Downloading / Verifying / StartingInstaller -> Cancelling -> Cancelled
+Any fallible state                                     -> Error      -> Retry -> Checking
 ```
 
-Required states and primary copy:
+Required states and user-facing behavior:
 
 | State | User-facing behavior |
 | --- | --- |
-| Starting | Create log, acquire single-instance mutex, initialize native services. |
+| Starting | Create log, acquire session-local mutex, initialize native services. |
 | Checking | “Finding the latest PatchTray installer…” with Cancel. |
 | Downloading | “Downloading PatchTray {version}…” with byte/percentage progress when total is known and Cancel. |
-| Verifying | “Verifying the installer…” with indeterminate progress; Cancel may be disabled during the final short trust call. |
-| StartingInstaller | “Opening PatchTray Setup…” |
-| HandedOff | Hide and exit after the Burn process is successfully created. |
-| Cancelled | Delete temporary data where possible and exit without starting Burn. |
-| Error | Plain-language summary, stable error ID, Retry, Close, and a fixed “offline installer” help link where relevant. |
+| Verifying | “Verifying the installer…” with indeterminate progress; Cancel may be disabled during the final trust call. |
+| StartingInstaller | “Opening PatchTray Setup…” with final atomic commit, rollback recording, and capability minting. |
+| HandedOff | Hide and exit with code 0 after the Burn process is successfully created. |
+| Cancelling | “Cancelling…” while the synchronous acquisition worker drains safely upon return or timeout of the active OS call; all user controls are disabled. |
+| Cancelled | Delete temporary data where possible and exit with code 10 without starting Burn. |
+| Error | Plain-language summary, stable error ID, Retry, Close, and a fixed help link to `https://patchtray.io/download`. |
 
-The launcher begins checking immediately when opened. The user has already
-chosen to acquire PatchTray by launching the downloaded file. Actual install
-consent remains the explicit Install action in the versioned Burn window.
+State transition rules:
+
+1. The launcher begins checking immediately when opened.
+2. User cancellation registers immediate intent, transitions to `Cancelling`, and disables
+   all user controls. The UI waits for the worker to drain upon return or timeout of the active OS
+   call before transitioning to `Cancelled` (code 10); no launch occurs once cancellation intent
+   is registered.
+3. Retry is strictly prohibited while in `Cancelling` or during worker drain.
+4. Retry from `Error` resets the attempt completely and transitions to `Checking`.
 
 ### 10.3 Errors
 
 UI errors never expose stack traces, certificate blobs, private paths belonging
 to other users, proxy credentials, full signatures, or raw HTTP response bodies.
-They include a stable ID that maps to detailed local logs.
+They include a stable ID that maps to detailed local logs. Diagnostics attached
+to errors and log records must use a bounded sanitized/redacted type with UTF-8-boundary-safe
+truncation; raw arbitrary or unbounded strings cannot enter `LauncherError` or public error
+types.
+
+The authoritative catalogue of all error codes is maintained in a schema-versioned
+JSON register (`installer/launcher/error-register.json`). The error authority is an
+opaque generated registered code and metadata API emitted by `patchtray-installer-codegen`.
+The generator emits distinct closed types for fatal error codes (`FatalErrorCode`) and
+warning codes (`WarningCode`), making it impossible in the type system for a warning code
+to be emitted in a fatal event/error. All process failure exits are derived directly from
+generated register metadata rather than a parallel manual exit code map. No arbitrary public
+error IDs, messages, or exit code mappings can be constructed in code. Logging initialization
+is strictly warning-only (nonfatal) and does not prevent acquisition or installer handoff. Each
+register entry defines exactly one external invariant, recovery guidance, and mapped exit code:
 
 | ID range | Category |
 | --- | --- |
+| `PTI-0xx` | Command-line parsing, CLI usage, version display, or argument validation failure. |
 | `PTI-1xx` | Feed network, schema, signature, clock, or freshness failure. |
 | `PTI-2xx` | Payload download, size, hash, updater signature, Authenticode, publisher, or version failure. |
 | `PTI-3xx` | Filesystem, process creation, or handoff failure. |
-| `PTI-9xx` | Enumerated internal invariants and platform failures only. Every `PTI-9xx` code is a named invariant in the central error-ID register; `PTI-9xx` is not a catch-all for unclassified failures. |
+| `PTI-9xx` | Enumerated internal invariants and platform failures only. Every `PTI-9xx` code is a named invariant in `installer/launcher/error-register.json`; `PTI-9xx` has no generic catch-all or temporary implementation ID. |
 
-Every error ID is unique and stable across launcher builds and is documented
-once in a checked-in, centrally owned error-ID register that maps each ID to
-its invariant, recovery guidance, and log detail. New failures receive new
-IDs; existing IDs never change meaning.
+Every error ID is unique and stable across launcher builds. New failures receive new
+IDs; existing IDs never change meaning. Raw exception causes, OS error codes, and
+HRESULT values are recorded only in redacted JSONL local logs (section 13).
 
 Security failures must not recommend bypassing Windows protection. Recovery
-copy says to retry or download the signed offline installer from the fixed
-PatchTray download page. It never instructs the user to disable SmartScreen,
+copy directs the user to retry or download the signed offline installer from
+`https://patchtray.io/download`. It never instructs the user to disable SmartScreen,
 Defender, Smart App Control, certificate checking, or TLS validation.
 
 ### 10.4 Single instance
 
 Only one launcher v1 acquisition may run per interactive logon session. A named
-`Local\` mutex enforces this; because a `Local\` mutex is session-scoped, the
-guarantee is one acquisition per interactive logon session, not per machine or
-per user across sessions. Starting a second copy activates the existing
-launcher window and exits with the dedicated success code 11 (section 12)
-without starting another download.
+`Local\` mutex enforces this session-local acquisition boundary; because a `Local\`
+mutex is session-scoped, the guarantee is one acquisition per interactive logon session,
+not per machine or per user across sessions. Starting a second copy activates the existing
+launcher window and exits with the dedicated success code 11 (section 12) without starting
+another download.
 
-This mutex is separate from the PatchTray app's single-instance mechanism and
+This session-local acquisition mutex is distinct from the user-wide cross-session rollback
+finalization lock (section 8.4) and the PatchTray app's single-instance mechanism, and it
 must not block the versioned Burn process.
 
-## 11. Burn handoff
+## 11. Burn handoff and process creation
 
-After all verification succeeds, the launcher calls `CreateProcessW` with:
+After all verification succeeds, the launcher transitions to `StartingInstaller`,
+commits rollback state under the finalization lock, and consumes the single-use
+`VerifiedPayload` capability to call `CreateProcessW`.
 
-- `lpApplicationName` set to the fully qualified verified payload path;
-- a correctly quoted command line containing only that executable path;
-- no feed-derived or URL-derived arguments;
-- handle inheritance disabled;
-- working directory set to the private payload directory; and
-- the current unelevated user token.
+### 11.1 Canonical child environment allowlist
+
+To prevent parent process environment variables from subverting payload execution,
+the launcher constructs a clean, canonical Unicode environment block strictly from
+an allowlist of validated system and Known Folder values:
+
+- **Preserved system variables**: `SystemRoot`, `SYSTEMDRIVE`, `ALLUSERSPROFILE`,
+  `PROGRAMDATA`, `PROGRAMFILES`, `PROGRAMFILES(X86)`, `PROGRAMW6432`,
+  `COMMONPROGRAMFILES`, `COMMONPROGRAMFILES(X86)`, `LOCALAPPDATA`, `APPDATA`,
+  `USERPROFILE`, `USERNAME`, `USERDOMAIN`, `HOMEDRIVE`, `HOMEPATH`, `TEMP`, `TMP`,
+  `COMSPEC`, `PATHEXT`.
+- **Restricted PATH**: The `PATH` environment variable is explicitly overridden and
+  set strictly to `%SystemRoot%\System32` (e.g. `C:\Windows\System32`), discarding
+  any arbitrary parent directories.
+- **Explicit exclusions**: The allowlist strictly excludes:
+  - .NET profiling hooks (`COR_PROFILER`, `CORECLR_PROFILER`, `COR_ENABLE_PROFILING`,
+    `CORECLR_ENABLE_PROFILING`);
+  - Runtime injection and startup hooks (`DOTNET_STARTUP_HOOKS`, `PYTHONPATH`,
+    `NODE_OPTIONS`, `PERL5LIB`, etc.);
+  - Windows compatibility layers (`__COMPAT_LAYER`);
+  - Any feed-derived, manifest-derived, or URL-derived strings;
+  - Arbitrary parent user environment variables.
+
+### 11.2 Process execution parameters
+
+`CreateProcessW` is invoked with:
+
+- `lpApplicationName`: set to the absolute, verified payload path;
+- `lpCommandLine`: correctly quoted string containing only the payload path and
+  zero additional arguments;
+- `bInheritHandles`: `FALSE` (no handle inheritance);
+- `lpEnvironment`: pointer to the canonical Unicode environment block;
+- `lpCurrentDirectory`: set to the secure private payload directory;
+- `dwCreationFlags`: `CREATE_UNICODE_ENVIRONMENT`;
+- token: the current unelevated user token.
 
 Launcher v1 passes none of these updater or automation arguments:
 
@@ -877,19 +1173,30 @@ Once process creation succeeds, the launcher records handoff, closes its
 window, and exits with code 0. It does not report installation success because
 it does not own or await the complete Burn clean-room/elevated process tree.
 
-The verified payload directory is retained for deferred cleanup. Burn may still
-need the original path while establishing its clean room or cache. A later
-launcher run removes only launcher-created random directories that carry the
-launcher v1 ownership marker (section 9.1) and are older than seven days. That
-cleanup acquires the same session mutex as acquisition and is skipped whenever
-another launcher is active. Deletion relies on Windows sharing semantics to
-reject files still held open by Burn; any deletion failure is logged and
-nonfatal. The versioned Burn cache and all other `%LOCALAPPDATA%\PatchTray`
-data are owned by other components and are never touched by the launcher.
+### 11.3 Deferred cleanup
+
+The verified payload directory is retained for deferred cleanup because Burn
+may still need the original path while establishing its clean room or cache.
+Startup cleanup rules:
+
+- Cleanup runs during launcher startup under the session mutex.
+- The launcher inspects `%LOCALAPPDATA%\PatchTray\Installer\Temp\` using no-follow
+  handles and rejects any reparse points.
+- Only directories older than seven days that carry the verified launcher v1
+  ownership marker (`.pti-owner`) and correct DACL permissions are cleaned.
+- Cleanup inventories matching candidate entries before handle-disposition
+  deletion: opening each verified launcher-owned file with delete disposition on the
+  verified inventoried handle.
+- Deletion removes only expected launcher-created temporary files
+  (`PatchTraySetup.exe`, `PatchTraySetup.exe.part`, `.pti-owner`).
+- Any unrecognized file, directory with mismatched DACL, or locked entry is
+  retained and logged. Deletion failure is nonfatal.
+- The versioned Burn cache and all other `%LOCALAPPDATA%\PatchTray` data are
+  owned by other components and are never touched by the launcher.
 
 ## 12. Command line and exit codes
 
-Launcher v1 is an interactive consumer tool. Its public command line supports:
+Launcher v1 is an interactive consumer tool. Its public command line accepts strictly:
 
 ```text
 PatchTrayInstaller.exe
@@ -897,15 +1204,21 @@ PatchTrayInstaller.exe --help
 PatchTrayInstaller.exe --version
 ```
 
+Aliases (such as `-h`, `-v`, `-V`, `help`, or `version`) are unrecognized arguments and return exit code 2.
 There is no `--quiet`, `--passive`, custom feed, custom URL, custom public key,
 skip-verification, downgrade, output-path, proxy, or installer-argument option.
-Unknown arguments produce an error and do not access the network.
+`--help` and `--version` write to standard output, perform zero network or filesystem
+mutation, and exit immediately with code 0. Invalid or unrecognized arguments write
+an error to standard error, perform zero network activity, and exit with code 2.
+The executable entry point (`main`) returns normally with an exit code rather than calling
+immediate aborts or `std::process::exit`, ensuring all Rust RAII drop and cleanup handlers execute.
 
 Exit codes describe launcher outcome only:
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Verified Burn process created (handoff). |
+| `0` | Successful requested launcher operation (verified Burn process created on bare invocation, or `--help`/`--version` displayed). |
+| `2` | Invalid or unrecognized command-line arguments. |
 | `10` | User cancelled before handoff. |
 | `11` | Second invocation activated the existing launcher window; no download started. |
 | `20` | Feed network or HTTP failure. |
@@ -915,7 +1228,12 @@ Exit codes describe launcher outcome only:
 | `24` | Authenticode or publisher policy failure. |
 | `25` | Unsupported Windows version, architecture, or launcher version. |
 | `26` | Verified bundle process could not be created. |
-| `30` | Unexpected internal failure. |
+| `30` | Caught internal or platform failure. |
+
+Caught errors return their mapped exit code (or code 30 for caught internal/platform
+failures) after logging. If an uncaught abort, access violation, or forced termination
+occurs, the process may return an OS status code (such as `0xC0000005` or `0xC0000409`)
+after best-effort emergency `PTI-9xx` logging.
 
 Enterprise scripts must not infer installation success from launcher exit
 codes 0 or 11. They continue to use MSI/Burn deployment interfaces.
@@ -930,14 +1248,15 @@ Launcher-owned state is stored beneath:
   Temp\
 ```
 
-The highest verified version is stored in:
+Rollback version history is stored as append-only per-version records under:
 
 ```text
-HKCU\Software\PatchTray\Installer\v1
+HKCU\Software\PatchTray\Installer\v1\Versions
 ```
 
-Logs include:
+Logs are written in structured JSONL format. Log entries include:
 
+- attempt correlation ID (opaque value generated strictly via fallible OS cryptographic RNG, not a directory name or timestamp fallback);
 - launcher version and executable SHA-256;
 - Windows version and process architecture;
 - state transitions and elapsed durations;
@@ -945,6 +1264,7 @@ Logs include:
 - payload version, declared size, and SHA-256;
 - HTTP status and redirect hosts without query strings;
 - verification stage and Windows error/HRESULT values;
+- bounded sanitized diagnostics with UTF-8-boundary-safe truncation;
 - normalized Authenticode publisher match result, not the full certificate;
 - process-creation result; and
 - cleanup outcomes.
@@ -959,9 +1279,10 @@ Logs exclude:
 - user documents or application configuration.
 
 During startup cleanup, first delete launcher log files older than 30 days,
-then retain only the newest ten remaining launcher log files. Failure to write
-a log does not weaken verification and does not prevent installation, but the
-in-memory error still reaches the UI.
+then retain only the newest ten remaining launcher log files. Logging initialization
+failure is strictly warning-only (nonfatal); failure to initialize logging or write
+a log entry does not weaken verification and does not prevent installation, but
+in-memory diagnostics still reach the UI.
 
 Launcher v1 sends no analytics or crash report. Web/CDN aggregate access logs
 may measure downloads under the existing PatchTray privacy policy.
@@ -1074,44 +1395,65 @@ is never triggered by an app version tag.
 
 The workflow:
 
-1. Validates the launcher source, committed lockfile, licenses, and unit tests,
-   and proves the `installer/launcher` crate tree is included in the
-   THIRD_PARTY_NOTICES/license CI, which currently generates Rust notices only
-   for `src-tauri` (section 7.2).
-2. Builds the unsigned x64 release candidate on a clean pinned Windows runner.
-3. Verifies PE subsystem, `asInvoker` manifest, version resources, dependency
-   closure, static CRT linkage with no VC redistributable dependency, and
-   absence of unexpected sidecar requirements; an imported-DLL allowlist check
-   runs against a clean snapshot of the oldest supported Windows build.
-4. Runs static analysis, dependency audit, Defender scan, and launcher protocol
-   integration tests.
-5. Signs the candidate once using Azure Artifact Signing Public Trust with
-   SHA-256 and the Artifact Signing RFC 3161 timestamp service.
-6. Verifies Authenticode, timestamp, durable identity, and file version with
+1. Validates the launcher workspace source (`installer/launcher`), committed
+   `Cargo.lock`, license inventory, and unit/harness tests, proving the entire
+   workspace is covered by multi-crate license CI. License tooling must produce
+   a launcher-production-specific embedded notice asset filtered for target
+   `x86_64-pc-windows-msvc`, exact package name and version, based on the exact
+   target/package-selected normal dependency graph (`cargo tree --edges normal`),
+   avoiding test-harness feature unification, using locked `cargo-about 0.9.1`
+   with no name-only fallback, and fail closed if `cargo-about` output is partially or
+   unparseably consumed (section 7.2).
+2. Builds the unsigned x64 release binary from the production package
+   `patchtray-installer` (binary `PatchTrayInstaller.exe`, target `x86_64-pc-windows-msvc`,
+   native version `1.0.0`) on a clean pinned Windows runner using the exact
+   launcher toolchain (`installer/launcher/rust-toolchain.toml`) and resource compiler
+   `rc.exe` pinned to reviewed Windows SDK x64 (Windows 11 SDK 10.0.22621.0 x64), recording
+   toolchain and tool evidence. The build must fail if static CRT configuration (`+crt-static`)
+   is not effective.
+3. Verifies PE subsystem (`/SUBSYSTEM:WINDOWS`), `asInvoker` manifest, native version
+   resource (`1.0.0`), dependent-load flag `/DEPENDENTLOADFLAG:0x800` (`LOAD_LIBRARY_SEARCH_SYSTEM32`),
+   static CRT linkage (verifying absence of dynamic VC runtime/UCRT imports), embedded read-only
+   notices PE resource (with PE CI extracting the `RCDATA` resource and byte-comparing it directly
+   against the generated standalone notice asset), binary size `<= 5,000,000` bytes, absence of
+   unexpected sidecar or runtime requirements, and zero harness/test identity; an imported-DLL
+   allowlist check runs against a clean snapshot of Windows 10 Build 19044.
+4. Generates and archives build provenance, and measures and records unsigned
+   byte reproducibility.
+5. Archives the PDB debug symbols from the exact link step (with path remapping
+   applied) to the private, object-locked `patchtray-symbols-private` R2 bucket
+   (which has no public Worker binding).
+6. Runs static analysis, dependency audit, Defender scan, and protocol/process
+   harness integration tests.
+7. Signs the production candidate once using Azure Artifact Signing Public Trust
+   with SHA-256 and the Artifact Signing RFC 3161 timestamp service.
+8. Verifies Authenticode, timestamp, durable identity EKU, and file version with
    SignTool and an independent PowerShell check.
-7. Runs the signed VM acceptance matrix. Separately named test-only binary
-   targets (`patchtray-installer-test-*.exe`) exercise the staging feed and
-   negative cases; the exact production candidate runs only against the
-   already-provisioned live production feed (section 14.13) plus environmental
-   failure cases that need no trust injection, such as offline start, DNS
-   failure, invalid clock, and cancellation.
-8. Records exact size, SHA-256, signer durable identity, normalized signer
-   subject, signing timestamp, and launcher version, and inspects the release
-   feature and dependency closure to prove that the production target contains
-   no override feature, environment variable, registry key, sidecar, or key
-   slot and that only the production target is signed and published.
-9. Uploads the exact bytes to the locked content-addressed launcher key and the
-   dedicated GitHub launcher release, which sets `make_latest` to `false` (or
-   the equivalent platform setting) so the app updater's
-   `/releases/latest/download/latest.json` continues to resolve to current
-   updater metadata. The GitHub launcher release is a mutable mirror, never a
-   trust anchor, and CI must prove after publication that
-   `/releases/latest/download/latest.json` still resolves to the current
-   updater metadata (section 18.4).
-10. After separate infrastructure approval maps the first-party stable URL to
+9. Runs the signed VM acceptance matrix. Separate test harness packages
+   (`patchtray-installer-protocol-harness`, `patchtray-installer-process-harness`)
+   exercise staging and negative cases; the exact production candidate runs only
+   against the already-provisioned live production feed (section 14.13) plus
+   environmental failure cases that need no trust injection, such as offline start,
+   DNS failure, invalid clock, and cancellation.
+10. Records exact size, SHA-256, signer durable identity, normalized signer
+    subject, signing timestamp, and launcher version, and inspects the release
+    feature and dependency closure to prove that the production target contains
+    no override feature, environment variable, registry key, sidecar, or test
+    key slot and that only the production target is signed and published.
+11. Uploads the exact bytes to the locked content-addressed launcher key and the
+    dedicated GitHub launcher release, which sets `make_latest` to `false` (or
+    the equivalent platform setting) so the app updater's
+    `/releases/latest/download/latest.json` continues to resolve to current
+    updater metadata. The GitHub launcher release is a mutable mirror, never a
+    trust anchor, and CI must prove after publication that
+    `/releases/latest/download/latest.json` still resolves to the current
+    updater metadata (section 18.4).
+12. Publishes the matching standalone third-party notices asset alongside the
+    signed executable.
+13. After separate infrastructure approval maps the first-party stable URL to
     that exact key, downloads all copies again, and requires byte-for-byte
     SHA-256 equality.
-11. Produces the checked-in canonical-artifact record in a follow-up reviewed
+14. Produces the checked-in canonical-artifact record in a follow-up reviewed
     change.
 
 The workflow never signs a second build and calls it the same generation. If
@@ -1158,13 +1500,14 @@ Only the Worker Custom Domain is public. Cloudflare creates the DNS record and
 edge certificate for the Worker Custom Domain; `workers.dev` and preview URLs
 are disabled for production.
 
-Use three production buckets and three separate staging buckets:
+Use three production delivery buckets, one private lifetime symbols bucket, and three separate staging buckets:
 
 | Bucket | Contents | Mutability |
 | --- | --- | --- |
 | `patchtray-launcher-production` | Canonical launcher generations | Content-addressed and locked |
 | `patchtray-releases-production` | Versioned Burn/MSI artifacts, signed feeds, and immutable promotion records | Content-addressed and locked |
 | `patchtray-channels-production` | Current stable feed pointer | One conditionally mutable object |
+| `patchtray-symbols-private` | Private lifetime PDB debug symbols | Content-addressed and locked (internal/private only, no Worker binding) |
 | `patchtray-launcher-staging` | Test launcher candidates | Replaceable test data |
 | `patchtray-releases-staging` | Test payloads and feeds | Replaceable test data |
 | `patchtray-channels-staging` | Staging channel pointer | Replaceable test data |
@@ -1432,7 +1775,7 @@ Use these GitHub environments and keep their privileges disjoint:
 | Environment | Holds or may obtain | Must not hold |
 | --- | --- | --- |
 | `production-authenticode` | Azure Artifact Signing OIDC identity only | Updater key, feed key, R2 parent credentials, Worker deploy tokens |
-| `production-updater-signing` | Tauri updater private key | Authenticode identity, feed key, R2 parent credentials, Worker deploy tokens |
+| `production-updater-signing` | Tauri updater private key (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) | Authenticode identity, feed key, R2 parent credentials, Worker deploy tokens |
 | `production-feed-signing` | Active feed private key | Authenticode identity, updater key, R2 parent credentials, Worker deploy tokens |
 | `production-downloads` | OIDC permission to request release-object and channel sessions | Any signing private key, launcher-bucket role, Worker deploy tokens |
 | `launcher-freeze` | Launcher signing identity and one launcher-upload session after approval | Release/channel role, any Worker deploy token |
@@ -1817,68 +2160,129 @@ reason, and v1 then points users to a fixed download-page URL compiled into v1.
 
 ### 18.1 Unit tests
 
-Unit coverage must include:
+Unit coverage in `patchtray-installer-core` and `patchtray-installer-codegen` must include:
 
 - strict manifest parsing and every rejected field class;
-- duplicate-key rejection, with duplicate fixtures at every object level (top
-  level and nested), and a parser or pre-deserialization wrapper that detects
-  duplicates before normal deserialization;
-- stable semantic-version parsing and ordering;
-- publication/expiry clock skew;
-- highest-seen rollback behavior;
-- URL and redirect policy;
-- size caps and integer overflow;
-- feed signature fixtures for active, emergency, wrong, truncated, and mutated
-  cases;
-- payload updater-signature fixtures produced by `tauri signer`;
-- SHA-256 streaming and mismatch behavior;
-- version-resource normalization, including the `major.minor.patch.0`
-  fourth-component-zero rule;
-- publisher identity normalization and comparison;
-- state-machine transitions, cancellation, and retry;
-- error-ID and exit-code mapping;
-- log redaction; and
-- cleanup ownership and age policy.
+- duplicate-key rejection with duplicate fixtures at every object level (top
+  level and nested) across manifest and build-policy inputs, using semantic
+  comparison on decoded property names (including escaped variants) before serde
+  deserialization;
+- strict four-line Minisign envelope pre-parsing, canonical standard-Base64
+  decoding, detached ED magic prefix `[0x45, 0x44]`, public key Ed prefix `[0x45, 0x64]`,
+  horizontal tab allowance strictly in line 3 trusted comment, and exact verification-key
+  file formatting (canonical token plus exactly one LF, zero trim tolerance);
+- fixed committed external-CLI fixtures for Minisign/updater signatures;
+- stable semantic-version parsing, canonical ordering, and normalization (including
+  the `major.minor.patch.0` fourth-component-zero rule);
+- publication and expiry timestamp parsing and clock-skew tolerance;
+- rollback store read, malformed failure, Phase B guard re-read under current-user
+  Global mutex, append deferred to Phase C `StartingInstaller`, append-only records,
+  and user-wide cross-session finalization lock;
+- URL and redirect policy allowlists;
+- size caps and integer overflow protections;
+- feed signature verification against active and emergency feed keys, with rejection
+  of wrong, truncated, and mutated keys or payloads;
+- payload updater-signature verification against active and recovery updater keys;
+- constant-time SHA-256 digest comparison;
+- Authenticode state data parsing and durable identity EKU extraction;
+- canonical child environment allowlist construction and variable exclusion;
+- state-machine transitions, cancellation drain bounded by active OS call timeouts,
+  cancellation check immediately after native calls, and fresh retry initialization;
+- shared retry budget across redirect chains, active timeout clamping to transaction
+  budgets, header-not-found absence handling, and `Retry-After` delta seconds and
+  IMF-fixdate parsing;
+- filesystem DACL and Medium MIC with both no-write-up and no-read-up, protected
+  file descriptors, no-follow retained handles, and cleanup inventory before
+  handle-disposition deletion;
+- error register (`installer/launcher/error-register.json`) opaque authority generation,
+  distinct closed fatal and warning types, failure exit code derivation from register metadata,
+  ID mapping, and exit code translations, with zero generic catch-alls or temporary codes;
+- log redaction, warning-only logging initialization, bounded sanitized diagnostics with UTF-8-safe truncation, and fallible OS-RNG-only attempt correlation IDs distinct from directory names (no clock/default fallback); and
+- deferred cleanup ownership marker and directory age policy.
 
-### 18.2 Integration tests
+### 18.2 Integration tests and test harnesses
 
-Tests with a controllable HTTPS test server must cover:
+Integration testing uses isolated workspace harness packages rather than test
+hooks in production code:
 
-- valid feed and payload;
-- automatic proxy behavior;
-- redirect chains and forbidden downgrade redirects;
-- 404, 429, 5xx, connection reset, timeout, and truncated responses;
-- absent, wrong, and misleading `Content-Length`;
-- feed/signature pair-consistency fault (`503` for a missing content-addressed
-  pair) followed by bounded retry, and a cryptographic feed/signature mismatch
-  with no retry;
-- payload larger and smaller than signed size;
-- disk-full and access-denied conditions;
-- cancellation during metadata and payload download;
-- current-version, lower-version, expired, and future-dated feeds;
-- valid Tauri signature plus wrong Authenticode publisher;
-- valid Authenticode signature plus wrong Tauri signature;
-- process-creation failure after successful verification; and
-- second-instance activation producing exit code 11 without a new download.
+- **`patchtray-installer-protocol-harness`**: Executes against a local HTTPS test
+  server using an ephemeral `CurrentUser` test CA in disposable test environments
+  only (the production binary never runs while the test CA is installed). The real
+  environmental TLS harness creates an in-memory CA and leaf certificate, hosts a rustls
+  loopback server on port 443, and installs the CA into `CurrentUser\Root` under RAII
+  cleanup strictly under explicit disposable-runner opt-in
+  (`PATCHTRAY_ALLOW_EPHEMERAL_TEST_CA=1`).
+  Tests cover:
+  - valid feed and payload acquisition over real WinHTTP TLS;
+  - automatic proxy policy behavior;
+  - redirect chains with shared retry budgets and forbidden HTTPS-to-HTTP downgrade redirects;
+  - 404, 429 (verifying `Retry-After` clamping to 30 seconds across delta seconds and IMF-fixdate),
+    transient 5xx, connection resets, timeouts clamped to remaining transaction budget,
+    and truncated responses;
+  - absent, wrong, and misleading `Content-Length` headers;
+  - chunked transfer encoding and payload size caps;
+  - feed/signature pair-consistency fault (`503`) followed by bounded retry, versus
+    cryptographic feed signature mismatch with zero retries;
+  - payload larger or smaller than signed manifest size;
+  - disk-full, DACL, Medium MIC (no-write-up/no-read-up), and access-denied filesystem conditions;
+  - immediate cancellation intent checked after native calls, worker drain bounded by active
+    OS call timeouts (10s/30s/60s), handle cleanup on the worker thread after call return,
+    and retry prohibition during drain;
+  - expired, future-dated, and below-floor feeds; and
+  - valid Tauri signature with wrong publisher vs valid publisher with wrong
+    Tauri signature.
 
-Test-only endpoint or key injection must be compiled only into separately
-named test-only binary targets (`patchtray-installer-test-*.exe`). Those
-artifacts may exercise staging and negative cases but can never enter the
-freeze publication plan, and the freeze workflow proves only the production
-target is signed and published (section 14.4). The production launcher exposes
-no environment variable, registry value, command-line switch, DNS override,
-feature, or sidecar that changes trust roots or feed selection.
+### 18.3 Layered process execution gate
 
-### 18.3 Signed VM matrix
+Process creation safety is verified through a rigorous, layered gate in
+`patchtray-installer-process-harness`:
 
-The final signed candidate is tested on clean snapshots for:
+1. **Positive control**: An immutable, once-production-signed benign sentinel
+   executable is committed to the repository with source, hash, and signing evidence.
+   The harness verifies that this positive control passes all verification stages
+   and executes through the real `CreateProcessW` implementation.
+2. **Negative boundary proof**: The harness executes every negative test case
+   (corrupted payload, signature mismatch, wrong publisher, expired feed, rollback
+   downgrade, TOCTOU mutation, cancellation) and asserts that per-attempt execution
+   boundary counters remain zero and no process launch occurs.
+3. **Execution observation**: Sentinel observation verifies nonce exchange, child
+   environment allowlist adherence, System32-only `PATH`, absence of inherited
+   handles, and correct working directory.
+4. **TOCTOU and mutation attacks**: The harness attempts file mutation, deletion,
+   and replacement while the launcher holds the write/delete-denying locked file
+   handle (sink handle A during download/rename, and handle C throughout verification and handoff),
+   verifying that attacks fail closed.
+5. **Static architectural rules**: Static analysis and symbol inspection verify
+   that only `process.rs` in `patchtray-installer` imports `CreateProcessW`, and
+   that the entry point strictly requires by-value consumption of the unforgeable,
+   non-`Clone` `VerifiedPayload` capability.
 
-- the oldest x64 Windows release supported by PatchTray at launcher freeze;
-- every other supported Windows x64 release, including a fresh Windows 11
-  system where Smart App Control evaluation is available;
+### 18.4 Test tiers and execution requirements
+
+The verification suite is structured into two mandatory tiers:
+
+- **Deterministic Windows PR tier**: Fast, hermetic unit tests, harness tests,
+  and sentinel positive-control tests that run on every pull request. Ordinary PR
+  and local test runs do not install a root certificate into `CurrentUser\Root`.
+- **Scheduled / pre-freeze environmental tier**: Full HTTPS fault matrix, real
+  TLS environmental tests (executing the in-memory CA / `CurrentUser\Root` loopback 443
+  harness on disposable runners), network latency simulations, active OS call
+  cancellation timeouts, and multi-snapshot VM execution. Scheduled and manual
+  workflows own execution of this environmental tier.
+
+The Phase 1 completion gate requires both tiers to pass with clean evidence.
+
+### 18.5 Signed VM matrix
+
+Before production freeze (Phase 4), the final signed production candidate is tested
+on clean snapshots for:
+
+- Windows 10 Version 21H2 (Build 19044) x64 (the minimum supported build);
+- every subsequent supported Windows x64 release, including Windows 11 with
+  Smart App Control evaluation;
 - standard user and administrator accounts;
-- a domain-joined machine with AppLocker or WDAC policy where supported;
-- a Windows LTSC build where supported;
+- domain-joined machines with AppLocker or WDAC policy;
+- Windows LTSC releases;
 - UAC default and maximum notification levels;
 - Edge, Chrome, and Firefox browser acquisition;
 - direct website and GitHub mirror acquisition;
@@ -1886,14 +2290,9 @@ The final signed candidate is tested on clean snapshots for:
 - offline start, interrupted network, slow network, and DNS failure;
 - incorrect system clock;
 - UAC approval and denial;
-- clean install;
-- upgrade from the oldest supported MSI-only installation;
-- upgrade from the oldest supported Burn-owned installation;
-- invocation when the current release is already installed; when the installed
-  version equals the feed version this must reach maintenance, and when the
-  installed version is older it must upgrade;
-- PatchTray running idle;
-- PatchTray running with an audio device and plugins active; and
+- clean install, upgrade from oldest supported MSI, and upgrade from oldest Burn bundle;
+- maintenance UI invocation when installed version equals feed version;
+- PatchTray running idle vs running with active audio devices/plugins; and
 - cancellation in the launcher and in Burn.
 
 For each successful install, verify:
@@ -1917,7 +2316,7 @@ including any warning or block; a policy-dependent warning does not block
 release acceptance, but every such outcome is logged and reported. Production
 monitoring validates reputation over time.
 
-### 18.4 Release regression gates
+### 18.6 Release regression gates
 
 Every normal release must prove:
 
@@ -1945,6 +2344,7 @@ Every normal release must prove:
 
 - A user downloads one stable `PatchTrayInstaller.exe`, runs it, and reaches the
   current branded Burn installer without manually downloading another file.
+- Bare invocation, `--help`, and `--version` return exit code 0; invalid arguments (including aliases such as `-h` or `-v`) return code 2.
 - A clean connected machine installs the latest stable PatchTray release.
 - An older supported installation upgrades through the existing Burn path.
 - A current installation whose installed version equals the feed version
@@ -1956,13 +2356,20 @@ Every normal release must prove:
 ### 19.2 Security
 
 - No payload process is created before every verification stage passes.
+- Verification enforces the typed capability chain ending in an opaque,
+  single-use `VerifiedPayload` that owns the loader-compatible locked file handle (C).
+- Sole `CreateProcessW` call site resides in the production process module and
+  consumes `VerifiedPayload` by value.
+- Child process executes with a canonical Unicode environment block and
+  System32-only `PATH`, excluding runtime injection and profiling hooks.
 - Feed metadata is authenticated independently from the payload.
-- Payload bytes require a valid Tauri updater signature.
-- Windows requires valid Authenticode trust and the expected PatchTray publisher.
+- Payload bytes require a valid Tauri updater signature and Authenticode trust
+  with expected durable identity EKU.
 - Manifest version, PE/Burn version, payload hash, and payload size agree.
-- Temporary data is private to the user, SYSTEM, and administrators and
-  carries a Medium mandatory-integrity label.
+- Temporary data is private to the user, SYSTEM, and administrators, carries a
+  Medium mandatory-integrity label, and rejects reparse points.
 - Production trust roots and endpoints cannot be overridden at runtime.
+- Cancellation drains worker cleanly upon return or timeout of the active OS call without cross-thread handle closure races.
 - Tamper, replay-below-floor, wrong-publisher, wrong-key, expired-feed, and
   redirect-policy tests fail closed.
 
@@ -2001,18 +2408,27 @@ Every normal release must prove:
 ### Phase 0 — Provision trust and delivery
 
 - Verify the organization controls the `patchtray.io` zone, then provision the
-  three private production R2 buckets and separate staging buckets, bucket
-  locks, and staging lifecycle rules.
-- Deploy the read-only-by-contract download Worker at
-  `download.patchtray.io` and the isolated OIDC credential broker at
-  `release-auth.patchtray.io`.
+  three private production R2 buckets, the private symbols bucket, and separate
+  staging buckets, bucket locks, and staging lifecycle rules.
+- Check in the canonical trust authority `installer/phase0-trust-policy.json`
+  containing active feed key, emergency feed key, active updater key (pre-existing
+  with unknown original generation date, imported and registered at Phase 0, verified
+  byte-for-byte and derived-ID parity against `src-tauri/tauri.conf.json`), recovery
+  updater key, exact four-purpose/status/format/path bindings with global duplicate-key
+  rejection, version floor (0.5.6), and minimum Windows build (19044).
+- Configure established Tauri signing secrets `TAURI_SIGNING_PRIVATE_KEY` and
+  `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` in the `production-updater-signing` GitHub environment,
+  and active feed signing key in `production-feed-signing`.
+- Deploy the read-only-by-contract download Worker at `download.patchtray.io`
+  and the isolated OIDC credential broker at `release-auth.patchtray.io`.
 - Provision the staging Worker/domain and prove direct S3-compatible upload,
   content-addressed serving, conditional pointer promotion, and feed-ID binding.
 - Validate R2 locally signed temporary-credential action/path scoping and
   actual TTL behavior for every role in section 14.10; reduce TTLs or split
   operations if the platform permits less than the PatchTray-side maxima.
-- Generate active and offline emergency feed key pairs.
-- Generate a dormant updater recovery key pair before launcher freeze.
+- Generate active feed key, emergency feed key, and recovery updater key pairs
+  during the Phase 0 ceremony (the active Tauri updater key is pre-existing with
+  unknown original generation date, imported and registered at Phase 0).
 - Define secure storage, CI access, rotation, and incident ownership for each
   private key.
 - Capture and validate the production Artifact Signing durable identity EKU
@@ -2021,9 +2437,8 @@ Every normal release must prove:
 - Reconcile or deliberately document the existing Burn
   `Manufacturer="CyR1en"` value against the user-visible PatchTray publisher
   identity before the publisher policy freezes.
-- Choose the app version that becomes launcher v1's compiled minimum.
-- Record PatchTray's minimum supported Windows build for the launcher and VM
-  matrix.
+- Record PatchTray's minimum supported Windows build (19044) for the launcher
+  and VM matrix.
 
 **Gate:** endpoint, keys, publisher policy, the `Manufacturer` reconciliation
 decision, and release ownership are reviewed before production launcher code
@@ -2031,45 +2446,90 @@ embeds them.
 
 ### Phase 1 — Native launcher core
 
-Create:
+Create the isolated Cargo workspace:
 
 ```text
 installer/launcher/
   Cargo.toml
   Cargo.lock
-  src/
-    main.rs
-    app.rs
-    feed.rs
-    network.rs
-    download.rs
-    minisign.rs
-    wintrust.rs
-    process.rs
-    storage.rs
-    logging.rs
-    ui.rs
-  tests/
+  rust-toolchain.toml
+  error-register.json
+  crates/
+    patchtray-installer-codegen/
+      Cargo.toml
+      src/
+        lib.rs
+    patchtray-installer-core/
+      Cargo.toml
+      src/
+        lib.rs
+        feed.rs
+        minisign.rs
+        wintrust.rs
+        network.rs
+        download.rs
+        storage.rs
+        rollback.rs
+        env.rs
+        logging.rs
+        state.rs
+        capabilities.rs
+    patchtray-installer/
+      Cargo.toml
+      src/
+        main.rs
+        process.rs
+    patchtray-installer-protocol-harness/
+      Cargo.toml
+      src/
+        main.rs
+    patchtray-installer-process-harness/
+      Cargo.toml
+      src/
+        main.rs
   fixtures/
+  tests/
 ```
 
-Implement strict feed parsing, WinHTTP acquisition, signed payload verification,
-publisher validation, private temp storage, rollback state, logging, and safe
-process creation before styling the UI.
+Implement:
 
-- Extend the THIRD_PARTY_NOTICES/license CI to inventory the
-  `installer/launcher` Rust crate tree (section 7.2).
+- strict JSON/envelope parsing and global pre-deserialization semantic duplicate checking across manifest and policy inputs;
+- feed authentication with detached ED `[0x45, 0x44]` / public Ed `[0x45, 0x64]` envelope parsing, horizontal tab allowed only in line 3 trusted comments, fixed external-CLI fixtures, and policy validation;
+- build-policy generator and opaque error authority API generated from `error-register.json` (distinct closed fatal and warning types, failure exit codes derived from register metadata, no generic catch-alls or temporary foundation IDs, bounded sanitized diagnostics with UTF-8 truncation);
+- synchronous WinHTTP acquisition with 5-minute metadata / 60-minute payload budgets, active timeout clamping, shared redirect retry budgets, cancellation checked immediately after native calls, header-not-found absence handling, and `Retry-After` delta seconds / IMF-fixdate parsing with 30-second clamping;
+- immediate cancellation intent with `Cancelling` state, worker drain bounded by active OS call timeouts (10s/30s/60s), and handle cleanup restricted to worker thread after call return;
+- secure temporary storage with Known Folder API, protected DACLs, Medium MIC with both no-write-up and no-read-up, protected file descriptors, no-follow retained handles, and reparse point rejection;
+- identity-bearing A→B→C handle locking transition, no-gap FileId rebinding, and loader-compatible write/delete-denying handle C held across verification and process creation;
+- Tauri updater signature and Authenticode `WinVerifyTrust` validation with durable identity EKU checking;
+- Phase B rollback guard re-read under current-user Global mutex, and append-only rollback history committed at Phase C `StartingInstaller` under user-wide cross-session finalization lock;
+- opaque `VerifiedPayload` capability minting at the atomic `StartingInstaller` commit point;
+- canonical child environment allowlist construction and System32-only `PATH`;
+- real `CreateProcessW` execution in the sole production process module (`patchtray-installer`), with `main` returning normally for RAII cleanup;
+- single-instance session-local mutex coordination and deferred marker cleanup with inventory-before-delete;
+- structured JSONL logging with warning-only initialization, protected log file descriptors, and fallible OS-RNG-only attempt correlation IDs distinct from directory paths;
+- production build verification enforcing effective static CRT (`+crt-static`), pinned resource compiler `rc.exe` (Windows 11 SDK 10.0.22621.0 x64), PE CI embedded notices `RCDATA` byte-comparison, `/DEPENDENTLOADFLAG:0x800`, native version `1.0.0`, production-only manifest/notices PE resources, and zero harness identity;
+- real environmental HTTPS test harness using in-memory CA + rustls loopback 443 + `CurrentUser\Root` RAII under explicit disposable-runner opt-in; and
+- real unpublished production composition.
 
-**Gate:** all negative verification tests demonstrate that process creation was
-never reached.
+Extend the license tooling to generate a launcher-production-specific embedded
+notice PE resource and standalone notice asset for the `installer/launcher` Cargo
+workspace (filtered for target `x86_64-pc-windows-msvc`, exact package name and version,
+based on the exact target/package-selected normal dependency graph avoiding test-harness
+feature unification, locked `cargo-about 0.9.1`, no name-only fallback), failing closed
+if `cargo-about` output is partially or unparseably consumed (section 7.2).
+
+**Gate:** deterministic Windows PR tier and environmental qualification tier
+both pass, providing objective evidence via the positive control sentinel and
+negative test suite that every negative case stayed outside the `CreateProcessW`
+boundary.
 
 ### Phase 2 — UX and Burn handoff
 
-- Implement accessible native progress and error UI.
-- Implement cancellation and single-instance activation.
+- Implement accessible native Win32/DPI progress and error UI.
+- Wire interactive Cancel, Retry, Close, and single-instance activation.
 - Handoff to the current Burn bundle without arguments.
-- Confirm UAC, full interactive Burn behavior, Finish launch, maintenance,
-  upgrade, and deferred temp cleanup.
+- Confirm live UAC elevation, full interactive Burn behavior, Finish launch,
+  maintenance, upgrade, and deferred temp cleanup on target systems.
 
 **Gate:** local and VM runs match direct Burn behavior from the consent screen
 onward.

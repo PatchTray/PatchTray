@@ -69,14 +69,16 @@ from all private custody material with:
 ./installer/trust-fixtures/verify-phase0-keys.ps1
 ```
 
-Private material is never committed or printed. The Phase 0 key ceremony
-generated and signature-tested three separately encrypted keys on
-2026-08-14. Their frozen IDs are:
+Private material is never committed or printed. The Phase 0 key ceremony on
+2026-08-14 generated and signature-tested the three new installer feed and
+recovery keys, and imported and registered the pre-existing active updater key.
+Their frozen IDs are:
 
 | Purpose | Key ID | State |
 | --- | --- | --- |
 | launcher feed active | `E8789DFBA32A981A` | active; protected CI environment and encrypted operator recovery |
 | launcher feed emergency | `6101711CCD385885` | encrypted operator custody outside CI |
+| updater active | `ED033C690E578AE8` | active; protected CI environment and encrypted operator recovery |
 | updater recovery | `C697C4189A26B73A` | dormant encrypted operator custody outside CI |
 
 - The active feed key is available only to the protected
@@ -87,6 +89,10 @@ generated and signature-tested three separately encrypted keys on
 - The emergency feed key remains outside CI in encrypted operator custody. A
   lost active key triggers an approved emergency-feed signing procedure. A
   suspected active-key compromise freezes publication before emergency use.
+- The active updater key is the existing Tauri updater verification key from
+  `src-tauri/tauri.conf.json`, matching key ID `ED033C690E578AE8`. It was
+  imported and registered on 2026-08-14 using CI secret `TAURI_SIGNING_PRIVATE_KEY`
+  and password secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 - The updater recovery key remains dormant and outside CI. Losing or
   compromising the live updater key is a release-stop incident; historical
   installed clients require a separately planned transition.
