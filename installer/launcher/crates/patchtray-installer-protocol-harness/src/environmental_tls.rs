@@ -468,21 +468,21 @@ pub mod windows_ca {
                 );
             }
 
-            // Open or create the writable CurrentUser Root store on clean runner profiles.
-            let root_w: Vec<u16> = "Root\0".encode_utf16().collect();
+            // Open the writable CurrentUser Root\.Default physical store on clean runner profiles.
+            let root_w: Vec<u16> = "Root\\.Default\0".encode_utf16().collect();
             let h_store = unsafe {
                 CertOpenStore(
-                    CERT_STORE_PROV_SYSTEM_W,
+                    CERT_STORE_PROV_PHYSICAL_W,
                     0,
                     0,
-                    CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_UNPROTECTED_FLAG,
+                    CERT_SYSTEM_STORE_CURRENT_USER,
                     root_w.as_ptr() as *const _,
                 )
             };
 
             if h_store.is_null() {
                 let err = unsafe { GetLastError() };
-                panic!("Failed to open CurrentUser Root cert store (error: {err})");
+                panic!("Failed to open CurrentUser Root\\.Default cert store (error: {err})");
             }
 
             let mut cert_context: *mut CERT_CONTEXT = null_mut();
