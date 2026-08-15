@@ -108,6 +108,20 @@ impl TestSigner {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--register-ephemeral-root-store") {
+        let mut args = std::env::args().skip(2);
+        let physical_name = args.next().expect("physical store name is required");
+        let store_path = args.next().expect("physical store path is required");
+        assert!(args.next().is_none(), "unexpected extra arguments");
+        environmental_tls::windows_ca::register_ephemeral_root_store(
+            &physical_name,
+            std::path::Path::new(&store_path),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        return;
+    }
+
     println!("PatchTray Installer Protocol Test Harness initialized.");
 }
 

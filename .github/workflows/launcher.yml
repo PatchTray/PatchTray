@@ -339,12 +339,23 @@ jobs:
 
           "PATCHTRAY_SIGNED_FIXTURE_DIR=$fixtureDir" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Prepare ephemeral CurrentUser Root store
+        working-directory: installer/launcher
+        shell: pwsh
+        run: |
+          $storeName = "PatchTrayEphemeral-$((New-Guid).ToString('N'))"
+          $storePath = Join-Path $env:RUNNER_TEMP "$storeName.sto"
+          cargo run --locked -p patchtray-installer-protocol-harness -- --register-ephemeral-root-store $storeName $storePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PATCHTRAY_EPHEMERAL_ROOT_STORE_NAME=$storeName" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "PATCHTRAY_EPHEMERAL_ROOT_STORE_PATH=$storePath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: Run environmental and historical trust tests
         working-directory: installer/launcher
         run: |
-          cargo test -p patchtray-installer-protocol-harness tests::test_real_winhttp_local_https_environmental -- --exact --ignored --nocapture
+          cargo test --locked -p patchtray-installer-protocol-harness tests::test_real_winhttp_local_https_environmental -- --exact --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p patchtray-installer-protocol-harness tests::test_historical_production_signed_payload_environmental -- --exact --ignored --nocapture
+          cargo test --locked -p patchtray-installer-protocol-harness tests::test_historical_production_signed_payload_environmental -- --exact --ignored --nocapture
 
   launcher-gate:
     name: Launcher Gate
