@@ -555,20 +555,19 @@ pub mod windows_ca {
                 registered: true,
             };
 
-            let physical_store_w: Vec<u16> =
-                format!("Root\\{physical_name}\0").encode_utf16().collect();
+            let root_w: Vec<u16> = "Root\0".encode_utf16().collect();
             let h_store = unsafe {
                 CertOpenStore(
-                    CERT_STORE_PROV_PHYSICAL_W,
+                    CERT_STORE_PROV_SYSTEM_W,
                     0,
                     0,
-                    CERT_SYSTEM_STORE_CURRENT_USER,
-                    physical_store_w.as_ptr().cast(),
+                    CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_UNPROTECTED_FLAG,
+                    root_w.as_ptr().cast(),
                 )
             };
             if h_store.is_null() {
                 let err = unsafe { GetLastError() };
-                panic!("Failed to open ephemeral physical cert store (error: {err})");
+                panic!("Failed to open logical CurrentUser Root store (error: {err})");
             }
             guard.h_store = h_store;
 
@@ -588,7 +587,7 @@ pub mod windows_ca {
             }
             if added == 0 || cert_context.is_null() {
                 let err = unsafe { GetLastError() };
-                panic!("Failed to add ephemeral test CA to physical Root store (error: {err})");
+                panic!("Failed to add ephemeral test CA to logical Root store (error: {err})");
             }
 
             if unsafe { CertResyncCertificateChainEngine(0) } == 0 {
