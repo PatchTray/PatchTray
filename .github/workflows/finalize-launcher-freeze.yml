@@ -1,4 +1,4 @@
-name: Finalize launcher v1 stable mapping
+name: Finalize launcher v2 stable mapping
 
 on:
   workflow_dispatch:
@@ -17,7 +17,7 @@ on:
         required: true
         type: string
       confirmation:
-        description: Type FINALIZE LAUNCHER V1 followed by a space and the SHA-256
+        description: Type FINALIZE LAUNCHER V2 followed by a space and the SHA-256
         required: true
         type: string
 
@@ -26,7 +26,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: launcher-v1-freeze
+  group: launcher-v2-freeze
   cancel-in-progress: false
 
 jobs:
@@ -58,7 +58,7 @@ jobs:
               $env:LAUNCHER_SHA256 -cnotmatch '^[a-f0-9]{64}$') {
             throw "Archive workflow provenance or launcher SHA-256 is invalid."
           }
-          if ($env:CONFIRMATION -cne "FINALIZE LAUNCHER V1 $env:LAUNCHER_SHA256") {
+          if ($env:CONFIRMATION -cne "FINALIZE LAUNCHER V2 $env:LAUNCHER_SHA256") {
             throw "Confirmation must exactly name the approved launcher SHA-256."
           }
 
@@ -71,7 +71,7 @@ jobs:
       - name: Download exact content-addressed publication evidence
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: patchtray-launcher-v1-archived-${{ inputs.archive-run-id }}-${{ inputs.archive-run-attempt }}
+          name: patchtray-launcher-v2-archived-${{ inputs.archive-run-id }}-${{ inputs.archive-run-attempt }}
           path: archive-evidence
           repository: PatchTray/PatchTray-Source
           run-id: ${{ inputs.archive-run-id }}
@@ -108,7 +108,7 @@ jobs:
             throw "Publication evidence does not identify the approved archive run."
           }
           $config = Get-Content infra/downloads/wrangler.jsonc -Raw | ConvertFrom-Json
-          $expectedKey = "launcher/v1/$env:LAUNCHER_SHA256/PatchTrayInstaller.exe"
+          $expectedKey = "launcher/v2/$env:LAUNCHER_SHA256/PatchTrayInstaller.exe"
           if ($config.env.production.vars.CANONICAL_LAUNCHER_KEY -cne $expectedKey) {
             throw "The reviewed Worker configuration does not map the approved launcher."
           }
@@ -127,7 +127,7 @@ jobs:
           $downloads = [ordered]@{
             "archive.exe" = $plan.objects[0].public_url
             "stable.exe" = "https://download.patchtray.io/PatchTrayInstaller.exe"
-            "github.exe" = "https://github.com/PatchTray/PatchTray/releases/download/launcher-v1/PatchTrayInstaller.exe"
+            "github.exe" = "https://github.com/PatchTray/PatchTray/releases/download/launcher-v2/PatchTrayInstaller.exe"
           }
           foreach ($entry in $downloads.GetEnumerator()) {
             $target = "final-readback/$($entry.Key)"
@@ -139,7 +139,7 @@ jobs:
           }
           $notices = [ordered]@{
             "archive-notices.txt" = $plan.objects[2].public_url
-            "github-notices.txt" = "https://github.com/PatchTray/PatchTray/releases/download/launcher-v1/THIRD_PARTY_NOTICES.txt"
+            "github-notices.txt" = "https://github.com/PatchTray/PatchTray/releases/download/launcher-v2/THIRD_PARTY_NOTICES.txt"
           }
           foreach ($entry in $notices.GetEnumerator()) {
             $target = "final-readback/$($entry.Key)"
@@ -160,14 +160,14 @@ jobs:
           node scripts/release/launcher-freeze.mjs `
             --action record `
             --plan archive-evidence/freeze-candidate/launcher-publication-plan.json `
-            --output canonical-launcher-v1.json
+            --output canonical-launcher-v2.json
 
       - name: Retain canonical record and final readback evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: patchtray-launcher-v1-finalized-${{ github.run_id }}-${{ github.run_attempt }}
+          name: patchtray-launcher-v2-finalized-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            canonical-launcher-v1.json
+            canonical-launcher-v2.json
             final-readback/
             archive-evidence/freeze-candidate/launcher-publication-plan.json
             archive-evidence/installer/launcher/qualification/phase4-windows-11-25h2.json

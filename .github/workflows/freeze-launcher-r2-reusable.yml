@@ -1,4 +1,4 @@
-name: Publish frozen launcher and symbols
+name: Publish frozen launcher v2 and symbols
 
 on:
   workflow_call:
@@ -56,8 +56,8 @@ jobs:
             throw "Candidate workflow provenance is invalid."
           }
           if ($env:LAUNCHER_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw "Launcher SHA-256 is invalid." }
-          if ($env:CONFIRMATION -cne "PUBLISH LAUNCHER V1 $env:LAUNCHER_SHA256") {
-            throw "Confirmation must be exactly PUBLISH LAUNCHER V1 followed by the supplied SHA-256."
+          if ($env:CONFIRMATION -cne "PUBLISH LAUNCHER V2 $env:LAUNCHER_SHA256") {
+            throw "Confirmation must be exactly PUBLISH LAUNCHER V2 followed by the supplied SHA-256."
           }
 
       - name: Set up Node.js
@@ -72,7 +72,7 @@ jobs:
       - name: Download the exact signed candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: patchtray-launcher-v1-candidate-${{ inputs.candidate-run-id }}-${{ inputs.candidate-run-attempt }}
+          name: patchtray-launcher-v2-candidate-${{ inputs.candidate-run-id }}-${{ inputs.candidate-run-attempt }}
           path: freeze-candidate
           repository: PatchTray/PatchTray-Source
           run-id: ${{ inputs.candidate-run-id }}
@@ -159,8 +159,10 @@ jobs:
             throw "The reviewed Windows 11 25H2 qualification is not committed."
           }
           $config = Get-Content infra/downloads/wrangler.jsonc -Raw | ConvertFrom-Json
-          if ($config.env.production.vars.CANONICAL_LAUNCHER_KEY -cne "UNPUBLISHED_LAUNCHER_V1") {
-            throw "The stable launcher mapping must remain unpublished during archive publication."
+          $current = Get-Content installer/canonical-launcher-v1.json -Raw | ConvertFrom-Json
+          $expectedCurrentKey = "launcher/v1/$($current.sha256)/PatchTrayInstaller.exe"
+          if ($config.env.production.vars.CANONICAL_LAUNCHER_KEY -cne $expectedCurrentKey) {
+            throw "The stable launcher mapping must remain on canonical launcher v1 during v2 archive publication."
           }
           $probe = Invoke-WebRequest -Uri https://download.patchtray.io/not-allowed -SkipHttpErrorCheck
           if ($probe.StatusCode -ne 404 -or $probe.Headers['X-PatchTray-Deployment-Commit'] -cne $env:GITHUB_SHA) {
@@ -193,7 +195,7 @@ jobs:
           LAUNCHER_SHA256: ${{ inputs.launcher-sha256 }}
         run: |
           $repository = "PatchTray/PatchTray"
-          $tag = "launcher-v1"
+          $tag = "launcher-v2"
           $exists = $true
           gh release view $tag --repo $repository *> $null
           if ($LASTEXITCODE -ne 0) { $exists = $false }
@@ -202,8 +204,8 @@ jobs:
               freeze-candidate/PatchTrayInstaller.exe `
               freeze-candidate/THIRD_PARTY_NOTICES.txt `
               --repo $repository `
-              --title "PatchTray Online Installer v1" `
-              --notes "Immutable launcher v1 mirror. PatchTrayInstaller.exe SHA-256: $env:LAUNCHER_SHA256" `
+              --title "PatchTray Online Installer v2" `
+              --notes "Immutable launcher v2 mirror. PatchTrayInstaller.exe SHA-256: $env:LAUNCHER_SHA256" `
               --latest=false
             if ($LASTEXITCODE -ne 0) { throw "Failed to create the launcher mirror release." }
           }
@@ -233,7 +235,7 @@ jobs:
         env:
           LAUNCHER_SHA256: ${{ inputs.launcher-sha256 }}
         run: |
-          $url = "https://download.patchtray.io/launcher/v1/$env:LAUNCHER_SHA256/PatchTrayInstaller.exe"
+          $url = "https://download.patchtray.io/launcher/v2/$env:LAUNCHER_SHA256/PatchTrayInstaller.exe"
           Invoke-WebRequest -Uri $url -OutFile freeze-candidate/archive-PatchTrayInstaller.exe
           $hash = (Get-FileHash freeze-candidate/archive-PatchTrayInstaller.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($hash -cne $env:LAUNCHER_SHA256) { throw "The public archive returned different bytes." }
@@ -248,7 +250,7 @@ jobs:
       - name: Retain content-addressed publication evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: patchtray-launcher-v1-archived-${{ github.run_id }}-${{ github.run_attempt }}
+          name: patchtray-launcher-v2-archived-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             freeze-candidate/PatchTrayInstaller.exe
             freeze-candidate/THIRD_PARTY_NOTICES.txt

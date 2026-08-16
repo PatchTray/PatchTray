@@ -1,4 +1,4 @@
-name: Build and sign launcher freeze candidate
+name: Build and sign launcher v2 freeze candidate
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       confirmation:
-        description: Type SIGN LAUNCHER V1 CANDIDATE
+        description: Type SIGN LAUNCHER V2 CANDIDATE
         required: true
         type: string
 
@@ -17,7 +17,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: launcher-v1-candidate
+  group: launcher-v2-candidate
   cancel-in-progress: false
 
 jobs:
@@ -45,8 +45,8 @@ jobs:
           DEPLOYMENT_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           node infra/scripts/require-production-owner.mjs
-          if ($env:CONFIRMATION -cne "SIGN LAUNCHER V1 CANDIDATE") {
-            throw "Confirmation must be exactly SIGN LAUNCHER V1 CANDIDATE."
+          if ($env:CONFIRMATION -cne "SIGN LAUNCHER V2 CANDIDATE") {
+            throw "Confirmation must be exactly SIGN LAUNCHER V2 CANDIDATE."
           }
           if ($env:REVIEWED_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:REVIEWED_SHA -cne "${{ github.sha }}") {
             throw "The reviewed source SHA must exactly equal the dispatched main commit."
@@ -241,7 +241,7 @@ jobs:
       - name: Upload exact signed candidate for Defender scan
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: patchtray-launcher-v1-scan-input-${{ github.run_id }}-${{ github.run_attempt }}
+          name: patchtray-launcher-v2-scan-input-${{ github.run_id }}-${{ github.run_attempt }}
           path: freeze-candidate/
           if-no-files-found: error
           retention-days: 1
@@ -255,7 +255,7 @@ jobs:
       - name: Download exact signed candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: patchtray-launcher-v1-scan-input-${{ github.run_id }}-${{ github.run_attempt }}
+          name: patchtray-launcher-v2-scan-input-${{ github.run_id }}-${{ github.run_attempt }}
           path: freeze-candidate
 
       - name: Verify handoff and require a clean Defender scan
@@ -285,7 +285,7 @@ jobs:
       - name: Upload exact signed candidate, private symbols, and review evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: patchtray-launcher-v1-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          name: patchtray-launcher-v2-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: freeze-candidate/
           if-no-files-found: error
           retention-days: 90

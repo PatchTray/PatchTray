@@ -209,14 +209,14 @@ function expectedScope(body: Record<string, unknown>, claims: GitHubClaims, env:
       const sha = requireString(body.launcher_sha256, SHA256);
       const noticesSha = requireString(body.notices_sha256, SHA256);
       return scope(role, launcher, 1200, { prefixPaths: [], objectPaths: [
-        `launcher/v1/${sha}/PatchTrayInstaller.exe`,
-        `launcher/v1/${sha}/${noticesSha}/THIRD_PARTY_NOTICES.txt`,
+        `launcher/v2/${sha}/PatchTrayInstaller.exe`,
+        `launcher/v2/${sha}/${noticesSha}/THIRD_PARTY_NOTICES.txt`,
       ] }, env.R2_LAUNCHER_ACCESS_KEY_ID, env.R2_LAUNCHER_SECRET_ACCESS_KEY);
     }
     case "launcher-symbols": {
       const launcherSha = requireString(body.launcher_sha256, SHA256);
       const symbolsSha = requireString(body.symbols_sha256, SHA256);
-      return scope(role, symbols, 1200, { prefixPaths: [], objectPaths: [`launcher/v1/${launcherSha}/${symbolsSha}/PatchTrayInstaller.pdb`] }, env.R2_SYMBOLS_ACCESS_KEY_ID, env.R2_SYMBOLS_SECRET_ACCESS_KEY);
+      return scope(role, symbols, 1200, { prefixPaths: [], objectPaths: [`launcher/v2/${launcherSha}/${symbolsSha}/PatchTrayInstaller.pdb`] }, env.R2_SYMBOLS_ACCESS_KEY_ID, env.R2_SYMBOLS_SECRET_ACCESS_KEY);
     }
   }
 }

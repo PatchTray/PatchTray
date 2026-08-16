@@ -123,8 +123,8 @@ const launcherRequest = {
   ttl_seconds: 1200,
   actions: ACTIONS,
   paths: { prefixPaths: [], objectPaths: [
-    `launcher/v1/${launcherSha}/PatchTrayInstaller.exe`,
-    `launcher/v1/${launcherSha}/${noticesSha}/THIRD_PARTY_NOTICES.txt`,
+    `launcher/v2/${launcherSha}/PatchTrayInstaller.exe`,
+    `launcher/v2/${launcherSha}/${noticesSha}/THIRD_PARTY_NOTICES.txt`,
   ] },
   launcher_sha256: launcherSha,
   notices_sha256: noticesSha,

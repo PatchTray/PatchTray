@@ -89,7 +89,7 @@ async function resolve(url: URL, env: Env): Promise<Resolution | Response> {
   const noQuery = params.length === 0;
 
   if (url.pathname === "/PatchTrayInstaller.exe" && noQuery) {
-    if (!/^launcher\/v1\/[a-f0-9]{64}\/PatchTrayInstaller\.exe$/.test(env.CANONICAL_LAUNCHER_KEY)) {
+    if (!/^launcher\/v[12]\/[a-f0-9]{64}\/PatchTrayInstaller\.exe$/.test(env.CANONICAL_LAUNCHER_KEY)) {
       return errorResponse(404, "Not found");
     }
     const sha = env.CANONICAL_LAUNCHER_KEY.split("/")[2];
@@ -105,29 +105,29 @@ async function resolve(url: URL, env: Env): Promise<Resolution | Response> {
     };
   }
 
-  const archivedLauncher = url.pathname.match(/^\/launcher\/v1\/([a-f0-9]{64})\/PatchTrayInstaller\.exe$/);
+  const archivedLauncher = url.pathname.match(/^\/launcher\/(v[12])\/([a-f0-9]{64})\/PatchTrayInstaller\.exe$/);
   if (archivedLauncher && noQuery) {
     return {
       bucket: env.LAUNCHER_BUCKET,
-      key: `launcher/v1/${archivedLauncher[1]}/PatchTrayInstaller.exe`,
+      key: `launcher/${archivedLauncher[1]}/${archivedLauncher[2]}/PatchTrayInstaller.exe`,
       cacheControl: IMMUTABLE_CACHE,
       disposition: 'attachment; filename="PatchTrayInstaller.exe"',
       contentType: "application/vnd.microsoft.portable-executable",
-      expectedSha: archivedLauncher[1],
+      expectedSha: archivedLauncher[2],
       immutable: true,
       maxBytes: MAX_LAUNCHER_BYTES,
     };
   }
 
-  const archivedNotices = url.pathname.match(/^\/launcher\/v1\/([a-f0-9]{64})\/([a-f0-9]{64})\/THIRD_PARTY_NOTICES\.txt$/);
+  const archivedNotices = url.pathname.match(/^\/launcher\/(v[12])\/([a-f0-9]{64})\/([a-f0-9]{64})\/THIRD_PARTY_NOTICES\.txt$/);
   if (archivedNotices && noQuery) {
     return {
       bucket: env.LAUNCHER_BUCKET,
-      key: `launcher/v1/${archivedNotices[1]}/${archivedNotices[2]}/THIRD_PARTY_NOTICES.txt`,
+      key: `launcher/${archivedNotices[1]}/${archivedNotices[2]}/${archivedNotices[3]}/THIRD_PARTY_NOTICES.txt`,
       cacheControl: IMMUTABLE_CACHE,
       disposition: 'attachment; filename="THIRD_PARTY_NOTICES.txt"',
       contentType: "text/plain; charset=utf-8",
-      expectedSha: archivedNotices[2],
+      expectedSha: archivedNotices[3],
       immutable: true,
       maxBytes: MAX_NOTICES_BYTES,
     };

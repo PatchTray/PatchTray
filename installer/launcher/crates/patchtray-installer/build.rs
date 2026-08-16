@@ -40,9 +40,11 @@ fn main() {
 
     let policy_path = repo_root.join("installer").join("phase0-trust-policy.json");
     let tauri_path = repo_root.join("src-tauri").join("tauri.conf.json");
+    let icon_path = repo_root.join("src-tauri").join("icons").join("icon.ico");
 
     println!("cargo:rerun-if-changed={}", policy_path.display());
     println!("cargo:rerun-if-changed={}", tauri_path.display());
+    println!("cargo:rerun-if-changed={}", icon_path.display());
 
     let policy_content = fs::read_to_string(&policy_path)
         .unwrap_or_else(|e| panic!("Failed reading {}: {e}", policy_path.display()));
@@ -115,6 +117,10 @@ fn main() {
             .arg("/nologo")
             .arg(format!("/fo{}", res_path.display()))
             .arg(format!("/i{}", workspace_root.join("resources").display()))
+            .arg(format!(
+                "/i{}",
+                icon_path.parent().expect("icon directory").display()
+            ))
             .arg(&rc_path)
             .status()
             .unwrap_or_else(|e| panic!("Failed executing rc.exe at {}: {e}", rc_exe.display()));

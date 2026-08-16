@@ -248,18 +248,19 @@ the successful public feed and payload verification.
   Dispatch `freeze-launcher-candidate.yml` from `main` with the reviewed commit
   SHA first. Test that run's exact artifact on Windows 11 25H2, commit
   `installer/launcher/qualification/phase4-windows-11-25h2.json`, deploy the reviewed
-  archive routes with `CANONICAL_LAUNCHER_KEY` still unpublished, and dispatch
-  `freeze-launcher.yml`. After it publishes and reads back the locked archive,
+  v2 archive routes while `CANONICAL_LAUNCHER_KEY` still names canonical launcher
+  v1, and dispatch `freeze-launcher.yml`. After it publishes and reads back the locked archive,
   separately commit and deploy the exact stable key, then dispatch
   `finalize-launcher-freeze.yml`. The workflows reject any other candidate,
   incomplete qualification record, inactive Worker commit, rerun, or actor. The
   committed record is self-contained and hashed into the publication plan.
 
-  Launcher v1 deliberately does not block initial publication on Windows 10,
+  The launcher deliberately does not block publication on Windows 10,
   older Windows 11, LTSC, enterprise policy, proxy, upgrade, or maintenance
-  qualification. Keep the versioned offline installer available and treat user
-  compatibility reports as Phase 5 rollout signals; do not describe omitted
-  systems as tested.
+  qualification. Keep the versioned offline installer available and handle
+  compatibility gaps from normal user reports; do not describe omitted systems
+  as tested. The evergreen launcher becomes the primary website download when
+  that link is updated; no separate observation window is required.
 - **Rollback:** ordinary automation never promotes an equal/lower release.
   Restoring a prior pointer requires an explicitly approved incident procedure
   and helps only clients that have not recorded a higher version. The normal fix

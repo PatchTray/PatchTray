@@ -16,6 +16,7 @@ import {
 
 export const LAUNCHER_BUCKET = "patchtray-launcher-production";
 export const SYMBOLS_BUCKET = "patchtray-symbols-private";
+export const LAUNCHER_GENERATION = 2;
 export const LAUNCHER_VERSION = "1.0.0";
 export const CANONICAL_URL = "https://download.patchtray.io/PatchTrayInstaller.exe";
 const ARCHIVE_ORIGIN = "https://download.patchtray.io";
@@ -209,15 +210,15 @@ export async function createLauncherPlan({
     policy,
   );
   const qualificationEvidenceSha256 = createHash("sha256").update(qualificationBytes).digest("hex");
-  const key = `launcher/v1/${facts.sha256}/PatchTrayInstaller.exe`;
+  const key = `launcher/v${LAUNCHER_GENERATION}/${facts.sha256}/PatchTrayInstaller.exe`;
   if (pdbFacts.sha256 !== signing.pdb_sha256) {
     throw new Error("Signing evidence does not identify the exact launcher PDB.");
   }
   if (noticesFacts.sha256 !== signing.notices_sha256) {
     throw new Error("Signing evidence does not identify the exact standalone notices.");
   }
-  const symbolsKey = `launcher/v1/${facts.sha256}/${pdbFacts.sha256}/PatchTrayInstaller.pdb`;
-  const noticesKey = `launcher/v1/${facts.sha256}/${noticesFacts.sha256}/THIRD_PARTY_NOTICES.txt`;
+  const symbolsKey = `launcher/v${LAUNCHER_GENERATION}/${facts.sha256}/${pdbFacts.sha256}/PatchTrayInstaller.pdb`;
+  const noticesKey = `launcher/v${LAUNCHER_GENERATION}/${facts.sha256}/${noticesFacts.sha256}/THIRD_PARTY_NOTICES.txt`;
   const launcherObject = {
     kind: "launcher",
     source: path.resolve(launcherPath),
@@ -284,7 +285,7 @@ export async function createLauncherPlan({
   const plan = {
     schema_version: 1,
     kind: "launcher-freeze",
-    launcher_generation: 1,
+    launcher_generation: LAUNCHER_GENERATION,
     launcher_version: LAUNCHER_VERSION,
     sha256: facts.sha256,
     size: facts.size,
@@ -359,7 +360,7 @@ export function validateLauncherPlan(plan) {
   if (
     plan.schema_version !== 1 ||
     plan.kind !== "launcher-freeze" ||
-    plan.launcher_generation !== 1 ||
+    plan.launcher_generation !== LAUNCHER_GENERATION ||
     plan.launcher_version !== LAUNCHER_VERSION ||
     !SHA256.test(plan.sha256 ?? "") ||
     !Number.isSafeInteger(plan.size) ||
@@ -386,7 +387,7 @@ export function validateLauncherPlan(plan) {
   ) {
     throw new Error("Launcher publication plan is invalid.");
   }
-  const key = `launcher/v1/${plan.sha256}/PatchTrayInstaller.exe`;
+  const key = `launcher/v${LAUNCHER_GENERATION}/${plan.sha256}/PatchTrayInstaller.exe`;
   const object = plan.objects[0];
   const symbols = plan.objects[1];
   const notices = plan.objects[2];
@@ -405,8 +406,8 @@ export function validateLauncherPlan(plan) {
     "github-run-id": plan.publication_workflow_run_id,
     "github-run-attempt": String(plan.publication_workflow_run_attempt),
   };
-  const symbolsKey = `launcher/v1/${plan.sha256}/${plan.pdb_sha256}/PatchTrayInstaller.pdb`;
-  const noticesKey = `launcher/v1/${plan.sha256}/${plan.notices_sha256}/THIRD_PARTY_NOTICES.txt`;
+  const symbolsKey = `launcher/v${LAUNCHER_GENERATION}/${plan.sha256}/${plan.pdb_sha256}/PatchTrayInstaller.pdb`;
+  const noticesKey = `launcher/v${LAUNCHER_GENERATION}/${plan.sha256}/${plan.notices_sha256}/THIRD_PARTY_NOTICES.txt`;
   const expectedRequest = {
     role: "launcher-freeze",
     bucket: LAUNCHER_BUCKET,
@@ -533,7 +534,7 @@ export function canonicalRecord(plan) {
   validateLauncherPlan(plan);
   return {
     schema_version: 1,
-    launcher_generation: 1,
+    launcher_generation: LAUNCHER_GENERATION,
     launcher_version: LAUNCHER_VERSION,
     file_name: "PatchTrayInstaller.exe",
     size: plan.size,
@@ -584,7 +585,7 @@ async function main() {
   if (action === "publish-public") return publishPublic(await readLauncherPlan(path.resolve(requiredArg(args, "plan"))));
   if (action === "record") {
     const output = path.resolve(requiredArg(args, "output"));
-    if (path.basename(output) !== "canonical-launcher-v1.json") throw new Error("Record output filename is invalid.");
+    if (path.basename(output) !== `canonical-launcher-v${LAUNCHER_GENERATION}.json`) throw new Error("Record output filename is invalid.");
     await writeFile(output, `${JSON.stringify(canonicalRecord(await readLauncherPlan(path.resolve(requiredArg(args, "plan")))), null, 2)}\n`, { flag: "wx" });
     return;
   }

@@ -190,6 +190,19 @@ describe("launcher archive", () => {
     expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     expect(await response.text()).toBe("notices");
   });
+
+  it("serves generation 2 launcher and notice archives without changing v1", async () => {
+    const { env, launcher } = makeEnv();
+    const launcherSha = "a".repeat(64);
+    const noticesSha = "b".repeat(64);
+    const launcherKey = `launcher/v2/${launcherSha}/PatchTrayInstaller.exe`;
+    const noticesKey = `launcher/v2/${launcherSha}/${noticesSha}/THIRD_PARTY_NOTICES.txt`;
+    launcher.put(launcherKey, "launcher-v2", { customMetadata: { sha256: launcherSha } });
+    launcher.put(noticesKey, "notices-v2", { customMetadata: { sha256: noticesSha } });
+
+    expect((await handleRequest(new Request(`https://download.patchtray.io/${launcherKey}`), env, context().ctx)).status).toBe(200);
+    expect((await handleRequest(new Request(`https://download.patchtray.io/${noticesKey}`), env, context().ctx)).status).toBe(200);
+  });
 });
 
 describe("feed pairing", () => {

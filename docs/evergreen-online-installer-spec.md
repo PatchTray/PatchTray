@@ -1538,7 +1538,7 @@ keys include the relevant SHA-256 or a unique promotion identifier:
 
 ```text
 # patchtray-launcher-production
-launcher/v1/<launcher-sha256>/PatchTrayInstaller.exe
+launcher/v<generation>/<launcher-sha256>/PatchTrayInstaller.exe
 
 # patchtray-releases-production
 releases/<version>/<bundle-sha256>/PatchTraySetup.exe
@@ -1574,8 +1574,9 @@ Every immutable upload sets and later verifies:
 ETags are concurrency tokens and cache validators; CI must not assume an R2
 ETag is a SHA-256 digest.
 
-Before production use, apply indefinite R2 bucket-lock rules to
-`launcher/v1/`, `feeds/v1/`, and the two `records/` prefixes. Apply an approved
+Before production use, apply indefinite R2 bucket-lock rules to every published
+launcher-generation prefix (`launcher/v1/`, `launcher/v2/`, ...), `feeds/v1/`,
+and the two `records/` prefixes. Apply an approved
 long-term lock to `releases/`; v1 should use indefinite retention so every
 published payload remains reproducible and every unexpired signed feed remains
 resolvable. Bucket locks prevent overwrite and deletion but still permit new
@@ -2620,17 +2621,19 @@ production feed; test-only targets with staging trust never enter the
 publication plan. Other supported Windows versions are explicitly deferred to
 the Phase 5 report-driven rollout.
 
-### Phase 5 — Controlled rollout
+### Phase 5 — Default-download handoff (monitoring skipped)
 
 - Attach or mirror the canonical launcher without modifying it.
-- Add it as a secondary website download first.
-- Monitor feed availability, aggregate download behavior, support reports, and
-  install completion reports that arise through normal application startup.
-- Promote it to the primary Windows download.
+- Make it the primary Windows download when the website is updated.
 - Keep the versioned offline installer one click away.
 
-**Gate:** no unexplained verification failures, ARP regressions, or material
-increase in failed first installs during the observation window.
+**Decision (2026-08-16):** the secondary-download observation window and
+dedicated rollout monitoring are waived. Compatibility issues are handled from
+normal user reports. This does not change the immutable-launcher, signed-feed,
+or release-verification gates, and versioned offline installers remain
+available as the fallback. Launcher v1's canonical bytes remain immutable; the
+Burn-aligned native UI is a launcher v2 candidate and must complete its own
+signing and freeze before the stable download mapping can move to it.
 
 ## 21. Required documentation updates
 

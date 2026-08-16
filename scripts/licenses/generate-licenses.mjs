@@ -569,7 +569,25 @@ export function generateLauncherProductionNotices(repoRoot, options = {}) {
     }
   }
 
-  return formatNoticeBlocks(filteredBlocks);
+  const geistLicensePath = path.join(
+    repoRoot,
+    "installer",
+    "src",
+    "Resources",
+    "Geist-LICENSE.txt",
+  );
+  if (!existsSync(geistLicensePath)) {
+    throw new Error(`Geist font license not found at ${geistLicensePath}`);
+  }
+  const geistLicense = readFileSync(geistLicensePath, "utf8").trim();
+  return formatNoticeBlocks([
+    ...filteredBlocks,
+    {
+      header: "SIL Open Font License 1.1 (OFL-1.1)",
+      crates: ["Geist and Geist Mono 1.7.2"],
+      text: geistLicense,
+    },
+  ]);
 }
 
 export function checkLauncherNotices(repoRoot, options = {}) {

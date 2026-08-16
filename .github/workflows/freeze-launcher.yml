@@ -1,4 +1,4 @@
-name: Archive qualified launcher v1
+name: Archive qualified launcher v2
 
 on:
   workflow_dispatch:
@@ -17,7 +17,7 @@ on:
         required: true
         type: string
       confirmation:
-        description: Type PUBLISH LAUNCHER V1 followed by a space and the SHA-256
+        description: Type PUBLISH LAUNCHER V2 followed by a space and the SHA-256
         required: true
         type: string
 
@@ -27,7 +27,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: launcher-v1-freeze
+  group: launcher-v2-freeze
   cancel-in-progress: false
 
 jobs:

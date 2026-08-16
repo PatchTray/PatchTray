@@ -1,10 +1,11 @@
 {
   "schemaVersion": 1,
   "accountId": "bbf40503411bd5303c04e14eb32ef814",
-  "reviewedAt": "2026-08-13",
+  "reviewedAt": "2026-08-16",
   "buckets": {
     "patchtray-launcher-production": [
-      { "name": "lock-launcher-v1-indefinite", "prefix": "launcher/v1/", "retention": "indefinite" }
+      { "name": "lock-launcher-v1-indefinite", "prefix": "launcher/v1/", "retention": "indefinite" },
+      { "name": "lock-launcher-v2-indefinite", "prefix": "launcher/v2/", "retention": "indefinite" }
     ],
     "patchtray-releases-production": [
       { "name": "lock-release-artifacts-indefinite", "prefix": "releases/", "retention": "indefinite" },
@@ -14,7 +15,8 @@
     ],
     "patchtray-channels-production": [],
     "patchtray-symbols-private": [
-      { "name": "lock-launcher-symbols-v1-indefinite", "prefix": "launcher/v1/", "retention": "indefinite" }
+      { "name": "lock-launcher-symbols-v1-indefinite", "prefix": "launcher/v1/", "retention": "indefinite" },
+      { "name": "lock-launcher-symbols-v2-indefinite", "prefix": "launcher/v2/", "retention": "indefinite" }
     ]
   },
   "stagingLifecycle": {

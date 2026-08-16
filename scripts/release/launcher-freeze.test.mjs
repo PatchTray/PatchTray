@@ -8,6 +8,7 @@ import {
   canonicalRecord,
   createLauncherPlan,
   LAUNCHER_BUCKET,
+  LAUNCHER_GENERATION,
   SYMBOLS_BUCKET,
   validateLauncherPlan,
 } from "./launcher-freeze.mjs";
@@ -98,6 +99,8 @@ test("launcher freeze plan binds signed bytes, PDB, 25H2 qualification, and exac
       githubRunAttempt: "2",
     });
     assert.equal(plan.objects[0].bucket, LAUNCHER_BUCKET);
+    assert.equal(plan.launcher_generation, LAUNCHER_GENERATION);
+    assert.match(plan.objects[0].key, /^launcher\/v2\//);
     assert.equal(plan.objects[1].bucket, SYMBOLS_BUCKET);
     assert.equal(plan.credential_requests.launcher.role, "launcher-freeze");
     assert.equal(plan.credential_requests.symbols.role, "launcher-symbols");

@@ -496,6 +496,7 @@ test("generateLauncherProductionNotices enforces exact production closure and fa
   try {
     writeFixture(root, "installer/launcher/Cargo.toml", '[workspace]\n');
     writeFixture(root, "installer/launcher/about.hbs", "hbs-launcher");
+    writeFixture(root, "installer/src/Resources/Geist-LICENSE.txt", "Font license text\n");
 
     const mockMetadata = {
       packages: [
@@ -561,6 +562,7 @@ test("checkLauncherNotices validates matching resources and throws on stale/miss
   try {
     writeFixture(root, "installer/launcher/Cargo.toml", '[workspace]\n');
     writeFixture(root, "installer/launcher/about.hbs", "hbs-launcher");
+    writeFixture(root, "installer/src/Resources/Geist-LICENSE.txt", "Font license text\n");
 
     const mockMetadata = {
       packages: [
