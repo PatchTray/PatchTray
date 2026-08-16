@@ -23,7 +23,7 @@ concurrency:
 jobs:
   build-sign:
     name: Build, verify, and sign one production candidate
-    runs-on: windows-2022
+    runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 60
     environment: launcher-freeze
     env:
