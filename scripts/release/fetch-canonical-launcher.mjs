@@ -8,6 +8,7 @@ const SHA256 = /^[a-f0-9]{64}$/;
 const DURABLE_IDENTITY = /^\d+(?:\.\d+)+$/;
 const SIGNED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const CANONICAL_URL = "https://download.patchtray.io/PatchTrayInstaller.exe";
+const LAUNCHER_GENERATION = 2;
 const RECORD_FIELDS = [
   "archive_url",
   "authenticode_durable_identity",
@@ -33,7 +34,7 @@ export async function fetchCanonicalLauncher(record, outputPath, fetchImpl = fet
     !record ||
     JSON.stringify(Object.keys(record).sort()) !== JSON.stringify(RECORD_FIELDS) ||
     record?.schema_version !== 1 ||
-    record.launcher_generation !== 1 ||
+    record.launcher_generation !== LAUNCHER_GENERATION ||
     record.launcher_version !== "1.0.0" ||
     record.file_name !== "PatchTrayInstaller.exe" ||
     record.canonical_url !== CANONICAL_URL ||
@@ -47,8 +48,7 @@ export async function fetchCanonicalLauncher(record, outputPath, fetchImpl = fet
     record.authenticode_subject.trim() !== record.authenticode_subject ||
     !SIGNED_AT.test(record.signed_at ?? "") ||
     Number.isNaN(Date.parse(record.signed_at)) ||
-    archiveUrl?.protocol !== "https:" ||
-    !archiveUrl.pathname.includes(record.sha256)
+    archiveUrl?.href !== `https://download.patchtray.io/launcher/v${LAUNCHER_GENERATION}/${record.sha256}/PatchTrayInstaller.exe`
   ) {
     throw new Error("Canonical launcher record is invalid or unpublished.");
   }

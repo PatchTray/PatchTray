@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "launcher_generation": 2,
+  "launcher_version": "1.0.0",
+  "file_name": "PatchTrayInstaller.exe",
+  "size": 1281832,
+  "sha256": "59c59595bab2843a8b0e27bcd3ec39cfc297957afa2482ab08c5522b2b1a3e66",
+  "authenticode_durable_identity": "1.3.6.1.4.1.311.97.1848567.365787176.772005326.780433704",
+  "authenticode_subject": "CN=Ethan Bacurio, O=Ethan Bacurio, L=Denver, S=CO, C=US, PostalCode=80231",
+  "signed_at": "2026-08-16T17:55:40Z",
+  "canonical_url": "https://download.patchtray.io/PatchTrayInstaller.exe",
+  "archive_url": "https://download.patchtray.io/launcher/v2/59c59595bab2843a8b0e27bcd3ec39cfc297957afa2482ab08c5522b2b1a3e66/PatchTrayInstaller.exe"
+}

@@ -211,15 +211,11 @@ gate. It uses the immutable signed Phase 1 sentinel to produce and sign a
 production-shaped feed, validates the exact bytes with the production launcher
 parser, and retains an artifact. It has no GitHub-release or R2 mutation path.
 
-The canonical launcher record will be checked in at
-`installer/canonical-launcher-v1.json` by Phase 4. The one-time first-feed
-bootstrap may omit it only when the release version exactly matches
-`launcherV1.compiledMinimumAppVersion` in the reviewed trust policy; this lets
-the live feed exist before launcher qualification as required by the rollout
-order. Every later tag fails if the record is missing, malformed, or its
-first-party download differs in size or SHA-256. `infra/downloads/wrangler.jsonc` must remain
-`UNPUBLISHED_LAUNCHER_V1` until the same Phase 4 approval maps the stable route to
-the reviewed content-addressed launcher key.
+`installer/canonical-launcher-v2.json` is the current Phase 4 launcher record;
+`installer/canonical-launcher-v1.json` remains historical. Every release tag
+fails if the current record is missing or malformed, or if the first-party
+download differs in size or SHA-256. The production stable route is mapped to
+the record's reviewed content-addressed launcher key.
 
 The initial stable pointer was created once on 2026-08-16 from source release
 run `31926323298/1` at commit `f7c677eca05f698fd56badd10e68a5635c9e7f3d`.

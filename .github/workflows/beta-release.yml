@@ -605,23 +605,11 @@ jobs:
             --example validate_feed `
             -- ../../release/installer-manifest-v1.json ../../release/installer-manifest-v1.json.sig $now
 
-      # ponytail: one-time first-feed bootstrap; remove after the canonical
-      # launcher record lands. Every later release still fails closed below.
-      - name: Permit first-feed bootstrap without canonical launcher
-        if: ${{ github.event_name == 'push' && hashFiles('installer/canonical-launcher-v1.json') == '' }}
-        shell: pwsh
-        run: |
-          $policy = Get-Content installer/phase0-trust-policy.json -Raw | ConvertFrom-Json
-          if ($env:RELEASE_VERSION -cne $policy.launcherV1.compiledMinimumAppVersion) {
-            throw "Canonical launcher record is required after the first signed-feed release."
-          }
-          Write-Host "Bootstrapping the first live feed before launcher v1 qualification."
-
       - name: Fetch checksum-pinned canonical launcher
-        if: ${{ github.event_name == 'push' && hashFiles('installer/canonical-launcher-v1.json') != '' }}
+        if: ${{ github.event_name == 'push' }}
         run: >-
           node scripts/release/fetch-canonical-launcher.mjs
-          --record installer/canonical-launcher-v1.json
+          --record installer/canonical-launcher-v2.json
           --output release/PatchTrayInstaller.exe
 
       - name: Generate immutable release record

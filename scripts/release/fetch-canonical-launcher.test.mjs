@@ -12,7 +12,7 @@ test("stages only canonical launcher bytes matching the reviewed record", async 
   const bytes = Buffer.from("reviewed launcher bytes");
   const record = {
     schema_version: 1,
-    launcher_generation: 1,
+    launcher_generation: 2,
     launcher_version: "1.0.0",
     file_name: "PatchTrayInstaller.exe",
     size: bytes.length,
@@ -22,7 +22,7 @@ test("stages only canonical launcher bytes matching the reviewed record", async 
     signed_at: "2026-08-15T12:00:00Z",
     canonical_url: "https://download.patchtray.io/PatchTrayInstaller.exe",
   };
-  record.archive_url = `https://archive.patchtray.io/launcher/v1/${record.sha256}/PatchTrayInstaller.exe`;
+  record.archive_url = `https://download.patchtray.io/launcher/v2/${record.sha256}/PatchTrayInstaller.exe`;
   try {
     await fetchCanonicalLauncher(record, output, async () => new Response(bytes));
     assert.deepEqual(await readFile(output), bytes);
@@ -32,7 +32,7 @@ test("stages only canonical launcher bytes matching the reviewed record", async 
         {
           ...record,
           sha256: wrongSha,
-          archive_url: `https://archive.patchtray.io/launcher/v1/${wrongSha}/PatchTrayInstaller.exe`,
+          archive_url: `https://download.patchtray.io/launcher/v2/${wrongSha}/PatchTrayInstaller.exe`,
         },
         `${output}.bad`,
         async () => new Response(bytes),
@@ -44,11 +44,11 @@ test("stages only canonical launcher bytes matching the reviewed record", async 
       /invalid or unpublished/,
     );
     await assert.rejects(
-      fetchCanonicalLauncher({ ...record, launcher_generation: 2 }, `${output}.generation`),
+      fetchCanonicalLauncher({ ...record, launcher_generation: 1 }, `${output}.generation`),
       /invalid or unpublished/,
     );
     await assert.rejects(
-      fetchCanonicalLauncher({ ...record, archive_url: "https://archive.patchtray.io/PatchTrayInstaller.exe" }, `${output}.archive`),
+      fetchCanonicalLauncher({ ...record, archive_url: "https://download.patchtray.io/PatchTrayInstaller.exe" }, `${output}.archive`),
       /invalid or unpublished/,
     );
   } finally {
