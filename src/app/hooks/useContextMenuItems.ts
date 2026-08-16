@@ -10,6 +10,7 @@ import type { PatchNodeData, PluginLibraryItem } from "../../types";
 import type { GraphCommandId } from "../graphCommands";
 import type { FlowPosition, GraphContextMenuState } from "../types";
 import { edgeSignalKind } from "../../utils/graphUtils";
+import { getGraphSnapshot, useGraphStructureRevision } from "../../stores/graphStore";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
 type ShowConfirm = (options: DialogOptions | string) => Promise<boolean>;
@@ -46,8 +47,6 @@ type ContextMenuActions = {
 
 type UseContextMenuItemsOptions = {
   contextMenu: GraphContextMenuState | null;
-  nodes: Node<PatchNodeData>[];
-  edges: Edge[];
   filteredPlugins: PluginLibraryItem[];
   isProActive: boolean;
   selectedPreset: string;
@@ -67,8 +66,6 @@ type UseContextMenuItemsOptions = {
 
 export function useContextMenuItems({
   contextMenu,
-  nodes,
-  edges,
   filteredPlugins,
   isProActive,
   selectedPreset,
@@ -83,8 +80,10 @@ export function useContextMenuItems({
   hints,
   hasInMemoryClipboard,
 }: UseContextMenuItemsOptions): ContextMenuItem[] {
+  const structureRevision = useGraphStructureRevision();
   return useMemo(() => {
     if (!contextMenu) return [];
+    const { nodes, edges } = getGraphSnapshot();
 
     const deleteHint = hints["delete-selection"][0];
 
@@ -169,10 +168,15 @@ export function useContextMenuItems({
               });
               if (!confirmed) return;
               try {
-                if (edges.some((edge) => edge.target === node.id && edgeSignalKind(edge) === "midi")) {
-                  actions.sendMidiPanic({ kind: "plugin", node_id: node.id });
+                // The confirmation may remain open while the graph changes.
+                // Re-resolve the target and MIDI routing at the action boundary.
+                const latest = getGraphSnapshot();
+                const target = latest.nodes.find((candidate) => candidate.id === node.id);
+                if (!target || target.data.type !== "plugin") return;
+                if (latest.edges.some((edge) => edge.target === target.id && edgeSignalKind(edge) === "midi")) {
+                  actions.sendMidiPanic({ kind: "plugin", node_id: target.id });
                 }
-                await invoke("reload_plugin", { nodeId: node.id });
+                await invoke("reload_plugin", { nodeId: target.id });
               } catch (error) {
                 showToast(`failed to reload plugin: ${String(error)}`, { type: "error" });
               }
@@ -379,11 +383,9 @@ export function useContextMenuItems({
     actions,
     contextMenu,
     filteredPlugins,
-    edges,
     hasInMemoryClipboard,
     hints,
     isProActive,
-    nodes,
     reactFlowInstance,
     selectedPreset,
     setActiveTab,
@@ -392,5 +394,6 @@ export function useContextMenuItems({
     showDialogConfirm,
     showMiniMap,
     showToast,
+    structureRevision,
   ]);
 }

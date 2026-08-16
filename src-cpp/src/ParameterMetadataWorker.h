@@ -47,6 +47,8 @@ struct ParameterCatalogValue {
     std::string units;
     std::string unit_name;
     std::string current_value_plain;
+    std::string plain_minimum;
+    std::string plain_maximum;
     double default_value_normalized{};
     double current_value_normalized{};
     double mod_depth{};
@@ -77,6 +79,8 @@ struct ParameterMetadataPatch {
     std::string widget_type{"Knob"};
     std::string taper{"Linear"};
     std::vector<std::string> discrete_options;
+    std::string plain_minimum;
+    std::string plain_maximum;
     bool is_hydrated{true};
     bool has_value_seed{};
     ParameterValueSeed value_seed;

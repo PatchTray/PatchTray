@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -193,13 +194,17 @@ juce::StringArray probeLyingDiscrete(Steinberg::Vst::IEditController* controller
 // average of plain(0) and plain(1). If they're close, the taper is linear;
 // otherwise it's log. Requires the controller.
 TaperType probeTaperMidpoint(Steinberg::Vst::IEditController* controller,
-                             Steinberg::Vst::ParamID id) {
+                             Steinberg::Vst::ParamID id,
+                             double* plainMinimum = nullptr,
+                             double* plainMaximum = nullptr) {
     if (controller == nullptr) {
         return TaperType::Linear;
     }
     const auto mid = controller->normalizedParamToPlain(id, 0.5);
     const auto lo = controller->normalizedParamToPlain(id, 0.0);
     const auto hi = controller->normalizedParamToPlain(id, 1.0);
+    if (plainMinimum != nullptr) *plainMinimum = lo;
+    if (plainMaximum != nullptr) *plainMaximum = hi;
     const auto expectedLinear = (lo + hi) * 0.5;
     const double tol = std::max(1e-6, std::abs(expectedLinear) * 1e-3);
     return std::abs(mid - expectedLinear) <= tol ? TaperType::Linear : TaperType::Log;
@@ -526,16 +531,41 @@ void hydrateWithController(juce::AudioPluginInstance* plugin,
             const bool unitsKnown = u.contains("hz") || u.contains("khz") || u.contains("ms") ||
                                      u.contains("db") || u.contains("%") || u == "s";
             if (!unitsKnown) {
-                descriptor.taper = probeTaperMidpoint(controller, vst3Id);
+                double plainMinimum{};
+                double plainMaximum{};
+                descriptor.taper = probeTaperMidpoint(
+                    controller, vst3Id, &plainMinimum, &plainMaximum);
+                if (std::isfinite(plainMinimum)) {
+                    descriptor.plainMinimum = juce::String(plainMinimum);
+                }
+                if (std::isfinite(plainMaximum)) {
+                    descriptor.plainMaximum = juce::String(plainMaximum);
+                }
             }
         }
 
-        // --- Current plain text (hydration-only) ---
+        // --- Plain-domain endpoints and current value (hydration-only) ---
         if (controller != nullptr) {
+            if (descriptor.plainMinimum.isEmpty()) {
+                const auto plain = controller->normalizedParamToPlain(vst3Id, 0.0);
+                if (std::isfinite(plain)) {
+                    descriptor.plainMinimum = juce::String(plain);
+                }
+            }
+            if (descriptor.plainMaximum.isEmpty()) {
+                const auto plain = controller->normalizedParamToPlain(vst3Id, 1.0);
+                if (std::isfinite(plain)) {
+                    descriptor.plainMaximum = juce::String(plain);
+                }
+            }
             const auto plain = controller->normalizedParamToPlain(
                 vst3Id, descriptor.currentValueNormalized);
-            descriptor.currentValuePlain = juce::String(plain);
+            if (std::isfinite(plain)) {
+                descriptor.currentValuePlain = juce::String(plain);
+            }
         } else if (param != nullptr) {
+            descriptor.plainMinimum = param->getText(0.0f, 1024);
+            descriptor.plainMaximum = param->getText(1.0f, 1024);
             descriptor.currentValuePlain = param->getText(
                 static_cast<float>(descriptor.currentValueNormalized), 1024);
         }
@@ -1535,23 +1565,55 @@ bool ParameterDiscoveryJob::advance_current(
                         std::abs(current_.taper_mid - expected_mid) > range * 0.1
                     ? TaperType::Log
                     : TaperType::Linear;
+            if (std::isfinite(current_.taper_low)) {
+                descriptor.plainMinimum = juce::String(current_.taper_low);
+            }
+            if (std::isfinite(current_.taper_high)) {
+                descriptor.plainMaximum = juce::String(current_.taper_high);
+            }
             current_.step = Step::Text;
-            current_.sub_index = 0;
+            current_.sub_index = 2;
             return true;
         }
         case Step::Text: {
-            const auto vendor_started = std::chrono::steady_clock::now();
-            if (controller != nullptr) {
-                const auto plain = controller->normalizedParamToPlain(
-                    vst3Id, descriptor.currentValueNormalized);
-                descriptor.currentValuePlain = juce::String(plain);
-            } else if (param != nullptr) {
-                descriptor.currentValuePlain = param->getText(
-                    static_cast<float>(descriptor.currentValueNormalized), 1024);
+            if (controller == nullptr && param == nullptr) {
+                current_.step = Step::Done;
+                return true;
             }
-            current_.step = Step::Done;
-            if (controller != nullptr || param != nullptr) {
+            while (current_.sub_index < 3) {
+                if (over_budget()) return false;
+                const auto vendor_started = std::chrono::steady_clock::now();
+                if (controller != nullptr) {
+                    const auto normalized = current_.sub_index == 0 ? 0.0
+                        : current_.sub_index == 1 ? 1.0
+                        : descriptor.currentValueNormalized;
+                    const auto plain =
+                        controller->normalizedParamToPlain(vst3Id, normalized);
+                    if (std::isfinite(plain)) {
+                        if (current_.sub_index == 0) {
+                            descriptor.plainMinimum = juce::String(plain);
+                        } else if (current_.sub_index == 1) {
+                            descriptor.plainMaximum = juce::String(plain);
+                        } else {
+                            descriptor.currentValuePlain = juce::String(plain);
+                        }
+                    }
+                } else {
+                    const auto normalized = current_.sub_index == 0 ? 0.0f
+                        : current_.sub_index == 1 ? 1.0f
+                        : static_cast<float>(descriptor.currentValueNormalized);
+                    const auto plain = param->getText(normalized, 1024);
+                    if (current_.sub_index == 0) {
+                        descriptor.plainMinimum = plain;
+                    } else if (current_.sub_index == 1) {
+                        descriptor.plainMaximum = plain;
+                    } else {
+                        descriptor.currentValuePlain = plain;
+                    }
+                }
                 record_vendor_call("hydrate-text", vendor_started);
+                ++current_.sub_index;
+                if (current_.sub_index == 3) current_.step = Step::Done;
                 if (!record_call()) return false;
             }
             return true;
@@ -2046,6 +2108,8 @@ juce::String serializeParamDescriptors(const juce::String& nodeId,
         }
         object->setProperty("discreteOptions", juce::var(std::move(discrete_options)));
         object->setProperty("currentValuePlain", d.currentValuePlain);
+        object->setProperty("plainMinimum", d.plainMinimum);
+        object->setProperty("plainMaximum", d.plainMaximum);
         object->setProperty("isModulated", d.isModulated);
         object->setProperty("modDepth", d.modDepth);
         object->setProperty("isCurated", d.isCurated);

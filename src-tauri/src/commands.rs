@@ -5,6 +5,7 @@ use crate::audio_config::{
 use crate::bridge::ffi;
 use crate::graph_policy;
 use crate::license_manager;
+use crate::midi_control;
 use crate::plugin_probe::{self, PluginProbeSpec, PluginQuarantineRecord};
 use crate::preset_policy;
 use crate::presets;
@@ -358,6 +359,8 @@ pub fn update_settings(
             // authoritative; a lock failure here is surfaced, not rolled back.
             *tray.enabled.write().map_err(|e| e.to_string())? =
                 saved.preferences.minimize_to_system_tray;
+            // Notify every window so they re-apply appearance settings live.
+            let _ = app.emit("settings-updated", &saved);
             Ok(saved)
         }
         Err(save_err) => {
@@ -379,6 +382,21 @@ pub fn update_settings(
             Err(save_err)
         }
     }
+}
+
+/// Returns a sorted, de-duplicated list of font family names installed on the system.
+#[tauri::command]
+pub fn list_system_fonts() -> Vec<String> {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let mut families: Vec<String> = db
+        .faces()
+        .flat_map(|face| face.families.iter())
+        .map(|(name, _)| name.clone())
+        .collect();
+    families.sort();
+    families.dedup();
+    families
 }
 
 /// Requests a device scan on the C++ control thread across all supported
@@ -479,10 +497,13 @@ pub fn probe_device(
 /// applied by `apply_authorized_session` before the native transaction starts.
 #[tauri::command]
 pub async fn apply_audio_session(
-    request: ApplyAudioSessionRequest,
+    mut request: ApplyAudioSessionRequest,
     state: tauri::State<'_, EngineState>,
     license: tauri::State<'_, AppLicenseState>,
 ) -> Result<(), String> {
+    let bindings = midi_control::bindings_from_graph(&request.graph);
+    let validated_bindings = midi_control::validate_and_compile(&bindings, &request.graph);
+    midi_control::strip_for_audio_session(&mut request.graph);
     let (normalized, matching_capabilities) = {
         let catalog = state.device_catalog.read().map_err(|e| e.to_string())?;
         let capabilities = state
@@ -515,14 +536,22 @@ pub async fn apply_audio_session(
         matching_capabilities.as_ref(),
         voicemeeter_observation.as_ref(),
     )?;
-    state::apply_authorized_session(
+    let midi_binding_generation = state::apply_authorized_session(
         &state,
         &license,
         accepted,
         matching_capabilities.as_ref(),
         true,
+        true,
     )
-    .await
+    .await?
+    .ok_or_else(|| "MIDI binding publication generation was not reserved".to_owned())?;
+    midi_control::publish_validated_if_current(
+        &state,
+        midi_binding_generation,
+        &validated_bindings,
+    )?;
+    Ok(())
 }
 
 /// V19: a recognized Insert session may only request the live VoiceMeeter A1
@@ -1286,7 +1315,9 @@ pub fn save_preset(
     let mut ui_graph: serde_json::Value =
         serde_json::from_str(&current_ui_graph).map_err(|e| e.to_string())?;
     presets::migrate_preset_graph(&mut ui_graph)?;
-    graph_policy::authorize_session_graph(&ui_graph, is_pro, None)?;
+    let mut audio_graph = ui_graph.clone();
+    midi_control::strip_for_audio_session(&mut audio_graph);
+    graph_policy::authorize_session_graph(&audio_graph, is_pro, None)?;
     let unavailable_node_ids = validate_unavailable_node_ids(unavailable_node_ids, &ui_graph)?;
     let current_ui_graph = serde_json::to_string(&ui_graph).map_err(|e| e.to_string())?;
 
@@ -2188,6 +2219,8 @@ pub async fn load_preset(
     // as a live canvas update.
     let mut graph: serde_json::Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
     presets::migrate_preset_graph(&mut graph)?;
+    let bindings = midi_control::bindings_from_graph(&graph);
+    let validated_bindings = midi_control::validate_and_compile(&bindings, &graph);
     let migrated_content = serde_json::to_string(&graph).map_err(|e| e.to_string())?;
     let current_request = state
         .session_request
@@ -2195,7 +2228,10 @@ pub async fn load_preset(
         .map_err(|e| e.to_string())?
         .as_ref()
         .map(|request| (**request).clone());
-    let prepared_request = prepare_loaded_preset(graph, current_request, is_pro)?;
+    let mut audio_graph = graph;
+    midi_control::strip_for_audio_session(&mut audio_graph);
+    let prepared_request = prepare_loaded_preset(audio_graph, current_request, is_pro)?;
+    let had_audio_apply = prepared_request.is_some();
     let capabilities = if let Some(request) = prepared_request.as_ref() {
         let request_catalog_id = session_catalog_id(&request.device);
         state
@@ -2231,6 +2267,7 @@ pub async fn load_preset(
 
     let mut apply_error = None;
     let mut session_applied = false;
+    let mut midi_binding_generation = None;
     if let Some(request) = prepared_request {
         // Await the complete native transaction. A plug-in preflight failure
         // is the one soft failure: the preset remains selected and its graph
@@ -2243,12 +2280,27 @@ pub async fn load_preset(
             request,
             capabilities.as_ref(),
             false,
+            true,
         )
         .await
         {
-            Ok(()) => session_applied = true,
+            Ok(generation) => {
+                session_applied = true;
+                midi_binding_generation = generation;
+            }
             Err(error) => apply_error = Some(plugin_apply_error(&error).ok_or(error)?),
         }
+    }
+    if session_applied {
+        midi_control::publish_validated_if_current(
+            &state,
+            midi_binding_generation
+                .ok_or_else(|| "MIDI binding publication generation was not reserved".to_owned())?,
+            &validated_bindings,
+        )?;
+    } else if !had_audio_apply {
+        let generation = midi_control::reserve_publication(&state)?;
+        midi_control::publish_validated_if_current(&state, generation, &validated_bindings)?;
     }
     // Reached only after native commit (or when no session apply was needed):
     // keep active_preset in sync on load for consistency.
@@ -2268,7 +2320,7 @@ pub async fn load_preset(
         record_active_preset(&settings, &trimmed_name);
     }
     // Return the in-memory migration to the canvas. The source file is not
-    // rewritten; only the next explicit save emits schema v3.
+    // rewritten; only the next explicit save emits schema v4.
     Ok(LoadPresetResult {
         graph: migrated_content,
         apply_error,
@@ -3341,6 +3393,11 @@ mod tests {
             lifecycle: std::sync::Arc::new(state::ApplicationLifecycle::new(false)),
             device_catalog: RwLock::new(DeviceCatalogCache::default()),
             midi_input_catalog: RwLock::new(state::MidiInputCatalogCache::default()),
+            active_midi_learn_token: std::sync::atomic::AtomicU64::new(0),
+            latest_midi_learn_token: std::sync::atomic::AtomicU64::new(0),
+            completed_midi_learn_token: std::sync::atomic::AtomicU64::new(0),
+            midi_binding_publish_gate: Mutex::new(()),
+            latest_midi_binding_generation: std::sync::atomic::AtomicU64::new(0),
             device_capabilities: RwLock::new(None),
             voicemeeter_observation: RwLock::new(None),
             session_request: RwLock::new(None),

@@ -92,7 +92,7 @@ export function Segmented({ nodeId, param, onCommit }: SegmentedProps) {
                 color: isActive ? ACTIVE_FG : INACTIVE_FG,
                 borderRight: i < options.length - 1 ? `1px solid ${DIVIDER}` : "none",
                 fontFamily: "var(--font-mono)",
-                fontSize: "13px",
+                fontSize: "var(--text-body)",
                 letterSpacing: "0.08em",
                 textTransform: "lowercase",
                 whiteSpace: "nowrap",
@@ -107,7 +107,7 @@ export function Segmented({ nodeId, param, onCommit }: SegmentedProps) {
         })}
       </div>
       <span
-        className="param-control-label font-mono text-[13px] lowercase truncate w-full text-center"
+        className="param-control-label font-mono text-body lowercase truncate w-full text-center"
         style={{ color: "#b2b2b2", letterSpacing: "0.08em" }}
         title={param.title}
       >

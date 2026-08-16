@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/preset.schema.json",
   "title": "PatchTray Preset Graph",
-  "description": "Routing graph + plugin state document stored at %APPDATA%/io.patchtray.desktop/presets/<name>.json. Engine fields (path, state, audio channel counts, latency) come from native capture; UI/preset fields (layout, MIDI binding and routes, labels, parameter grid) are merged by Rust.\n\nGraph version 3 adds midi_input nodes and discriminated audio/midi connections. Version 1/2 connections without kind remain valid read compatibility and migrate in memory to kind=audio; loading never rewrites the source file, and the next explicit save writes v3. Version 2 introduced device_affinity and per-I/O-node device_binding; those fields remain required in v3.\n\nParameter pages follow a hard five-page model: paramPages maxItems 5, pageCount 1..5, currentPage 0..4. Legacy documents with more pages remain loadable; the frontend truncates in memory, warns, and only rewrites the file on an explicit save.",
+  "description": "Routing graph + plugin state document stored at %APPDATA%/io.patchtray.desktop/presets/<name>.json. Engine fields (path, state, audio channel counts, latency) come from native capture; UI/preset fields (layout, MIDI routing and host-control bindings, labels, parameter grid) are merged by Rust.\n\nGraph version 3 adds midi_input nodes and discriminated audio/midi connections. Version 4 adds preset-scoped midi_control_bindings. Version 1/2 connections without kind remain valid read compatibility and migrate in memory to kind=audio; v1-v3 documents default the new binding root to [] in memory. Loading never rewrites the source file, and the next explicit save writes v4. Version 2 introduced device_affinity and per-I/O-node device_binding; those fields remain required in v2-v4.\n\nParameter pages follow a hard five-page model: paramPages maxItems 5, pageCount 1..5, currentPage 0..4. Legacy documents with more pages remain loadable; the frontend truncates in memory, warns, and only rewrites the file on an explicit save.",
   "type": "object",
   "additionalProperties": true,
   "required": ["nodes", "connections"],
@@ -14,12 +14,12 @@
     },
     "schema_version": {
       "type": "integer",
-      "enum": [1, 2, 3],
-      "description": "Graph persistence format version. Absent = v1. Version 2 adds device affinity/bindings. Version 3 adds MIDI nodes and discriminated connection kinds; explicit saves always write 3."
+      "enum": [1, 2, 3, 4],
+      "description": "Graph persistence format version. Absent = v1. Version 2 adds device affinity/bindings, v3 adds MIDI nodes and typed connections, and v4 adds host-control bindings. Explicit saves always write 4."
     },
     "device_affinity": {
       "$ref": "#/$defs/deviceAffinity",
-      "description": "Audio device affinity for this preset. Warns about semantic reuse; does NOT override the global selected device. Required when schema_version is 2 or 3."
+      "description": "Audio device affinity for this preset. Warns about semantic reuse; does NOT override the global selected device. Required when schema_version is 2, 3, or 4."
     },
     "nodes": {
       "type": "array",
@@ -49,6 +49,13 @@
         "$ref": "#/$defs/connection"
       }
     },
+    "midi_control_bindings": {
+      "type": "array",
+      "description": "Preset-scoped MIDI sources mapped to PatchTray-owned plugin parameter or bypass/mute targets. Required in v4; older versions default to an empty array in memory.",
+      "minItems": 0,
+      "maxItems": 128,
+      "items": { "$ref": "#/$defs/midiControlBinding" }
+    },
     "latency_samples": {
       "type": "integer",
       "minimum": 0,
@@ -59,13 +66,13 @@
     {
       "if": {
         "properties": {
-          "schema_version": { "enum": [2, 3] }
+          "schema_version": { "enum": [2, 3, 4] }
         },
         "required": ["schema_version"]
       },
       "then": {
         "required": ["device_affinity"],
-        "description": "In v2/v3 graphs, only audio input/output nodes may contain device_binding, and each must contain it.",
+        "description": "In v2-v4 graphs, only audio input/output nodes may contain device_binding, and each must contain it.",
         "properties": {
           "nodes": {
             "items": {
@@ -97,7 +104,7 @@
     {
       "if": {
         "properties": {
-          "schema_version": { "const": 3 }
+          "schema_version": { "enum": [3, 4] }
         },
         "required": ["schema_version"]
       },
@@ -122,6 +129,13 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": { "schema_version": { "const": 4 } },
+        "required": ["schema_version"]
+      },
+      "then": { "required": ["midi_control_bindings"] }
     }
   ],
   "$defs": {
@@ -348,7 +362,7 @@
         },
         "device_binding": {
           "$ref": "#/$defs/deviceBinding",
-          "description": "Audio device channel binding. Required on input/output nodes in v2/v3; forbidden on plugin and midi_input nodes."
+          "description": "Audio device channel binding. Required on input/output nodes in v2-v4; forbidden on plugin and midi_input nodes."
         },
         "midi_binding": {
           "$ref": "#/$defs/midiBinding",
@@ -465,6 +479,165 @@
           "description": "Phase-one protocol discriminator."
         }
       }
+    },
+    "midiControlBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "source", "match", "transform", "target"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["device_identifier", "protocol"],
+          "properties": {
+            "device_identifier": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "Exact native selection identity; display names never establish identity."
+            },
+            "protocol": { "const": "midi1" },
+            "device_name": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "Optional UI-only presentation name."
+            }
+          }
+        },
+        "match": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["channel", "message"],
+          "properties": {
+            "channel": {
+              "oneOf": [
+                { "type": "integer", "minimum": 1, "maximum": 16 },
+                { "type": "null" }
+              ]
+            },
+            "message": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": {
+                "kind": {
+                  "enum": ["cc", "note", "pitch_bend", "channel_pressure", "program_change"]
+                },
+                "number": { "type": "integer", "minimum": 0, "maximum": 127 }
+              },
+              "allOf": [
+                {
+                  "if": { "properties": { "kind": { "enum": ["cc", "note", "program_change"] } } },
+                  "then": { "required": ["number"] },
+                  "else": { "not": { "required": ["number"] } }
+                }
+              ]
+            }
+          }
+        },
+        "transform": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mode": { "enum": ["absolute", "relative_twos_complement", "relative_binary_offset"], "default": "absolute" },
+                "pickup": { "type": "boolean", "default": true },
+                "invert": { "type": "boolean", "default": false },
+                "min": { "type": "number", "minimum": 0, "maximum": 1, "default": 0 },
+                "max": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 },
+                "sensitivity": { "type": "number", "minimum": 0.01, "maximum": 4, "default": 1 }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["behavior"],
+              "properties": {
+                "behavior": { "enum": ["toggle", "momentary", "on_only", "off_only"] }
+              }
+            }
+          ]
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "node_id", "param_id"],
+              "properties": {
+                "type": { "const": "node_param" },
+                "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "param_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "node_id", "action"],
+              "properties": {
+                "type": { "const": "node_action" },
+                "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "action": { "enum": ["bypass", "mute"] }
+              }
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "target": { "properties": { "type": { "const": "node_action" } } } }
+          },
+          "then": {
+            "properties": {
+              "match": { "properties": { "message": { "properties": { "kind": { "enum": ["cc", "note", "program_change"] } } } } },
+              "transform": { "required": ["behavior"] }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "transform": { "required": ["behavior"] } } },
+          "then": {
+            "properties": {
+              "match": { "properties": { "message": { "properties": { "kind": { "enum": ["cc", "note", "program_change"] } } } } }
+            }
+          },
+          "else": {
+            "properties": {
+              "match": { "properties": { "message": { "properties": { "kind": { "enum": ["cc", "pitch_bend", "channel_pressure"] } } } } }
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "match": { "properties": { "message": { "properties": { "kind": { "const": "program_change" } } } } },
+              "transform": { "properties": { "behavior": { "const": "momentary" } }, "required": ["behavior"] }
+            },
+            "required": ["match", "transform"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "transform": { "properties": { "mode": { "enum": ["relative_twos_complement", "relative_binary_offset"] } }, "required": ["mode"] } }
+          },
+          "then": {
+            "properties": {
+              "match": { "properties": { "message": { "properties": { "kind": { "const": "cc" } } } } }
+            }
+          }
+        }
+      ]
     },
     "legacyAudioConnection": {
       "type": "object",

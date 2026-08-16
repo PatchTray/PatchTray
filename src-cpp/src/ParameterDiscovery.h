@@ -107,10 +107,11 @@ std::vector<std::uint32_t> parseHydrateParamIds(const juce::var& value);
 //   { "node_id": "...", "params": [ { id, title, shortTitle, units,
 //     defaultValueNormalized, currentValueNormalized, stepCount, unitId,
 //     unitName, flags, widgetType, taper, discreteOptions, currentValuePlain,
+//     plainMinimum/plainMaximum,
 //     isModulated, modDepth, isCurated, isHydrated }, ... ] }
 // Every existing field is always present; non-hydrated descriptors use safe
-// basic defaults (empty discreteOptions/currentValuePlain, metadata-derived
-// taper/widget).
+// basic defaults (empty discreteOptions/currentValuePlain/plain endpoints,
+// metadata-derived taper/widget).
 juce::String serializeParamDescriptors(const juce::String& nodeId,
                                        const juce::Array<ParamDescriptor>& descriptors);
 

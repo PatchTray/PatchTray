@@ -56,10 +56,10 @@ export function TrayMenu() {
   return (
     <div
       ref={rootRef}
-      className="te-menu-enter flex w-[190px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] py-1 font-mono text-[12px] lowercase tracking-[0.08em] text-[#b2b2b2]"
+      className="te-menu-enter flex w-[190px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] py-1 font-mono text-label lowercase tracking-[0.08em] text-[#b2b2b2]"
     >
       {/* Header */}
-      <div className="mb-1 cursor-default select-none border-b border-[#e5e5e5]/5 bg-[#0f0e12] px-3 py-1 text-[11px] lowercase tracking-[0.1em] text-[#ff6600]">
+      <div className="mb-1 cursor-default select-none border-b border-[#e5e5e5]/5 bg-[#0f0e12] px-3 py-1 text-label lowercase tracking-[0.1em] text-[#ff6600]">
         patchtray
       </div>
 

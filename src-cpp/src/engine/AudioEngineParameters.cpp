@@ -209,7 +209,8 @@ std::optional<std::string> parse_request_token(const juce::var& value) {
 }
 
 struct SelectedParameter {
-    int index{};
+    int descriptor_index{};
+    int processor_index{};
     std::uint32_t id{};
     bool meter{};
     double previous{};
@@ -697,14 +698,37 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
             // Hydration starts only after this point, so deltas can never
             // overtake their snapshot.
             plugin->param_descriptors = descriptors;
+            refresh_parameter_processor_indices_locked(*plugin);
             plugin->last_param_values.assign(
                 static_cast<std::size_t>(descriptors.size()), 0.0);
             plugin->meter_parameter_indices.clear();
             plugin->non_meter_parameter_indices.clear();
             for (int i = 0; i < descriptors.size(); ++i) {
                 const auto& descriptor = descriptors.getReference(i);
+                auto& cached_descriptor =
+                    plugin->param_descriptors.getReference(i);
+                auto effective_value = descriptor.currentValueNormalized;
+                const auto processor_index =
+                    cached_descriptor.processorIndex;
+                if (plugin->instance &&
+                    processor_index !=
+                        std::numeric_limits<std::uint16_t>::max() &&
+                    static_cast<int>(processor_index) != i) {
+                    auto& parameters = plugin->instance->getParameters();
+                    if (static_cast<int>(processor_index) < parameters.size() &&
+                        parameters[static_cast<int>(processor_index)] !=
+                            nullptr) {
+                        const auto live_value = static_cast<double>(
+                            parameters[static_cast<int>(processor_index)]
+                                ->getValue());
+                        if (std::isfinite(live_value)) {
+                            effective_value = live_value;
+                        }
+                    }
+                }
+                cached_descriptor.currentValueNormalized = effective_value;
                 plugin->last_param_values[static_cast<std::size_t>(i)] =
-                    descriptor.currentValueNormalized;
+                    effective_value;
                 (descriptor.widgetType == WidgetType::Meter
                      ? plugin->meter_parameter_indices
                      : plugin->non_meter_parameter_indices)
@@ -715,6 +739,8 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
             plugin->serialized_parameter_capabilities = capabilities_json;
             plugin->serialized_parameter_catalog = snapshot_json;
             plugin->parameter_catalog_ready = true;
+            refresh_closed_editor_parameter_indices_locked(key, *plugin);
+            midi_control.mark_targets_dirty();
             return {Outcome::Committed, {}};
         };
     const auto commit =
@@ -788,11 +814,28 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
                 target.discreteOptions = source.discreteOptions;
                 target.currentValuePlain = source.currentValuePlain;
                 target.isHydrated = source.isHydrated;
+                auto live_value = source.currentValueNormalized;
+                const auto processor_index = target.processorIndex;
+                if (plugin->instance &&
+                    processor_index !=
+                        std::numeric_limits<std::uint16_t>::max() &&
+                    static_cast<int>(processor_index) != target_index) {
+                    auto& parameters = plugin->instance->getParameters();
+                    if (static_cast<int>(processor_index) < parameters.size() &&
+                        parameters[static_cast<int>(processor_index)] !=
+                            nullptr) {
+                        const auto candidate = static_cast<double>(
+                            parameters[static_cast<int>(processor_index)]
+                                ->getValue());
+                        if (std::isfinite(candidate)) live_value = candidate;
+                    }
+                }
+                target.currentValueNormalized = live_value;
                 if (static_cast<std::size_t>(target_index) <
                     plugin->last_param_values.size()) {
                     plugin->last_param_values[
                         static_cast<std::size_t>(target_index)] =
-                        source.currentValueNormalized;
+                        live_value;
                 }
             }
             const auto it = param_discovery_jobs.find(key);
@@ -1028,6 +1071,70 @@ void AudioEngine::Impl::set_param(const std::string& payload) {
 
     const auto key = node_value.toString().toStdString();
     const auto param_id = static_cast<std::uint32_t>(id_number);
+    dispatch_param_value(key, param_id, value, true);
+}
+
+void AudioEngine::Impl::refresh_parameter_processor_indices_locked(
+    HostedPlugin& plugin) {
+    constexpr auto invalid = std::numeric_limits<std::uint16_t>::max();
+    for (auto& descriptor : plugin.param_descriptors) {
+        descriptor.processorIndex = invalid;
+    }
+    if (!plugin.instance) return;
+
+    auto& parameters = plugin.instance->getParameters();
+    std::vector<std::pair<std::uint32_t, std::uint16_t>> exact_indices;
+    const auto bounded_count = std::min<std::size_t>(
+        static_cast<std::size_t>(parameters.size()), invalid);
+    exact_indices.reserve(bounded_count);
+    for (std::size_t index = 0; index < bounded_count; ++index) {
+        auto* hosted = dynamic_cast<juce::HostedAudioProcessorParameter*>(
+            parameters[static_cast<int>(index)]);
+        std::uint32_t id = 0;
+        if (hosted != nullptr &&
+            parse_param_id_str(hosted->getParameterID(), id)) {
+            exact_indices.emplace_back(id, static_cast<std::uint16_t>(index));
+        }
+    }
+    std::sort(exact_indices.begin(), exact_indices.end(),
+              [](const auto& left, const auto& right) {
+                  return left.first < right.first;
+              });
+
+    for (int descriptor_index = 0;
+         descriptor_index < plugin.param_descriptors.size();
+         ++descriptor_index) {
+        auto& descriptor =
+            plugin.param_descriptors.getReference(descriptor_index);
+        const auto found = std::lower_bound(
+            exact_indices.begin(), exact_indices.end(), descriptor.id,
+            [](const auto& entry, std::uint32_t id) {
+                return entry.first < id;
+            });
+        if (found != exact_indices.end() && found->first == descriptor.id) {
+            descriptor.processorIndex = found->second;
+            continue;
+        }
+
+        // Non-VST/fake formats can expose opaque hosted IDs. Their catalog
+        // and processor arrays are the only available common ordering.
+        if (descriptor_index < parameters.size()) {
+            auto* hosted = dynamic_cast<juce::HostedAudioProcessorParameter*>(
+                parameters[descriptor_index]);
+            std::uint32_t ignored = 0;
+            if (hosted == nullptr ||
+                !parse_param_id_str(hosted->getParameterID(), ignored)) {
+                descriptor.processorIndex =
+                    static_cast<std::uint16_t>(descriptor_index);
+            }
+        }
+    }
+}
+
+void AudioEngine::Impl::dispatch_param_value(const std::string& key,
+                                             std::uint32_t param_id,
+                                             double value,
+                                             bool emit_ack) {
     PluginHandle plugin;
     {
         std::lock_guard<std::mutex> lock(plugin_mutex);
@@ -1035,21 +1142,28 @@ void AudioEngine::Impl::set_param(const std::string& payload) {
         if (entry != plugin_cache.end()) plugin = entry->second.plugin;
     }
     if (!plugin || !plugin->instance) {
-        push_event(Event{EVENT_ERROR, 1,
-                         "set_param: node not in cache: " + key});
+        if (emit_ack) {
+            push_event(Event{EVENT_ERROR, 1,
+                             "set_param: node not in cache: " + key});
+        }
         return;
     }
 
     auto* message_manager = juce::MessageManager::getInstanceWithoutCreating();
     if (message_manager == nullptr) {
-        push_event(Event{EVENT_ERROR, 1,
-                         "set_param: MessageManager is null"});
+        if (emit_ack) {
+            push_event(Event{EVENT_ERROR, 1,
+                             "set_param: MessageManager is null"});
+        }
         return;
     }
 
-    auto apply = [alive = this->alive, this, key, plugin, param_id, value] {
+    auto apply = [alive = this->alive, this, key, plugin, param_id, value,
+                  emit_ack] {
         if (!alive->load(std::memory_order_acquire)) return;
         bool applied = false;
+        int parameter_index = -1;
+        int descriptor_index = -1;
         {
             std::lock_guard<std::mutex> lock(plugin_mutex);
             const auto current = plugin_cache.find(key);
@@ -1058,29 +1172,106 @@ void AudioEngine::Impl::set_param(const std::string& payload) {
                 return;
             }
             auto& parameters = plugin->instance->getParameters();
-            for (auto* parameter : parameters) {
-                if (parameter == nullptr) continue;
-                if (auto* hosted =
-                        dynamic_cast<juce::HostedAudioProcessorParameter*>(parameter)) {
+            for (int index = 0; index < plugin->param_descriptors.size(); ++index) {
+                if (plugin->param_descriptors.getReference(index).id ==
+                    param_id) {
+                    descriptor_index = index;
+                    break;
+                }
+            }
+
+            if (descriptor_index >= 0) {
+                const auto cached = plugin->param_descriptors
+                                        .getReference(descriptor_index)
+                                        .processorIndex;
+                if (cached != std::numeric_limits<std::uint16_t>::max() &&
+                    static_cast<int>(cached) < parameters.size() &&
+                    parameters[static_cast<int>(cached)] != nullptr) {
+                    parameter_index = static_cast<int>(cached);
+                }
+            }
+
+            // A manually assembled/legacy cache may not have the catalog-time
+            // mapping. Resolve its exact numeric hosted ID once and retain it.
+            if (parameter_index < 0) {
+                for (int index = 0; index < parameters.size(); ++index) {
+                    auto* hosted = dynamic_cast<
+                        juce::HostedAudioProcessorParameter*>(parameters[index]);
                     std::uint32_t parsed_id = 0;
-                    if (parse_param_id_str(hosted->getParameterID(), parsed_id) &&
+                    if (hosted != nullptr &&
+                        parse_param_id_str(hosted->getParameterID(), parsed_id) &&
                         parsed_id == param_id) {
-                        parameter->setValue(static_cast<float>(value));
-                        applied = true;
+                        parameter_index = index;
+                        if (descriptor_index >= 0 &&
+                            index < std::numeric_limits<std::uint16_t>::max()) {
+                            plugin->param_descriptors
+                                .getReference(descriptor_index)
+                                .processorIndex =
+                                static_cast<std::uint16_t>(index);
+                        }
                         break;
                     }
                 }
             }
-            if (!applied && param_id < static_cast<std::uint32_t>(parameters.size()) &&
-                parameters[static_cast<int>(param_id)] != nullptr) {
-                parameters[static_cast<int>(param_id)]->setValue(
-                    static_cast<float>(value));
+
+            const auto positional_fallback_allowed = [&parameters](int index) {
+                if (index < 0 || index >= parameters.size() ||
+                    parameters[index] == nullptr) {
+                    return false;
+                }
+                auto* hosted = dynamic_cast<juce::HostedAudioProcessorParameter*>(
+                    parameters[index]);
+                std::uint32_t ignored = 0;
+                return hosted == nullptr ||
+                       !parse_param_id_str(hosted->getParameterID(), ignored);
+            };
+            if (parameter_index < 0 && descriptor_index >= 0 &&
+                positional_fallback_allowed(descriptor_index)) {
+                parameter_index = descriptor_index;
+            }
+            if (parameter_index < 0 &&
+                param_id < static_cast<std::uint32_t>(parameters.size()) &&
+                positional_fallback_allowed(static_cast<int>(param_id))) {
+                parameter_index = static_cast<int>(param_id);
+            }
+            if (parameter_index >= 0) {
+                parameters[parameter_index]->setValue(static_cast<float>(value));
                 applied = true;
             }
+            if (!emit_ack && applied && parameter_index >= 0 &&
+                parameter_index < parameters.size() &&
+                parameters[parameter_index] != nullptr) {
+                const auto applied_value =
+                    static_cast<double>(parameters[parameter_index]->getValue());
+                if (descriptor_index >= 0 &&
+                    descriptor_index < plugin->param_descriptors.size()) {
+                    plugin->param_descriptors
+                        .getReference(descriptor_index)
+                        .currentValueNormalized = applied_value;
+                }
+                const ChangedParameter change{
+                    descriptor_index, applied_value, false, param_id,
+                    parameters[parameter_index]->getText(
+                        static_cast<float>(applied_value), 1024)};
+                if (push_event(Event{
+                        EVENT_PARAMETER_CHANGED, 0,
+                        parameter_change_json(
+                            key, change, plugin->plugin_generation,
+                            plugin->catalog_revision)}) &&
+                    descriptor_index >= 0 &&
+                    static_cast<std::size_t>(descriptor_index) <
+                        plugin->last_param_values.size()) {
+                    // Advance the polling baseline only after the semantic
+                    // feedback event is accepted. Queue pressure therefore
+                    // retains the old value for a later polling retry.
+                    plugin->last_param_values[
+                        static_cast<std::size_t>(descriptor_index)] = applied_value;
+                }
+            }
         }
-        if (applied) {
+        if (applied && emit_ack) {
             push_event(Event{EVENT_ACK, 0, "set_param applied"});
-        } else {
+        } else if (!applied && emit_ack) {
             push_event(Event{EVENT_ERROR, 1, "set_param: parameter not found"});
         }
     };
@@ -1089,8 +1280,55 @@ void AudioEngine::Impl::set_param(const std::string& payload) {
         apply();
     } else {
         if (!safe_call_async(message_manager, std::move(apply))) {
-            push_event(Event{EVENT_ERROR, 1,
-                             "set_param: failed to post to the message thread"});
+            if (emit_ack) {
+                push_event(Event{
+                    EVENT_ERROR, 1,
+                    "set_param: failed to post to the message thread"});
+            }
+        }
+    }
+}
+
+void AudioEngine::Impl::refresh_closed_editor_parameter_indices_locked(
+    const std::string& node_id, HostedPlugin& plugin) noexcept {
+    plugin.closed_editor_parameter_count = 0;
+    plugin.closed_editor_poll_cursor = 0;
+    if (!active_graph) return;
+
+    const auto node_entry = active_graph->node_index.find(node_id);
+    if (node_entry == active_graph->node_index.end() ||
+        node_entry->second >= active_graph->nodes.size()) {
+        return;
+    }
+    const auto& node = active_graph->nodes[node_entry->second];
+    if (node.kind != NodeKind::Plugin || node.plugin != plugin.instance.get()) {
+        return;
+    }
+
+    const auto assigned_end = node.assigned_param_ids.begin() +
+                              node.assigned_param_count;
+    for (int index = 0; index < plugin.param_descriptors.size(); ++index) {
+        const auto& descriptor = plugin.param_descriptors.getReference(index);
+        if (descriptor.widgetType == WidgetType::Meter) continue;
+        const bool explicitly_assigned =
+            std::find(node.assigned_param_ids.begin(), assigned_end,
+                      descriptor.id) != assigned_end;
+        if (!descriptor.isCurated && !explicitly_assigned) continue;
+        if (plugin.closed_editor_parameter_count >=
+            plugin.closed_editor_parameter_indices.size()) {
+            break;
+        }
+        plugin.closed_editor_parameter_indices[
+            plugin.closed_editor_parameter_count++] = index;
+    }
+}
+
+void AudioEngine::Impl::refresh_all_closed_editor_parameter_indices_locked()
+    noexcept {
+    for (auto& [node_id, entry] : plugin_cache) {
+        if (entry.plugin) {
+            refresh_closed_editor_parameter_indices_locked(node_id,
+                                                           *entry.plugin);
         }
     }
 }
@@ -1136,16 +1374,30 @@ void AudioEngine::Impl::poll_plugin_parameters() {
                 progressed = false;
                 for (std::size_t i = 0; i < entries.size() && budget > 0; ++i) {
                     auto& plugin = entries[i].plugin;
-                    if (!meters && !plugin->editor_open.load(std::memory_order_acquire)) {
-                        continue;
+                    int index = -1;
+                    if (meters) {
+                        auto& indices = plugin->meter_parameter_indices;
+                        if (taken[i] >= indices.size() || indices.empty()) continue;
+                        index = indices[plugin->meter_poll_cursor % indices.size()];
+                        plugin->meter_poll_cursor =
+                            (plugin->meter_poll_cursor + 1) % indices.size();
+                    } else if (plugin->editor_open.load(
+                                   std::memory_order_acquire)) {
+                        auto& indices = plugin->non_meter_parameter_indices;
+                        if (taken[i] >= indices.size() || indices.empty()) continue;
+                        index =
+                            indices[plugin->non_meter_poll_cursor % indices.size()];
+                        plugin->non_meter_poll_cursor =
+                            (plugin->non_meter_poll_cursor + 1) % indices.size();
+                    } else {
+                        const auto count = static_cast<std::size_t>(
+                            plugin->closed_editor_parameter_count);
+                        if (taken[i] >= count || count == 0) continue;
+                        index = plugin->closed_editor_parameter_indices[
+                            plugin->closed_editor_poll_cursor % count];
+                        plugin->closed_editor_poll_cursor =
+                            (plugin->closed_editor_poll_cursor + 1) % count;
                     }
-                    auto& indices = meters ? plugin->meter_parameter_indices
-                                           : plugin->non_meter_parameter_indices;
-                    if (taken[i] >= indices.size() || indices.empty()) continue;
-                    auto& cursor = meters ? plugin->meter_poll_cursor
-                                          : plugin->non_meter_poll_cursor;
-                    const int index = indices[cursor % indices.size()];
-                    cursor = (cursor + 1) % indices.size();
                     ++taken[i];
                     if (index < 0 || index >= plugin->param_descriptors.size()) continue;
                     const auto& descriptor =
@@ -1154,8 +1406,16 @@ void AudioEngine::Impl::poll_plugin_parameters() {
                         static_cast<std::size_t>(index) < plugin->last_param_values.size()
                             ? plugin->last_param_values[static_cast<std::size_t>(index)]
                             : descriptor.currentValueNormalized;
+                    const auto cached_processor_index =
+                        descriptor.processorIndex;
+                    const int processor_index =
+                        cached_processor_index !=
+                                std::numeric_limits<std::uint16_t>::max()
+                            ? static_cast<int>(cached_processor_index)
+                            : index;
                     entries[i].selected.push_back(SelectedParameter{
-                        index, descriptor.id, meters, previous});
+                        index, processor_index, descriptor.id, meters,
+                        previous});
                     --budget;
                     progressed = true;
                 }
@@ -1208,8 +1468,11 @@ void AudioEngine::Impl::poll_plugin_parameters() {
             changed.reserve(entry.selected.size());
             auto& parameters = entry.plugin->instance->getParameters();
             for (const auto& selected : entry.selected) {
-                if (selected.index < 0 || selected.index >= parameters.size()) continue;
-                auto* parameter = parameters[selected.index];
+                if (selected.processor_index < 0 ||
+                    selected.processor_index >= parameters.size()) {
+                    continue;
+                }
+                auto* parameter = parameters[selected.processor_index];
                 if (parameter == nullptr) continue;
                 const double current = static_cast<double>(parameter->getValue());
                 if (!std::isfinite(current) ||
@@ -1218,7 +1481,8 @@ void AudioEngine::Impl::poll_plugin_parameters() {
                     continue;
                 }
                 changed.push_back(ChangedParameter{
-                    selected.index, current, selected.meter, selected.id,
+                    selected.descriptor_index, current, selected.meter,
+                    selected.id,
                     parameter->getText(static_cast<float>(current), 1024)});
             }
             if (changed.empty()) continue;
@@ -1237,6 +1501,15 @@ void AudioEngine::Impl::poll_plugin_parameters() {
                 param_poll_generation.load(std::memory_order_acquire) != poll_generation ||
                 graph_capture_pending.load(std::memory_order_acquire)) {
                 continue;
+            }
+
+            for (const auto& change : changed) {
+                if (change.index >= 0 &&
+                    change.index < entry.plugin->param_descriptors.size()) {
+                    entry.plugin->param_descriptors
+                        .getReference(change.index)
+                        .currentValueNormalized = change.value;
+                }
             }
 
             if (!meter_changes.empty() && push_event(

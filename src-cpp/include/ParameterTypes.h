@@ -33,11 +33,18 @@ enum class TaperType {
 
 struct ParamDescriptor {
     std::uint32_t id{};
+    // Internal controller-ID -> AudioProcessor parameter mapping. VST3 does
+    // not guarantee those two index orders match. Omitted from serialization.
+    std::uint16_t processorIndex{0xffffu};
     juce::String title;
     juce::String shortTitle;
     juce::String units;
     juce::String unitName;
     juce::String currentValuePlain;
+    // Plain-domain values reported by the plug-in for normalized endpoints.
+    // Automation remains normalized; these strings are display hints only.
+    juce::String plainMinimum;
+    juce::String plainMaximum;
     double defaultValueNormalized{};
     double currentValueNormalized{};
     double modDepth{};

@@ -1,12 +1,15 @@
+import type { ReactNode } from "react";
 import type { ParamDescriptor } from "../../types";
 import { Knob } from "./Knob";
 import { Toggle } from "./Toggle";
 import { Segmented } from "./Segmented";
 import { Dropdown } from "./Dropdown";
 import { Meter } from "./Meter";
+import { MidiLearnParamTarget } from "../MidiLearnTarget";
 
 interface ParamWidgetProps {
   nodeId: string;
+  nodeLabel?: string;
   param: ParamDescriptor;
   onCommit: (valueNorm: number) => void;
 }
@@ -20,19 +23,25 @@ interface ParamWidgetProps {
  * dropdown; hidden params are not shown at all), so this factory returns `null`
  * for them.
  */
-export function ParamWidget({ nodeId, param, onCommit }: ParamWidgetProps) {
+export function ParamWidget({ nodeId, nodeLabel, param, onCommit }: ParamWidgetProps) {
+  let widget: ReactNode;
   switch (param.widgetType) {
     case "Knob":
-      return <Knob nodeId={nodeId} param={param} onCommit={onCommit} />;
+      widget = <Knob nodeId={nodeId} param={param} onCommit={onCommit} />;
+      break;
     case "Toggle":
-      return <Toggle nodeId={nodeId} param={param} onCommit={onCommit} />;
+      widget = <Toggle nodeId={nodeId} param={param} onCommit={onCommit} />;
+      break;
     case "Segmented":
-      return <Segmented nodeId={nodeId} param={param} onCommit={onCommit} />;
+      widget = <Segmented nodeId={nodeId} param={param} onCommit={onCommit} />;
+      break;
     case "Dropdown":
-      return <Dropdown nodeId={nodeId} param={param} onCommit={onCommit} />;
+      widget = <Dropdown nodeId={nodeId} param={param} onCommit={onCommit} />;
+      break;
     case "Meter":
       // Meters are read-only; orientation defaults to vertical for grid slots.
-      return <Meter nodeId={nodeId} paramId={param.id} orientation="vertical" label={param.title} />;
+      widget = <Meter nodeId={nodeId} paramId={param.id} orientation="vertical" label={param.title} />;
+      break;
     case "Hidden":
     case "Bypass":
     case "Preset":
@@ -40,4 +49,13 @@ export function ParamWidget({ nodeId, param, onCommit }: ParamWidgetProps) {
     default:
       return null;
   }
+  return (
+    <MidiLearnParamTarget
+      nodeId={nodeId}
+      nodeLabel={nodeLabel ?? nodeId}
+      param={param}
+    >
+      {widget}
+    </MidiLearnParamTarget>
+  );
 }

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 
 namespace patchtray {
@@ -45,15 +46,29 @@ struct MidiPacket {
     std::uint64_t timestamp_ns{0};
     std::array<std::uint8_t, 3> data{};
     std::uint8_t size{0};
+    // Used only by the independently armed control tap. This occupies the
+    // packet's former alignment padding, so the fixed queue footprint does not
+    // grow. Routing consumers ignore it.
+    std::uint32_t control_generation{0};
 };
+static_assert(sizeof(MidiPacket) == 16,
+              "fixed MIDI queues rely on the 16-byte short-packet layout");
+static_assert(sizeof(MidiPacket) *
+                      safety_limits::kMidiControlTapPacketsPerSource *
+                      safety_limits::kMidiControlSources <=
+                  safety_limits::kMiB / 2,
+              "control-tap storage must remain at or below 512 KiB");
 
 // One handle is shared by every graph node bound to the same physical input.
 // The JUCE MIDI thread is the sole producer and the audio callback is the sole
 // consumer. All queue storage is fixed at construction time.
 class MidiSourceHandle final : public juce::MidiInputCallback {
 public:
-    explicit MidiSourceHandle(std::string identifier_value)
-        : identifier(std::move(identifier_value)) {}
+    explicit MidiSourceHandle(std::string identifier_value,
+                              bool routing_armed = true)
+        : identifier(std::move(identifier_value)),
+          queue_(routing_armed ? std::make_unique<RoutingQueue>() : nullptr),
+          routing_armed_(routing_armed) {}
 
     void handleIncomingMidiMessage(juce::MidiInput*,
                                    const juce::MidiMessage& message) override {
@@ -62,14 +77,6 @@ public:
         if (message.isSysEx() || raw_size <= 0 || raw_size > 3 ||
             raw == nullptr) {
             sysex_drop_count_.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-
-        const auto write = write_sequence_.load(std::memory_order_relaxed);
-        const auto read = read_sequence_.load(std::memory_order_acquire);
-        if (write - read >= queue_.size()) {
-            overflow_count_.fetch_add(1, std::memory_order_relaxed);
-            panic_requested_.store(true, std::memory_order_release);
             return;
         }
 
@@ -106,16 +113,66 @@ public:
             packet.data[static_cast<std::size_t>(index)] = raw[index];
         }
 
-        queue_[static_cast<std::size_t>(write % queue_.size())] = packet;
-        write_sequence_.store(write + 1, std::memory_order_release);
+        if (routing_armed_.load(std::memory_order_acquire)) {
+            auto* queue = queue_.get();
+            if (queue == nullptr) {
+                panic_requested_.store(true, std::memory_order_release);
+            } else {
+                const auto write =
+                    write_sequence_.load(std::memory_order_relaxed);
+                const auto read =
+                    read_sequence_.load(std::memory_order_acquire);
+                if (write - read >= queue->size()) {
+                    overflow_count_.fetch_add(1,
+                                              std::memory_order_relaxed);
+                    panic_requested_.store(true, std::memory_order_release);
+                } else {
+                    (*queue)[static_cast<std::size_t>(
+                        write % queue->size())] = packet;
+                    write_sequence_.store(write + 1,
+                                          std::memory_order_release);
+                }
+            }
+        }
+
+        // The control tap is deliberately independent from the routing FIFO.
+        // Its overflow drops only host-control intent and can never request a
+        // routing panic. System messages are routed above but are not useful
+        // host-control input; excluding them prevents MIDI clock and active
+        // sensing from starving channel-voice controls. Snapshot the generation
+        // before observing the armed flag so a producer racing a reset cannot
+        // label an old-session packet with the new session's generation.
+        const auto status = packet.data[0];
+        if (status >= 0x80U && status <= 0xEFU) {
+            const auto control_generation =
+                control_generation_.load(std::memory_order_acquire);
+            if (control_tap_armed_.load(std::memory_order_acquire)) {
+                packet.control_generation = control_generation;
+                const auto tap_write =
+                    control_write_sequence_.load(std::memory_order_relaxed);
+                const auto tap_read =
+                    control_read_sequence_.load(std::memory_order_acquire);
+                if (tap_write - tap_read >= control_queue_.size()) {
+                    control_overflow_count_.fetch_add(
+                        1, std::memory_order_relaxed);
+                } else {
+                    control_queue_[static_cast<std::size_t>(
+                        tap_write % control_queue_.size())] = packet;
+                    control_write_sequence_.store(tap_write + 1,
+                                                  std::memory_order_release);
+                }
+            }
+        }
         message_count_.fetch_add(1, std::memory_order_relaxed);
         last_event_ns_.store(now_ns, std::memory_order_relaxed);
     }
 
     bool peek(MidiPacket& packet) const noexcept {
+        const auto* queue = queue_.get();
+        if (queue == nullptr) return false;
         const auto read = read_sequence_.load(std::memory_order_relaxed);
         if (read == write_sequence_.load(std::memory_order_acquire)) return false;
-        packet = queue_[static_cast<std::size_t>(read % queue_.size())];
+        packet = (*queue)[static_cast<std::size_t>(read % queue->size())];
         return true;
     }
 
@@ -131,6 +188,85 @@ public:
                              std::memory_order_release);
     }
 
+    void set_control_tap_armed(bool armed) noexcept {
+        const auto previous =
+            control_tap_armed_.load(std::memory_order_acquire);
+        if (previous == armed) return;
+        control_tap_armed_.store(false, std::memory_order_release);
+        control_generation_.fetch_add(1, std::memory_order_acq_rel);
+        discard_control_queued();
+        if (armed) control_tap_armed_.store(true, std::memory_order_release);
+    }
+
+    void reset_control_tap() noexcept {
+        const bool armed =
+            control_tap_armed_.exchange(false, std::memory_order_acq_rel);
+        control_generation_.fetch_add(1, std::memory_order_acq_rel);
+        discard_control_queued();
+        if (armed) control_tap_armed_.store(true, std::memory_order_release);
+    }
+
+    void set_routing_armed(bool armed) noexcept {
+        if (armed && queue_ == nullptr) {
+            // Control/registry thread only, before the release-store arms the
+            // ingress producer and before a route publishes this handle.
+            try {
+                queue_ = std::make_unique<RoutingQueue>();
+            } catch (...) {
+                routing_armed_.store(false, std::memory_order_release);
+                panic_requested_.store(true, std::memory_order_release);
+                return;
+            }
+        }
+        routing_armed_.store(armed, std::memory_order_release);
+        if (!armed) {
+            discard_queued();
+            panic_requested_.store(false, std::memory_order_release);
+        }
+    }
+
+    bool routing_armed() const noexcept {
+        return routing_armed_.load(std::memory_order_acquire);
+    }
+
+    bool control_tap_armed() const noexcept {
+        return control_tap_armed_.load(std::memory_order_acquire);
+    }
+
+    bool control_peek(MidiPacket& packet) noexcept {
+        auto read = control_read_sequence_.load(std::memory_order_relaxed);
+        const auto generation =
+            control_generation_.load(std::memory_order_acquire);
+        while (read !=
+               control_write_sequence_.load(std::memory_order_acquire)) {
+            packet = control_queue_[static_cast<std::size_t>(
+                read % control_queue_.size())];
+            if (packet.control_generation == generation &&
+                control_tap_armed_.load(std::memory_order_acquire)) {
+                return true;
+            }
+            ++read;
+            control_read_sequence_.store(read, std::memory_order_release);
+        }
+        return false;
+    }
+
+    void control_pop() noexcept {
+        const auto read =
+            control_read_sequence_.load(std::memory_order_relaxed);
+        if (read !=
+            control_write_sequence_.load(std::memory_order_acquire)) {
+            control_read_sequence_.store(read + 1,
+                                         std::memory_order_release);
+        }
+    }
+
+    void discard_control_queued() noexcept {
+        control_read_sequence_.store(
+            control_write_sequence_.load(std::memory_order_acquire),
+            std::memory_order_release);
+    }
+
     void request_panic() noexcept {
         panic_requested_.store(true, std::memory_order_release);
     }
@@ -142,7 +278,8 @@ public:
     void set_state(MidiSourceState next, std::string error = {}) {
         const auto previous = state_.exchange(next, std::memory_order_acq_rel);
         if (previous == MidiSourceState::Connected &&
-            next != MidiSourceState::Connected) {
+            next != MidiSourceState::Connected &&
+            routing_armed_.load(std::memory_order_acquire)) {
             request_panic();
         }
         error_code = std::move(error);
@@ -161,6 +298,9 @@ public:
     std::uint64_t sysex_drop_count() const noexcept {
         return sysex_drop_count_.load(std::memory_order_relaxed);
     }
+    std::uint64_t control_overflow_count() const noexcept {
+        return control_overflow_count_.load(std::memory_order_relaxed);
+    }
     std::uint64_t last_event_ns() const noexcept {
         return last_event_ns_.load(std::memory_order_relaxed);
     }
@@ -169,10 +309,23 @@ public:
     std::string error_code;
 
 private:
-    std::array<MidiPacket, safety_limits::kQueuedMidiPacketsPerSource> queue_{};
+    using RoutingQueue =
+        std::array<MidiPacket, safety_limits::kQueuedMidiPacketsPerSource>;
+    std::unique_ptr<RoutingQueue> queue_;
     alignas(64) std::atomic<std::uint64_t> write_sequence_{0};
     alignas(64) std::atomic<std::uint64_t> read_sequence_{0};
+    std::array<MidiPacket,
+               safety_limits::kMidiControlTapPacketsPerSource>
+        control_queue_{};
+    alignas(64) std::atomic<std::uint64_t> control_write_sequence_{0};
+    alignas(64) std::atomic<std::uint64_t> control_read_sequence_{0};
+    std::atomic<bool> control_tap_armed_{false};
+    std::atomic<std::uint32_t> control_generation_{1};
+    std::atomic<std::uint64_t> control_overflow_count_{0};
     std::atomic<MidiSourceState> state_{MidiSourceState::Missing};
+    // Defaults on for directly constructed handles and existing routing tests;
+    // the registry explicitly disarms binding/learn-only handles.
+    std::atomic<bool> routing_armed_{true};
     std::atomic<bool> panic_requested_{false};
     std::atomic<std::uint64_t> message_count_{0};
     std::atomic<std::uint64_t> overflow_count_{0};

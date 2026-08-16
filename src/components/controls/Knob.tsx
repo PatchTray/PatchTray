@@ -353,7 +353,7 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
           />
         )}
         <span
-          className="param-control-label font-mono text-[13px] lowercase truncate"
+          className="param-control-label font-mono text-body lowercase truncate"
           style={{ color: "#b2b2b2", letterSpacing: "0.08em" }}
           title={param.title}
         >
@@ -369,13 +369,13 @@ export function Knob({ nodeId, param, onCommit }: KnobProps) {
           onChange={(e) => { setEditText(e.target.value); }}
           onKeyDown={onEditKeyDown}
           onBlur={commitEdit}
-          className="absolute font-mono text-[13px] text-center bg-[#0e1013] border border-[#ff6600] rounded-none px-1 py-0.5 w-24 outline-none"
+          className="absolute font-mono text-body text-center bg-[#0e1013] border border-[#ff6600] rounded-none px-1 py-0.5 w-24 outline-none"
           style={{ bottom: -2, left: "50%", transform: "translateX(-50%)", color: "#dfdfdf" }}
           aria-label={`${param.title} value`}
         />
       ) : (
         <span
-          className="font-mono text-[13px] truncate max-w-[120px]"
+          className="font-mono text-body truncate max-w-[120px]"
           style={{ color: "#b2b2b2" }}
           title={plain}
         >

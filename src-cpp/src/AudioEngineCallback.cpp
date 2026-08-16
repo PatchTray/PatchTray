@@ -986,11 +986,29 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
         }
 
         if (node.kind == NodeKind::Plugin) {
+            const auto finalize_unprocessed_runtime_transition = [&node] {
+                bool reset_required = false;
+                if (node.bypass_pending.exchange(
+                        false, std::memory_order_acq_rel)) {
+                    node.bypass_active.store(true, std::memory_order_release);
+                    reset_required = true;
+                }
+                if (node.mute_pending.exchange(false,
+                                               std::memory_order_acq_rel)) {
+                    node.mute_active.store(true, std::memory_order_release);
+                    reset_required = true;
+                }
+                if (reset_required) {
+                    node.runtime_reset_required.store(
+                        true, std::memory_order_release);
+                }
+            };
             if (i >= graph.midi_work_buffers.size() ||
                 graph.midi_work_buffers[i] == nullptr ||
                 i >= graph.incoming_midi_routes.size()) {
                 node.failed.store(true, std::memory_order_release);
                 out_buf.clear();
+                finalize_unprocessed_runtime_transition();
                 continue;
             }
             auto& midi = *graph.midi_work_buffers[i];
@@ -1065,20 +1083,29 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                     node.failed.store(true, std::memory_order_release);
                     out_buf.clear();
                     midi.clear();
+                    finalize_unprocessed_runtime_transition();
                     continue;
                 }
             } catch (...) {
                 node.failed.store(true, std::memory_order_release);
                 out_buf.clear();
                 midi.clear();
+                finalize_unprocessed_runtime_transition();
                 continue;
             }
-            if (!node.muted) {
+            const bool mute_pending =
+                node.mute_pending.load(std::memory_order_acquire);
+            const bool bypass_pending =
+                node.bypass_pending.load(std::memory_order_acquire);
+            if (!node.mute_active.load(std::memory_order_acquire) ||
+                mute_pending) {
                 const int copy_channels = std::min(in_buf.getNumChannels(), out_buf.getNumChannels());
                 for (int ch = 0; ch < copy_channels; ++ch) {
                     out_buf.copyFrom(ch, 0, in_buf, ch, 0, workSamples);
                 }
-                if (!node.bypassed && !node.failed.load(std::memory_order_acquire) &&
+                if ((!node.bypass_active.load(std::memory_order_acquire) ||
+                     bypass_pending) &&
+                    !node.failed.load(std::memory_order_acquire) &&
                     node.plugin != nullptr && !node.plugin->isSuspended()) {
                     try {
                         if (node.midi_panic_required.exchange(
@@ -1108,6 +1135,22 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                                 *node.plugin, block_start_ns,
                                 block_start_samples, sample_rate};
                             node.plugin->processBlock(out_buf, midi);
+                            // A runtime hard bypass/mute becomes active only
+                            // after this final block has delivered the pending
+                            // all-notes-off/reset MIDI. No lock or allocation is
+                            // introduced on the callback.
+                            if (bypass_pending &&
+                                node.bypass_pending.exchange(
+                                    false, std::memory_order_acq_rel)) {
+                                node.bypass_active.store(
+                                    true, std::memory_order_release);
+                            }
+                            if (mute_pending &&
+                                node.mute_pending.exchange(
+                                    false, std::memory_order_acq_rel)) {
+                                node.mute_active.store(
+                                    true, std::memory_order_release);
+                            }
                             const auto maximum_returned_bytes =
                                 input_midi_bytes +
                                 safety_limits::kMidiPluginOutputEventsPerBlock *
@@ -1129,6 +1172,10 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                     midi.clear();
                 }
             }
+            // Suspended, failed, throwing, or otherwise unprocessable plug-ins
+            // cannot consume a final panic block. Complete the requested hard
+            // state and let the control thread perform the reset fallback.
+            finalize_unprocessed_runtime_transition();
         } else if (node.kind == NodeKind::Output) {
             const int copy_channels = std::min(in_buf.getNumChannels(), out_buf.getNumChannels());
             for (int ch = 0; ch < copy_channels; ++ch) {

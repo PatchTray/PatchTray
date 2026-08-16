@@ -11,7 +11,7 @@ pub const PRESET_SCHEMA_URL: &str =
 
 /// Current persisted graph format. Older documents are migrated only in
 /// memory until the user explicitly saves them.
-pub const PRESET_SCHEMA_VERSION: u64 = 3;
+pub const PRESET_SCHEMA_VERSION: u64 = 4;
 
 /// Hard five-page model (mirrors `MAX_PARAM_PAGES` in the frontend): UI graph
 /// fields can never persist page indexes >= 5.
@@ -58,7 +58,18 @@ pub fn migrate_preset_graph(value: &mut serde_json::Value) -> Result<(), String>
             .ok_or_else(|| "preset schema_version must be an integer".to_string())?,
     };
     if version == 0 || version > PRESET_SCHEMA_VERSION {
-        return Err(format!("unsupported preset schema_version {version}"));
+        return Err(format!(
+            "BIND_UNSUPPORTED_VERSION: unsupported preset schema_version {version}"
+        ));
+    }
+
+    // Host-control bindings were introduced by v4. Older documents acquire
+    // an empty in-memory authority but are never rewritten until explicit
+    // Save/Save As. A v4 missing/wrong root remains untouched so it can be
+    // reported as BIND_INVALID_ROOT without blocking the audio graph.
+    if version <= 3 {
+        root.entry("midi_control_bindings".to_string())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
     }
 
     let connections = root
@@ -112,6 +123,14 @@ pub fn inject_preset_schema(value: &mut serde_json::Value) {
 /// Pretty-print a preset graph JSON value with `$schema` injected.
 pub fn format_preset_json(mut value: serde_json::Value) -> Result<String, String> {
     migrate_preset_graph(&mut value)?;
+    if !value
+        .get("midi_control_bindings")
+        .is_some_and(serde_json::Value::is_array)
+    {
+        return Err(
+            "BIND_INVALID_ROOT: midi_control_bindings must be an array before saving".to_string(),
+        );
+    }
     let connections = value
         .get("connections")
         .and_then(serde_json::Value::as_array)
@@ -264,6 +283,13 @@ pub fn merge_ui_graph(
     if let Some(affinity) = ui.get("device_affinity").cloned() {
         engine["device_affinity"] = affinity;
     }
+    if let Some(bindings) = ui.get("midi_control_bindings").cloned() {
+        engine["midi_control_bindings"] = bindings;
+    } else if let Some(engine) = engine.as_object_mut() {
+        // Absence in a v4 UI document is itself authoritative invalid state;
+        // do not let native/default data manufacture an empty valid root.
+        engine.remove("midi_control_bindings");
+    }
 
     // UI membership and identity are authoritative. Build the saved node list
     // from the authorized UI graph so an engine-only node cannot be resurrected
@@ -377,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_connections_migrate_in_memory_and_save_as_v3() {
+    fn legacy_connections_and_bindings_migrate_in_memory_and_save_as_v4() {
         let mut legacy = serde_json::json!({
             "schema_version": 2,
             "nodes": [],
@@ -391,11 +417,52 @@ mod tests {
         migrate_preset_graph(&mut legacy).expect("migrate");
         assert_eq!(legacy["schema_version"], 2);
         assert_eq!(legacy["connections"][0]["kind"], "audio");
+        assert_eq!(legacy["midi_control_bindings"], serde_json::json!([]));
 
         let saved: serde_json::Value =
             serde_json::from_str(&format_preset_json(legacy).expect("format")).unwrap();
         assert_eq!(saved["schema_version"], PRESET_SCHEMA_VERSION);
         assert_eq!(saved["connections"][0]["kind"], "audio");
+    }
+
+    #[test]
+    fn v4_binding_root_is_required_by_validation_but_migration_preserves_invalid_state() {
+        let mut missing = serde_json::json!({
+            "schema_version": 4,
+            "nodes": [],
+            "connections": []
+        });
+        migrate_preset_graph(&mut missing).expect("audio migration remains usable");
+        assert!(missing.get("midi_control_bindings").is_none());
+
+        let mut wrong = serde_json::json!({
+            "schema_version": 4,
+            "nodes": [],
+            "connections": [],
+            "midi_control_bindings": {}
+        });
+        migrate_preset_graph(&mut wrong).expect("wrong binding root remains inert");
+        assert!(wrong["midi_control_bindings"].is_object());
+
+        let mut future = serde_json::json!({
+            "schema_version": 5,
+            "nodes": [],
+            "connections": [],
+            "midi_control_bindings": []
+        });
+        assert!(migrate_preset_graph(&mut future)
+            .unwrap_err()
+            .contains("BIND_UNSUPPORTED_VERSION"));
+    }
+
+    #[test]
+    fn merge_uses_raw_ui_binding_authority() {
+        let engine = r#"{"nodes":[],"connections":[],"midi_control_bindings":[{"id":"native"}]}"#;
+        let ui = r#"{"schema_version":4,"nodes":[],"connections":[],"midi_control_bindings":[{"id":"ui-invalid"}]}"#;
+        let merged: serde_json::Value =
+            serde_json::from_str(&merge_ui_graph(engine, ui, &[]).expect("merge")).unwrap();
+        assert_eq!(merged["midi_control_bindings"][0]["id"], "ui-invalid");
+        assert_eq!(merged["schema_version"], 4);
     }
 
     #[test]

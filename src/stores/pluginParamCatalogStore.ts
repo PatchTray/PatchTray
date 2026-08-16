@@ -21,7 +21,7 @@ export type PluginParamCatalogState = {
 
 export type PluginParamMetadataPatch = Partial<Pick<
   ParamDescriptor,
-  "widgetType" | "taper" | "discreteOptions" | "isHydrated"
+  "widgetType" | "taper" | "discreteOptions" | "plainMinimum" | "plainMaximum" | "isHydrated"
 >> & {
   id: number;
   valueSeed?: { normalized: number; plain?: string };
@@ -59,6 +59,8 @@ export function pluginParamCatalogIdentityEqual(
 
 class PluginParamCatalogStore {
   private entries = new Map<string, Entry>();
+  private allListeners = new Set<() => void>();
+  private allRevision = 0;
 
   getState(nodeId: string): PluginParamCatalogState {
     return this.entries.get(nodeId)?.state ?? ABSENT;
@@ -78,6 +80,15 @@ class PluginParamCatalogStore {
     };
   }
 
+  subscribeAll(listener: () => void): () => void {
+    this.allListeners.add(listener);
+    return () => this.allListeners.delete(listener);
+  }
+
+  getRevision(): number {
+    return this.allRevision;
+  }
+
   private createEntry(nodeId: string): Entry {
     const entry = { state: ABSENT, listeners: new Set<() => void>() };
     this.entries.set(nodeId, entry);
@@ -88,6 +99,8 @@ class PluginParamCatalogStore {
     const entry = this.entries.get(nodeId) ?? this.createEntry(nodeId);
     entry.state = next;
     for (const listener of Array.from(entry.listeners)) listener();
+    this.allRevision += 1;
+    for (const listener of this.allListeners) listener();
   }
 
   setPending(nodeId: string, identity?: PluginParamCatalogIdentity): void {
@@ -210,10 +223,14 @@ class PluginParamCatalogStore {
         ...(patch.widgetType !== undefined ? { widgetType: patch.widgetType } : {}),
         ...(patch.taper !== undefined ? { taper: patch.taper } : {}),
         ...(patch.discreteOptions !== undefined ? { discreteOptions: [...patch.discreteOptions] } : {}),
+        ...(patch.plainMinimum !== undefined ? { plainMinimum: patch.plainMinimum } : {}),
+        ...(patch.plainMaximum !== undefined ? { plainMaximum: patch.plainMaximum } : {}),
         ...(patch.isHydrated !== undefined ? { isHydrated: patch.isHydrated } : {}),
       };
       const changed = next.widgetType !== previous.widgetType ||
         next.taper !== previous.taper ||
+        next.plainMinimum !== previous.plainMinimum ||
+        next.plainMaximum !== previous.plainMaximum ||
         next.isHydrated !== previous.isHydrated ||
         next.discreteOptions.length !== previous.discreteOptions.length ||
         next.discreteOptions.some((option, index) => option !== previous.discreteOptions[index]);
@@ -247,6 +264,8 @@ class PluginParamCatalogStore {
     if (entry.state.status === "absent") return;
     entry.state = ABSENT;
     for (const listener of Array.from(entry.listeners)) listener();
+    this.allRevision += 1;
+    for (const listener of this.allListeners) listener();
     if (entry.listeners.size === 0) this.entries.delete(nodeId);
   }
 
@@ -322,4 +341,12 @@ export function usePluginParamCatalogState(nodeId: string): PluginParamCatalogSt
   const subscribe = useCallback((listener: () => void) => store.subscribe(nodeId, listener), [nodeId]);
   const getSnapshot = useCallback(() => store.getState(nodeId), [nodeId]);
   return useSyncExternalStore(subscribe, getSnapshot);
+}
+
+/** One small revision subscription for aggregate consumers such as target selectors. */
+export function usePluginParamCatalogRevision(): number {
+  return useSyncExternalStore(
+    (listener) => store.subscribeAll(listener),
+    () => store.getRevision(),
+  );
 }

@@ -3,11 +3,8 @@ import {
   useEffect,
   useMemo,
   useRef,
-  type Dispatch,
   type MutableRefObject,
-  type SetStateAction,
 } from "react";
-import type { Node } from "@xyflow/react";
 import type { DialogOptions } from "../../components/AppDialog";
 import type { ToastOptions } from "../../components/AppToast";
 import {
@@ -19,7 +16,6 @@ import type {
   DeviceAffinity,
   DeviceBinding,
   DeviceCapabilities,
-  PatchNodeData,
 } from "../../types";
 import { nodeBinding, validateIoBindings } from "../graphModel";
 import type { FlowPosition } from "../types";
@@ -27,14 +23,16 @@ import type {
   DeleteGraphElementsRequest,
   DeleteGraphElementsResult,
 } from "./useGraphEditor";
+import {
+  getGraphNodes,
+  setGraphNodes,
+  useGraphStructureRevision,
+} from "../../stores/graphStore";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
 type ShowAlert = (options: DialogOptions | string) => Promise<void>;
 
 type UseIoNodesOptions = {
-  nodes: Node<PatchNodeData>[];
-  nodesRef: MutableRefObject<Node<PatchNodeData>[]>;
-  setNodes: Dispatch<SetStateAction<Node<PatchNodeData>[]>>;
   deleteGraphElementsWithHistory: (
     request: DeleteGraphElementsRequest,
   ) => Promise<DeleteGraphElementsResult>;
@@ -55,9 +53,6 @@ type UseIoNodesOptions = {
 
 /** Owns device I/O node limits, bindings, validation, and affinity. */
 export function useIoNodes({
-  nodes,
-  nodesRef,
-  setNodes,
   deleteGraphElementsWithHistory,
   onBeforeGraphMutation,
   deviceCapabilities,
@@ -72,7 +67,7 @@ export function useIoNodes({
   const nextIoNodeId = useRef(1);
 
   const applyBindingRemap = useCallback((bindings: Record<string, DeviceBinding>) => {
-    setNodes((current) => current.map((node) => {
+    setGraphNodes((current) => current.map((node) => {
       const binding = bindings[node.id];
       if (!binding) return node;
       return {
@@ -86,10 +81,10 @@ export function useIoNodes({
         },
       };
     }));
-  }, [setNodes]);
+  }, []);
 
   const deleteIoNode = useCallback((id: string) => {
-    const node = nodesRef.current.find((candidate) => candidate.id === id);
+    const node = getGraphNodes().find((candidate) => candidate.id === id);
     if (!node || (node.data.type !== "input" && node.data.type !== "output")) return;
     void deleteGraphElementsWithHistory({ nodeIds: [id] })
       .then((result) => {
@@ -100,10 +95,10 @@ export function useIoNodes({
       .catch((error) => {
         showToast(String(error).toLowerCase(), { type: "error" });
       });
-  }, [deleteGraphElementsWithHistory, nodesRef, showToast]);
+  }, [deleteGraphElementsWithHistory, showToast]);
 
   const addIoNode = useCallback(async (kind: "input" | "output", position: FlowPosition) => {
-    const current = nodesRef.current;
+    const current = getGraphNodes();
     const existingCount = current.filter((node) => node.data.type === kind).length;
     if (!isProActive && existingCount >= FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION) {
       await showDialogAlert({
@@ -148,7 +143,7 @@ export function useIoNodes({
     }
 
     // The node will actually be inserted: commit the pre-change history entry
-    // and write refs + state synchronously so rapid commands stay current.
+    // and publish synchronously so rapid commands stay current.
     onBeforeGraphMutation();
     const ordinal = current.filter((node) => node.data.type === kind).length + 1;
     const id = `device-${kind}-${Date.now()}-${nextIoNodeId.current++}`;
@@ -168,23 +163,21 @@ export function useIoNodes({
         driverName: deviceDriverName,
       },
     }];
-    nodesRef.current = next;
-    setNodes(next);
+    setGraphNodes(next);
   }, [
     deviceCapabilities,
     deviceDriverName,
     isProActive,
-    nodesRef,
     onBeforeGraphMutation,
     openLicenseSettings,
-    setNodes,
     showDialogAlert,
     showToast,
   ]);
 
+  const structureRevision = useGraphStructureRevision();
   const bindingErrors = useMemo(
-    () => validateIoBindings(nodes, deviceCapabilities),
-    [deviceCapabilities, nodes],
+    () => validateIoBindings(getGraphNodes(), deviceCapabilities),
+    [deviceCapabilities, structureRevision],
   );
   const hasInvalidBindings = bindingErrors.size > 0;
 
@@ -210,7 +203,7 @@ export function useIoNodes({
   }, [currentDeviceAffinity]);
 
   useEffect(() => {
-    setNodes((current) => {
+    setGraphNodes((current) => {
       let changed = false;
       const next = current.map((node) => {
         if (node.data.type !== "input" && node.data.type !== "output") return node;
@@ -221,7 +214,7 @@ export function useIoNodes({
       });
       return changed ? next : current;
     });
-  }, [bindingErrors, setNodes]);
+  }, [bindingErrors]);
 
   return {
     applyBindingRemap,

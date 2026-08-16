@@ -275,6 +275,22 @@
           "type": "boolean",
           "default": true,
           "description": "On app startup, use the audio device's currently observed sample rate instead of enforcing a stale saved rate. Missing on older files means true."
+        },
+        "font_family_ui": {
+          "type": "string",
+          "default": "",
+          "description": "UI font family name. Empty string uses the app's default font stack."
+        },
+        "font_family_mono": {
+          "type": "string",
+          "default": "",
+          "description": "Monospace font family name. Empty string uses the app's default font stack."
+        },
+        "font_size": {
+          "type": "string",
+          "enum": ["small", "default", "large"],
+          "default": "default",
+          "description": "UI text size preset applied via the data-font-size document attribute."
         }
       }
     },

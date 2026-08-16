@@ -19,7 +19,7 @@ const descriptor = {
   unavailable_reason: null,
 };
 
-async function configure(page: Page, count: number, type: 2 | 3) {
+async function configure(page: Page, count: number, type: 2 | 3, expectedWarning?: string) {
   await page.locator('button[title="ASIO Settings"]').click();
   await page.evaluate(({ count }) => {
     (window as any).__TAURI_MOCK_OVERRIDE__.probe_device = () => {
@@ -38,12 +38,24 @@ async function configure(page: Page, count: number, type: 2 | 3) {
   }, { count });
   await emitMockEvent(page, "audio-device-catalog", { revision: 3, descriptors: [descriptor] });
   await page.getByRole("option", { name: /voicemeeter insert virtual asio/i }).click();
+  // Tauri's listen() registration is asynchronous. Under a busy full-suite
+  // worker the observation can otherwise be emitted before App's listener is
+  // installed, leaving the picker with its profile-derived labels and no V21
+  // warning. Wait for both consumers before publishing the live observation.
+  await page.waitForFunction(() => {
+    const listeners = (window as any).__TAURI_MOCK_LISTENERS__ as Map<string, unknown> | undefined;
+    return listeners?.has("voicemeeter-observation") && listeners.has("audio-device-capabilities");
+  });
   await emitMockEvent(page, "voicemeeter-observation", {
     status: "connected", voicemeeter_type: type, option_sample_rate_hz: 48000,
     a1_device_name: "A1", a1_sample_rate_hz: 48000,
     patch_insert: Array(count).fill(true), observation_generation: 1,
   });
   await page.getByRole("button", { name: "[ apply device ]" }).click();
+  // App learns the probed capabilities only when the apply callback commits,
+  // so the V21 toast is created at this boundary (not when the observation is
+  // emitted). Assert before closing the dialog or waiting through its 7s TTL.
+  if (expectedWarning) await expect(page.getByText(expectedWarning)).toBeVisible();
   await page.getByRole("button", { name: "close settings" }).click();
   const inputNode = page.locator(".react-flow__node", { hasText: /device input/i }).first();
   await inputNode.click({ button: "right" });
@@ -208,7 +220,7 @@ test("a graph edit made while the engine was down still applies on recovery", as
 });
 
 test("Remote edition/count mismatch emits exact V21 and disables mapped labels", async ({ page }) => {
-  const picker = await configure(page, 22, 3);
-  await expect(page.getByText("VoiceMeeter reported Potato, but Insert exposed 22 inputs / 22 outputs. Strip labels are disabled; verify channels by number.")).toBeVisible();
+  const warning = "VoiceMeeter reported Potato, but Insert exposed 22 inputs / 22 outputs. Strip labels are disabled; verify channels by number.";
+  const picker = await configure(page, 22, 3, warning);
   await expect(picker.locator('[data-channels="0,1"]')).toContainText("input 1 (ch 1)");
 });

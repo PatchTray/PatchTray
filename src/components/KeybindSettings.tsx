@@ -280,7 +280,7 @@ function keycapText(binding: GraphShortcutBinding, platform: GraphPlatform): str
 }
 
 const ROW_BUTTON_BASE =
-  "border px-2 py-1 font-mono text-[10px] tracking-normal lowercase transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1";
+  "border px-2 py-1 font-mono text-label tracking-normal lowercase transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1";
 const ROW_BUTTON_DIM = `${ROW_BUTTON_BASE} border-[#e5e5e5]/15 text-[#b2b2b2] hover:border-[#e5e5e5]/35 hover:text-[#f5f5f5]`;
 const ROW_BUTTON_ACCENT = `${ROW_BUTTON_BASE} border-[#ff6600]/30 text-[#ff6600] hover:border-[#ff6600]/55 hover:text-[#ff8833]`;
 
@@ -573,15 +573,15 @@ export function KeybindSettings({
       >
         <div className="min-w-0 flex-1 basis-52">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold text-[#f5f5f5] lowercase tracking-tight">{meta.label}</span>
+            <span className="text-label font-semibold text-[#f5f5f5] lowercase tracking-tight">{meta.label}</span>
             {isModified && (
-              <span className="border border-[#ff6600]/30 px-1 font-mono text-[9px] tracking-normal text-[#ff6600] lowercase">
+              <span className="border border-[#ff6600]/30 px-1 font-mono text-tiny tracking-normal text-[#ff6600] lowercase">
                 modified
               </span>
             )}
           </div>
           <p
-            className={`mt-0.5 font-mono text-[10px] tracking-normal lowercase ${
+            className={`mt-0.5 font-mono text-label tracking-normal lowercase ${
               error ? "text-[#ef4444]" : isRecordingRow ? "text-[#ff6600]" : "text-[#a0a0a5]"
             }`}
           >
@@ -621,7 +621,7 @@ export function KeybindSettings({
                       ? `rebind ${meta.label} shortcut ${index + 1} of ${commandBindings.length}, currently ${formatted}`
                       : `record a shortcut for ${meta.label}, currently unbound`
                 }
-                className={`min-w-[4.75rem] border px-2 py-1 font-mono text-[10px] tracking-normal lowercase transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 ${
+                className={`min-w-[4.75rem] border px-2 py-1 font-mono text-label tracking-normal lowercase transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 ${
                   isArmed
                     ? "border-[#ff6600] bg-[#ff6600]/10 text-[#ff6600] motion-safe:animate-pulse"
                     : isModified
@@ -676,12 +676,12 @@ export function KeybindSettings({
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-1">
           <div className="flex items-center gap-2">
-            <span aria-hidden="true" className="font-mono text-[10px] tracking-normal text-[#ff6600] lowercase">
+            <span aria-hidden="true" className="font-mono text-label tracking-normal text-[#ff6600] lowercase">
               ▸
             </span>
-            <h3 className="text-sm font-semibold text-[#f5f5f5] lowercase tracking-tight">keyboard shortcuts</h3>
+            <h3 className="text-body font-semibold text-[#f5f5f5] lowercase tracking-tight">keyboard shortcuts</h3>
           </div>
-          <p className="pl-4 text-[11px] text-[#b2b2b2] lowercase">
+          <p className="pl-4 text-label text-[#b2b2b2] lowercase">
             rebind the {GRAPH_COMMAND_IDS.length} graph commands. click a shortcut — or focus it and press enter — then press the new combination.
           </p>
         </div>
@@ -692,7 +692,7 @@ export function KeybindSettings({
             onClick={handleRequestResetAll}
             disabled={modifiedCount === 0}
             aria-label="reset all shortcuts to their defaults"
-            className="shrink-0 border border-[#e5e5e5]/20 px-4 py-1.5 font-mono text-xs tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#ef4444]/40 hover:text-[#ef4444] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+            className="shrink-0 border border-[#e5e5e5]/20 px-4 py-1.5 font-mono text-label tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#ef4444]/40 hover:text-[#ef4444] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
           >
             [ reset all to defaults ]
           </button>
@@ -701,7 +701,7 @@ export function KeybindSettings({
 
       {confirmResetAll && (
         <div className="flex flex-wrap items-center justify-between gap-3 border border-[#ff6600]/30 bg-[#ff6600]/5 px-4 py-3">
-          <p className="font-mono text-[10px] tracking-normal text-[#ff6600] lowercase">
+          <p className="font-mono text-label tracking-normal text-[#ff6600] lowercase">
             // reset every graph shortcut to its default? custom bindings are cleared.
           </p>
           <div className="flex gap-2">
@@ -709,7 +709,7 @@ export function KeybindSettings({
               ref={confirmResetAllButtonRef}
               type="button"
               onClick={handleConfirmResetAll}
-              className="border border-[#ff6600]/35 bg-[#ff6600]/5 px-3 py-1.5 font-mono text-xs tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/60 hover:text-[#ff8833] cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+              className="border border-[#ff6600]/35 bg-[#ff6600]/5 px-3 py-1.5 font-mono text-label tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/60 hover:text-[#ff8833] cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
             >
               [ yes, reset all ]
             </button>
@@ -720,7 +720,7 @@ export function KeybindSettings({
                 setAnnouncement("reset cancelled — shortcuts were kept.");
                 setResetFocusTarget("trigger");
               }}
-              className="border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+              className="border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-label tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
             >
               [ cancel ]
             </button>
@@ -731,7 +731,7 @@ export function KeybindSettings({
       <div className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-            <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">graph commands</span>
+            <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">graph commands</span>
             <div className="flex items-center gap-1.5">
               <input
                 id="keybind-filter"
@@ -752,7 +752,7 @@ export function KeybindSettings({
                 aria-label="filter keyboard shortcuts"
                 autoComplete="off"
                 spellCheck={false}
-                className="h-6 w-44 min-w-0 border border-[#e5e5e5]/15 bg-[#0f0e12] px-2 font-mono text-[10px] tracking-normal lowercase text-[#f5f5f5] placeholder:text-[#5a5a60] outline-none rounded-none transition-colors duration-150 focus:border-[#ff6600]"
+                className="h-6 w-44 min-w-0 border border-[#e5e5e5]/15 bg-[#0f0e12] px-2 font-mono text-label tracking-normal lowercase text-[#f5f5f5] placeholder:text-[#5a5a60] outline-none rounded-none transition-colors duration-150 focus:border-[#ff6600]"
               />
               {filterQuery !== "" && (
                 <button
@@ -765,7 +765,7 @@ export function KeybindSettings({
                 </button>
               )}
             </div>
-            <span role="status" className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+            <span role="status" className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
               {normalizedQuery !== ""
                 ? visibleTotal === 0
                   ? "no matches"
@@ -774,7 +774,7 @@ export function KeybindSettings({
             </span>
           </div>
           {modifiedCount > 0 && (
-            <span className="font-mono text-[10px] tracking-normal text-[#ff6600] lowercase">
+            <span className="font-mono text-label tracking-normal text-[#ff6600] lowercase">
               {modifiedCount} modified
             </span>
           )}
@@ -791,11 +791,11 @@ export function KeybindSettings({
                 id={`keybind-group-${group.id}`}
                 className="flex items-center justify-between gap-2 border-b border-[#e5e5e5]/10 bg-[#0f0e12]/70 px-3.5 py-1.5 select-none"
               >
-                <span className="flex items-center gap-1.5 font-mono text-[9px] tracking-[0.14em] text-[#ff6600] lowercase">
+                <span className="flex items-center gap-1.5 font-mono text-tiny tracking-[0.14em] text-[#ff6600] lowercase">
                   <span aria-hidden="true">▸</span>
                   {group.label}
                 </span>
-                <span aria-hidden="true" className="font-mono text-[9px] tracking-normal text-[#5a5a60] lowercase">
+                <span aria-hidden="true" className="font-mono text-tiny tracking-normal text-[#5a5a60] lowercase">
                   {visibleCommands === null
                     ? group.commands.length
                     : `${commands.length} / ${group.commands.length}`}
@@ -807,7 +807,7 @@ export function KeybindSettings({
             </section>
           ))}
           {visibleTotal === 0 && (
-            <p className="px-3.5 py-3 font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+            <p className="px-3.5 py-3 font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
               {"// no shortcuts match "}
               <span className="text-[#f5f5f5]">{`"${normalizedQuery}"`}</span>
               {" — try a command name or a key."}
@@ -816,7 +816,7 @@ export function KeybindSettings({
         </div>
       </div>
 
-      <p role="status" aria-live="polite" className="min-h-4 font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+      <p role="status" aria-live="polite" className="min-h-4 font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
         {"// "}
         {announcement || "click a shortcut to rebind it — escape cancels a recording."}
       </p>

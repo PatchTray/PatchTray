@@ -125,6 +125,11 @@ enum EventKind : std::uint32_t {
     EVENT_PLUGIN_CAPABILITIES = 22, // runtime MIDI capability facts (JSON)
     EVENT_PLUGIN_PARAM_DISCOVERY = 23, // async parameter discovery job status (JSON)
     EVENT_PLUGIN_PARAM_METADATA = 24, // generation-scoped parameter enrichment delta (JSON)
+    EVENT_MIDI_CONTROL_STATE = 25,    // compiled binding validation/state (JSON)
+    EVENT_MIDI_LEARN_SESSION = 26,    // native token/session lifecycle (JSON)
+    EVENT_MIDI_LEARN_CANDIDATE = 27,  // coalesced typed candidate (JSON)
+    EVENT_MIDI_RUNTIME_CONTROL = 28,  // authoritative bypass/mute state (JSON)
+    EVENT_MIDI_CONTROL_ACTIVITY = 29, // coalesced semantic activity (JSON)
 };
 
 // ---------------------------------------------------------------------------

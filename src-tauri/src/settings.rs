@@ -14,6 +14,11 @@ pub const PLUGIN_DIR_MAX_LEN: usize = 512;
 pub const PLUGIN_DIRS_MAX: usize = 64;
 pub const ACTIVE_PRESET_MAX_LEN: usize = 256;
 
+/// Valid `font_size` preference values ("default" is the app default).
+pub const FONT_SIZE_OPTIONS: [&str; 3] = ["small", "default", "large"];
+/// Maximum length of a persisted font family name.
+pub const MAX_FONT_FAMILY_LEN: usize = 128;
+
 /// Maximum number of persisted keybinding overrides.
 pub const KEYBINDINGS_MAX: usize = 128;
 /// Maximum length of a keybinding command id (map key).
@@ -61,6 +66,15 @@ pub struct Preferences {
     pub hardware_acceleration: bool,
     /// On cold start, substitute the device's observed rate for a stale saved rate.
     pub match_device_sample_rate_on_startup: bool,
+    /// UI font family. Empty string means the app's default font stack.
+    #[serde(default)]
+    pub font_family_ui: String,
+    /// Monospace font family. Empty string means the app's default mono stack.
+    #[serde(default)]
+    pub font_family_mono: String,
+    /// Font size preset; one of `FONT_SIZE_OPTIONS` ("default" is the app default).
+    #[serde(default)]
+    pub font_size: String,
 }
 
 impl Default for Preferences {
@@ -71,6 +85,9 @@ impl Default for Preferences {
             minimize_to_system_tray: true,
             hardware_acceleration: true,
             match_device_sample_rate_on_startup: true,
+            font_family_ui: String::new(),
+            font_family_mono: String::new(),
+            font_size: "default".to_string(),
         }
     }
 }
@@ -158,7 +175,10 @@ pub struct KeyBinding {
 ///     "ui_scale": 110,
 ///     "start_with_windows": false,
 ///     "minimize_to_system_tray": true,
-///     "hardware_acceleration": true
+///     "hardware_acceleration": true,
+///     "font_family_ui": "",
+///     "font_family_mono": "",
+///     "font_size": "default"
 ///   },
 ///   "plugin_directories": ["path", "path2"],
 ///   "setup": {
@@ -439,6 +459,26 @@ pub fn normalize_settings(settings: &mut AppSettings) {
     }
     settings.active_preset = settings.active_preset.trim().to_string();
     settings.preferences.ui_scale = clamp_ui_scale(settings.preferences.ui_scale);
+    settings.preferences.font_family_ui = settings
+        .preferences
+        .font_family_ui
+        .trim()
+        .chars()
+        .take(MAX_FONT_FAMILY_LEN)
+        .collect();
+    settings.preferences.font_family_mono = settings
+        .preferences
+        .font_family_mono
+        .trim()
+        .chars()
+        .take(MAX_FONT_FAMILY_LEN)
+        .collect();
+    let font_size = settings.preferences.font_size.trim().to_lowercase();
+    settings.preferences.font_size = if FONT_SIZE_OPTIONS.contains(&font_size.as_str()) {
+        font_size
+    } else {
+        "default".to_string()
+    };
     settings.tutorial.current_step = settings.tutorial.current_step.clamp(0, 5);
 
     let mut seen = std::collections::HashSet::new();
@@ -688,6 +728,13 @@ pub fn validate_settings(settings: &AppSettings) -> Result<(), String> {
     if !(UI_SCALE_MIN..=UI_SCALE_MAX).contains(&scale) {
         return Err(format!(
             "preferences.ui_scale must be between {UI_SCALE_MIN} and {UI_SCALE_MAX} (got {scale})"
+        ));
+    }
+
+    if !FONT_SIZE_OPTIONS.contains(&settings.preferences.font_size.as_str()) {
+        return Err(format!(
+            "preferences.font_size must be one of {:?} (got {:?})",
+            FONT_SIZE_OPTIONS, settings.preferences.font_size
         ));
     }
 

@@ -163,6 +163,53 @@ bool bool_property(const juce::var& object, const char* name, bool fallback) {
     return static_cast<bool>(value);
 }
 
+void collect_assigned_param_ids(const juce::var& node_value,
+                                NodeState& node) noexcept {
+    const auto add = [&node](const juce::var& value, bool zero_is_empty) {
+        if (!(value.isInt() || value.isInt64())) return;
+        const auto parsed = static_cast<juce::int64>(value);
+        if (parsed < 0 || (zero_is_empty && parsed == 0) ||
+            static_cast<std::uint64_t>(parsed) >
+                std::numeric_limits<std::uint32_t>::max()) {
+            return;
+        }
+        const auto id = static_cast<std::uint32_t>(parsed);
+        const auto end = node.assigned_param_ids.begin() +
+                         node.assigned_param_count;
+        if (std::find(node.assigned_param_ids.begin(), end, id) != end ||
+            node.assigned_param_count >= node.assigned_param_ids.size()) {
+            return;
+        }
+        node.assigned_param_ids[node.assigned_param_count++] = id;
+    };
+
+    const auto pages_value = property(node_value, "paramPages");
+    if (const auto* pages = pages_value.getArray()) {
+        const auto page_count = std::min<std::size_t>(
+            static_cast<std::size_t>(pages->size()), 5u);
+        for (std::size_t page = 0; page < page_count; ++page) {
+            const auto* slots = pages->getReference(static_cast<int>(page))
+                                    .getArray();
+            if (slots == nullptr) continue;
+            const auto slot_count = std::min<std::size_t>(
+                static_cast<std::size_t>(slots->size()), 6u);
+            for (std::size_t slot = 0; slot < slot_count; ++slot) {
+                add(slots->getReference(static_cast<int>(slot)), false);
+            }
+        }
+        return;
+    }
+
+    const auto legacy_value = property(node_value, "paramGrid");
+    if (const auto* slots = legacy_value.getArray()) {
+        const auto slot_count = std::min<std::size_t>(
+            static_cast<std::size_t>(slots->size()), 6u);
+        for (std::size_t slot = 0; slot < slot_count; ++slot) {
+            add(slots->getReference(static_cast<int>(slot)), true);
+        }
+    }
+}
+
 NodeKind parse_node_kind(const juce::String& type) {
     if (type == "input") return NodeKind::Input;
     if (type == "midi_input") return NodeKind::MidiInput;
@@ -1276,6 +1323,10 @@ void AudioEngine::Impl::set_graph_internal(
             node.y = double_property(node_value, "y", 0.0);
             node.bypassed = bool_property(node_value, "bypassed", false);
             node.muted = bool_property(node_value, "muted", false);
+            node.bypass_active.store(node.bypassed,
+                                     std::memory_order_relaxed);
+            node.mute_active.store(node.muted, std::memory_order_relaxed);
+            collect_assigned_param_ids(node_value, node);
 
             // Preserve the long-standing structural validation order: an
             // unnamed node is invalid before any type-specific binding fields
@@ -2076,6 +2127,8 @@ void AudioEngine::Impl::set_graph_internal(
             param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
             active_graph = std::move(candidate);
             plugin_cache.swap(candidate_cache);
+            refresh_all_closed_editor_parameter_indices_locked();
+            midi_control.mark_targets_dirty();
             dbg_logf("set_graph: thread=%s old_cache_entries_dropping=%zu",
                      dbg_thread_tag(), candidate_cache.size());
             audio_callback.set_graph_snapshot(active_graph.get());

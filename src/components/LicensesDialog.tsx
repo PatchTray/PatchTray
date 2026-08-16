@@ -4,7 +4,7 @@ import { THIRD_PARTY_LICENSES, type LicenseEntry, type LicenseGroup } from "../d
 import { GENERATED_NPM_LICENSE_GROUPS, RUST_NOTICES_TEXT } from "../data/licenses.generated";
 
 const LICENSE_TEXT_PRE_CLASS =
-  "whitespace-pre-wrap font-mono text-[10px] leading-relaxed text-[#b2b2b2] normal-case select-text border-t border-[#e5e5e5]/10 pt-2 mt-1";
+  "whitespace-pre-wrap font-mono text-label leading-relaxed text-[#b2b2b2] normal-case select-text border-t border-[#e5e5e5]/10 pt-2 mt-1";
 
 /**
  * Baseline expand state broadcast by the [ expand all ] / [ collapse all ]
@@ -58,13 +58,13 @@ export function LicensesDialog({ open, onClose }: LicensesDialogProps) {
       >
         <div className="h-11 shrink-0 border-b border-[#e5e5e5]/10 bg-[#0a090d] flex items-center justify-between px-4 select-none">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+            <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
               system
             </span>
-            <span className="font-mono text-[10px] tracking-normal text-[#3a3a41]">——————</span>
+            <span className="font-mono text-label tracking-normal text-[#3a3a41]">——————</span>
             <span
               id="licenses-dialog-title"
-              className="font-mono text-[10px] tracking-normal text-[#f5f5f5] lowercase"
+              className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase"
             >
               third-party licenses
             </span>
@@ -75,7 +75,7 @@ export function LicensesDialog({ open, onClose }: LicensesDialogProps) {
               onClick={() => {
                 setExpandSignal((signal) => ({ nonce: signal.nonce + 1, expanded: true }));
               }}
-              className="px-2 py-1.5 font-mono text-[10px] tracking-normal lowercase text-[#b2b2b2] hover:text-[#f5f5f5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer rounded-none"
+              className="px-2 py-1.5 font-mono text-label tracking-normal lowercase text-[#b2b2b2] hover:text-[#f5f5f5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer rounded-none"
             >
               [ expand all ]
             </button>
@@ -84,7 +84,7 @@ export function LicensesDialog({ open, onClose }: LicensesDialogProps) {
               onClick={() => {
                 setExpandSignal((signal) => ({ nonce: signal.nonce + 1, expanded: false }));
               }}
-              className="px-2 py-1.5 font-mono text-[10px] tracking-normal lowercase text-[#b2b2b2] hover:text-[#f5f5f5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer rounded-none"
+              className="px-2 py-1.5 font-mono text-label tracking-normal lowercase text-[#b2b2b2] hover:text-[#f5f5f5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer rounded-none"
             >
               [ collapse all ]
             </button>
@@ -93,7 +93,7 @@ export function LicensesDialog({ open, onClose }: LicensesDialogProps) {
               type="button"
               onClick={onClose}
               aria-label="close third-party licenses"
-              className="px-2 py-1.5 -mr-2 font-mono text-xs tracking-normal text-[#b2b2b2] hover:text-[#f5f5f5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer rounded-none"
+              className="px-2 py-1.5 -mr-2 font-mono text-label tracking-normal text-[#b2b2b2] hover:text-[#f5f5f5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer rounded-none"
             >
               [ × ]
             </button>
@@ -133,7 +133,7 @@ export function LicensesDialog({ open, onClose }: LicensesDialogProps) {
 
 function SectionLabel({ children }: { children: ReactNode }) {
   return (
-    <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+    <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
       {children}
     </p>
   );
@@ -157,21 +157,21 @@ function LicenseCard({ entry, expandSignal }: { entry: LicenseEntry; expandSigna
   return (
     <article className="border border-[#e5e5e5]/10 bg-[#0a090d] p-4 flex flex-col gap-2">
       <div className="flex items-center justify-between gap-3">
-        <h4 className="text-xs font-semibold text-[#f5f5f5] normal-case">{entry.name}</h4>
-        <span className="shrink-0 font-mono text-[9px] tracking-normal lowercase border px-1.5 py-0.5 text-[#b2b2b2]/60 border-[#b2b2b2]/20">
+        <h4 className="text-label font-semibold text-[#f5f5f5] normal-case">{entry.name}</h4>
+        <span className="shrink-0 font-mono text-tiny tracking-normal lowercase border px-1.5 py-0.5 text-[#b2b2b2]/60 border-[#b2b2b2]/20">
           {entry.license}
         </span>
       </div>
-      <p className="font-mono text-[10px] tracking-normal text-[#b2b2b2] normal-case select-text">
+      <p className="font-mono text-label tracking-normal text-[#b2b2b2] normal-case select-text">
         {entry.copyright}
       </p>
       {entry.note && (
-        <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] normal-case select-text">
+        <p className="font-mono text-label tracking-normal text-[#a0a0a5] normal-case select-text">
           {entry.note}
         </p>
       )}
       {entry.text && !expanded && (
-        <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5]/70 normal-case select-text truncate">
+        <p className="font-mono text-label tracking-normal text-[#a0a0a5]/70 normal-case select-text truncate">
           {previewLine(entry.text)}
         </p>
       )}
@@ -206,21 +206,21 @@ function LicenseGroupCard({
   return (
     <article className="border border-[#e5e5e5]/10 bg-[#0a090d] p-4 flex flex-col gap-2">
       <div className="flex items-center justify-between gap-3">
-        <h4 className="text-xs font-semibold text-[#f5f5f5] normal-case">
+        <h4 className="text-label font-semibold text-[#f5f5f5] normal-case">
           {title}
           {group.packages.length > 1 && (
-            <span className="ml-1.5 font-mono text-[10px] font-normal tracking-normal text-[#a0a0a5]">
+            <span className="ml-1.5 font-mono text-label font-normal tracking-normal text-[#a0a0a5]">
               · {group.packages.length} packages
             </span>
           )}
         </h4>
-        <span className="shrink-0 font-mono text-[9px] tracking-normal lowercase border px-1.5 py-0.5 text-[#b2b2b2]/60 border-[#b2b2b2]/20">
+        <span className="shrink-0 font-mono text-tiny tracking-normal lowercase border px-1.5 py-0.5 text-[#b2b2b2]/60 border-[#b2b2b2]/20">
           {group.license}
         </span>
       </div>
       <PackageRoster packages={group.packages} />
       {!expanded && (
-        <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5]/70 normal-case select-text truncate">
+        <p className="font-mono text-label tracking-normal text-[#a0a0a5]/70 normal-case select-text truncate">
           {previewLine(group.text)}
         </p>
       )}
@@ -245,7 +245,7 @@ function PackageRoster({ packages }: { packages: LicenseGroup["packages"] }) {
   if (packages.length === 1) {
     const copyright = packages[0].copyright;
     return copyright ? (
-      <p className="font-mono text-[10px] tracking-normal text-[#b2b2b2] normal-case select-text">
+      <p className="font-mono text-label tracking-normal text-[#b2b2b2] normal-case select-text">
         {copyright}
       </p>
     ) : null;
@@ -255,11 +255,11 @@ function PackageRoster({ packages }: { packages: LicenseGroup["packages"] }) {
     <ul className="flex flex-col gap-1">
       {packages.map((pkg) => (
         <li key={pkg.name} className="flex items-baseline gap-2 min-w-0">
-          <span className="shrink-0 font-mono text-[10px] tracking-normal text-[#f5f5f5] normal-case select-text">
+          <span className="shrink-0 font-mono text-label tracking-normal text-[#f5f5f5] normal-case select-text">
             {pkg.name}
           </span>
           {pkg.copyright && (
-            <span className="min-w-0 font-mono text-[10px] tracking-normal text-[#b2b2b2] normal-case select-text truncate">
+            <span className="min-w-0 font-mono text-label tracking-normal text-[#b2b2b2] normal-case select-text truncate">
               {pkg.copyright}
             </span>
           )}
@@ -276,10 +276,10 @@ function RustNoticesCard({ text, expandSignal }: { text: string; expandSignal: E
   return (
     <article className="border border-[#e5e5e5]/10 bg-[#0a090d] p-4 flex flex-col gap-2">
       <div className="flex items-center justify-between gap-3">
-        <h4 className="text-xs font-semibold text-[#f5f5f5] normal-case">
+        <h4 className="text-label font-semibold text-[#f5f5f5] normal-case">
           rust crates (tauri backend)
         </h4>
-        <span className="shrink-0 font-mono text-[9px] tracking-normal lowercase border px-1.5 py-0.5 text-[#b2b2b2]/60 border-[#b2b2b2]/20">
+        <span className="shrink-0 font-mono text-tiny tracking-normal lowercase border px-1.5 py-0.5 text-[#b2b2b2]/60 border-[#b2b2b2]/20">
           various licenses
         </span>
       </div>
@@ -313,7 +313,7 @@ function LicenseToggleButton({ expanded, textId, entryName, onToggle }: LicenseT
       aria-controls={textId}
       aria-label={`${expanded ? "hide" : "show"} license text for ${entryName}`}
       onClick={onToggle}
-      className="self-start border border-[#e5e5e5]/20 px-4 py-1.5 font-mono text-xs tracking-normal lowercase text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/40 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+      className="self-start border border-[#e5e5e5]/20 px-4 py-1.5 font-mono text-label tracking-normal lowercase text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/40 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
     >
       [ {expanded ? "hide license" : "show license"} ]
     </button>

@@ -9,6 +9,7 @@ import {
   clampParamPage,
   derivedParamPageCount,
   graphToFlow,
+  graphSignature,
   inspectParamPageOverflow,
   normalizePageCount,
   normalizeParamPages,
@@ -16,6 +17,7 @@ import {
   prioritizeCommonNodeParams,
   resolveTotalParamPages,
   serializeGraph,
+  serializeGraphValue,
   setParamPageGrid,
 } from "./graphUtils";
 
@@ -49,9 +51,10 @@ const midiEdge: Edge = {
   data: { kind: "midi", filter: { channels: [16, 1, 1] } },
 };
 
-test("schema v3 persists one typed MIDI route with a canonical channel allow-list", () => {
+test("schema v4 persists MIDI routes and the required host-control root", () => {
   const serialized = JSON.parse(serializeGraph([midiNode, pluginNode], [midiEdge]));
-  assert.equal(serialized.schema_version, 3);
+  assert.equal(serialized.schema_version, 4);
+  assert.deepEqual(serialized.midi_control_bindings, []);
   assert.deepEqual(serialized.nodes[0].midi_binding, midiNode.data.midi_binding);
   assert.deepEqual(serialized.connections, [{
     kind: "midi",
@@ -59,6 +62,52 @@ test("schema v3 persists one typed MIDI route with a canonical channel allow-lis
     target: "plugin-1",
     filter: { channels: [1, 16] },
   }]);
+});
+
+test("structured graph validation payload retains active target node ids", () => {
+  const graph = serializeGraphValue([pluginNode], []);
+  assert.equal(typeof graph, "object");
+  assert.equal(graph.nodes[0]?.id, "plugin-1");
+  assert.equal(graph.nodes[0]?.type, "plugin");
+});
+
+test("host-control records round-trip, affect dirty state, but not routing signature", () => {
+  const binding = {
+    id: "mb-1",
+    enabled: true,
+    source: { device_identifier: "exact-id", protocol: "midi1", device_name: "Controller" },
+    match: { channel: null, message: { kind: "cc", number: 74 } },
+    transform: { mode: "absolute", pickup: true, invert: false, min: 0, max: 1, sensitivity: 1 },
+    target: { type: "node_param", node_id: "plugin-1", param_id: 3 },
+  };
+  const serialized = serializeGraph([pluginNode], [], undefined, [binding]);
+  const restored = graphToFlow(serialized);
+  assert.deepEqual(restored.midiControlBindings, [binding]);
+  assert.notEqual(
+    presetFingerprint([pluginNode], [], undefined, []),
+    presetFingerprint([pluginNode], [], undefined, [binding]),
+  );
+
+  const runtimeChanged = [{
+    ...pluginNode,
+    data: { ...pluginNode.data, bypassed: true, muted: true },
+  }];
+  assert.equal(graphSignature([pluginNode], []), graphSignature(runtimeChanged, []));
+  assert.notEqual(presetFingerprint([pluginNode], []), presetFingerprint(runtimeChanged, []));
+});
+
+test("v4 malformed binding roots report BIND_INVALID_ROOT and invalid records stay raw", () => {
+  const malformed = graphToFlow(JSON.stringify({ schema_version: 4, nodes: [], connections: [] }));
+  assert.equal(malformed.midiControlRootIssue?.code, "BIND_INVALID_ROOT");
+
+  const raw = [null, { id: "broken", unexpected: [1, 2, 3] }];
+  const restored = graphToFlow(JSON.stringify({
+    schema_version: 4,
+    nodes: [],
+    connections: [],
+    midi_control_bindings: raw,
+  }));
+  assert.deepEqual(restored.midiControlBindings, raw);
 });
 
 test("legacy untyped connections load as typed audio UI edges", () => {
@@ -101,6 +150,28 @@ test("preset fingerprint tracks MIDI binding/filter but ignores source telemetry
   assert.notEqual(presetFingerprint([rebound, pluginNode], [midiEdge]), baseline);
   assert.notEqual(
     presetFingerprint([midiNode, pluginNode], [{ ...midiEdge, data: { kind: "midi", filter: { channels: [2] } } }]),
+    baseline,
+  );
+});
+
+test("routing signature tracks same-id MIDI filter edits and reconnects", () => {
+  const secondPlugin: Node<PatchNodeData> = {
+    ...pluginNode,
+    id: "plugin-2",
+    data: { ...pluginNode.data, label: "Second effect" },
+  };
+  const nodes = [midiNode, pluginNode, secondPlugin];
+  const baseline = graphSignature(nodes, [midiEdge]);
+
+  assert.notEqual(
+    graphSignature(nodes, [{
+      ...midiEdge,
+      data: { kind: "midi", filter: { channels: [2] } },
+    }]),
+    baseline,
+  );
+  assert.notEqual(
+    graphSignature(nodes, [{ ...midiEdge, target: secondPlugin.id }]),
     baseline,
   );
 });

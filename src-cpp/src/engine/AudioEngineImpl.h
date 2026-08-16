@@ -7,6 +7,7 @@
 #include "GraphTypes.h"
 #include "IOMeterFIFO.h"
 #include "MidiDeviceRegistry.h"
+#include "MidiControlEngine.h"
 #include "PluginEditorChildWindow.h"
 #include "SafetyLimits.h"
 #include "TelemetryFIFO.h"
@@ -434,8 +435,16 @@ struct HostedPlugin {
     std::vector<double> last_param_values;
     std::vector<int> meter_parameter_indices;
     std::vector<int> non_meter_parameter_indices;
+    // Closed editors only need feedback for controls rendered on a node.
+    // Rebuilt off the real-time thread when the graph/catalog changes and
+    // fixed-size so publication and polling never add heap churn.
+    std::array<int, kMaxCuratedParameters +
+                        safety_limits::kMidiControlAssignedParametersPerNode>
+        closed_editor_parameter_indices{};
+    std::uint8_t closed_editor_parameter_count{};
     std::size_t meter_poll_cursor{};
     std::size_t non_meter_poll_cursor{};
+    std::size_t closed_editor_poll_cursor{};
     bool parameter_catalog_ready{};
     // Immutable worker-produced base payload retained for explicit frontend
     // resynchronization. Hydration never rebuilds or re-emits this snapshot.
@@ -500,7 +509,8 @@ struct EditorCloseRequest {
     PluginHandle plugin;
 };
 
-struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
+struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
+                           private MidiControlSink {
     // JUCE/COM initialisation is owned by the engine lifetime. The engine object
     // is constructed before the control thread starts and destroyed after stop().
     juce::ScopedJuceInitialiser_GUI juce_init;
@@ -895,6 +905,7 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     std::shared_ptr<ParameterMetadataWorker> param_metadata_worker;
     std::unordered_map<std::string, EditorEntry> editor_windows;
     MidiDeviceRegistry midi_registry;
+    MidiControlEngine midi_control;
     // Bounded retry queue for editor closes that could not be posted to the
     // message thread (MessageManager unavailable, or callAsync failed). A
     // JUCE editor must never be destroyed off the message thread, so the
@@ -1308,6 +1319,34 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener {
     void get_plugin_params(const std::string& payload);
 
     void set_param(const std::string& payload);
+
+    void dispatch_param_value(const std::string& node_id,
+                              std::uint32_t param_id, double value,
+                              bool emit_ack);
+    // Require plugin_mutex. Build the exact VST3 ParamID -> flattened JUCE
+    // parameter mapping once when a catalog is committed.
+    void refresh_parameter_processor_indices_locked(HostedPlugin& plugin);
+    // Require plugin_mutex. Recompute one node after catalog publication, or
+    // every cached node after the active graph changes.
+    void refresh_closed_editor_parameter_indices_locked(
+        const std::string& node_id, HostedPlugin& plugin) noexcept;
+    void refresh_all_closed_editor_parameter_indices_locked() noexcept;
+
+    void set_node_runtime_control(const std::string& payload);
+
+    void apply_node_runtime_control(const std::string& node_id,
+                                    MidiRuntimeAction action, bool value,
+                                    bool emit_event);
+    void service_runtime_control_resets();
+
+    MidiControlTargetState resolve_midi_control_target(
+        const CompiledMidiControlBinding& binding) override;
+    void dispatch_midi_control_parameter(
+        const CompiledMidiControlBinding& binding, double value) override;
+    void dispatch_midi_runtime_control(
+        const CompiledMidiControlBinding& binding, bool value) override;
+    void emit_midi_control_event(std::uint32_t kind,
+                                 std::string payload) override;
 
     void poll_plugin_parameters();
 

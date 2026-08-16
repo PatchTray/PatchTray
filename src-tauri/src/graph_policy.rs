@@ -24,6 +24,7 @@ pub const FREE_TIER_IO_UPSELL_MESSAGE: &str =
 /// Mirrors `patchtray::safety_limits::kGraphNodes` (src-cpp/include/SafetyLimits.h).
 /// Pro is bounded by the native safety limit rather than by entitlement.
 pub const NATIVE_GRAPH_NODE_LIMIT: u32 = 128;
+pub const NATIVE_GRAPH_CONNECTION_LIMIT: usize = 512;
 
 /// Initial MIDI safety ceilings from the MIDI architecture specification.
 pub const MAX_MIDI_INPUT_NODES: usize = 32;
@@ -280,10 +281,12 @@ pub fn authorize_session_graph(
             ),
         ));
     }
-    if connections.len() > 512 {
+    if connections.len() > NATIVE_GRAPH_CONNECTION_LIMIT {
         return Err(rule_error(
             audio_config::codes::V25,
-            "The routing graph is invalid: a graph may contain at most 512 connections.",
+            format!(
+                "The routing graph is invalid: a graph may contain at most {NATIVE_GRAPH_CONNECTION_LIMIT} connections."
+            ),
         ));
     }
 
@@ -376,7 +379,7 @@ pub fn authorize_session_graph(
             .map(|v| v as usize)
             .unwrap_or(default_outputs);
         if kind == Kind::MidiInput {
-            if schema_version < presets::PRESET_SCHEMA_VERSION {
+            if schema_version < 3 {
                 return Err(midi_route_error(
                     "MIDI input nodes require preset schema version 3",
                 ));

@@ -3,11 +3,11 @@ import type { Edge, Node, ReactFlowInstance } from "@xyflow/react";
 import type { PatchNodeData } from "../../types";
 import { getStep } from "../../tutorial/steps";
 import type { TutorialStatus } from "../../tutorial/signals";
+import { getGraphNodes, useGraphStructureRevision } from "../../stores/graphStore";
 
 type UseGraphViewportOptions = {
   flowContainerRef: RefObject<HTMLElement | null>;
   reactFlowInstance: ReactFlowInstance<Node<PatchNodeData>, Edge> | null;
-  nodes: Node<PatchNodeData>[];
   windowRevealed: boolean;
   presetLoadedEpoch: number;
   tutorialStatus: TutorialStatus;
@@ -18,7 +18,6 @@ type UseGraphViewportOptions = {
 export function useGraphViewport({
   flowContainerRef,
   reactFlowInstance,
-  nodes,
   windowRevealed,
   presetLoadedEpoch,
   tutorialStatus,
@@ -26,6 +25,7 @@ export function useGraphViewport({
 }: UseGraphViewportOptions) {
   const userMovedCamera = useRef(false);
   const tutorialOwnsCamera = useRef(false);
+  const structureRevision = useGraphStructureRevision();
 
   useEffect(() => {
     tutorialOwnsCamera.current = tutorialStatus === "active";
@@ -87,21 +87,22 @@ export function useGraphViewport({
     if (tutorialStatus !== "active" || !reactFlowInstance) return;
     const frame = getStep(tutorialStep)?.frame;
     if (!frame) return;
+    const frameNodes = frame === "io"
+      ? getGraphNodes()
+          .filter((node) => node.data.type === "input" || node.data.type === "output")
+          .map((node) => ({ id: node.id }))
+      : undefined;
 
     const frameId = requestAnimationFrame(() => {
       void reactFlowInstance.fitView({
-        nodes: frame === "io"
-          ? nodes
-              .filter((node) => node.data.type === "input" || node.data.type === "output")
-              .map((node) => ({ id: node.id }))
-          : undefined,
+        nodes: frameNodes,
         padding: 0.25,
         maxZoom: 1.2,
         duration: 240,
       });
     });
     return () => { cancelAnimationFrame(frameId); };
-  }, [nodes, reactFlowInstance, tutorialStatus, tutorialStep]);
+  }, [reactFlowInstance, structureRevision, tutorialStatus, tutorialStep]);
 
   return userMovedCamera;
 }

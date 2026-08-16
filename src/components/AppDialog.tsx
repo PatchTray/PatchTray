@@ -250,18 +250,18 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
             aria-labelledby="app-dialog-title"
           >
             <div className="flex h-10 select-none items-center justify-between border-b border-[#e5e5e5]/10 bg-[#0a090d] px-4">
-              <span id="app-dialog-title" className="text-xs font-medium lowercase tracking-tight text-[#f5f5f5]">
+              <span id="app-dialog-title" className="text-label font-medium lowercase tracking-tight text-[#f5f5f5]">
                 {dialog.title} ————————
               </span>
               <button
                 onClick={handleCancel}
-                className="font-mono text-xs tracking-normal text-[#b2b2b2] hover:text-[#f5f5f5] transition duration-150 cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                className="font-mono text-label tracking-normal text-[#b2b2b2] hover:text-[#f5f5f5] transition duration-150 cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
               >
                 [ × ]
               </button>
             </div>
 
-            <div className="flex select-none flex-col gap-4 p-5 text-[13px]">
+            <div className="flex select-none flex-col gap-4 p-5 text-body">
               <div className="whitespace-pre-line lowercase leading-relaxed text-[#b2b2b2]">
                 {dialog.message}
               </div>
@@ -272,7 +272,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
                   type="text"
                   value={inputValue}
                   onChange={(e) => { setInputValue(e.target.value); }}
-                  className="h-8 w-full rounded-none border border-[#e5e5e5]/15 bg-[#0a090d] px-3 py-1 font-mono text-xs lowercase text-[#f5f5f5] outline-none transition-colors focus:border-[#ff6600] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] tracking-normal"
+                  className="h-8 w-full rounded-none border border-[#e5e5e5]/15 bg-[#0a090d] px-3 py-1 font-mono text-label lowercase text-[#f5f5f5] outline-none transition-colors focus:border-[#ff6600] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] tracking-normal"
                 />
               )}
 
@@ -281,7 +281,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
                   <button
                     ref={cancelBtnRef}
                     onClick={handleCancel}
-                    className="h-8 cursor-pointer rounded-none border border-[#e5e5e5]/15 px-4 font-mono text-[11px] lowercase tracking-normal text-[#b2b2b2] outline-none transition-colors hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] focus:border-[#e5e5e5]/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                    className="h-8 cursor-pointer rounded-none border border-[#e5e5e5]/15 px-4 font-mono text-label lowercase tracking-normal text-[#b2b2b2] outline-none transition-colors hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] focus:border-[#e5e5e5]/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                   >
                     [ {dialog.cancelLabel || "cancel"} ]
                   </button>
@@ -290,7 +290,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
                   <button
                     ref={secondaryBtnRef}
                     onClick={handleSecondary}
-                    className="h-8 cursor-pointer rounded-none border px-4 font-mono text-[11px] lowercase tracking-normal outline-none transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] border-[#ef4444]/30 text-[#ef4444] hover:text-[#ff6666] hover:border-[#ef4444]/50 focus:border-[#ef4444]/50 bg-[#ef4444]/5"
+                    className="h-8 cursor-pointer rounded-none border px-4 font-mono text-label lowercase tracking-normal outline-none transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] border-[#ef4444]/30 text-[#ef4444] hover:text-[#ff6666] hover:border-[#ef4444]/50 focus:border-[#ef4444]/50 bg-[#ef4444]/5"
                   >
                     [ {dialog.secondaryLabel || "discard"} ]
                   </button>
@@ -298,7 +298,7 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
                 <button
                   ref={confirmBtnRef}
                   onClick={handleConfirm}
-                  className={`h-8 cursor-pointer rounded-none border px-4 font-mono text-[11px] lowercase tracking-normal outline-none transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
+                  className={`h-8 cursor-pointer rounded-none border px-4 font-mono text-label lowercase tracking-normal outline-none transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
                     dialog.danger
                       ? "border-[#ef4444]/30 text-[#ef4444] hover:text-[#ff6666] hover:border-[#ef4444]/50 focus:border-[#ef4444]/50 bg-[#ef4444]/5"
                       : "border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 focus:border-[#ff6600]/50 bg-[#ff6600]/5"

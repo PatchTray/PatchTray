@@ -97,12 +97,12 @@ export function MidiEdgeConfigDialog({
         aria-labelledby="midi-edge-config-title"
         aria-describedby="midi-edge-config-description"
         data-midi-edge-config
-        className="w-[360px] max-w-[calc(100vw-2rem)] border border-[#e5e5e5]/25 bg-[#0a090d] font-mono text-[11px] text-[#f5f5f5] outline-none"
+        className="w-[360px] max-w-[calc(100vw-2rem)] border border-[#e5e5e5]/25 bg-[#0a090d] font-mono text-label text-[#f5f5f5] outline-none"
         onMouseDown={(event) => event.stopPropagation()}
       >
         <header className="border-b border-[#e5e5e5]/15 px-4 py-3">
           <h2 id="midi-edge-config-title" className="tracking-[0.08em]">midi route channels</h2>
-          <p id="midi-edge-config-description" className="mt-1 text-[10px] text-[#b2b2b2]">allow-list uses displayed MIDI channels 1–16</p>
+          <p id="midi-edge-config-description" className="mt-1 text-label text-[#b2b2b2]">allow-list uses displayed MIDI channels 1–16</p>
         </header>
         <div className="px-4 py-3">
           <label className="mb-3 flex items-center gap-2 border-b border-[#e5e5e5]/10 pb-3">

@@ -57,6 +57,7 @@
 #include "../src/ParameterDiscovery.h"
 #include "../src/ParameterMetadataWorker.h"
 #include "../src/engine/AudioEngineImpl.h"
+#include "../src/engine/MidiControlEngine.h"
 #include "FakeAudioDevice.h"
 
 namespace {
@@ -98,6 +99,10 @@ static_assert(limits::kPluginParameters == 4096);
 static_assert(limits::kPluginHydrateParamIds == 128);
 static_assert(limits::kPluginDiscreteOptions == 128);
 static_assert(limits::kMidiInputNodes == 32);
+static_assert(limits::kMidiControlBindings == 128);
+static_assert(limits::kMidiControlSources == 32);
+static_assert(limits::kMidiControlTapPacketsPerSource == 1024);
+static_assert(limits::kMidiControlEdgeFifo == 64);
 static_assert(limits::kMidiConnections == 256);
 static_assert(limits::kQueuedMidiPacketsPerSource == 4096);
 static_assert(limits::kMidiEventsPerSourcePerBlock == 256);
@@ -226,8 +231,11 @@ std::string read_source_file(const char* relative) {
 
 class TestParameter final : public juce::HostedAudioProcessorParameter {
 public:
-    TestParameter(std::uint32_t id, float initial)
-        : id_(id), value_(initial) {}
+    TestParameter(std::uint32_t id, float initial,
+                  juce::String hosted_id = {})
+        : id_(id), value_(initial),
+          hosted_id_(hosted_id.isEmpty() ? juce::String(id)
+                                         : std::move(hosted_id)) {}
 
     float getValue() const override {
         reads.fetch_add(1, std::memory_order_relaxed);
@@ -245,13 +253,14 @@ public:
     juce::String getText(float value, int) const override {
         return juce::String(value, 3);
     }
-    juce::String getParameterID() const override { return juce::String(id_); }
+    juce::String getParameterID() const override { return hosted_id_; }
 
     mutable std::atomic<int> reads{0};
 
 private:
     std::uint32_t id_{};
     std::atomic<float> value_{0.0f};
+    juce::String hosted_id_;
 };
 
 class TestPlugin final : public juce::AudioPluginInstance {
@@ -361,8 +370,10 @@ public:
         return vst3_;
     }
 
-    TestParameter* add_test_parameter(std::uint32_t id, float value) {
-        auto parameter = std::make_unique<TestParameter>(id, value);
+    TestParameter* add_test_parameter(std::uint32_t id, float value,
+                                      juce::String hosted_id = {}) {
+        auto parameter = std::make_unique<TestParameter>(
+            id, value, std::move(hosted_id));
         auto* raw = parameter.get();
         addHostedParameter(std::move(parameter));
         return raw;
@@ -1694,6 +1705,47 @@ void test_13_parameter_budget_and_no_empty_events() {
     impl.poll_plugin_parameters();
     PT_REQUIRE(total_reads() == 0);
     PT_REQUIRE(drain_events(engine).empty());
+
+    // A closed editor still needs feedback for the bounded set rendered on the
+    // node: default curated controls plus explicit page assignments. This is
+    // how a plug-in's own MIDI mapping reaches PatchNode without polling its
+    // entire parameter catalog.
+    plugin->param_descriptors.getReference(0).widgetType =
+        patchtray::WidgetType::Knob;
+    plugin->param_descriptors.getReference(0).isCurated = true;
+    plugin->param_descriptors.getReference(50).widgetType =
+        patchtray::WidgetType::Knob;
+    plugin->param_descriptors.getReference(51).widgetType =
+        patchtray::WidgetType::Knob;
+    auto graph = std::make_unique<GraphSnapshot>();
+    auto node = make_node("p", NodeKind::Plugin, 2, 2, plugin_raw);
+    node.assigned_param_ids[0] = 51;
+    node.assigned_param_count = 1;
+    graph->node_index.emplace("p", 0);
+    graph->nodes.push_back(std::move(node));
+    graph->incoming_midi_routes.resize(1);
+    graph->incoming_midi_routes[0].push_back(
+        CompiledMidiRoute{0, 0, 0xffffu});
+    impl.active_graph = std::move(graph);
+    impl.refresh_all_closed_editor_parameter_indices_locked();
+    PT_REQUIRE(plugin->closed_editor_parameter_count == 2);
+
+    for (auto* parameter : parameters) parameter->reads.store(0);
+    parameters[0]->setValue(0.25f);   // curated id 1
+    parameters[50]->setValue(0.50f);  // explicitly assigned id 51
+    parameters[51]->setValue(0.25f);  // unassigned/non-curated id 52
+    impl.poll_plugin_parameters();
+    events = drain_events(engine);
+    PT_REQUIRE(total_reads() == 2);
+    PT_REQUIRE(parameters[0]->reads.load() == 1);
+    PT_REQUIRE(parameters[50]->reads.load() == 1);
+    PT_REQUIRE(parameters[51]->reads.load() == 0);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_PARAMETER_CHANGED,
+                              "\"param_id\": 1"));
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_PARAMETER_CHANGED,
+                              "\"param_id\": 51"));
+    PT_REQUIRE(!contains_event(events, patchtray::EVENT_PARAMETER_CHANGED,
+                               "\"param_id\": 52"));
 }
 
 struct NamedTest {
@@ -3530,6 +3582,377 @@ void test_midi_registry_retries_transient_errors() {
     PT_REQUIRE(attempts == 3);
 }
 
+void test_midi_control_tap_isolated_from_routing_panic() {
+    MidiSourceHandle source("control-only");
+    source.set_routing_armed(false);
+    source.set_control_tap_armed(true);
+
+    for (std::size_t index = 0;
+         index <= limits::kMidiControlTapPacketsPerSource; ++index) {
+        source.handleIncomingMidiMessage(nullptr,
+                                         juce::MidiMessage::midiClock());
+    }
+    patchtray::MidiPacket packet;
+    PT_REQUIRE(!source.control_peek(packet));
+    PT_REQUIRE(source.control_overflow_count() == 0);
+
+    for (std::size_t index = 0;
+         index <= limits::kMidiControlTapPacketsPerSource; ++index) {
+        source.handleIncomingMidiMessage(
+            nullptr, juce::MidiMessage::controllerEvent(1, 74, 127));
+    }
+    PT_REQUIRE(source.control_overflow_count() == 1);
+    PT_REQUIRE(source.overflow_count() == 0);
+    PT_REQUIRE(!source.consume_panic_request());
+
+    std::size_t tapped = 0;
+    while (source.control_peek(packet)) {
+        source.control_pop();
+        ++tapped;
+    }
+    PT_REQUIRE(tapped == limits::kMidiControlTapPacketsPerSource);
+
+    source.set_control_tap_armed(false);
+    source.set_routing_armed(true);
+    source.handleIncomingMidiMessage(
+        nullptr, juce::MidiMessage::noteOn(
+                     1, 60, static_cast<juce::uint8>(100)));
+    PT_REQUIRE(source.peek(packet));
+    PT_REQUIRE(!source.control_peek(packet));
+}
+
+class TestMidiControlSink final : public patchtray::MidiControlSink {
+public:
+    patchtray::MidiControlTargetState resolve_midi_control_target(
+        const patchtray::CompiledMidiControlBinding& binding) override {
+        patchtray::MidiControlTargetState state;
+        state.available = target_available;
+        if (!target_available) {
+            state.error_code = "BIND_PARAM_NOT_ELIGIBLE";
+            return state;
+        }
+        state.continuous = binding.continuous;
+        state.normalized_value = current;
+        state.boolean_value = action_current;
+        return state;
+    }
+
+    void dispatch_midi_control_parameter(
+        const patchtray::CompiledMidiControlBinding&, double value) override {
+        parameters.push_back(value);
+        current = value;
+    }
+
+    void dispatch_midi_runtime_control(
+        const patchtray::CompiledMidiControlBinding&, bool value) override {
+        actions.push_back(value);
+        action_current = value;
+    }
+
+    void emit_midi_control_event(std::uint32_t kind,
+                                 std::string payload) override {
+        events.emplace_back(kind, std::move(payload));
+    }
+
+    double current{0.5};
+    bool action_current{};
+    bool target_available{true};
+    std::vector<double> parameters;
+    std::vector<bool> actions;
+    std::vector<std::pair<std::uint32_t, std::string>> events;
+};
+
+void test_midi_control_transform_edges_and_learn_lifecycle() {
+    patchtray::MidiDeviceRegistry registry(
+        patchtray::MidiDeviceRegistry::TestBackend{
+            [] {
+                return std::vector<patchtray::MidiInputDescriptor>{
+                    {"controller-1", "Controller One"}};
+            },
+            [](const std::string&, MidiSourceHandle&) { return true; }});
+    PT_REQUIRE(registry.refresh());
+
+    patchtray::MidiControlEngine control;
+    TestMidiControlSink sink;
+    sink.target_available = false;
+    control.apply_bindings(
+        R"({"bindings":[{"id":"absolute","enabled":true,"source":{"device_identifier":"controller-1","protocol":"midi1","device_name":"Controller One"},"match":{"channel":1,"message":{"kind":"cc","number":74}},"transform":{"mode":"absolute","pickup":false,"invert":true,"min":0.2,"max":0.8,"sensitivity":1.0},"target":{"type":"node_param","node_id":"plugin-1","param_id":3}}]})",
+        registry, sink);
+    PT_REQUIRE(std::any_of(sink.events.begin(), sink.events.end(),
+                           [](const auto& event) {
+                               return event.first ==
+                                          patchtray::EVENT_MIDI_CONTROL_STATE &&
+                                      event.second.find(
+                                          "BIND_PARAM_NOT_ELIGIBLE") !=
+                                          std::string::npos;
+                           }));
+    sink.events.clear();
+    sink.target_available = true;
+    control.mark_targets_dirty();
+    control.process(registry, sink);
+    PT_REQUIRE(std::any_of(sink.events.begin(), sink.events.end(),
+                           [](const auto& event) {
+                               return event.first ==
+                                          patchtray::EVENT_MIDI_CONTROL_STATE &&
+                                      event.second.find("error_code") ==
+                                          std::string::npos;
+                           }));
+    const auto source = registry.source_for("controller-1");
+    PT_REQUIRE(source != nullptr);
+    source->handleIncomingMidiMessage(
+        nullptr, juce::MidiMessage::controllerEvent(1, 74, 127));
+    control.process(registry, sink);
+    PT_REQUIRE(sink.parameters.size() == 1);
+    PT_REQUIRE(std::abs(sink.parameters.back() - 0.2) < 1.0e-9);
+
+    sink.actions.clear();
+    control.apply_bindings(
+        R"({"bindings":[{"id":"toggle","enabled":true,"source":{"device_identifier":"controller-1","protocol":"midi1","device_name":"Controller One"},"match":{"channel":1,"message":{"kind":"cc","number":75}},"transform":{"behavior":"toggle"},"target":{"type":"node_action","node_id":"plugin-1","action":"bypass"}}]})",
+        registry, sink);
+    for (const int value : {64, 100, 31, 64}) {
+        source->handleIncomingMidiMessage(
+            nullptr, juce::MidiMessage::controllerEvent(1, 75, value));
+    }
+    control.process(registry, sink);
+    PT_REQUIRE(sink.actions == std::vector<bool>({true, false}));
+
+    const auto started = patchtray::MidiControlEngine::Clock::now();
+    const auto token = control.start_learn("{}", registry, sink, started);
+    PT_REQUIRE(token != 0);
+    source->handleIncomingMidiMessage(
+        nullptr, juce::MidiMessage::controllerEvent(2, 21, 99));
+    control.process(registry, sink, started);
+    PT_REQUIRE(std::any_of(sink.events.begin(), sink.events.end(),
+                          [](const auto& event) {
+                              return event.first ==
+                                         patchtray::EVENT_MIDI_LEARN_CANDIDATE &&
+                                     event.second.find("\"settled\": false") !=
+                                         std::string::npos;
+                          }));
+    control.process(registry, sink, started + 399ms);
+    PT_REQUIRE(control.learn_active());
+    control.process(registry, sink, started + 400ms);
+    PT_REQUIRE(std::any_of(sink.events.begin(), sink.events.end(),
+                          [](const auto& event) {
+                              return event.first ==
+                                         patchtray::EVENT_MIDI_LEARN_SESSION &&
+                                     event.second.find("confirming") !=
+                                         std::string::npos;
+                          }));
+
+    control.cancel_learn(
+        "{\"token\":" + std::to_string(token + 1) + "}", registry, sink);
+    PT_REQUIRE(control.learn_active());
+    control.cancel_learn(
+        "{\"token\":" + std::to_string(token) + "}", registry, sink);
+    PT_REQUIRE(!control.learn_active());
+
+    const auto expiry_start = started + 1s;
+    control.start_learn("{}", registry, sink, expiry_start);
+    control.process(registry, sink, expiry_start + 60s);
+    PT_REQUIRE(!control.learn_active());
+    PT_REQUIRE(std::any_of(sink.events.begin(), sink.events.end(),
+                          [](const auto& event) {
+                              return event.first ==
+                                         patchtray::EVENT_MIDI_LEARN_SESSION &&
+                                     event.second.find("expired") !=
+                                         std::string::npos;
+                          }));
+}
+
+void test_midi_control_parameter_pickup_uses_live_closed_editor_value() {
+    constexpr std::uint32_t parameter_id = 0xf1234567u;
+    AudioEngine engine;
+    auto& impl = *engine.impl_;
+    TestPlugin* plugin_raw = nullptr;
+    auto plugin = make_plugin_handle("test://midi-control-param", plugin_raw);
+    auto* parameter = plugin_raw->add_test_parameter(
+        1, 0.91f, "opaque-vst3-threshold-id");
+    auto* cc21_parameter = plugin_raw->add_test_parameter(
+        1328372421u, 0.25f);
+    auto* cc22_parameter = plugin_raw->add_test_parameter(
+        1902626702u, 0.40f);
+
+    ParamDescriptor descriptor;
+    descriptor.id = parameter_id;
+    descriptor.title = "VAD Threshold";
+    descriptor.currentValueNormalized = 0.10;
+    descriptor.flags = patchtray::vst3_param_flags::kCanAutomate;
+    descriptor.widgetType = patchtray::WidgetType::Knob;
+    descriptor.isCurated = false;
+    plugin->param_descriptors.add(descriptor);
+    descriptor.id = 1902626702u;
+    descriptor.title = "VAD Grace Period";
+    descriptor.currentValueNormalized = 0.40;
+    descriptor.isCurated = true;
+    plugin->param_descriptors.add(descriptor);
+    descriptor.id = 1328372421u;
+    descriptor.title = "VAD Threshold";
+    descriptor.currentValueNormalized = 0.25;
+    plugin->param_descriptors.add(descriptor);
+    plugin->last_param_values = {0.10, 0.40, 0.25};
+    plugin->non_meter_parameter_indices = {0, 1, 2};
+    plugin->parameter_catalog_ready = true;
+    impl.refresh_parameter_processor_indices_locked(*plugin);
+    PT_REQUIRE(plugin->param_descriptors[0].processorIndex == 0);
+    PT_REQUIRE(plugin->param_descriptors[1].processorIndex == 2);
+    PT_REQUIRE(plugin->param_descriptors[2].processorIndex == 1);
+    impl.plugin_cache.emplace("rnnoise", PluginCacheEntry{plugin});
+
+    auto graph = std::make_unique<GraphSnapshot>();
+    graph->node_index.emplace("rnnoise", 0);
+    graph->nodes.push_back(
+        make_node("rnnoise", NodeKind::Plugin, 2, 2, plugin_raw));
+    graph->nodes.back().assigned_param_ids[0] = parameter_id;
+    graph->nodes.back().assigned_param_count = 1;
+    graph->incoming_midi_routes.resize(1);
+    graph->incoming_midi_routes[0].push_back(
+        CompiledMidiRoute{0, 0, 0xffffu});
+    impl.active_graph = std::move(graph);
+    impl.refresh_all_closed_editor_parameter_indices_locked();
+
+    // Closed-node polling first refreshes pickup's authority from the actual
+    // processor value changed outside the host-control dispatch path.
+    impl.poll_plugin_parameters();
+    auto events = drain_events(engine);
+    PT_REQUIRE(std::abs(plugin->last_param_values[0] - 0.91) < 1.0e-5);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_PARAMETER_CHANGED,
+                              "\"param_id\": 4045620583"));
+
+    patchtray::MidiDeviceRegistry registry(
+        patchtray::MidiDeviceRegistry::TestBackend{
+            [] {
+                return std::vector<patchtray::MidiInputDescriptor>{
+                    {"controller-1", "Controller One"}};
+            },
+            [](const std::string&, MidiSourceHandle&) { return true; }});
+    PT_REQUIRE(registry.refresh());
+    patchtray::MidiControlEngine control;
+    class EngineSink final : public patchtray::MidiControlSink {
+    public:
+        explicit EngineSink(AudioEngine::Impl& implementation)
+            : implementation_(implementation) {}
+        patchtray::MidiControlTargetState resolve_midi_control_target(
+            const patchtray::CompiledMidiControlBinding& binding) override {
+            return implementation_.resolve_midi_control_target(binding);
+        }
+        void dispatch_midi_control_parameter(
+            const patchtray::CompiledMidiControlBinding& binding,
+            double value) override {
+            implementation_.dispatch_midi_control_parameter(binding, value);
+        }
+        void dispatch_midi_runtime_control(
+            const patchtray::CompiledMidiControlBinding& binding,
+            bool value) override {
+            implementation_.dispatch_midi_runtime_control(binding, value);
+        }
+        void emit_midi_control_event(std::uint32_t kind,
+                                     std::string payload) override {
+            implementation_.emit_midi_control_event(kind, std::move(payload));
+        }
+
+    private:
+        AudioEngine::Impl& implementation_;
+    } sink{impl};
+    const auto binding_payload = [](bool pickup) {
+        return std::string{
+            R"({"bindings":[{"id":"threshold","enabled":true,"source":{"device_identifier":"controller-1","protocol":"midi1","device_name":"Controller One"},"match":{"channel":1,"message":{"kind":"cc","number":21}},"transform":{"mode":"absolute","pickup":)"} +
+            (pickup ? "true" : "false") +
+            R"(,"invert":false,"min":0.0,"max":1.0,"sensitivity":1.0},"target":{"type":"node_param","node_id":"rnnoise","param_id":4045620583}}]})";
+    };
+    control.apply_bindings(binding_payload(true), registry, sink);
+    auto source = registry.source_for("controller-1");
+    PT_REQUIRE(source != nullptr);
+    drain_events(engine);
+
+    const auto send = [&](int value) {
+        source->handleIncomingMidiMessage(
+            nullptr, juce::MidiMessage::controllerEvent(1, 21, value));
+        control.process(registry, sink);
+    };
+    send(20);
+    send(100);
+    PT_REQUIRE(std::abs(parameter->getValue() - 0.91f) < 1.0e-5f);
+    events = drain_events(engine);
+    const auto activity = std::find_if(
+        events.rbegin(), events.rend(), [](const Event& event) {
+            return event.kind == patchtray::EVENT_MIDI_CONTROL_ACTIVITY;
+        });
+    PT_REQUIRE(activity != events.rend());
+    const auto activity_json = juce::JSON::parse(juce::String::fromUTF8(
+        activity->message.data(), static_cast<int>(activity->message.size())));
+    const auto* activity_object = activity_json.getDynamicObject();
+    PT_REQUIRE(activity_object != nullptr);
+    PT_REQUIRE(static_cast<juce::int64>(
+                   activity_object->getProperty("matched_count")) == 1);
+    PT_REQUIRE(static_cast<juce::int64>(
+                   activity_object->getProperty("pickup_wait_count")) == 1);
+    PT_REQUIRE(activity_object->getProperty("binding_id").toString() ==
+               "threshold");
+    PT_REQUIRE(std::abs(static_cast<double>(
+                            activity_object->getProperty("controller_norm")) -
+                        100.0 / 127.0) <
+               1.0e-6);
+    PT_REQUIRE(std::abs(static_cast<double>(
+                            activity_object->getProperty("target_norm")) -
+                        0.91) <
+               1.0e-5);
+    send(116);  // 116/127 crosses the live 0.91 pickup target.
+    PT_REQUIRE(std::abs(parameter->getValue() - 116.0f / 127.0f) < 1.0e-5f);
+    events = drain_events(engine);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_PARAMETER_CHANGED,
+                              "\"param_id\": 4045620583"));
+    const auto acquired_activity = std::find_if(
+        events.rbegin(), events.rend(), [](const Event& event) {
+            return event.kind == patchtray::EVENT_MIDI_CONTROL_ACTIVITY;
+        });
+    PT_REQUIRE(acquired_activity != events.rend());
+    const auto acquired_json = juce::JSON::parse(juce::String::fromUTF8(
+        acquired_activity->message.data(),
+        static_cast<int>(acquired_activity->message.size())));
+    const auto* acquired_object = acquired_json.getDynamicObject();
+    PT_REQUIRE(acquired_object != nullptr);
+    PT_REQUIRE(static_cast<juce::int64>(
+                   acquired_object->getProperty("pickup_wait_count")) == 0);
+    PT_REQUIRE(acquired_object->getProperty("binding_id").toString() ==
+               "threshold");
+
+    // Reapplying resets pickup state; disabling pickup must dispatch the first
+    // matched value immediately through the same opaque-ParamID mapping.
+    control.apply_bindings(binding_payload(false), registry, sink);
+    source = registry.source_for("controller-1");
+    PT_REQUIRE(source != nullptr);
+    send(32);
+    PT_REQUIRE(std::abs(parameter->getValue() - 32.0f / 127.0f) < 1.0e-5f);
+
+    // Controller descriptor order may differ from JUCE's flattened processor
+    // order. Exact CC22 matching plus pickup must update Grace Period
+    // (processor slot 2), not the descriptor-index-matched CC21 parameter in
+    // slot 1.
+    control.apply_bindings(
+        R"({"bindings":[{"id":"grace","enabled":true,"source":{"device_identifier":"controller-1","protocol":"midi1","device_name":"Controller One"},"match":{"channel":1,"message":{"kind":"cc","number":22}},"transform":{"mode":"absolute","pickup":true,"invert":false,"min":0.0,"max":1.0,"sensitivity":1.0},"target":{"type":"node_param","node_id":"rnnoise","param_id":1902626702}}]})",
+        registry, sink);
+    source = registry.source_for("controller-1");
+    PT_REQUIRE(source != nullptr);
+    drain_events(engine);
+    PT_REQUIRE(std::abs(plugin->last_param_values[1] - 0.40) < 1.0e-5);
+    source->handleIncomingMidiMessage(
+        nullptr, juce::MidiMessage::controllerEvent(1, 22, 10));
+    control.process(registry, sink);
+    PT_REQUIRE(std::abs(cc22_parameter->getValue() - 0.40f) < 1.0e-5f);
+    source->handleIncomingMidiMessage(
+        nullptr, juce::MidiMessage::controllerEvent(1, 22, 60));
+    control.process(registry, sink);
+    PT_REQUIRE(std::abs(cc22_parameter->getValue() - 60.0f / 127.0f) <
+               1.0e-5f);
+    PT_REQUIRE(std::abs(cc21_parameter->getValue() - 0.25f) < 1.0e-5f);
+    PT_REQUIRE(std::abs(plugin->last_param_values[1] - 60.0 / 127.0) <
+               1.0e-5);
+    events = drain_events(engine);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_PARAMETER_CHANGED,
+                              "\"param_id\": 1902626702"));
+}
+
 void test_30_midi_graph_rejects_capabilities_and_invalid_filters() {
     AudioEngine engine;
     auto& impl = *engine.impl_;
@@ -3746,6 +4169,8 @@ void test_32_hydration_budget_and_manual_request() {
     PT_REQUIRE(catalog[0].discreteOptions.size() == 3);
     PT_REQUIRE(catalog[1].discreteOptions.isEmpty());
     PT_REQUIRE(catalog[0].currentValuePlain.isNotEmpty());
+    PT_REQUIRE(catalog[0].plainMinimum.getDoubleValue() == 0.0);
+    PT_REQUIRE(catalog[0].plainMaximum.getDoubleValue() == 1.0);
     PT_REQUIRE(catalog[1].currentValuePlain.isEmpty());
 
     // Part 4: the largest accepted discrete domain enumerates exactly the
@@ -5191,6 +5616,8 @@ void test_39_metadata_worker_value_contract_and_shutdown() {
     descriptor.title = "Gain \"quoted\" \\ line\nnext";
     descriptor.short_title = "Gain";
     descriptor.units = "dB";
+    descriptor.plain_minimum = "-60";
+    descriptor.plain_maximum = "12";
     descriptor.default_value_normalized =
         std::numeric_limits<double>::quiet_NaN();
     descriptor.current_value_normalized =
@@ -5221,6 +5648,10 @@ void test_39_metadata_worker_value_contract_and_shutdown() {
                    "currentValueNormalized")) == 0.0);
     PT_REQUIRE(static_cast<double>(serialized_descriptor->getProperty("modDepth")) ==
                0.0);
+    PT_REQUIRE(serialized_descriptor->getProperty("plainMinimum").toString().toStdString() ==
+               descriptor.plain_minimum);
+    PT_REQUIRE(serialized_descriptor->getProperty("plainMaximum").toString().toStdString() ==
+               descriptor.plain_maximum);
 
     patchtray::ParameterCapabilityValue capabilities;
     capabilities.audio_inputs = -4;
@@ -5241,6 +5672,8 @@ void test_39_metadata_worker_value_contract_and_shutdown() {
     patchtray::ParameterMetadataPatch patch;
     patch.id = descriptor.id;
     patch.has_value_seed = true;
+    patch.plain_minimum = "0";
+    patch.plain_maximum = "500";
     patch.value_seed.normalized = std::numeric_limits<double>::quiet_NaN();
     patch.value_seed.plain = "-3.0 \"dB\"";
     const auto delta_json = patchtray::serializeParameterMetadataDelta(
@@ -5261,6 +5694,10 @@ void test_39_metadata_worker_value_contract_and_shutdown() {
     PT_REQUIRE(static_cast<double>(value_seed->getProperty("normalized")) == 0.0);
     PT_REQUIRE(value_seed->getProperty("plain").toString().toStdString() ==
                patch.value_seed.plain);
+    PT_REQUIRE(serialized_patch->getProperty("plainMinimum").toString().toStdString() ==
+               patch.plain_minimum);
+    PT_REQUIRE(serialized_patch->getProperty("plainMaximum").toString().toStdString() ==
+               patch.plain_maximum);
 
     patchtray::ParameterMetadataWorker worker(2);
     patchtray::ParameterCatalogTask task;
@@ -5867,7 +6304,7 @@ void test_44_superseded_postpublication_cleanup_skips_reused_handles() {
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 44> tests{{
+    const std::array<NamedTest, 47> tests{{
         {"01 graph-build failure preserves old graph and reusable owners",
          test_01_transactional_graph_failure},
         {"02 graph and standalone state restoration use fresh unpublished instances",
@@ -5956,6 +6393,12 @@ int patchtray_run_native_tests() {
          test_43_old_midi_plugin_resets_yield_one_per_ui_turn},
         {"44 superseded post-publication cleanup skips reused live handles",
          test_44_superseded_postpublication_cleanup_skips_reused_handles},
+        {"45 MIDI control tap overflow is isolated from routing panic",
+         test_midi_control_tap_isolated_from_routing_panic},
+        {"46 MIDI control transforms, edges, and learn lifecycle are bounded",
+         test_midi_control_transform_edges_and_learn_lifecycle},
+        {"47 MIDI control pickup and opaque ParamID dispatch use live node values",
+         test_midi_control_parameter_pickup_uses_live_closed_editor_value},
     }};
 
     int passed = 0;

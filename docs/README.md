@@ -26,8 +26,25 @@ document or automated test.
 - [`midi-support-architecture-spec.html`](midi-support-architecture-spec.html) —
   proposed MIDI input routing, real-time event pipeline, graph schema, mapping
   boundary, failure contracts, rollout, and visual architecture diagrams.
+- [`midi-host-control-bindings-spec.md`](midi-host-control-bindings-spec.md) —
+  proposed MIDI learn and host-binding settings, preset schema v4 persistence,
+  bounded non-real-time control path, safety budgets, rollout, and acceptance
+  contract for parameter and bypass/mute host control.
+- [`plugin-parameter-discovery-ux-plan.md`](plugin-parameter-discovery-ux-plan.md)
+  — implemented architecture and remaining measured release gate for responsive
+  VST3 graph construction, globally scheduled parameter discovery, progressive
+  metadata delivery, and plugin-node skeleton states.
 - [`fixtures/general-device-io-out-of-range-preset.json`](fixtures/general-device-io-out-of-range-preset.json)
   — manual stale-binding acceptance fixture.
+
+## Frontend architecture
+
+- [`graph-state-relocation-spec-v3.md`](graph-state-relocation-spec-v3.md) —
+  implemented relocation of graph `nodes`/`edges` state out of `App` into an
+  external store with split structure/position revisions, so a node drag stops
+  rerendering the whole application tree on every pointer move. Includes the
+  call-site inventory, phased migration, live-audio risk register, and measured
+  acceptance criteria.
 
 ## Installer and release
 

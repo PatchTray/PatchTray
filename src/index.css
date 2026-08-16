@@ -5,6 +5,13 @@
   --font-sans: "Geist", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 
+  /* Typography scale — three named tiers (design system 01.2) plus a derived display size.
+     Overridden per tier by [data-font-size] blocks below (Preferences → Font). */
+  --text-tiny: 9px;
+  --text-label: 11px;
+  --text-body: 13px;
+  --text-display: calc(var(--text-body) * 1.385);
+
   /* TE palette */
   --color-te-orange: #ff6600;
   --color-te-green: #00ff66;
@@ -112,6 +119,20 @@
   color-scheme: dark;
 }
 
+/* Typography size tiers — the "font size" setting applies one of three scales.
+   --text-display derives from --text-body, so it follows automatically. */
+[data-font-size="small"] {
+  --text-tiny: 8px;
+  --text-label: 10px;
+  --text-body: 12px;
+}
+
+[data-font-size="large"] {
+  --text-tiny: 10px;
+  --text-label: 12px;
+  --text-body: 14px;
+}
+
 html,
 body,
 #root {
@@ -131,7 +152,7 @@ html.dark #root {
 body {
   font-family: var(--font-sans);
   font-weight: 400;
-  font-size: 13px;
+  font-size: var(--text-body);
   line-height: 1.4;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
@@ -330,6 +351,18 @@ circle.react-flow__edgeupdater[type="target"] {
   border-width: 2px;
 }
 
+/* Gesture pause for the signal-flow cables — React Flow animates the marching
+   ants with stroke-dasharray, which no browser can run on the compositor. Every
+   frame costs a main-thread style recalc plus a repaint of the whole SVG edge
+   layer, and that runs continuously, competing with the drag it overlaps.
+   GraphCanvas toggles .rf-interacting for the length of a node drag or a
+   pan/zoom, so the cables hold still while the gesture owns the frame budget
+   and resume the moment it ends. Measured on a 6x-throttled CPU with a
+   16-plugin graph: drag-time style recalculation fell from 1022ms to 448ms. */
+.rf-interacting .react-flow__edge.animated path {
+  animation: none;
+}
+
 /* Semantic graph zoom ------------------------------------------------------
    At overview zoom PatchNode mounts a different, deliberately sparse card.
    This is the node React Flow measures—not an overlay—so its single border,
@@ -411,7 +444,7 @@ circle.react-flow__edgeupdater[type="target"] {
 .node-zoom-summary-title {
   min-width: 0;
   color: #ffffff;
-  font-size: 28px;
+  font-size: var(--text-display);
   font-weight: 600;
   letter-spacing: 0.02em;
   line-height: 1.15;
@@ -424,7 +457,7 @@ circle.react-flow__edgeupdater[type="target"] {
 .node-zoom-summary-binding {
   min-width: 0;
   color: #c6c6ca;
-  font-size: 22px;
+  font-size: var(--text-display);
   letter-spacing: 0.03em;
   line-height: 1.25;
   overflow-wrap: anywhere;
@@ -465,7 +498,7 @@ circle.react-flow__edgeupdater[type="target"] {
 .semantic-node-meter [data-io-meters] > div > span:first-child {
   width: 40px;
   flex: 0 0 40px;
-  font-size: 22px;
+  font-size: var(--text-display);
   line-height: 1;
 }
 
@@ -487,7 +520,7 @@ circle.react-flow__edgeupdater[type="target"] {
   align-items: center;
   gap: 8px;
   color: #b2b2b2;
-  font-size: 18px;
+  font-size: var(--text-display);
   line-height: 1.3;
 }
 
@@ -517,7 +550,7 @@ circle.react-flow__edgeupdater[type="target"] {
   background: transparent;
   color: #f5f5f5;
   font-family: var(--font-mono);
-  font-size: 18px;
+  font-size: var(--text-display);
   letter-spacing: 0.08em;
   line-height: 1;
   cursor: pointer;
@@ -624,7 +657,7 @@ circle.react-flow__edgeupdater[type="target"] {
 /* Parameter widgets are shared with edit-mode graph nodes. Keep their graph
    typography unchanged while making labels denser in the screen-space inspector. */
 [data-node-inspector] .param-control-label {
-  font-size: 12px;
+  font-size: var(--text-label);
 }
 
 /* Dense grill dots compete with simplified overview labels; lower their local
@@ -635,9 +668,19 @@ circle.react-flow__edgeupdater[type="target"] {
     radial-gradient(circle at 50% 55%, rgba(255, 255, 255, 0.025) 24%, transparent 28%);
 }
 
-/* ReactFlow node wrapper must not clip the protruding jack ports. */
+/* React Flow positions nodes with per-frame wrapper transforms. WebView2 can
+   retain stale paints from a moved node unless the actively manipulated
+   wrapper is isolated from the viewport layer. Scope the original drag-trail
+   guard to selected/dragging nodes so idle graphs do not allocate a compositor
+   surface for every node. */
 .react-flow__node {
   overflow: visible !important;
+}
+
+.react-flow__node.selected,
+.react-flow__node.dragging {
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
 }
 
 /* TE status indicators — flat colored squares with subtle glow */
@@ -1064,4 +1107,44 @@ circle.react-flow__edgeupdater[type="target"] {
 .plugin-row {
   content-visibility: auto;
   contain-intrinsic-size: auto 32px;
+}
+
+/* Target-first MIDI learn. The outline and brightness shift provide a
+   non-color distinction; the coach supplies the matching text channel. */
+.midi-learn-target {
+  display: inline-flex;
+  position: relative;
+}
+
+.midi-learn-active .react-flow__node,
+.midi-learn-active [data-node-inspector] {
+  filter: brightness(0.58);
+  transition: filter 120ms ease-out;
+}
+
+.midi-learn-active [data-midi-learn-eligible="true"] {
+  z-index: 2;
+  filter: brightness(1.72);
+  outline: 2px solid #ff6600;
+  outline-offset: 3px;
+  box-shadow: 0 0 0 1px #0a090d;
+}
+
+.midi-learn-active [data-midi-learn-selected="true"] {
+  outline-style: double;
+  outline-width: 4px;
+}
+
+.midi-learn-active [data-midi-learn-eligible="true"]:focus-visible {
+  outline-width: 4px;
+  outline-offset: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .midi-learn-active .react-flow__node,
+  .midi-learn-active [data-node-inspector],
+  .midi-learn-active [data-midi-learn-eligible="true"] {
+    animation: none !important;
+    transition: none !important;
+  }
 }

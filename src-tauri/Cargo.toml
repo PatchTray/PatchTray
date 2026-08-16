@@ -1,6 +1,6 @@
 [package]
 name = "patchtray"
-version = "0.5.6"
+version = "0.5.7"
 description = "A visual VST3 host for live audio."
 authors = ["CyR1en"]
 edition = "2021"
@@ -44,6 +44,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "nat
 # The `cxx` bridge to the C++/JUCE audio engine (Phase 1 risk spike).
 cxx = "1.0"
 rfd = "0.15"
+fontdb = "0.24.0"
 
 # The main window HWND is needed to spawn native owned editor/test windows on
 # the C++ side.

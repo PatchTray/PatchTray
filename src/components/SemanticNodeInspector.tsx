@@ -19,6 +19,7 @@ import {
 } from "../stores/pluginParamCatalogStore";
 import { requestPluginParams } from "../app/pluginParamRequests";
 import { ParamWidget } from "./controls/ParamWidget";
+import { MidiLearnTarget } from "./MidiLearnTarget";
 import { useMidiActivityPulse } from "./useMidiActivityPulse";
 import {
   describeNodeStatus,
@@ -94,7 +95,7 @@ function InspectorAction({
       type="button"
       aria-label={ariaLabel}
       onClick={onClick}
-      className={`min-h-7 whitespace-nowrap border px-1 py-1 font-mono text-[10px] tracking-[0.04em] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#ff6600] focus-visible:ring-offset-1 focus-visible:ring-offset-[#0a090d] ${
+      className={`min-h-7 whitespace-nowrap border px-1 py-1 font-mono text-label tracking-[0.04em] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#ff6600] focus-visible:ring-offset-1 focus-visible:ring-offset-[#0a090d] ${
         danger
           ? "border-[#ef4444]/30 text-[#ef4444] hover:border-[#ef4444]/60"
           : active
@@ -167,7 +168,7 @@ function InspectorEditableTitle({
       <input
         id={titleId}
         ref={inputRef}
-        className="h-7 w-full min-w-0 select-text border border-[#ff6600] bg-[#0f0e12] px-1 font-mono text-[13px] font-semibold tracking-[0.02em] text-white outline-none"
+        className="h-7 w-full min-w-0 select-text border border-[#ff6600] bg-[#0f0e12] px-1 font-mono text-body font-semibold tracking-[0.02em] text-white outline-none"
         value={draft}
         aria-label="inspector node label"
         spellCheck={false}
@@ -190,7 +191,7 @@ function InspectorEditableTitle({
   return (
     <h2
       id={titleId}
-      className="truncate font-mono text-[13px] font-semibold tracking-[0.02em] text-white decoration-[#ff6600]/60 underline-offset-[3px] outline-none hover:underline focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+      className="truncate font-mono text-body font-semibold tracking-[0.02em] text-white decoration-[#ff6600]/60 underline-offset-[3px] outline-none hover:underline focus-visible:ring-1 focus-visible:ring-[#ff6600]"
       title={`${label} - double-click to rename`}
       aria-label={`rename ${label}`}
       tabIndex={0}
@@ -449,13 +450,13 @@ export function SemanticNodeInspector({
         data-node-inspector
         data-node-id={id}
         aria-labelledby={titleId}
-        className="nowheel nopan nodrag flex max-h-[calc(100vh-14rem)] w-[320px] max-w-[calc(100vw-2rem)] flex-col overflow-y-auto border border-[#e5e5e5]/25 bg-[#0a090d]/[0.98] text-[11px] text-[#f5f5f5] shadow-[0_10px_32px_rgba(0,0,0,0.55)]"
+        className="nowheel nopan nodrag flex max-h-[calc(100vh-14rem)] w-[320px] max-w-[calc(100vw-2rem)] flex-col overflow-y-auto border border-[#e5e5e5]/25 bg-[#0a090d]/[0.98] text-label text-[#f5f5f5] shadow-[0_10px_32px_rgba(0,0,0,0.55)]"
       >
         <header className="sticky top-0 z-10 flex items-start justify-between gap-3 border-b border-[#e5e5e5]/15 bg-[#0a090d] px-4 py-3">
           <div className="min-w-0 flex-1">
             <div className="mb-1 flex items-center gap-2">
               <span className="semantic-status-mark" data-status-tone={status.tone} aria-hidden="true" />
-              <span className="font-mono text-[9px] uppercase tracking-[0.12em] text-[#a9a9ad]">
+              <span className="font-mono text-tiny uppercase tracking-[0.12em] text-[#a9a9ad]">
                 selected node inspector
               </span>
             </div>
@@ -470,7 +471,7 @@ export function SemanticNodeInspector({
             type="button"
             aria-label="close selected node inspector"
             onClick={() => onClearSelection(id)}
-            className="min-h-7 min-w-7 border border-transparent font-mono text-xs text-[#b2b2b2] outline-none hover:border-[#e5e5e5]/20 hover:text-white focus-visible:ring-2 focus-visible:ring-[#ff6600]"
+            className="min-h-7 min-w-7 border border-transparent font-mono text-label text-[#b2b2b2] outline-none hover:border-[#e5e5e5]/20 hover:text-white focus-visible:ring-2 focus-visible:ring-[#ff6600]"
           >
             [ × ]
           </button>
@@ -493,20 +494,30 @@ export function SemanticNodeInspector({
         >
           {isPlugin ? (
             <>
-              <InspectorAction
-                active={Boolean(data.bypassed)}
-                ariaLabel={`${data.bypassed ? "unbypass" : "bypass"} ${data.label}`}
-                onClick={() => data.onToggleBypass?.(id)}
+              <MidiLearnTarget
+                target={{ type: "node_action", node_id: id, action: "bypass" }}
+                label={`${data.label} → bypass`}
               >
-                {data.bypassed ? "[ bypassed ]" : "[ bypass ]"}
-              </InspectorAction>
-              <InspectorAction
-                active={Boolean(data.muted)}
-                ariaLabel={`${data.muted ? "unmute" : "mute"} ${data.label}`}
-                onClick={() => data.onToggleMute?.(id)}
+                <InspectorAction
+                  active={Boolean(data.bypassed)}
+                  ariaLabel={`${data.bypassed ? "unbypass" : "bypass"} ${data.label}`}
+                  onClick={() => data.onToggleBypass?.(id)}
+                >
+                  {data.bypassed ? "[ bypassed ]" : "[ bypass ]"}
+                </InspectorAction>
+              </MidiLearnTarget>
+              <MidiLearnTarget
+                target={{ type: "node_action", node_id: id, action: "mute" }}
+                label={`${data.label} → mute`}
               >
-                {data.muted ? "[ muted ]" : "[ mute ]"}
-              </InspectorAction>
+                <InspectorAction
+                  active={Boolean(data.muted)}
+                  ariaLabel={`${data.muted ? "unmute" : "mute"} ${data.label}`}
+                  onClick={() => data.onToggleMute?.(id)}
+                >
+                  {data.muted ? "[ muted ]" : "[ mute ]"}
+                </InspectorAction>
+              </MidiLearnTarget>
               <InspectorAction
                 active={Boolean(data.editorOpen)}
                 ariaLabel={`${data.editorOpen ? "close" : "open"} ${data.label} plugin interface`}
@@ -549,9 +560,9 @@ export function SemanticNodeInspector({
         {isPlugin && page && (
           <section aria-label={`${data.label} parameters`} className="px-4 py-3">
             <div className="mb-3 flex min-h-7 items-center justify-between gap-3">
-              <h3 className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#a9a9ad]">parameters</h3>
+              <h3 className="font-mono text-label uppercase tracking-[0.1em] text-[#a9a9ad]">parameters</h3>
               {page.totalPages > 1 && (
-                <div className="flex items-center gap-2 font-mono text-[10px]">
+                <div className="flex items-center gap-2 font-mono text-label">
                   <button
                     type="button"
                     disabled={page.currentPage === 0}
@@ -607,7 +618,7 @@ export function SemanticNodeInspector({
                 role={discoveryPresentation === "error" ? "alert" : "status"}
               >
                 {discoveryPresentation === "error" && (
-                  <span className="flex items-center gap-2 font-mono text-[10px] lowercase tracking-[0.08em]">
+                  <span className="flex items-center gap-2 font-mono text-label lowercase tracking-[0.08em]">
                     <span className="text-[#ef4444]" title={paramCatalog.error}>parameter discovery failed</span>
                     <button
                       type="button"
@@ -624,12 +635,12 @@ export function SemanticNodeInspector({
                   </span>
                 )}
                 {discoveryPresentation === "empty" && (
-                  <span className="font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]">
+                  <span className="font-mono text-label lowercase tracking-[0.08em] text-[#8f8f94]">
                     no parameters discovered
                   </span>
                 )}
                 {discoveryPresentation === "idle" && (
-                  <span className="font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]">
+                  <span className="font-mono text-label lowercase tracking-[0.08em] text-[#8f8f94]">
                     no parameters yet
                   </span>
                 )}
@@ -657,12 +668,13 @@ export function SemanticNodeInspector({
                     {param.isHydrated ? (
                       <ParamWidget
                         nodeId={id}
+                        nodeLabel={data.label}
                         param={param}
                         onCommit={(value) => commitParameter(param.id, value)}
                       />
                     ) : failedInspectorHydrations.nodeId === id && failedInspectorHydrations.paramIds.has(param.id) ? (
                       <div
-                        className="flex flex-col items-center gap-1 font-mono text-[10px] lowercase tracking-[0.08em] text-[#8f8f94]"
+                        className="flex flex-col items-center gap-1 font-mono text-label lowercase tracking-[0.08em] text-[#8f8f94]"
                         data-param-slot-status="unavailable"
                       >
                         <span title={paramDiscovery.error}>parameter unavailable</span>
@@ -687,6 +699,7 @@ export function SemanticNodeInspector({
                       >
                         <ParamWidget
                           nodeId={id}
+                          nodeLabel={data.label}
                           param={safePartialDescriptor(param)}
                           onCommit={(value) => commitParameter(param.id, value)}
                         />
@@ -701,13 +714,13 @@ export function SemanticNodeInspector({
                 })}
               </div>
             ) : (
-              <p className="font-mono text-[10px] text-[#8f8f94]">no parameters assigned to this page</p>
+              <p className="font-mono text-label text-[#8f8f94]">no parameters assigned to this page</p>
             )}
           </section>
         )}
 
         {isMidiInput && (
-          <div className="px-4 py-3 font-mono text-[10px] leading-5 text-[#a9a9ad]">
+          <div className="px-4 py-3 font-mono text-label leading-5 text-[#a9a9ad]">
             <label className="flex flex-col gap-1">
               exact midi source
               <select
@@ -743,7 +756,7 @@ export function SemanticNodeInspector({
         )}
 
         {!isPlugin && !isMidiInput && (
-          <div className="px-4 py-3 font-mono text-[10px] leading-5 text-[#a9a9ad]">
+          <div className="px-4 py-3 font-mono text-label leading-5 text-[#a9a9ad]">
             <p className="truncate text-[#f5f5f5]" title={data.driverName}>{data.driverName || "no device open"}</p>
             {data.bindingError && <p role="alert" className="mt-2 text-[#ef4444]">{data.bindingError}</p>}
           </div>

@@ -46,6 +46,168 @@ export interface MidiSourceActivity {
   total_message_count?: number;
 }
 
+export type MidiControlMessageKind =
+  | "cc"
+  | "note"
+  | "pitch_bend"
+  | "channel_pressure"
+  | "program_change";
+
+export interface MidiControlMessage {
+  kind: MidiControlMessageKind;
+  /** Present only for CC, note, and program-change messages. */
+  number?: number;
+}
+
+export interface MidiControlSource {
+  /** Exact native identifier. Display names are never matching authority. */
+  device_identifier: string;
+  protocol: "midi1";
+  device_name?: string;
+}
+
+export interface MidiControlMatch {
+  /** User-facing MIDI channel number, or null for any channel. */
+  channel: number | null;
+  message: MidiControlMessage;
+}
+
+export type MidiControlContinuousMode =
+  | "absolute"
+  | "relative_twos_complement"
+  | "relative_binary_offset";
+
+export interface MidiControlContinuousTransform {
+  mode: MidiControlContinuousMode;
+  pickup: boolean;
+  invert: boolean;
+  min: number;
+  max: number;
+  /** Percentage points per encoder unit. */
+  sensitivity: number;
+}
+
+export type MidiControlDiscreteBehavior =
+  | "toggle"
+  | "momentary"
+  | "on_only"
+  | "off_only";
+
+export interface MidiControlDiscreteTransform {
+  behavior: MidiControlDiscreteBehavior;
+}
+
+export type MidiControlTarget =
+  | { type: "node_param"; node_id: string; param_id: number }
+  | { type: "node_action"; node_id: string; action: "bypass" | "mute" };
+
+export interface MidiControlBinding {
+  id: string;
+  enabled: boolean;
+  source: MidiControlSource;
+  match: MidiControlMatch;
+  transform: MidiControlContinuousTransform | MidiControlDiscreteTransform;
+  target: MidiControlTarget;
+}
+
+/**
+ * Presets preserve invalid records verbatim until the user explicitly removes
+ * or corrects them. Valid records narrow through `isMidiControlBinding`.
+ */
+export type MidiControlBindingRecord = unknown;
+
+export type MidiControlIssueCode =
+  | "BIND_INVALID_ROOT"
+  | "BIND_UNSUPPORTED_VERSION"
+  | "BIND_INVALID_RECORD"
+  | "BIND_LIMIT_REACHED"
+  | "BIND_DUPLICATE_SOURCE"
+  | "BIND_DUPLICATE_TARGET"
+  | "BIND_UNKNOWN_NODE"
+  | "BIND_PARAM_NOT_ELIGIBLE"
+  | "BIND_ACTION_UNSUPPORTED"
+  | "BIND_SOURCE_MISMATCH"
+  | "BIND_BAD_RANGE";
+
+export interface MidiControlIssue {
+  code: MidiControlIssueCode | string;
+  message?: string;
+  binding_id?: string;
+  binding_index?: number;
+}
+
+export interface MidiControlApplyResult {
+  applied_count: number;
+  issues: MidiControlIssue[];
+}
+
+export interface MidiLearnCandidate {
+  token: string | number;
+  device_identifier: string;
+  device_name: string;
+  protocol: "midi1";
+  channel: number;
+  message: MidiControlMessage;
+  settled: boolean;
+}
+
+export type MidiLearnSessionState =
+  | "capturing_source"
+  | "confirming"
+  | "cancelled"
+  | "expired"
+  | "error";
+
+export interface MidiLearnSessionEvent {
+  token: string | number;
+  state: MidiLearnSessionState;
+  code?: string;
+  error_code?: string;
+  message?: string;
+}
+
+export interface MidiRuntimeControlEvent {
+  node_id: string;
+  action: "bypass" | "mute";
+  value: boolean;
+}
+
+export interface MidiRuntimeControlBatchEvent {
+  updates: MidiRuntimeControlEvent[];
+}
+
+export interface MidiControlDeviceState {
+  device_identifier: string;
+  state: MidiSourceStatus | "closed" | "available";
+  error_code?: string;
+  reasons?: Array<"graph_route" | "enabled_binding" | "active_learn">;
+}
+
+export interface MidiControlStateEvent {
+  applied_count?: number;
+  issues?: MidiControlIssue[];
+  error_code?: string;
+  bindings?: Array<{ id: string; active: boolean; error_code?: string }>;
+  devices?: MidiControlDeviceState[];
+  sources?: MidiControlDeviceState[];
+}
+
+export interface MidiControlActivityEvent {
+  binding_id?: string;
+  node_id?: string;
+  action?: "bypass" | "mute";
+  count?: number;
+  matched_count?: number;
+  pickup_wait_count?: number;
+  /** Latest matching controller and target positions, both normalized 0..1. */
+  controller_norm?: number;
+  target_norm?: number;
+  dispatch_count?: number;
+  total_dispatch_count?: number;
+  tap_overflow_count?: number;
+  edge_overflow_count?: number;
+}
+
 export interface PluginMidiCapabilities {
   status: "pending" | "ready" | "error";
   accepts_midi?: boolean;
@@ -135,6 +297,9 @@ export interface LicenseRecoveryRequestResult {
   expires_in_seconds: number;
 }
 
+/** UI font size preset persisted under `preferences.font_size`. */
+export type FontSizeSetting = "small" | "default" | "large";
+
 /** Nested preferences under settings.json `preferences`. */
 export interface AppPreferences {
   ui_scale: number;
@@ -143,6 +308,12 @@ export interface AppPreferences {
   hardware_acceleration: boolean;
   /** Missing on older files; anything except explicit false uses the default-on policy. */
   match_device_sample_rate_on_startup?: boolean;
+  /** UI font family; empty string = app default stack. */
+  font_family_ui: string;
+  /** Monospace font family; empty string = app default stack. */
+  font_family_mono: string;
+  /** UI font size preset. */
+  font_size: FontSizeSetting;
 }
 
 /**
@@ -275,6 +446,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     minimize_to_system_tray: true,
     hardware_acceleration: true,
     match_device_sample_rate_on_startup: true,
+    font_family_ui: "",
+    font_family_mono: "",
+    font_size: "default",
   },
   plugin_directories: ["C:\\Program Files\\Common Files\\VST3"],
   // Cold-install default; backend migrates existing files without setup → completed.
@@ -514,6 +688,13 @@ export interface PresetGraphV3 {
   latency_samples?: number;
 }
 
+/** Canonical preset graph written by builds with host-control bindings. */
+export interface PresetGraphV4
+  extends Omit<PresetGraphV3, "schema_version"> {
+  schema_version: 4;
+  midi_control_bindings: MidiControlBindingRecord[];
+}
+
 /**
  * §5.2 persisted settings document (schema_version 2). `audio_device` may be
  * `null` (no device selected). v1 `selected_device` migrates to an `asio`
@@ -565,6 +746,9 @@ export interface ParamDescriptor {
   discreteOptions: string[];
   /** Pre-formatted human-readable plain value (e.g. "-6.0 dB", "1.00:1"). */
   currentValuePlain: string;
+  /** Plug-in-reported plain values at normalized 0 and 1, when hydrated. */
+  plainMinimum?: string;
+  plainMaximum?: string;
   /** Whether this parameter is currently being modulated (e.g. by a macro). */
   isModulated: boolean;
   /** Modulation depth in normalized units, centered on the base value. */

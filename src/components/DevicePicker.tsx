@@ -74,8 +74,12 @@ export interface DevicePickerProps {
   railFooter?: ReactNode;
   /** Called after a selection is persisted and handed to the engine. */
   onApplied?: (config: AudioDeviceConfig, capabilities: DeviceCapabilities) => void;
-  /** Current canvas graph included in the atomic device/layout transaction. */
-  graphJson?: string;
+  /**
+   * Read the current canvas graph at an apply/remap boundary. The callback is
+   * deliberately invoked by the picker rather than captured during a parent
+   * render, so a graph edit made while this dialog is mounted cannot be lost.
+   */
+  getGraphJson?: () => string;
   /** Current app-level catalog, avoiding a rescan when Settings remounts. */
   initialCatalog?: DeviceCatalogSnapshot | null;
   /** Matching current capabilities, avoiding a second live-driver probe. */
@@ -86,15 +90,15 @@ export interface DevicePickerProps {
 
 type ProbeState = "idle" | "probing" | "ready" | "error";
 
-const FIELD_LABEL_CLASS = "font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase";
+const FIELD_LABEL_CLASS = "font-mono text-label tracking-normal text-[#b2b2b2] lowercase";
 const SELECT_CLASS =
-  "w-full bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#f5f5f5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] focus:border-[#ff6600]/40 cursor-pointer";
-const NOTE_CLASS = "font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase";
-const ERROR_CLASS = "font-mono text-[10px] tracking-normal text-[#ef4444] lowercase";
+  "w-full bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-label tracking-normal text-[#f5f5f5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] focus:border-[#ff6600]/40 cursor-pointer";
+const NOTE_CLASS = "font-mono text-label tracking-normal text-[#a0a0a5] lowercase";
+const ERROR_CLASS = "font-mono text-label tracking-normal text-[#ef4444] lowercase";
 const CONFIRM_BUTTON_CLASS =
-  "self-start border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal";
+  "self-start border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-label tracking-normal";
 const GHOST_BUTTON_CLASS =
-  "self-start border border-[#e5e5e5]/20 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/40 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal";
+  "self-start border border-[#e5e5e5]/20 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/40 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-label tracking-normal";
 
 export function DevicePicker({
   confirmLabel = "[ apply device ]",
@@ -103,7 +107,7 @@ export function DevicePicker({
   railFooter,
   onApplied,
   onBindingsRemapped,
-  graphJson,
+  getGraphJson,
   initialCatalog = null,
   initialCapabilities = null,
   voiceMeeterObservation = null,
@@ -130,6 +134,9 @@ export function DevicePicker({
   /** Non-null while the user is reviewing a device switch that needs rebinding. */
   const [remapRows, setRemapRows] = useState<RemapRow[] | null>(null);
   const [remapChoice, setRemapChoice] = useState<Record<string, DeviceBinding | null>>({});
+  // Keep the graph used to render the review panel stable for that review,
+  // while handleConfirm obtains a fresh value for the actual native apply.
+  const [remapGraphJson, setRemapGraphJson] = useState<string | undefined>();
 
   /** catalog_id of the in-flight probe; stale capability events are dropped. */
   const probeTargetRef = useRef<string | null>(null);
@@ -301,6 +308,8 @@ export function DevicePicker({
   );
   const activeConfig = appliedConfig ?? savedConfig;
 
+  const resolveGraphJson = useCallback(() => getGraphJson?.() ?? "", [getGraphJson]);
+
   const canConfirm =
     probeState === "ready" && capabilities !== null && selectedDescriptor !== null && !applying;
 
@@ -309,6 +318,11 @@ export function DevicePicker({
      an out-of-range graph is caught here rather than bounced off V7. */
   const handleConfirm = useCallback(async (remap?: Record<string, DeviceBinding>) => {
     if (!selectedDescriptor || !capabilities || applying) return;
+
+    // Snapshot once per invocation. Both remap planning and the eventual
+    // native request must agree on the same graph, while a later invocation
+    // (after the review panel) intentionally gets a newer snapshot.
+    const currentGraphJson = resolveGraphJson();
 
     const rateMismatch = voiceMeeterRateMismatchMessage(
       sampleRateHz,
@@ -324,9 +338,10 @@ export function DevicePicker({
     // Resolve it here, where the new layout is already known, instead of
     // letting the apply roll back and stranding the user on the canvas.
     if (!remap) {
-      const rows = planBindingRemap(graphJson, capabilities);
+      const rows = planBindingRemap(currentGraphJson, capabilities);
       if (rows.length > 0) {
         setRemapRows(rows);
+        setRemapGraphJson(currentGraphJson);
         setRemapChoice(Object.fromEntries(rows.map((row) => [row.nodeId, row.proposed])));
         setApplyError(null);
         return;
@@ -357,7 +372,9 @@ export function DevicePicker({
       last_layout_fingerprint: capabilities.layout_fingerprint,
     };
 
-    const graphForApply = graphJson && remap ? applyRemapToGraph(graphJson, remap) : graphJson;
+    const graphForApply = currentGraphJson && remap
+      ? applyRemapToGraph(currentGraphJson, remap)
+      : currentGraphJson;
 
     try {
       await invoke("apply_audio_session", {
@@ -401,6 +418,7 @@ export function DevicePicker({
       if (remap) {
         onBindingsRemapped?.(remap);
         setRemapRows(null);
+        setRemapGraphJson(undefined);
         setRemapChoice({});
       }
       onApplied?.(device, capabilities);
@@ -418,11 +436,12 @@ export function DevicePicker({
     } finally {
       setApplying(false);
     }
-  }, [selectedDescriptor, capabilities, sampleRateHz, bufferSizeSamples, applying, onApplied, onBindingsRemapped, graphJson, voiceMeeterObservation]);
+  }, [selectedDescriptor, capabilities, sampleRateHz, bufferSizeSamples, applying, onApplied, onBindingsRemapped, resolveGraphJson, voiceMeeterObservation]);
 
   /* A different row invalidates any pending review. */
   useEffect(() => {
     setRemapRows(null);
+    setRemapGraphJson(undefined);
     setRemapChoice({});
   }, [selectedId]);
 
@@ -458,7 +477,7 @@ export function DevicePicker({
         </p>
       ) : groups.length === 0 ? (
         <div className="flex flex-col gap-3 border border-[#e5e5e5]/15 bg-[#0a090d]/60 p-4">
-          <p className="text-[13px] leading-[1.4] text-[#b2b2b2]">
+          <p className="text-body leading-[1.4] text-[#b2b2b2]">
             no audio devices found. connect a device or install a driver, then rescan.
           </p>
           <p className={NOTE_CLASS}>
@@ -477,7 +496,7 @@ export function DevicePicker({
         <div className="flex flex-col gap-4">
           {visibleGroups.length === 0 ? (
             <div className="flex flex-col gap-3 border border-[#e5e5e5]/15 bg-[#0a090d]/60 p-4">
-              <p className="text-[13px] leading-[1.4] text-[#b2b2b2]">
+              <p className="text-body leading-[1.4] text-[#b2b2b2]">
                 every device found is unavailable — each one is input-only or output-only.
               </p>
               <p className={NOTE_CLASS}>
@@ -505,14 +524,14 @@ export function DevicePicker({
                   className="flex flex-col gap-2"
                 >
                   <div className="flex select-none items-center gap-2">
-                    <span aria-hidden="true" className="font-mono text-[10px] tracking-normal text-[#ff6600]">
+                    <span aria-hidden="true" className="font-mono text-label tracking-normal text-[#ff6600]">
                       ▸
                     </span>
-                    <h4 className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+                    <h4 className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
                       {backendLabel(group.backend)}
                     </h4>
                     <div aria-hidden="true" className="h-px flex-1 bg-[#e5e5e5]/10" />
-                    <span className="font-mono text-[9px] tracking-normal text-[#3a3a41]">
+                    <span className="font-mono text-tiny tracking-normal text-[#3a3a41]">
                       {group.rows.length === group.total
                         ? group.total
                         : `${group.rows.length}/${group.total}`}
@@ -572,13 +591,14 @@ export function DevicePicker({
           rows={remapRows}
           choice={remapChoice}
           capabilities={capabilities}
-          graphJson={graphJson}
+          graphJson={remapGraphJson}
           applying={applying}
           onChange={(nodeId, binding) => {
             setRemapChoice((current) => ({ ...current, [nodeId]: binding }));
           }}
           onCancel={() => {
             setRemapRows(null);
+            setRemapGraphJson(undefined);
             setRemapChoice({});
           }}
           onConfirm={(bindings) => {
@@ -691,12 +711,12 @@ function RemapPanel({
     <PanelSection
       label="rebind required"
       meta={
-        <span className="font-mono text-[9px] tracking-normal text-[#ff9f43]">
+        <span className="font-mono text-tiny tracking-normal text-[#ff9f43]">
           {rows.length} node{rows.length === 1 ? "" : "s"}
         </span>
       }
     >
-      <p className="font-mono text-[10px] leading-relaxed tracking-normal text-[#b2b2b2] lowercase">
+      <p className="font-mono text-label leading-relaxed tracking-normal text-[#b2b2b2] lowercase">
         this device exposes {capabilities.input_channel_names.length} input and{" "}
         {capabilities.output_channel_names.length} output channels. the bindings below
         point past that. review them and the switch applies in one step.
@@ -723,10 +743,10 @@ function RemapPanel({
         return (
           <div key={row.nodeId} className="flex flex-col gap-1.5" data-remap-node={row.nodeId}>
             <div className="flex items-baseline justify-between gap-2">
-              <span className="font-mono text-[10px] tracking-normal text-[#f5f5f5] lowercase">
+              <span className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
                 {row.label}
               </span>
-              <span className="font-mono text-[9px] tracking-normal text-[#ef4444] lowercase line-through">
+              <span className="font-mono text-tiny tracking-normal text-[#ef4444] lowercase line-through">
                 {formatBindingChannels(row.current)}
               </span>
             </div>
@@ -824,28 +844,28 @@ function DeviceRow({ descriptor, selected, probing, inUse, showTag, onSelect }: 
     >
       <div className="flex min-w-0 flex-col gap-0.5 text-left">
         <span
-          className={`font-mono text-xs tracking-normal ${
+          className={`font-mono text-label tracking-normal ${
             selected ? "text-[#e5e5e5]" : "text-[#b2b2b2]"
           }`}
         >
           {descriptor.display_name}
           {suffix && <span className="text-[#a0a0a5]"> {suffix}</span>}
         </span>
-        <span className="font-mono text-[10px] tracking-normal text-[#a0a0a5]">
+        <span className="font-mono text-label tracking-normal text-[#a0a0a5]">
           {descriptorSubtitle(descriptor)}
         </span>
         {disabled && (
-          <span className="font-mono text-[10px] leading-snug tracking-normal text-[#a0a0a5]">
+          <span className="font-mono text-label leading-snug tracking-normal text-[#a0a0a5]">
             // {V3_MESSAGE}
           </span>
         )}
       </div>
       <div className="ml-3 flex shrink-0 flex-col items-end gap-0.5">
         {inUse && (
-          <span className="font-mono text-[9px] tracking-normal text-[#00ff66]">[ in use ]</span>
+          <span className="font-mono text-tiny tracking-normal text-[#00ff66]">[ in use ]</span>
         )}
         <span
-          className={`font-mono text-xs tracking-normal ${
+          className={`font-mono text-label tracking-normal ${
             selected ? "text-[#ff6600]" : "text-[#b2b2b2]/60"
           }`}
         >
@@ -858,7 +878,7 @@ function DeviceRow({ descriptor, selected, probing, inUse, showTag, onSelect }: 
                 : "[ standby ]"}
         </span>
         {showTag && (
-          <span className="font-mono text-[9px] tracking-normal text-[#3a3a41]">
+          <span className="font-mono text-tiny tracking-normal text-[#3a3a41]">
             {catalogTag(descriptor.catalog_id)}
           </span>
         )}
@@ -915,7 +935,7 @@ function CapabilityPanel({
         label="capabilities"
         ariaLabel={`capabilities for ${descriptor.display_name}`}
         meta={
-          <span className="font-mono text-[9px] tracking-normal text-[#3a3a41]">
+          <span className="font-mono text-tiny tracking-normal text-[#3a3a41]">
             rev {capabilities.capability_revision}
           </span>
         }
@@ -926,7 +946,7 @@ function CapabilityPanel({
         <SummaryRow label="outputs" value={<ChannelNames text={summary.outputNames} />} />
         <SummaryRow label="driver control panel" value={summary.controlPanel} />
         {summary.vmProfile && <SummaryRow label="voicemeeter" value={summary.vmProfile} />}
-        {summary.vmWarning && <p role="alert" className="text-[10px] text-[#ff9f43]">{summary.vmWarning}</p>}
+        {summary.vmWarning && <p role="alert" className="text-label text-[#ff9f43]">{summary.vmWarning}</p>}
       </div>
 
       {policy === "readonly" ? (
@@ -1086,7 +1106,7 @@ function CapabilitySkeleton({
         label="capabilities"
         ariaLabel={`probing ${descriptor.display_name}`}
         meta={
-          <span className="font-mono text-[9px] tracking-normal text-[#3a3a41]">probing…</span>
+          <span className="font-mono text-tiny tracking-normal text-[#3a3a41]">probing…</span>
         }
       >
         <div className="flex flex-col gap-1.5">
@@ -1112,7 +1132,7 @@ function CapabilitySkeleton({
               <span className={FIELD_LABEL_CLASS}>{label}</span>
               <span
                 aria-hidden="true"
-                className="block w-full truncate border border-[#e5e5e5]/10 bg-[#0a090d] px-3 py-1.5 font-mono text-xs tracking-normal text-transparent motion-safe:animate-pulse"
+                className="block w-full truncate border border-[#e5e5e5]/10 bg-[#0a090d] px-3 py-1.5 font-mono text-label tracking-normal text-transparent motion-safe:animate-pulse"
               >
                 {sample}
               </span>
@@ -1135,10 +1155,10 @@ function CapabilitySkeleton({
 function SummaryRow({ label, value }: { label: string; value: ReactNode }) {
   return (
     <div className="flex items-start justify-between gap-4">
-      <span className="shrink-0 font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+      <span className="shrink-0 font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
         {label}
       </span>
-      <span className="text-right font-mono text-[10px] tracking-normal text-[#f5f5f5] lowercase">
+      <span className="text-right font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
         {value}
       </span>
     </div>
@@ -1149,7 +1169,7 @@ function ReadOnlyField({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex flex-col gap-1.5">
       <span className={FIELD_LABEL_CLASS}>{label}</span>
-      <span className="border border-[#e5e5e5]/10 bg-[#0a090d] px-3 py-1.5 font-mono text-xs tracking-normal text-[#b2b2b2]">
+      <span className="border border-[#e5e5e5]/10 bg-[#0a090d] px-3 py-1.5 font-mono text-label tracking-normal text-[#b2b2b2]">
         {value}
       </span>
     </div>

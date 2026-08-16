@@ -4,6 +4,7 @@ mod commands;
 mod event_pump;
 mod graph_policy;
 mod license_manager;
+mod midi_control;
 mod plugin_probe;
 mod preset_policy;
 mod presets;
@@ -374,6 +375,11 @@ pub fn run() {
                 lifecycle: lifecycle.clone(),
                 device_catalog: RwLock::new(state::DeviceCatalogCache::default()),
                 midi_input_catalog: RwLock::new(state::MidiInputCatalogCache::default()),
+                active_midi_learn_token: std::sync::atomic::AtomicU64::new(0),
+                latest_midi_learn_token: std::sync::atomic::AtomicU64::new(0),
+                completed_midi_learn_token: std::sync::atomic::AtomicU64::new(0),
+                midi_binding_publish_gate: Mutex::new(()),
+                latest_midi_binding_generation: std::sync::atomic::AtomicU64::new(0),
                 device_capabilities: RwLock::new(None),
                 voicemeeter_observation: RwLock::new(None),
                 session_request: RwLock::new(None),
@@ -572,10 +578,16 @@ pub fn run() {
             commands::set_minimize_to_tray,
             commands::get_settings,
             commands::update_settings,
+            commands::list_system_fonts,
             commands::was_launched_with_autostart,
             commands::enumerate_devices,
             commands::list_midi_inputs,
             commands::midi_panic,
+            midi_control::set_midi_control_bindings,
+            midi_control::start_midi_learn,
+            midi_control::cancel_midi_learn,
+            midi_control::retry_midi_learn,
+            midi_control::set_node_runtime_control,
             commands::close_device,
             commands::probe_device,
             commands::apply_audio_session,

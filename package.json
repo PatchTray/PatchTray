@@ -1,7 +1,7 @@
 {
   "name": "patchtray",
   "private": true,
-  "version": "0.5.6",
+  "version": "0.5.7",
   "type": "module",
   "description": "A visual VST3 host for live audio.",
   "scripts": {
@@ -12,7 +12,10 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test:workflow": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/release/test-workflow-local.ps1",
+    "test:graph-store": "node --experimental-test-module-mocks --import tsx --test src/stores/graphStore.test.ts",
     "e2e": "playwright test --project=browser",
+    "e2e:graph-relocation": "playwright test e2e/tests/graph-relocation.spec.ts --project=browser --trace=off",
+    "e2e:graph-benchmark": "playwright test e2e/tests/graph-relocation.spec.ts --project=browser --trace=off --grep \"CPU-throttled\"",
     "e2e:headed": "playwright test --project=browser --headed",
     "e2e:ui": "playwright test --ui",
     "e2e:screenshot": "playwright test --project=browser -g \"Visual Capture\""

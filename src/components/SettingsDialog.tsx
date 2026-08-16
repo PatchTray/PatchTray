@@ -1,6 +1,7 @@
 import {
   lazy,
   Suspense,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -17,8 +18,15 @@ import type {
   DeviceCatalogSnapshot,
   DeviceCapabilities,
   DeviceState,
+  DeviceAffinity,
+  FontSizeSetting,
   LicenseInfo,
   LicenseRecoveryRequestResult,
+  MidiControlBinding,
+  MidiControlBindingRecord,
+  MidiControlDeviceState,
+  MidiControlIssue,
+  MidiInputCatalog,
   PluginLibraryItem,
   VoiceMeeterObservation,
 } from "../types";
@@ -38,8 +46,11 @@ import {
 } from "../app/graphCommands";
 import { DevicePicker } from "./DevicePicker";
 import { KeybindSettings } from "./KeybindSettings";
-import { PanelSection, SwitchField } from "./controls/SettingsFields";
+import { MidiControlSettings } from "./MidiControlSettings";
+import { HelpTip, PanelSection, SwitchField } from "./controls/SettingsFields";
 import type { UpdateUiState } from "./UpdateUi";
+import { getGraphSnapshot, useGraphRevision, useGraphStructureRevision } from "../stores/graphStore";
+import { serializeGraph } from "../utils/graphUtils";
 import appIcon from "../../src-tauri/icons/32x32.png";
 
 // The generated notices contain roughly 440 KiB of license text. Keep that
@@ -49,13 +60,14 @@ const LicensesDialog = lazy(async () => {
   return { default: module.LicensesDialog };
 });
 
-export type SettingsTab = "audio" | "preferences" | "keyboard" | "plugins" | "license" | "about";
+export type SettingsTab = "audio" | "preferences" | "keyboard" | "midi" | "plugins" | "license" | "about";
 
 type SettingsDialogProps = {
   activeTab: SettingsTab;
   onActiveTabChange: (tab: SettingsTab) => void;
   isProActive: boolean;
-  sessionGraphJson: string;
+  /** Device affinity is part of the serialized graph sent at apply time. */
+  currentDeviceAffinity?: DeviceAffinity;
   deviceCatalog?: DeviceCatalogSnapshot | null;
   deviceCapabilities?: DeviceCapabilities | null;
   onDeviceApplied?: (config: AudioDeviceConfig, capabilities: DeviceCapabilities) => void;
@@ -72,6 +84,15 @@ type SettingsDialogProps = {
   onHardwareAccelerationChange: (checked: boolean) => void;
   uiScale: number;
   onUiScaleChange: (scale: number) => void;
+  /** Installed system font family names (from `list_system_fonts`). */
+  systemFonts: string[];
+  uiFontFamily: string;
+  monoFontFamily: string;
+  fontSize: FontSizeSetting;
+  onUiFontFamilyChange: (family: string) => void;
+  onMonoFontFamilyChange: (family: string) => void;
+  onFontSizeChange: (size: FontSizeSetting) => void;
+  onResetFontSettings: () => void;
   licenseInfo: LicenseInfo;
   licenseKey: string;
   onLicenseKeyChange: (licenseKey: string) => void;
@@ -105,12 +126,23 @@ type SettingsDialogProps = {
   graphShortcutPlatform?: GraphPlatform;
   onGraphShortcutsChange?: (commandId: GraphCommandId, nextBindings: GraphShortcutMap) => void;
   onGraphShortcutsResetAll?: () => void;
+  midiControlBindings: readonly MidiControlBindingRecord[];
+  midiControlIssues: readonly MidiControlIssue[];
+  midiControlRootIssue?: MidiControlIssue;
+  midiInputCatalog: MidiInputCatalog;
+  midiControlDeviceStates: readonly MidiControlDeviceState[];
+  midiControlFocusBindingId?: string;
+  onMidiControlBindingsChange: (bindings: MidiControlBindingRecord[]) => void | Promise<unknown>;
+  onMidiControlLearn: (origin: HTMLElement | null) => void;
+  onMidiControlRelearn: (binding: MidiControlBinding, targetLabel: string, origin: HTMLElement | null) => void;
+  onMidiControlConfirm: (message: string) => Promise<boolean>;
 };
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: "audio", label: "audio device" },
   { id: "preferences", label: "preferences" },
   { id: "keyboard", label: "keyboard" },
+  { id: "midi", label: "midi control" },
   { id: "plugins", label: "plugins" },
   { id: "license", label: "license & pro tiers" },
   { id: "about", label: "about" },
@@ -132,6 +164,14 @@ export function SettingsDialog({
   onHardwareAccelerationChange,
   uiScale,
   onUiScaleChange,
+  systemFonts,
+  uiFontFamily,
+  monoFontFamily,
+  fontSize,
+  onUiFontFamilyChange,
+  onMonoFontFamilyChange,
+  onFontSizeChange,
+  onResetFontSettings,
   licenseInfo,
   licenseKey,
   onLicenseKeyChange,
@@ -152,7 +192,7 @@ export function SettingsDialog({
   onCheckForUpdates,
   onInstallUpdate,
   onReplayGuide,
-  sessionGraphJson,
+  currentDeviceAffinity,
   deviceCatalog,
   deviceCapabilities,
   onDeviceApplied,
@@ -162,13 +202,46 @@ export function SettingsDialog({
   graphShortcutPlatform,
   onGraphShortcutsChange,
   onGraphShortcutsResetAll,
+  midiControlBindings,
+  midiControlIssues,
+  midiControlRootIssue,
+  midiInputCatalog,
+  midiControlDeviceStates,
+  midiControlFocusBindingId,
+  onMidiControlBindingsChange,
+  onMidiControlLearn,
+  onMidiControlRelearn,
+  onMidiControlConfirm,
 }: SettingsDialogProps) {
+  // Semantic MIDI-control rendering should not wake for position-only drag
+  // frames. Position-bearing serialization and VoiceMeeter warnings use the
+  // full revision so an open dialog still sees the latest graph layout.
+  const graphStructureRevision = useGraphStructureRevision();
+  const graphRevision = useGraphRevision();
+  const semanticGraph = useMemo(() => getGraphSnapshot(), [graphStructureRevision]);
+  const positionGraph = useMemo(() => getGraphSnapshot(), [graphRevision]);
+  const semanticNodes = semanticGraph.nodes;
+  const semanticEdges = semanticGraph.edges;
+  const sessionGraphJson = useMemo(
+    () => serializeGraph(
+      positionGraph.nodes,
+      positionGraph.edges,
+      currentDeviceAffinity,
+      midiControlBindings,
+    ),
+    [currentDeviceAffinity, midiControlBindings, positionGraph],
+  );
+  const getCurrentGraphJson = useCallback(() => {
+    const snapshot = getGraphSnapshot();
+    return serializeGraph(snapshot.nodes, snapshot.edges, currentDeviceAffinity, midiControlBindings);
+  }, [currentDeviceAffinity, midiControlBindings]);
   // Only used when the caller does not inject an explicit platform.
   const detectedGraphPlatform = useMemo(() => detectGraphPlatform(), []);
   const tabRefs = useRef<Record<SettingsTab, HTMLButtonElement | null>>({
     audio: null,
     preferences: null,
     keyboard: null,
+    midi: null,
     plugins: null,
     license: null,
     about: null,
@@ -220,12 +293,12 @@ export function SettingsDialog({
           <div className="flex items-center gap-2">
             <span
               id="settings-dialog-title"
-              className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase"
+              className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase"
             >
               system
             </span>
-            <span className="font-mono text-[10px] tracking-normal text-[#3a3a41]">——————</span>
-            <span className="font-mono text-[10px] tracking-normal text-[#f5f5f5] lowercase">
+            <span className="font-mono text-label tracking-normal text-[#3a3a41]">——————</span>
+            <span className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
               settings
             </span>
           </div>
@@ -233,7 +306,7 @@ export function SettingsDialog({
             type="button"
             onClick={onClose}
             aria-label="close settings"
-            className="font-mono text-xs tracking-normal text-[#b2b2b2] hover:text-[#f5f5f5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer rounded-none"
+            className="font-mono text-label tracking-normal text-[#b2b2b2] hover:text-[#f5f5f5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer rounded-none"
           >
             [ × ]
           </button>
@@ -263,7 +336,7 @@ export function SettingsDialog({
                     tabIndex={isActive ? 0 : -1}
                     onClick={() => { onActiveTabChange(tab.id); }}
                     onKeyDown={(event) => handleTabKeyDown(event, index)}
-                    className={`group flex items-center gap-2 px-3 py-2 text-xs font-medium text-left transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] ${
+                    className={`group flex items-center gap-2 px-3 py-2 text-label font-medium text-left transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] ${
                       isActive
                         ? "bg-[#0f0e12] text-[#ff6600]"
                         : "text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#0f0e12]/60"
@@ -271,7 +344,7 @@ export function SettingsDialog({
                   >
                     <span
                       aria-hidden="true"
-                      className={`font-mono w-2 text-center text-[10px] ${
+                      className={`font-mono w-2 text-center text-label ${
                         isActive ? "text-[#ff6600]" : "text-transparent group-hover:text-[#3a3a41]"
                       }`}
                     >
@@ -280,7 +353,7 @@ export function SettingsDialog({
                     <span className="tracking-tight lowercase flex-1">{tab.label}</span>
                     {tab.id === "license" && (
                       <span
-                        className={`font-mono text-[9px] tracking-normal lowercase border px-1.5 py-0.5 ${
+                        className={`font-mono text-tiny tracking-normal lowercase border px-1.5 py-0.5 ${
                           isProActive
                             ? "text-[#ff6600] border-[#ff6600]/30"
                             : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
@@ -313,6 +386,7 @@ export function SettingsDialog({
                   deviceState={deviceState}
                   voiceMeeterObservation={voiceMeeterObservation}
                   sessionGraphJson={sessionGraphJson}
+                  getGraphJson={getCurrentGraphJson}
                   deviceCatalog={deviceCatalog}
                   deviceCapabilities={deviceCapabilities}
                   onDeviceApplied={onDeviceApplied}
@@ -339,6 +413,14 @@ export function SettingsDialog({
                   onHardwareAccelerationChange={onHardwareAccelerationChange}
                   uiScale={uiScale}
                   onUiScaleChange={onUiScaleChange}
+                  systemFonts={systemFonts}
+                  uiFontFamily={uiFontFamily}
+                  monoFontFamily={monoFontFamily}
+                  fontSize={fontSize}
+                  onUiFontFamilyChange={onUiFontFamilyChange}
+                  onMonoFontFamilyChange={onMonoFontFamilyChange}
+                  onFontSizeChange={onFontSizeChange}
+                  onResetFontSettings={onResetFontSettings}
                   onReplayGuide={onReplayGuide}
                 />
               </div>
@@ -360,10 +442,33 @@ export function SettingsDialog({
                     onResetAll={onGraphShortcutsResetAll}
                   />
                 ) : (
-                  <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+                  <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
                     // keyboard shortcut editing is not available in this build.
                   </p>
                 )}
+              </div>
+            )}
+
+            {activeTab === "midi" && (
+              <div
+                role="tabpanel"
+                id="settings-panel-midi"
+                aria-labelledby="settings-tab-midi"
+              >
+                <MidiControlSettings
+                  nodes={semanticNodes}
+                  edges={semanticEdges}
+                  bindings={midiControlBindings}
+                  issues={midiControlIssues}
+                  rootIssue={midiControlRootIssue}
+                  midiCatalog={midiInputCatalog}
+                  deviceStates={midiControlDeviceStates}
+                  focusBindingId={midiControlFocusBindingId}
+                  onBindingsChange={onMidiControlBindingsChange}
+                  onLearn={onMidiControlLearn}
+                  onRelearn={onMidiControlRelearn}
+                  onConfirm={onMidiControlConfirm}
+                />
               </div>
             )}
 
@@ -449,10 +554,10 @@ function UpdatesSettings({ currentVersion, state, onCheck, onInstall }: UpdatesS
       <SectionCard>
         <div className="flex items-center justify-between gap-4">
           <div className="flex flex-col gap-0.5">
-            <span className="text-xs font-semibold text-[#f5f5f5] lowercase tracking-tight">
+            <span className="text-label font-semibold text-[#f5f5f5] lowercase tracking-tight">
               installed version
             </span>
-            <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+            <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
               patchtray {currentVersion || "version unavailable"}
             </span>
           </div>
@@ -461,20 +566,20 @@ function UpdatesSettings({ currentVersion, state, onCheck, onInstall }: UpdatesS
             onClick={onCheck}
             disabled={isChecking || isInstalling}
             aria-label={isChecking ? "checking for updates" : "check for updates"}
-            className="shrink-0 border border-[#e5e5e5]/20 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/40 disabled:opacity-40 disabled:cursor-wait transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
+            className="shrink-0 border border-[#e5e5e5]/20 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/40 disabled:opacity-40 disabled:cursor-wait transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-label tracking-normal"
           >
             [ {isChecking ? "checking…" : "check for updates"} ]
           </button>
         </div>
 
         {state.phase === "up_to_date" && (
-          <p role="status" className="font-mono text-[10px] tracking-normal text-[#00ff66] lowercase">
+          <p role="status" className="font-mono text-label tracking-normal text-[#00ff66] lowercase">
             // patchtray is up to date
           </p>
         )}
 
         {state.phase === "error" && state.operation === "check" && (
-          <p role="alert" className="font-mono text-[10px] tracking-normal text-[#ef6666] lowercase">
+          <p role="alert" className="font-mono text-label tracking-normal text-[#ef6666] lowercase">
             // update check failed: {state.error ?? "unknown error"}
           </p>
         )}
@@ -487,34 +592,34 @@ function UpdatesSettings({ currentVersion, state, onCheck, onInstall }: UpdatesS
         >
           <div className="flex items-start justify-between gap-4">
             <div className="flex flex-col gap-1">
-              <span className="font-mono text-[10px] tracking-normal text-[#ff6600] lowercase">
+              <span className="font-mono text-label tracking-normal text-[#ff6600] lowercase">
                 update available
               </span>
-              <span className="text-sm font-semibold text-[#f5f5f5] lowercase tracking-tight">
+              <span className="text-body font-semibold text-[#f5f5f5] lowercase tracking-tight">
                 patchtray {state.version}
               </span>
             </div>
             <button
               type="button"
               onClick={onInstall}
-              className="shrink-0 border border-[#ff6600]/35 bg-[#ff6600]/5 text-[#ff6600] hover:text-[#f5f5f5] hover:border-[#ff6600]/60 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
+              className="shrink-0 border border-[#ff6600]/35 bg-[#ff6600]/5 text-[#ff6600] hover:text-[#f5f5f5] hover:border-[#ff6600]/60 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-label tracking-normal"
             >
               [ install update ]
             </button>
           </div>
           {state.notes && (
-            <p className="max-h-28 overflow-y-auto border-l border-[#ff6600]/40 pl-3 font-mono text-[10px] leading-relaxed tracking-normal text-[#b2b2b2]">
+            <p className="max-h-28 overflow-y-auto border-l border-[#ff6600]/40 pl-3 font-mono text-label leading-relaxed tracking-normal text-[#b2b2b2]">
               {state.notes}
             </p>
           )}
-          <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+          <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
             // patchtray will shut down safely, then open the installer
           </p>
         </section>
       )}
 
       {isInstalling && (
-        <p role="status" className="font-mono text-[10px] tracking-normal text-[#ff6600] lowercase">
+        <p role="status" className="font-mono text-label tracking-normal text-[#ff6600] lowercase">
           // update installation is in progress
         </p>
       )}
@@ -547,10 +652,10 @@ function AboutSettings({
       <SectionCard>
         <div className="flex items-center gap-3">
           <img src={appIcon} className="h-8 w-8 object-contain" alt="" />
-          <span className="flex-1 text-sm font-semibold text-[#f5f5f5] lowercase tracking-tight">
+          <span className="flex-1 text-body font-semibold text-[#f5f5f5] lowercase tracking-tight">
             patchtray
           </span>
-          <span className="font-mono text-[9px] tracking-normal lowercase border px-1.5 py-0.5 text-[#ff6600] border-[#ff6600]/30">
+          <span className="font-mono text-tiny tracking-normal lowercase border px-1.5 py-0.5 text-[#ff6600] border-[#ff6600]/30">
             v{currentVersion}
           </span>
         </div>
@@ -562,7 +667,7 @@ function AboutSettings({
           <VersionRow label="react" value="19" />
           <VersionRow label="steinberg vst3 sdk" value="bundled" />
         </div>
-        <p className="normal-case select-text text-[10px] text-[#a0a0a5]">
+        <p className="normal-case select-text text-label text-[#a0a0a5]">
           © 2026 CyR1en (Ethan Bacurio). All rights reserved.
         </p>
       </SectionCard>
@@ -580,13 +685,13 @@ function AboutSettings({
       />
 
       <SectionCard>
-        <p className="normal-case select-text text-[11px] leading-relaxed text-[#b2b2b2]">
+        <p className="normal-case select-text text-label leading-relaxed text-[#b2b2b2]">
           VST is a registered trademark of Steinberg Media Technologies GmbH.
         </p>
         <button
           type="button"
           onClick={() => { setLicensesOpen(true); }}
-          className="self-start border border-[#e5e5e5]/20 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/40 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
+          className="self-start border border-[#e5e5e5]/20 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/40 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-label tracking-normal"
         >
           [ third-party licenses ]
         </button>
@@ -604,10 +709,10 @@ function AboutSettings({
 function VersionRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center justify-between gap-4">
-      <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+      <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
         {label}
       </span>
-      <span className="font-mono text-[10px] tracking-normal text-[#f5f5f5] lowercase">
+      <span className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
         {value}
       </span>
     </div>
@@ -618,10 +723,10 @@ function SectionHeader({ title, description }: { title: string; description: str
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center gap-2">
-        <span className="font-mono text-[10px] tracking-normal text-[#ff6600] lowercase">▸</span>
-        <h3 className="text-sm font-semibold text-[#f5f5f5] lowercase tracking-tight">{title}</h3>
+        <span className="font-mono text-label tracking-normal text-[#ff6600] lowercase">▸</span>
+        <h3 className="text-body font-semibold text-[#f5f5f5] lowercase tracking-tight">{title}</h3>
       </div>
-      <p className="text-[11px] text-[#b2b2b2] lowercase pl-4">{description}</p>
+      <p className="text-label text-[#b2b2b2] lowercase pl-4">{description}</p>
     </div>
   );
 }
@@ -630,7 +735,7 @@ function FieldLabel({ htmlFor, children }: { htmlFor?: string; children: ReactNo
   return (
     <label
       htmlFor={htmlFor}
-      className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase"
+      className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase"
     >
       {children}
     </label>
@@ -649,10 +754,107 @@ function Hairline() {
   return <div aria-hidden="true" className="h-px bg-[#e5e5e5]/10" />;
 }
 
+const FONT_SIZE_STEPS = ["small", "default", "large"] as const;
+
+/**
+ * Options for a font-family picker: "system default" (empty string) first,
+ * then every installed family. If the applied family is not in the backend
+ * list — e.g. the list is empty in sandboxed builds, or the preference
+ * outlives a font uninstall — it is appended so the select still shows what
+ * is currently applied.
+ */
+function fontPickerOptions(systemFonts: string[], current: string): string[] {
+  const options = [""];
+  for (const family of systemFonts) {
+    if (!options.includes(family)) options.push(family);
+  }
+  if (current && !options.includes(current)) options.push(current);
+  return options;
+}
+
+type FontFamilyPickerProps = {
+  id: string;
+  value: string;
+  systemFonts: string[];
+  onChange: (family: string) => void;
+};
+
+/**
+ * Styled native select for font family names. Native so a long font list
+ * scrolls (and type-searches) for free; restyled flat, dark, zero-radius
+ * with a custom chevron so it reads as part of the settings chrome.
+ */
+function FontFamilyPicker({ id, value, systemFonts, onChange }: FontFamilyPickerProps) {
+  return (
+    <div className="relative w-full max-w-[17rem]">
+      <select
+        id={id}
+        value={value}
+        onChange={(event) => { onChange(event.target.value); }}
+        className="w-full appearance-none bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 pr-8 font-mono text-label tracking-normal text-[#f5f5f5] lowercase outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] cursor-pointer"
+      >
+        {fontPickerOptions(systemFonts, value).map((family) => (
+          <option key={family} value={family}>
+            {family === "" ? "system default" : family}
+          </option>
+        ))}
+      </select>
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 font-mono text-label leading-none text-[#b2b2b2]"
+      >
+        ⮟
+      </span>
+    </div>
+  );
+}
+
+type FontSizeSegmentedControlProps = {
+  value: FontSizeSetting;
+  onChange: (size: FontSizeSetting) => void;
+};
+
+/**
+ * Three-step segmented scale for the app-wide text tokens. Matches the
+ * design system's segmented spec: flat, connected, zero radius, orange fill
+ * on the active step, orange focus ring on the rest.
+ */
+function FontSizeSegmentedControl({ value, onChange }: FontSizeSegmentedControlProps) {
+  return (
+    <div
+      role="group"
+      aria-label="font size"
+      className="inline-flex border border-[#e5e5e5]/15 bg-[#0a090d]"
+    >
+      {FONT_SIZE_STEPS.map((size, index) => {
+        const active = size === value;
+        return (
+          <button
+            key={size}
+            type="button"
+            aria-pressed={active}
+            onClick={() => { onChange(size); }}
+            className={`font-mono text-label tracking-normal lowercase px-3 py-1.5 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] ${
+              index > 0 ? "border-l border-[#e5e5e5]/15" : ""
+            } ${
+              active
+                ? "bg-[#ff6600] text-[#0a090d] focus-visible:outline-[#0a090d]"
+                : "text-[#b2b2b2] hover:text-[#f5f5f5] focus-visible:outline-[#ff6600]"
+            }`}
+          >
+            {size}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 type AudioSettingsProps = {
   deviceState: DeviceState;
   voiceMeeterObservation?: VoiceMeeterObservation | null;
   sessionGraphJson: string;
+  getGraphJson?: () => string;
   deviceCatalog?: DeviceCatalogSnapshot | null;
   deviceCapabilities?: DeviceCapabilities | null;
   onDeviceApplied?: (config: AudioDeviceConfig, capabilities: DeviceCapabilities) => void;
@@ -696,6 +898,7 @@ function AudioSettings({
   deviceState,
   voiceMeeterObservation,
   sessionGraphJson,
+  getGraphJson,
   deviceCatalog,
   deviceCapabilities,
   onDeviceApplied,
@@ -723,7 +926,7 @@ function AudioSettings({
       <DevicePicker
         layout="split"
         confirmLabel="[ apply device ]"
-        graphJson={sessionGraphJson}
+        getGraphJson={getGraphJson}
         initialCatalog={deviceCatalog}
         initialCapabilities={deviceCapabilities}
         voiceMeeterObservation={voiceMeeterObservation}
@@ -742,7 +945,7 @@ function AudioSettings({
         railFooter={
           (running || interrupted) && (
             <PanelSection label="session">
-              <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+              <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
                 // {running ? "currently open" : "muted, holding"}: {deviceState.driver_name || "unknown device"}
                 {deviceState.sample_rate ? ` · ${deviceState.sample_rate} hz` : ""}
                 {deviceState.buffer_size ? ` · ${deviceState.buffer_size} samples` : ""}
@@ -751,19 +954,19 @@ function AudioSettings({
                   : ""}
               </p>
               {interrupted && deviceState.error_message &&
-                <p role="alert" data-device-error-code={deviceState.error_code} className="text-[10px] text-[#ff9f43]">
+                <p role="alert" data-device-error-code={deviceState.error_code} className="text-label text-[#ff9f43]">
                   {deviceState.error_message.toLowerCase()}
                 </p>}
-              {deviceState.retry_delay_ms != null && <p className="text-[10px] text-[#ff9f43]">reconnecting in {deviceState.retry_delay_ms} ms</p>}
-              {voiceMeeterObservation && <p data-vm-status={voiceMeeterObservation.status} className="font-mono text-[10px] text-[#a0a0a5]">
+              {deviceState.retry_delay_ms != null && <p className="text-label text-[#ff9f43]">reconnecting in {deviceState.retry_delay_ms} ms</p>}
+              {voiceMeeterObservation && <p data-vm-status={voiceMeeterObservation.status} className="font-mono text-label text-[#a0a0a5]">
                 VoiceMeeter: {voiceMeeterObservation.status}
                 {voiceMeeterObservation.a1_device_name ? ` · A1 ${voiceMeeterObservation.a1_device_name}` : ""}
                 {voiceMeeterObservation.option_sample_rate_hz ? ` · ${voiceMeeterObservation.option_sample_rate_hz} hz` : " · engine stopped"}
               </p>}
-              {vmWarnings.map((warning) => <p key={warning} role="alert" className="text-[10px] text-[#ff9f43]">{warning}</p>)}
+              {vmWarnings.map((warning) => <p key={warning} role="alert" className="text-label text-[#ff9f43]">{warning}</p>)}
               {!voiceMeeterObservation && deviceState.driver_name.toLowerCase().includes("voicemeeter") &&
-                <p role="alert" className="text-[10px] text-[#ff9f43]">PatchTray cannot read VoiceMeeter PATCH INSERT switches. Any enabled strip without a returned output pair will be silent.</p>}
-              <button type="button" className="self-start font-mono text-[9px] text-[#ff6600]" onClick={() => void navigator.clipboard.writeText(diagnostics)}>
+                <p role="alert" className="text-label text-[#ff9f43]">PatchTray cannot read VoiceMeeter PATCH INSERT switches. Any enabled strip without a returned output pair will be silent.</p>}
+              <button type="button" className="self-start font-mono text-tiny text-[#ff6600]" onClick={() => void navigator.clipboard.writeText(diagnostics)}>
                 [ copy diagnostics ]
               </button>
             </PanelSection>
@@ -783,6 +986,19 @@ type PreferencesSettingsProps = {
   onHardwareAccelerationChange: (checked: boolean) => void;
   uiScale: number;
   onUiScaleChange: (scale: number) => void;
+  /**
+   * Font customization contract (rendered by the font UI section; the
+   * designer destructures these). Values/state live in App and are threaded
+   * through SettingsDialog unchanged.
+   */
+  systemFonts: string[];
+  uiFontFamily: string;
+  monoFontFamily: string;
+  fontSize: FontSizeSetting;
+  onUiFontFamilyChange: (family: string) => void;
+  onMonoFontFamilyChange: (family: string) => void;
+  onFontSizeChange: (size: FontSizeSetting) => void;
+  onResetFontSettings: () => void;
   onReplayGuide?: () => void;
 };
 
@@ -795,6 +1011,14 @@ function PreferencesSettings({
   onHardwareAccelerationChange,
   uiScale,
   onUiScaleChange,
+  systemFonts,
+  uiFontFamily,
+  monoFontFamily,
+  fontSize,
+  onUiFontFamilyChange,
+  onMonoFontFamilyChange,
+  onFontSizeChange,
+  onResetFontSettings,
   onReplayGuide,
 }: PreferencesSettingsProps) {
   return (
@@ -833,7 +1057,7 @@ function PreferencesSettings({
       <div className="flex flex-col gap-2 border border-[#e5e5e5]/10 bg-[#0a090d] p-4">
         <div className="flex items-center justify-between">
           <FieldLabel htmlFor="pref-ui-scale">user interface scale</FieldLabel>
-          <span className="font-mono text-[11px] tracking-normal text-[#f5f5f5]">
+          <span className="font-mono text-label tracking-normal text-[#f5f5f5]">
             {uiScale}%
           </span>
         </div>
@@ -848,10 +1072,69 @@ function PreferencesSettings({
           aria-label={`user interface scale, ${uiScale} percent`}
           className="w-full h-1 bg-[#0a090d] border border-[#e5e5e5]/10 outline-none cursor-pointer appearance-none rounded-none accent-[#ff6600] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
         />
-        <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+        <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
           // scale the canvas, control frames, and panel density between 75% and 150%.
         </p>
       </div>
+
+      <SectionHeader
+        title="font"
+        description="choose the typefaces and text scale used across the interface."
+      />
+
+      <SectionCard>
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-1.5">
+            <FieldLabel htmlFor="pref-ui-font">ui font</FieldLabel>
+            <HelpTip
+              label="ui font"
+              text="the sans family for prose, sentences, and interface text."
+            />
+          </div>
+          <FontFamilyPicker
+            id="pref-ui-font"
+            value={uiFontFamily}
+            systemFonts={systemFonts}
+            onChange={onUiFontFamilyChange}
+          />
+        </div>
+        <Hairline />
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-1.5">
+            <FieldLabel htmlFor="pref-mono-font">mono font</FieldLabel>
+            <HelpTip
+              label="mono font"
+              text="the monospace family for labels, values, and numeric readouts."
+            />
+          </div>
+          <FontFamilyPicker
+            id="pref-mono-font"
+            value={monoFontFamily}
+            systemFonts={systemFonts}
+            onChange={onMonoFontFamilyChange}
+          />
+        </div>
+        <Hairline />
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-1.5">
+            <FieldLabel>font size</FieldLabel>
+            <HelpTip
+              label="font size"
+              text="scales every text token across the interface in three steps."
+            />
+          </div>
+          <FontSizeSegmentedControl value={fontSize} onChange={onFontSizeChange} />
+        </div>
+        <Hairline />
+        <button
+          type="button"
+          onClick={onResetFontSettings}
+          aria-label="reset font settings to system defaults"
+          className="self-start border border-[#e5e5e5]/15 px-4 py-1.5 font-mono text-label tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+        >
+          [ reset to default ]
+        </button>
+      </SectionCard>
 
       {onReplayGuide && (
         <div className="flex flex-col gap-2 border border-[#e5e5e5]/10 bg-[#0a090d] p-4">
@@ -861,11 +1144,11 @@ function PreferencesSettings({
           <button
             type="button"
             onClick={onReplayGuide}
-            className="self-start border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
+            className="self-start border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-label tracking-normal"
           >
             [ replay guide ]
           </button>
-          <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+          <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
             // restart the interactive canvas guide from step 1
           </p>
         </div>
@@ -1011,7 +1294,7 @@ function LicenseSettings({
         />
         <span
           aria-label={isProActive ? "pro edition active" : "free edition"}
-          className={`font-mono text-[9px] tracking-normal lowercase border px-1.5 py-0.5 shrink-0 ${
+          className={`font-mono text-tiny tracking-normal lowercase border px-1.5 py-0.5 shrink-0 ${
             isProActive
               ? "text-[#ff6600] border-[#ff6600]/30"
               : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
@@ -1023,16 +1306,16 @@ function LicenseSettings({
 
       {!isProActive && !isAdminManaged && (
         <div className="flex flex-col gap-3.5 border border-[#ff6600]/25 bg-[#0a090d] p-4">
-          <h4 className="text-sm font-semibold lowercase tracking-tight text-[#f5f5f5]">
+          <h4 className="text-body font-semibold lowercase tracking-tight text-[#f5f5f5]">
             patchtray pro
           </h4>
           <Hairline />
           <div className="grid grid-cols-[auto_7rem_7rem] justify-start items-baseline gap-x-8 gap-y-1.5">
             <span aria-hidden="true" />
-            <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+            <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
               free
             </span>
-            <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+            <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
               pro
             </span>
             <TierLimitRow
@@ -1056,7 +1339,7 @@ function LicenseSettings({
             disabled={purchaseOpening}
             onClick={() => { void handleOpenPurchasePage(); }}
             aria-label="buy patchtray pro, opens patchtray.io in your browser"
-            className="w-full border border-[#ff6600]/40 bg-[#ff6600]/10 px-3 py-2 font-mono text-xs tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/60 hover:bg-[#ff6600]/15 hover:text-[#ff8833] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px]"
+            className="w-full border border-[#ff6600]/40 bg-[#ff6600]/10 px-3 py-2 font-mono text-label tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/60 hover:bg-[#ff6600]/15 hover:text-[#ff8833] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px]"
           >
             {purchaseOpening
               ? "[ opening browser… ]"
@@ -1065,13 +1348,13 @@ function LicenseSettings({
                 : "[ buy patchtray pro ↗ ]"}
           </button>
           {purchaseOpenFailed ? (
-            <p role="alert" className="font-mono text-[10px] tracking-normal text-[#ef4444] lowercase">
+            <p role="alert" className="font-mono text-label tracking-normal text-[#ef4444] lowercase">
               // could not open your browser. visit{" "}
               <span className="select-text normal-case text-[#f5f5f5]">{PATCHTRAY_PRICING_URL}</span>{" "}
               manually.
             </p>
           ) : (
-            <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+            <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
               // opens patchtray.io in your browser. your key arrives by email — paste it below to
               activate this device.
             </p>
@@ -1108,7 +1391,7 @@ function LicenseSettings({
             <button
               type="button"
               onClick={handleDeactivate}
-              className="w-full border border-[#ef4444]/30 hover:bg-[#ef4444]/10 px-3 py-1.5 font-mono text-xs tracking-normal text-[#ef4444] transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ef4444] focus-visible:outline-offset-[-2px] lowercase"
+              className="w-full border border-[#ef4444]/30 hover:bg-[#ef4444]/10 px-3 py-1.5 font-mono text-label tracking-normal text-[#ef4444] transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ef4444] focus-visible:outline-offset-[-2px] lowercase"
             >
               [ deactivate license ]
             </button>
@@ -1117,7 +1400,7 @@ function LicenseSettings({
           <div className="flex flex-col gap-3.5">
             <p
               role="status"
-              className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-[10px] tracking-normal text-[#f59e0b] lowercase"
+              className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-label tracking-normal text-[#f59e0b] lowercase"
             >
               // this admin-managed license is {licenseInfo.status?.replaceAll("_", " ") ?? "inactive"}.
               renewal can only be completed by a patchtray administrator. the protected key remains on this device.
@@ -1134,7 +1417,7 @@ function LicenseSettings({
             {licenseInfo.status && (
               <p
                 role="status"
-                className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-[10px] tracking-normal text-[#f59e0b] lowercase"
+                className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-label tracking-normal text-[#f59e0b] lowercase"
               >
                 // stored license status: {licenseInfo.status.replaceAll("_", " ")}. reconnect and activate again to refresh access.
               </p>
@@ -1153,21 +1436,21 @@ function LicenseSettings({
                 aria-describedby="settings-license-key-help"
                 autoComplete="off"
                 spellCheck={false}
-                className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50 disabled:cursor-not-allowed"
+                className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-label tracking-normal text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50 disabled:cursor-not-allowed"
               />
               <button
                 type="button"
                 disabled={!licenseKey.trim() || activating}
                 onClick={() => { void handleActivate(); }}
                 aria-label="activate license"
-                className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
+                className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-label tracking-normal"
               >
                 {activating ? "[ activating… ]" : "[ activate ]"}
               </button>
             </div>
             <p
               id="settings-license-key-help"
-              className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase"
+              className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase"
             >
               // paste the license key from your patchtray purchase email.
             </p>
@@ -1175,7 +1458,7 @@ function LicenseSettings({
               <p
                 role="status"
                 aria-live="polite"
-                className="font-mono text-[10px] tracking-normal text-[#ef4444] lowercase"
+                className="font-mono text-label tracking-normal text-[#ef4444] lowercase"
               >
                 // activation failed. confirm the key and your network connection, then try again.
               </p>
@@ -1189,14 +1472,14 @@ function LicenseSettings({
         {isAdminManaged ? (
           <div className="flex items-center justify-between gap-4">
             <div className="min-w-0">
-              <p className="font-mono text-[11px] tracking-normal text-[#f5f5f5] lowercase">
+              <p className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
                 administrator-managed renewal
               </p>
-              <p className="mt-1 font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+              <p className="mt-1 font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
                 // this license has no self-service recovery. after an administrator renews it, check again to refresh this device.
               </p>
               {renewalNotFound && (
-                <p role="status" className="mt-1 font-mono text-[10px] tracking-normal text-[#f59e0b] lowercase">
+                <p role="status" className="mt-1 font-mono text-label tracking-normal text-[#f59e0b] lowercase">
                   // no active renewal was found yet. contact your patchtray administrator if you expected access.
                 </p>
               )}
@@ -1206,7 +1489,7 @@ function LicenseSettings({
               disabled={renewalChecking}
               onClick={() => { void handleRefresh(); }}
               aria-label="check license renewal"
-              className="shrink-0 border border-[#ff6600]/30 px-3 py-1.5 font-mono text-xs tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+              className="shrink-0 border border-[#ff6600]/30 px-3 py-1.5 font-mono text-label tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
             >
               {renewalChecking ? "[ checking… ]" : "[ check renewal ]"}
             </button>
@@ -1214,10 +1497,10 @@ function LicenseSettings({
         ) : !recoveryOpen ? (
           <div className="flex items-center justify-between gap-4">
             <div className="min-w-0">
-              <p className="font-mono text-[11px] tracking-normal text-[#f5f5f5] lowercase">
+              <p className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
                 {isProActive ? "replace a lost or exposed key" : "lost your license key?"}
               </p>
-              <p className="mt-1 font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+              <p className="mt-1 font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
                 // verify your purchase email to issue a replacement and activate this device.
               </p>
             </div>
@@ -1228,7 +1511,7 @@ function LicenseSettings({
                 setRecoveryError("");
               }}
               aria-label={isProActive ? "rotate or recover license" : "recover lost license"}
-              className="shrink-0 border border-[#ff6600]/30 px-3 py-1.5 font-mono text-xs tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+              className="shrink-0 border border-[#ff6600]/30 px-3 py-1.5 font-mono text-label tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
             >
               {isProActive ? "[ rotate or recover license ]" : "[ lost your key? ]"}
             </button>
@@ -1253,14 +1536,14 @@ function LicenseSettings({
               autoComplete="email"
               required
               disabled={recoveryBusy}
-              className="w-full bg-[#0f0e12] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50"
+              className="w-full bg-[#0f0e12] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-label tracking-normal text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50"
               placeholder="you@example.com"
             />
-            <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+            <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
               // for privacy, patchtray returns the same response whether or not the address is found.
             </p>
             {recoveryError && (
-              <p role="alert" className="font-mono text-[10px] tracking-normal text-[#ef4444] lowercase">
+              <p role="alert" className="font-mono text-label tracking-normal text-[#ef4444] lowercase">
                 // {recoveryError}
               </p>
             )}
@@ -1269,7 +1552,7 @@ function LicenseSettings({
                 type="submit"
                 disabled={!recoveryEmail.trim() || recoveryBusy}
                 aria-label="send recovery code"
-                className="border border-[#ff6600]/30 px-4 py-1.5 font-mono text-xs tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+                className="border border-[#ff6600]/30 px-4 py-1.5 font-mono text-label tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
               >
                 {recoveryBusy ? "[ sending… ]" : "[ send recovery code ]"}
               </button>
@@ -1278,7 +1561,7 @@ function LicenseSettings({
                 disabled={recoveryBusy}
                 onClick={closeRecovery}
                 aria-label="cancel license recovery"
-                className="border border-[#e5e5e5]/15 px-4 py-1.5 font-mono text-xs tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] disabled:opacity-30 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+                className="border border-[#e5e5e5]/15 px-4 py-1.5 font-mono text-label tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] disabled:opacity-30 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
               >
                 [ cancel ]
               </button>
@@ -1292,7 +1575,7 @@ function LicenseSettings({
               void handleRecoveryConfirm();
             }}
           >
-            <p role="status" aria-live="polite" className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+            <p role="status" aria-live="polite" className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
               // {recoveryMessage}
             </p>
             <FieldLabel htmlFor="settings-recovery-code">recovery code</FieldLabel>
@@ -1310,13 +1593,13 @@ function LicenseSettings({
               spellCheck={false}
               disabled={recoveryBusy}
               placeholder="XXXXX-XXXXX"
-              className="w-full bg-[#0f0e12] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-widest text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50"
+              className="w-full bg-[#0f0e12] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-label tracking-widest text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50"
             />
-            <p className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-[10px] tracking-normal text-[#f59e0b] lowercase">
+            <p className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-label tracking-normal text-[#f59e0b] lowercase">
               // confirming replaces the current license key, signs out all other devices, and activates this device.
             </p>
             {recoveryError && (
-              <p role="alert" className="font-mono text-[10px] tracking-normal text-[#ef4444] lowercase">
+              <p role="alert" className="font-mono text-label tracking-normal text-[#ef4444] lowercase">
                 // {recoveryError}
               </p>
             )}
@@ -1325,7 +1608,7 @@ function LicenseSettings({
                 type="submit"
                 disabled={recoveryCode.replace(/[^a-z0-9]/gi, "").length !== 10 || recoveryBusy}
                 aria-label="confirm license recovery"
-                className="border border-[#ff6600]/30 px-4 py-1.5 font-mono text-xs tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+                className="border border-[#ff6600]/30 px-4 py-1.5 font-mono text-label tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
               >
                 {recoveryBusy ? "[ replacing… ]" : "[ replace key & activate this device ]"}
               </button>
@@ -1339,7 +1622,7 @@ function LicenseSettings({
                   setRecoveryError("");
                 }}
                 aria-label="restart license recovery"
-                className="border border-[#e5e5e5]/15 px-4 py-1.5 font-mono text-xs tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] disabled:opacity-30 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
+                className="border border-[#e5e5e5]/15 px-4 py-1.5 font-mono text-label tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] disabled:opacity-30 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
               >
                 [ use another email ]
               </button>
@@ -1368,13 +1651,13 @@ function formatLicenseDate(unixSeconds?: number | null): string {
 function TierLimitRow({ label, free, pro }: { label: string; free: string; pro: string }) {
   return (
     <>
-      <span className="font-mono text-[11px] tracking-normal text-[#f5f5f5] lowercase">
+      <span className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
         {label}
       </span>
-      <span className="font-mono text-[11px] tracking-normal text-[#b2b2b2] lowercase">
+      <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
         {free}
       </span>
-      <span className="font-mono text-[11px] tracking-normal text-[#f5f5f5] lowercase">
+      <span className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
         {pro}
       </span>
     </>
@@ -1384,10 +1667,10 @@ function TierLimitRow({ label, free, pro }: { label: string; free: string; pro: 
 function LicenseField({ label, value }: LicenseFieldProps) {
   return (
     <div className="flex flex-col gap-0.5">
-      <span className="font-mono text-[10px] tracking-normal text-[#b2b2b2] lowercase">
+      <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
         {label}
       </span>
-      <span className="font-mono text-xs tracking-normal text-[#f5f5f5] lowercase truncate">
+      <span className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase truncate">
         {value}
       </span>
     </div>
@@ -1467,7 +1750,7 @@ function PluginsSettings({
             aria-label={`${pluginDirs.length} scan director${
               pluginDirs.length === 1 ? "y" : "ies"
             } configured`}
-            className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase"
+            className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase"
           >
             {pluginDirs.length} configured
           </span>
@@ -1478,7 +1761,7 @@ function PluginsSettings({
           className="flex flex-col gap-1.5 max-h-[100px] overflow-y-auto pr-1"
         >
           {pluginDirs.length === 0 ? (
-            <li className="font-mono text-[11px] tracking-normal text-[#a0a0a5] lowercase">
+            <li className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
               // no custom directories configured. add one below or scan the system default.
             </li>
           ) : (
@@ -1487,14 +1770,14 @@ function PluginsSettings({
                 key={dir}
                 className="flex items-center justify-between bg-[#0a090d] border border-[#e5e5e5]/10 px-2.5 py-1.5 gap-2"
               >
-                <span className="text-xs text-[#f5f5f5] font-mono tracking-normal truncate">
+                <span className="text-label text-[#f5f5f5] font-mono tracking-normal truncate">
                   {dir.toLowerCase()}
                 </span>
                 <button
                   type="button"
                   onClick={() => { onRemovePluginDir(dir); }}
                   aria-label={`remove ${dir}`}
-                  className="text-[#b2b2b2] hover:text-[#ef4444] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ef4444] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer text-xs font-mono tracking-normal rounded-none lowercase"
+                  className="text-[#b2b2b2] hover:text-[#ef4444] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ef4444] focus-visible:outline-offset-1 transition-colors duration-150 cursor-pointer text-label font-mono tracking-normal rounded-none lowercase"
                 >
                   [ × ]
                 </button>
@@ -1516,12 +1799,12 @@ function PluginsSettings({
             }}
             placeholder="c:\program files\common files\vst3"
             aria-label="plugin directory path"
-            className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px]"
+            className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-label tracking-normal text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px]"
           />
           <button
             type="button"
             onClick={handleBrowse}
-            className="bg-[#0a090d] hover:bg-[#0f0e12] text-[#f5f5f5] border border-[#e5e5e5]/15 hover:border-[#e5e5e5]/30 px-3.5 py-1.5 font-mono text-xs tracking-normal transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] shrink-0 lowercase"
+            className="bg-[#0a090d] hover:bg-[#0f0e12] text-[#f5f5f5] border border-[#e5e5e5]/15 hover:border-[#e5e5e5]/30 px-3.5 py-1.5 font-mono text-label tracking-normal transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] shrink-0 lowercase"
           >
             [ browse… ]
           </button>
@@ -1530,7 +1813,7 @@ function PluginsSettings({
             onClick={handleAddDir}
             disabled={!newDir.trim()}
             aria-label="add directory"
-            className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 shrink-0 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
+            className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 shrink-0 lowercase px-4 py-1.5 font-mono text-label tracking-normal"
           >
             [ add ]
           </button>
@@ -1543,7 +1826,7 @@ function PluginsSettings({
           {!hasPlugins && (
             <span
               role="status"
-              className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase"
+              className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase"
             >
               // empty
             </span>
@@ -1557,13 +1840,13 @@ function PluginsSettings({
             onChange={(event) => { setSearchQuery(event.target.value); }}
             placeholder="search plugins…"
             aria-label="search plugins"
-            className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-sans text-xs tracking-tight text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] lowercase"
+            className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-sans text-label tracking-tight text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] lowercase"
           />
           <select
             value={selectedDeveloper}
             onChange={(event) => { setSelectedDeveloper(event.target.value); }}
             aria-label="filter by developer"
-            className="bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 max-w-[160px] font-sans text-xs tracking-tight text-[#f5f5f5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] cursor-pointer lowercase"
+            className="bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 max-w-[160px] font-sans text-label tracking-tight text-[#f5f5f5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] cursor-pointer lowercase"
           >
             <option value="all">all developers</option>
             {developers.map((dev) => (
@@ -1581,16 +1864,16 @@ function PluginsSettings({
         >
           {!hasPlugins ? (
             <div className="p-4 flex flex-col gap-1 items-center justify-center text-center">
-              <span className="font-mono text-[11px] tracking-normal text-[#b2b2b2] lowercase">
+              <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
                 // no plugins found.
               </span>
-              <span className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+              <span className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
                 add a vst3 directory above and press [ add ].
               </span>
             </div>
           ) : displayedPlugins.length === 0 ? (
             <div className="p-4 flex flex-col gap-1 items-center justify-center text-center">
-              <span className="font-mono text-[11px] tracking-normal text-[#b2b2b2] lowercase">
+              <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
                 // no plugins match current filters.
               </span>
               <button
@@ -1599,7 +1882,7 @@ function PluginsSettings({
                   setSearchQuery("");
                   setSelectedDeveloper("all");
                 }}
-                className="font-mono text-[10px] tracking-normal text-[#ff6600] hover:text-[#ff8833] transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase"
+                className="font-mono text-label tracking-normal text-[#ff6600] hover:text-[#ff8833] transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase"
               >
                 [ clear filters ]
               </button>
@@ -1618,12 +1901,12 @@ function PluginsSettings({
                     }`}
                   >
                     <div className="flex-1 min-w-0 text-left">
-                      <div className="text-xs font-semibold text-[#f5f5f5] truncate lowercase">
+                      <div className="text-label font-semibold text-[#f5f5f5] truncate lowercase">
                         {plugin.name.toLowerCase()}
                       </div>
-                      <div className="text-[10px] text-[#b2b2b2] truncate lowercase">
+                      <div className="text-label text-[#b2b2b2] truncate lowercase">
                         {plugin.developer.toLowerCase()} · {plugin.category.toLowerCase()} ·{" "}
-                        <span className="font-mono text-[9px] tracking-normal">
+                        <span className="font-mono text-tiny tracking-normal">
                           {plugin.path.toLowerCase()}
                         </span>
                       </div>
@@ -1654,7 +1937,7 @@ function PluginsSettings({
           )}
           {hasPlugins && displayedPlugins.length > 0 && isFiltering && (
             <div className="border-t border-[#e5e5e5]/10 px-2.5 py-1.5 flex items-center justify-between">
-              <span className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+              <span className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
                 // showing {displayedPlugins.length} of {libraryPlugins.length}
               </span>
               <button
@@ -1663,7 +1946,7 @@ function PluginsSettings({
                   setSearchQuery("");
                   setSelectedDeveloper("all");
                 }}
-                className="font-mono text-[10px] tracking-normal text-[#b2b2b2] hover:text-[#ff6600] transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 lowercase"
+                className="font-mono text-label tracking-normal text-[#b2b2b2] hover:text-[#ff6600] transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-1 lowercase"
               >
                 [ clear ]
               </button>

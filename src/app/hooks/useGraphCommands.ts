@@ -28,6 +28,12 @@ import {
 } from "../graphCommands";
 import type { FlowPosition } from "../types";
 import { pluginPathIsDisabled } from "../pluginQuarantine";
+import {
+  getGraphNodes,
+  getGraphSnapshot,
+  setGraphNodes,
+  setGraphState,
+} from "../../stores/graphStore";
 import type {
   DeleteGraphElementsRequest,
   DeleteGraphElementsResult,
@@ -56,10 +62,6 @@ type GraphClipboardMemory = {
 };
 
 export type UseGraphCommandsOptions = {
-  nodesRef: React.MutableRefObject<Node<PatchNodeData>[]>;
-  edgesRef: React.MutableRefObject<Edge[]>;
-  setNodes: (nodes: Node<PatchNodeData>[]) => void;
-  setEdges: (edges: Edge[]) => void;
   capturePluginStates: (nodeIds: readonly string[]) => Promise<Record<string, string>>;
   deleteGraphElementsWithHistory: (
     request: DeleteGraphElementsRequest,
@@ -107,16 +109,12 @@ export type UseGraphCommandsOptions = {
 /**
  * Typed command execution for the graph: keyboard shortcuts, context menus
  * and any future toolbar all call these same functions. Every command reads
- * the current graph from refs at execution time, and async destructive
+ * the current graph from the external store at execution time, and async destructive
  * commands are serialized so a second invocation while one is pending is
  * ignored.
  */
 export function useGraphCommands(options: UseGraphCommandsOptions) {
   const {
-    nodesRef,
-    edgesRef,
-    setNodes,
-    setEdges,
     capturePluginStates,
     deleteGraphElementsWithHistory,
     commitGraphHistory,
@@ -164,21 +162,27 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
   }, [showToast]);
 
   /** Select graph-owned nodes supported by clipboard operations. */
-  const resolveTargetNodes = useCallback((nodeIds?: Iterable<string>) => {
-    const currentNodes = nodesRef.current;
+  const resolveTargetNodes = useCallback((
+    nodeIds?: Iterable<string>,
+    sourceNodes: Node<PatchNodeData>[] = getGraphNodes(),
+  ) => {
+    const currentNodes = sourceNodes;
     if (nodeIds) {
       const requested = new Set(Array.from(nodeIds));
       return currentNodes.filter((node) =>
         requested.has(node.id) && (node.data.type === "plugin" || node.data.type === "midi_input"));
     }
     return getSelectedCopyableNodes(currentNodes);
-  }, [nodesRef]);
+  }, []);
 
-  const buildClipboardPayload = useCallback(async (targets: Node<PatchNodeData>[]) => {
+  const buildClipboardPayload = useCallback(async (
+    targets: Node<PatchNodeData>[],
+    edges: Edge[],
+  ) => {
     const pluginIds = targets.filter((node) => node.data.type === "plugin").map((node) => node.id);
     const states = await capturePluginStates(pluginIds);
-    return createGraphClipboardPayload(targets, edgesRef.current, states);
-  }, [capturePluginStates, edgesRef]);
+    return createGraphClipboardPayload(targets, edges, states);
+  }, [capturePluginStates]);
 
   /** Persist the payload text to the in-memory clipboard plus the OS. */
   const storeClipboard = useCallback(async (text: string, payload: GraphClipboardPayload) => {
@@ -196,8 +200,7 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     for (const node of insertedNodes) {
       if (node.data.type === "plugin") setPluginParamCatalogPending(node.id);
     }
-    const currentNodes = nodesRef.current;
-    const currentEdges = edgesRef.current;
+    const { nodes: currentNodes, edges: currentEdges } = getGraphSnapshot();
     const insertedNodeIds = new Set(insertedNodes.map((node) => node.id));
     const insertedEdgeIds = new Set(insertedEdges.map((edge) => edge.id));
     const { nodes: nextNodes, edges: nextEdges } = selectOnly(
@@ -206,16 +209,13 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
       insertedNodeIds,
       insertedEdgeIds,
     );
-    nodesRef.current = nextNodes;
-    edgesRef.current = nextEdges;
-    setNodes(nextNodes);
-    setEdges(nextEdges);
-  }, [commitGraphHistory, nodesRef, edgesRef, setNodes, setEdges]);
+    setGraphState({ nodes: nextNodes, edges: nextEdges });
+  }, [commitGraphHistory]);
 
   /** Free-tier capacity gate; identical dialog/license behavior to add-plugin. */
   const enforcePluginCapacity = useCallback(async (additional: number): Promise<boolean> => {
     if (isProActive) return true;
-    const pluginCount = nodesRef.current.filter((node) => node.data.type === "plugin").length;
+    const pluginCount = getGraphNodes().filter((node) => node.data.type === "plugin").length;
     if (pluginCount + additional <= FREE_TIER_VST3_NODE_LIMIT) return true;
     await showDialogAlert({
       title: "system // limit",
@@ -224,7 +224,7 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     });
     openLicenseSettings();
     return false;
-  }, [isProActive, nodesRef, openLicenseSettings, showDialogAlert]);
+  }, [isProActive, openLicenseSettings, showDialogAlert]);
 
   /** Validate that every payload plugin path exists in the current library. */
   const validatePayloadPaths = useCallback((payload: GraphClipboardPayload): boolean => {
@@ -261,29 +261,35 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
       });
     }
     const bounds = getNodeBounds(
-      nodesRef.current.filter((node) => node.data.type === "plugin" || node.data.type === "midi_input"),
+      getGraphNodes().filter((node) => node.data.type === "plugin" || node.data.type === "midi_input"),
     );
     if (bounds) return { x: bounds.minX + 80, y: bounds.minY + 80 };
     return { x: 380, y: 140 };
-  }, [nodesRef, reactFlowInstance]);
+  }, [reactFlowInstance]);
 
   // ─── Command cores (unguarded; serialized by the public wrappers below) ────
 
   const copyNodesCore = useCallback(async (nodeIds?: Iterable<string>) => {
-    const targets = resolveTargetNodes(nodeIds);
+    // Snapshot semantics: positions, membership, and edges are captured before
+    // the live-state await so one clipboard payload is internally coherent.
+    const snapshot = getGraphSnapshot();
+    const targets = resolveTargetNodes(nodeIds, snapshot.nodes);
     if (targets.length === 0) return; // silent no-op
-    const payload = await buildClipboardPayload(targets);
+    const payload = await buildClipboardPayload(targets, snapshot.edges);
     if (payload.nodes.length === 0) return;
     await storeClipboard(encodeGraphClipboardPayload(payload), payload);
   }, [buildClipboardPayload, resolveTargetNodes, storeClipboard]);
 
   const cutNodesCore = useCallback(async (nodeIds?: Iterable<string>) => {
-    const targets = resolveTargetNodes(nodeIds);
+    // Snapshot semantics: use one graph value for the payload even if live-state
+    // capture or the native clipboard write takes time.
+    const snapshot = getGraphSnapshot();
+    const targets = resolveTargetNodes(nodeIds, snapshot.nodes);
     if (targets.length === 0) return; // silent no-op
     // Capture once: the payload and the deletion snapshot share these states.
     const pluginIds = targets.filter((node) => node.data.type === "plugin").map((node) => node.id);
     const states = await capturePluginStates(pluginIds);
-    const payload = createGraphClipboardPayload(targets, edgesRef.current, states);
+    const payload = createGraphClipboardPayload(targets, snapshot.edges, states);
     if (payload.nodes.length === 0) return;
     const text = encodeGraphClipboardPayload(payload);
     clipboardRef.current = { text, payload };
@@ -301,16 +307,19 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     if (clipboardWriteFailed) {
       showToast("system clipboard is unavailable — cut kept in app memory", { type: "warning" });
     }
-  }, [capturePluginStates, deleteGraphElementsWithHistory, edgesRef, resolveTargetNodes, showToast]);
+  }, [capturePluginStates, deleteGraphElementsWithHistory, resolveTargetNodes, showToast]);
 
   const duplicateNodesCore = useCallback(async (nodeIds?: Iterable<string>) => {
-    const targets = resolveTargetNodes(nodeIds);
+    // Snapshot semantics: duplicate exactly the graph cluster selected at invoke
+    // time, while the destination write re-reads the latest graph atomically.
+    const snapshot = getGraphSnapshot();
+    const targets = resolveTargetNodes(nodeIds, snapshot.nodes);
     if (targets.length === 0) return; // silent no-op
     const pluginIds = targets.filter((node) => node.data.type === "plugin").map((node) => node.id);
     if (!(await enforcePluginCapacity(pluginIds.length))) return;
     const states = await capturePluginStates(pluginIds);
     // Transient payload: never touches the OS or in-memory clipboard.
-    const payload = createGraphClipboardPayload(targets, edgesRef.current, states);
+    const payload = createGraphClipboardPayload(targets, snapshot.edges, states);
     if (payload.nodes.length === 0) return;
     const bounds = getNodeBounds(targets);
     const anchor = bounds
@@ -320,7 +329,6 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     writeCluster(freshNodes, freshEdges);
   }, [
     capturePluginStates,
-    edgesRef,
     enforcePluginCapacity,
     resolveTargetNodes,
     viewportCenterAnchor,
@@ -381,14 +389,15 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
   ]);
 
   const deleteSelectionCore = useCallback(async () => {
-    const nodeIds = getSelectedNodeIds(nodesRef.current);
-    const edgeIds = getSelectedEdgeIds(edgesRef.current);
+    const { nodes, edges } = getGraphSnapshot();
+    const nodeIds = getSelectedNodeIds(nodes);
+    const edgeIds = getSelectedEdgeIds(edges);
     if (nodeIds.length === 0 && edgeIds.length === 0) return; // silent no-op
     const result = await deleteGraphElementsWithHistory({ nodeIds, edgeIds });
     if (result.protectedNodeIds.length > 0) {
       showToast("some elements are protected and were not deleted", { type: "warning" });
     }
-  }, [deleteGraphElementsWithHistory, nodesRef, showToast]);
+  }, [deleteGraphElementsWithHistory, showToast]);
 
   const deleteEdgeCore = useCallback(async (edgeId: string) => {
     await deleteGraphElementsWithHistory({ edgeIds: [edgeId] });
@@ -411,22 +420,18 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
   // ─── Selection-based command cores (unguarded; serialized below) ─────────
 
   const selectAllCore = useCallback(() => {
-    const currentNodes = nodesRef.current;
-    const currentEdges = edgesRef.current;
+    const { nodes: currentNodes, edges: currentEdges } = getGraphSnapshot();
     const { nodes: nextNodes, edges: nextEdges } = selectOnly(
       currentNodes,
       currentEdges,
       currentNodes.map((node) => node.id),
       currentEdges.map((edge) => edge.id),
     );
-    nodesRef.current = nextNodes;
-    edgesRef.current = nextEdges;
-    setNodes(nextNodes);
-    setEdges(nextEdges);
-  }, [edgesRef, nodesRef, setEdges, setNodes]);
+    setGraphState({ nodes: nextNodes, edges: nextEdges });
+  }, []);
 
   const toggleBypassCore = useCallback(() => {
-    const currentNodes = nodesRef.current;
+    const currentNodes = getGraphNodes();
     const plugins = getSelectedPluginNodes(currentNodes);
     if (plugins.length === 0) return; // silent no-op
     // Uniform: when every selected plugin is bypassed, enable all; otherwise
@@ -438,12 +443,11 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
       plugins.map((node) => node.id),
       { bypassed },
     );
-    nodesRef.current = nextNodes;
-    setNodes(nextNodes);
-  }, [commitGraphHistory, nodesRef, setNodes]);
+    setGraphNodes(nextNodes);
+  }, [commitGraphHistory]);
 
   const toggleParamConfigCore = useCallback(() => {
-    const currentNodes = nodesRef.current;
+    const currentNodes = getGraphNodes();
     const plugins = getSelectedPluginNodes(currentNodes);
     if (plugins.length === 0) return; // silent no-op
     // Uniform toggle; deliberately no graph history (matches the single-node
@@ -454,49 +458,47 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
       plugins.map((node) => node.id),
       { configureMode },
     );
-    nodesRef.current = nextNodes;
-    setNodes(nextNodes);
-  }, [nodesRef, setNodes]);
+    setGraphNodes(nextNodes);
+  }, []);
 
   const togglePluginEditorCore = useCallback(async () => {
-    const plugins = getSelectedPluginNodes(nodesRef.current);
+    const plugins = getSelectedPluginNodes(getGraphNodes());
     if (plugins.length !== 1) return; // silent no-op
     const target = plugins[0];
     if (target.data.editorOpen) await closeEditor(target.id);
     else await openEditor(target.id, target.data.label);
-  }, [closeEditor, nodesRef, openEditor]);
+  }, [closeEditor, openEditor]);
 
   const nudgeCore = useCallback((dx: number, dy: number) => {
-    const currentNodes = nodesRef.current;
+    const currentNodes = getGraphNodes();
     const selectedIds = getSelectedNodeIds(currentNodes);
     if (selectedIds.length === 0) return; // silent no-op
     commitGraphHistory();
     const nextNodes = offsetNodePositions(currentNodes, selectedIds, dx, dy);
-    nodesRef.current = nextNodes;
-    setNodes(nextNodes);
-  }, [commitGraphHistory, nodesRef, setNodes]);
+    setGraphNodes(nextNodes);
+  }, [commitGraphHistory]);
 
   const previousParamPageCore = useCallback(() => {
-    const plugins = getSelectedPluginNodes(nodesRef.current);
+    const plugins = getSelectedPluginNodes(getGraphNodes());
     if (plugins.length !== 1) return; // silent no-op
     pageChange(plugins[0].id, (plugins[0].data.currentPage ?? 0) - 1);
-  }, [nodesRef, pageChange]);
+  }, [pageChange]);
 
   const nextParamPageCore = useCallback(() => {
-    const plugins = getSelectedPluginNodes(nodesRef.current);
+    const plugins = getSelectedPluginNodes(getGraphNodes());
     if (plugins.length !== 1) return; // silent no-op
     pageChange(plugins[0].id, (plugins[0].data.currentPage ?? 0) + 1);
-  }, [nodesRef, pageChange]);
+  }, [pageChange]);
 
   const renameSelectionCore = useCallback(() => {
-    const targets = getSelectedCopyableNodes(nodesRef.current);
+    const targets = getSelectedCopyableNodes(getGraphNodes());
     if (targets.length !== 1) return; // silent no-op
     window.dispatchEvent(
       new CustomEvent<GraphRenameSelectedEventDetail>(GRAPH_RENAME_SELECTED_EVENT, {
         detail: { nodeId: targets[0].id },
       }),
     );
-  }, [nodesRef]);
+  }, []);
 
   const addIoNodeAtAnchorCore = useCallback(async (kind: "input" | "output") => {
     const anchor = viewportCenterAnchor();

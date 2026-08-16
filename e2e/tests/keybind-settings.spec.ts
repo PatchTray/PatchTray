@@ -794,6 +794,36 @@ async function bootWithGraph(page: Page, keybindings: Record<string, PersistedKe
 
 const node = (page: Page, id: string) => page.locator(`.react-flow__node[data-id="${id}"]`);
 
+/**
+ * Return a point whose hit target is the actual React Flow pane. The graph's
+ * node cards are intentionally large at edit zoom, so a fixed pane-relative
+ * coordinate can land inside a node and open its menu instead of the pane
+ * menu. Keeping the hit-test here also makes this assertion resilient to
+ * viewport/layout changes while preserving the real pointer path.
+ */
+async function emptyPanePoint(page: Page) {
+  const pane = page.locator(".react-flow__pane");
+  await pane.waitFor({ state: "visible" });
+  return pane.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    const candidates: Array<[number, number]> = [
+      [8, 8],
+      [Math.max(8, rect.width - 8), 8],
+      [8, Math.max(8, rect.height - 8)],
+      [Math.max(8, rect.width - 8), Math.max(8, rect.height - 8)],
+      [rect.width * 0.05, rect.height * 0.5],
+      [rect.width * 0.95, rect.height * 0.5],
+      [rect.width * 0.5, rect.height * 0.05],
+      [rect.width * 0.5, rect.height * 0.95],
+    ];
+    const point = candidates.find(([x, y]) =>
+      document.elementFromPoint(rect.left + x, rect.top + y) === element,
+    );
+    if (!point) throw new Error("unable to find an unobstructed React Flow pane point");
+    return { x: point[0], y: point[1] };
+  });
+}
+
 /** Select a node via its body (not the label button, so focus stays off it). */
 async function selectNode(page: Page, id: string) {
   const target = node(page, id);
@@ -849,7 +879,7 @@ test("a rebound command updates the graph runtime and the context-menu hint", as
 
   // The pane menu hint reflects the changed binding (item says "hide minimap"
   // now that the minimap is on, but its shortcut must be the rebound one).
-  await page.locator(".react-flow__pane").click({ button: "right", position: { x: 400, y: 560 } });
+  await page.locator(".react-flow__pane").click({ button: "right", position: await emptyPanePoint(page) });
   const minimapItem = page.locator(".te-menu-enter").getByRole("button", { name: /minimap/i });
   await expect(minimapItem).toBeVisible();
   await expect(minimapItem).toContainText(/ctrl\+shift\+m/i);

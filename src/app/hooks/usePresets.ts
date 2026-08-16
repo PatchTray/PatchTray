@@ -15,8 +15,18 @@ import type { ToastOptions } from "../../components/AppToast";
 import type { IpcErrorInfo } from "../../audio/deviceCatalog";
 import { FREE_TIER_PRESET_UPSELL_MESSAGE } from "../../constants";
 import { meterStore } from "../../stores/meterStore";
+import {
+  getGraphSnapshot,
+  setGraphState,
+} from "../../stores/graphStore";
 import { getPluginParamCatalogParams } from "../../stores/pluginParamCatalogStore";
-import type { AppSettings, DeviceAffinity, PatchNodeData } from "../../types";
+import type {
+  AppSettings,
+  DeviceAffinity,
+  MidiControlBindingRecord,
+  MidiControlIssue,
+  PatchNodeData,
+} from "../../types";
 import { MAX_PARAM_PAGES } from "../../types";
 import {
   graphToFlow,
@@ -66,6 +76,8 @@ type PresetMigrationState = {
 type PresetCanvasSnapshot = {
   nodes: Node<PatchNodeData>[];
   edges: Edge[];
+  midiControlBindings: MidiControlBindingRecord[];
+  midiControlRootIssue?: MidiControlIssue;
   selectedPreset: string;
   baselineFingerprint: string | null;
   paramsDirty: boolean;
@@ -79,6 +91,8 @@ type ActivePresetLoad = {
   previewGraph?: string;
   restoredNodes?: Node<PatchNodeData>[];
   restoredEdges?: Edge[];
+  restoredMidiControlBindings?: MidiControlBindingRecord[];
+  restoredMidiControlRootIssue?: MidiControlIssue;
   migrationReport?: PresetMigrationState;
 };
 
@@ -100,14 +114,12 @@ function manualParamIdsForNode(node: Node<PatchNodeData>): number[] {
 type UsePresetsOptions = PresetDirtyRefs & {
   engineRunning: boolean;
   isProActive: boolean;
-  nodes: Node<PatchNodeData>[];
-  edges: Edge[];
-  nodesRef: MutableRefObject<Node<PatchNodeData>[]>;
-  edgesRef: MutableRefObject<Edge[]>;
   settingsRef: MutableRefObject<AppSettings>;
   presetLoadInProgressRef: MutableRefObject<number>;
-  setNodes: Dispatch<SetStateAction<Node<PatchNodeData>[]>>;
-  setEdges: Dispatch<SetStateAction<Edge[]>>;
+  midiControlBindings: MidiControlBindingRecord[];
+  midiControlRootIssue?: MidiControlIssue;
+  setMidiControlBindings: Dispatch<SetStateAction<MidiControlBindingRecord[]>>;
+  setMidiControlRootIssue: Dispatch<SetStateAction<MidiControlIssue | undefined>>;
   currentDeviceAffinity: DeviceAffinity | undefined;
   prepareLoadedNodes: (nodes: Node<PatchNodeData>[]) => Node<PatchNodeData>[];
   recordPresetSessionApplied: (
@@ -132,14 +144,12 @@ type UsePresetsOptions = PresetDirtyRefs & {
 export function usePresets({
   engineRunning,
   isProActive,
-  nodes,
-  edges,
-  nodesRef,
-  edgesRef,
   settingsRef,
   presetLoadInProgressRef,
-  setNodes,
-  setEdges,
+  midiControlBindings,
+  midiControlRootIssue,
+  setMidiControlBindings,
+  setMidiControlRootIssue,
   currentDeviceAffinity,
   prepareLoadedNodes,
   recordPresetSessionApplied,
@@ -178,7 +188,13 @@ export function usePresets({
   const migrationReportRef = useRef<PresetMigrationState>(null);
 
   useEffect(() => {
-    baselineFingerprintRef.current ??= presetFingerprint(nodes, edges, currentDeviceAffinity);
+    const { nodes, edges } = getGraphSnapshot();
+    baselineFingerprintRef.current ??= presetFingerprint(
+      nodes,
+      edges,
+      currentDeviceAffinity,
+      midiControlBindings,
+    );
     // This intentionally captures only the initial canvas.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -208,29 +224,29 @@ export function usePresets({
     transition.previewGraph = graph;
     transition.restoredNodes = restoredNodes;
     transition.restoredEdges = restored.edges;
+    transition.restoredMidiControlBindings = restored.midiControlBindings;
+    transition.restoredMidiControlRootIssue = restored.midiControlRootIssue;
     transition.migrationReport = migrationReport;
     migrationReportRef.current = migrationReport;
-    nodesRef.current = restoredNodes;
-    edgesRef.current = restored.edges;
+    setMidiControlBindings(restored.midiControlBindings);
+    setMidiControlRootIssue(restored.midiControlRootIssue);
     baselineFingerprintRef.current = presetFingerprint(
       restoredNodes,
       restored.edges,
       currentDeviceAffinity,
+      restored.midiControlBindings,
     );
     paramsDirtyRef.current = false;
-    setNodes(restoredNodes);
-    setEdges(restored.edges);
+    setGraphState({ nodes: restoredNodes, edges: restored.edges });
     // Frame and history-reset the selected canvas now, not after plug-in load.
     setPresetLoadedEpoch((epoch) => epoch + 1);
   }, [
     baselineFingerprintRef,
     currentDeviceAffinity,
-    edgesRef,
-    nodesRef,
     paramsDirtyRef,
     prepareLoadedNodes,
-    setEdges,
-    setNodes,
+    setMidiControlBindings,
+    setMidiControlRootIssue,
   ]);
 
   handlePresetPreviewRef.current = (preview) => {
@@ -271,14 +287,19 @@ export function usePresets({
   }, []);
 
   const isPresetDirty = useCallback(() =>
-    paramsDirtyRef.current ||
-    (
-      baselineFingerprintRef.current !== null &&
-      presetFingerprint(nodes, edges, currentDeviceAffinity) !== baselineFingerprintRef.current
-    ),
-  [baselineFingerprintRef, currentDeviceAffinity, edges, nodes, paramsDirtyRef]);
+    {
+      const { nodes, edges } = getGraphSnapshot();
+      return midiControlRootIssue !== undefined ||
+        paramsDirtyRef.current ||
+        (
+          baselineFingerprintRef.current !== null &&
+          presetFingerprint(nodes, edges, currentDeviceAffinity, midiControlBindings) !== baselineFingerprintRef.current
+        );
+    },
+  [baselineFingerprintRef, currentDeviceAffinity, midiControlBindings, midiControlRootIssue, paramsDirtyRef]);
 
   const clearCanvasToBlank = useCallback(() => {
+    const { nodes } = getGraphSnapshot();
     activePresetLoadRef.current = null;
     // A blank canvas must not carry over per-node request knowledge; restored
     // nodes with reused IDs would otherwise skip metadata requests.
@@ -308,11 +329,10 @@ export function usePresets({
       ...keepFirst("input", { x: 50, y: 180 }),
       ...keepFirst("output", { x: 820, y: 180 }),
     ];
-    nodesRef.current = blankNodes;
-    edgesRef.current = [];
-    setNodes(blankNodes);
-    setEdges([]);
-    baselineFingerprintRef.current = presetFingerprint(blankNodes, [], currentDeviceAffinity);
+    setGraphState({ nodes: blankNodes, edges: [] });
+    setMidiControlBindings([]);
+    setMidiControlRootIssue(undefined);
+    baselineFingerprintRef.current = presetFingerprint(blankNodes, [], currentDeviceAffinity, []);
     paramsDirtyRef.current = false;
     // Blank/new preset state must not inherit the previous preset's migration warning.
     migrationReportRef.current = null;
@@ -320,12 +340,9 @@ export function usePresets({
   }, [
     baselineFingerprintRef,
     currentDeviceAffinity,
-    edgesRef,
-    nodes,
-    nodesRef,
     paramsDirtyRef,
-    setEdges,
-    setNodes,
+    setMidiControlBindings,
+    setMidiControlRootIssue,
   ]);
 
   const applyLoadedPreset = useCallback(async (name: string, previousSelectedPreset: string) => {
@@ -345,14 +362,19 @@ export function usePresets({
       name,
       // Rapid selections share the last non-preview rollback point. A stale
       // failed load can therefore never restore another provisional canvas.
-      rollback: precedingTransition?.rollback ?? {
-        nodes: nodesRef.current,
-        edges: edgesRef.current,
-        selectedPreset: previousSelectedPreset,
-        baselineFingerprint: baselineFingerprintRef.current,
-        paramsDirty: paramsDirtyRef.current,
-        migrationReport: migrationReportRef.current,
-      },
+      rollback: precedingTransition?.rollback ?? (() => {
+        const { nodes, edges } = getGraphSnapshot();
+        return {
+          nodes,
+          edges,
+          midiControlBindings,
+          midiControlRootIssue,
+          selectedPreset: previousSelectedPreset,
+          baselineFingerprint: baselineFingerprintRef.current,
+          paramsDirty: paramsDirtyRef.current,
+          migrationReport: migrationReportRef.current,
+        };
+      })(),
     };
     activePresetLoadRef.current = transition;
     presetLoadInProgressRef.current += 1;
@@ -450,14 +472,13 @@ export function usePresets({
           ? [{ nodeId: node.id, hydrateParamIds: manualParamIdsForNode(node) }]
           : [],
       ));
-      nodesRef.current = rollback.nodes;
-      edgesRef.current = rollback.edges;
       migrationReportRef.current = rollback.migrationReport;
       baselineFingerprintRef.current = rollback.baselineFingerprint;
       paramsDirtyRef.current = rollback.paramsDirty;
       setSelectedPreset(rollback.selectedPreset);
-      setNodes(rollback.nodes);
-      setEdges(rollback.edges);
+      setGraphState({ nodes: rollback.nodes, edges: rollback.edges });
+      setMidiControlBindings(rollback.midiControlBindings);
+      setMidiControlRootIssue(rollback.midiControlRootIssue);
       setPresetLoadedEpoch((epoch) => epoch + 1);
       suppressParamDirtyRef.current = false;
       activePresetLoadRef.current = null;
@@ -476,16 +497,16 @@ export function usePresets({
     baselineFingerprintRef,
     beginPresetSessionTransition,
     currentDeviceAffinity,
-    edgesRef,
     installPresetGraph,
-    nodesRef,
+    midiControlBindings,
+    midiControlRootIssue,
     onPluginApplyError,
     paramsDirtyRef,
     presetLoadInProgressRef,
     recordPresetSessionApplied,
     requestSessionSync,
-    setEdges,
-    setNodes,
+    setMidiControlBindings,
+    setMidiControlRootIssue,
     showToast,
     suppressParamDirtyRef,
     suppressParamDirtyTimeoutRef,
@@ -575,7 +596,15 @@ export function usePresets({
     }
 
     await flushPendingParams();
-    const uiGraph = serializeGraph(nodes, edges, currentDeviceAffinity);
+    // Snapshot semantics: every artifact in this save attempt is derived from
+    // one atomic graph captured after pending parameter writes are flushed.
+    const saveSnapshot = getGraphSnapshot();
+    const uiGraph = serializeGraph(
+      saveSnapshot.nodes,
+      saveSnapshot.edges,
+      currentDeviceAffinity,
+      midiControlBindings,
+    );
     let settled = false;
     let resolveSaved!: (value: { ok: boolean; name: string; error?: string }) => void;
     let rejectSaved!: (error: Error) => void;
@@ -599,7 +628,7 @@ export function usePresets({
     });
 
     try {
-      const unavailableNodeIds = nodes
+      const unavailableNodeIds = saveSnapshot.nodes
         .filter((node) => node.data.type === "plugin" && node.data.pluginLoadFailure != null)
         .map((node) => node.id);
       await invoke("save_preset", {
@@ -620,8 +649,14 @@ export function usePresets({
 
     await refreshPresets();
     setSelectedPreset(name);
-    baselineFingerprintRef.current = presetFingerprint(nodes, edges, currentDeviceAffinity);
+    baselineFingerprintRef.current = presetFingerprint(
+      saveSnapshot.nodes,
+      saveSnapshot.edges,
+      currentDeviceAffinity,
+      midiControlBindings,
+    );
     paramsDirtyRef.current = false;
+    setMidiControlRootIssue(undefined);
     // The clamped layout is now persisted; drop the migration report so the
     // next save attempt is not re-confirmed.
     migrationReportRef.current = null;
@@ -631,10 +666,9 @@ export function usePresets({
   }, [
     baselineFingerprintRef,
     currentDeviceAffinity,
-    edges,
     flushPendingParams,
     isProActive,
-    nodes,
+    midiControlBindings,
     notifyPresetSaved,
     paramsDirtyRef,
     presets,
@@ -643,6 +677,7 @@ export function usePresets({
     showDialogConfirm,
     showDialogPrompt,
     showToast,
+    setMidiControlRootIssue,
   ]);
 
   const runPresetCommand = useCallback((command: () => Promise<unknown>) => {
@@ -670,11 +705,13 @@ export function usePresets({
     });
   }, [isProActive, openLicenseSettings, presets.length, runPresetCommand, savePresetFlow, showDialogAlert]);
 
-  const guardUnsavedChanges = useCallback(async (): Promise<boolean> => {
+  const guardUnsavedChanges = useCallback(async (
+    pendingAction: "switching" | "closing" = "switching",
+  ): Promise<boolean> => {
     if (!isPresetDirty()) return true;
     const choice = await showDialogChoice({
       title: "system // unsaved changes",
-      message: "the current preset has unsaved changes. save before switching?",
+      message: `the current preset has unsaved changes. save before ${pendingAction}?`,
       confirmLabel: "save",
       secondaryLabel: "discard",
       cancelLabel: "cancel",
@@ -746,5 +783,6 @@ export function usePresets({
     renamePreset,
     deletePreset,
     clearCanvasToBlank,
+    guardUnsavedChanges,
   };
 }

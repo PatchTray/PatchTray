@@ -4,6 +4,7 @@
 #include <juce_core/juce_core.h>
 
 #include <algorithm>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -84,50 +85,194 @@ void MidiDeviceRegistry::close_input(Entry& entry) {
 
 void MidiDeviceRegistry::set_required_sources(
     const std::vector<MidiSourceRequest>& requests) {
-    std::unordered_map<std::string, MidiSourceRequest> requested;
+    std::lock_guard lock(mutex_);
+    route_requests_.clear();
+    route_requests_.reserve(requests.size());
     for (const auto& request : requests) {
-        auto [iterator, inserted] = requested.emplace(request.identifier, request);
-        if (!inserted) {
-            auto& node_ids = iterator->second.node_ids;
-            node_ids.insert(node_ids.end(), request.node_ids.begin(),
-                            request.node_ids.end());
+        const auto existing = std::find_if(
+            route_requests_.begin(), route_requests_.end(),
+            [&request](const auto& value) {
+                return value.identifier == request.identifier;
+            });
+        if (existing == route_requests_.end()) {
+            route_requests_.push_back(request);
+        } else {
+            existing->node_ids.insert(existing->node_ids.end(),
+                                      request.node_ids.begin(),
+                                      request.node_ids.end());
+            if (existing->name.empty()) existing->name = request.name;
         }
     }
 
-    bool requirements_changed = false;
-    {
-        std::lock_guard lock(mutex_);
-        for (auto iterator = entries_.begin(); iterator != entries_.end();) {
-            if (!requested.contains(iterator->first)) {
-                close_input(iterator->second);
-                iterator->second.handle->set_state(MidiSourceState::Missing,
-                                                   "not_required");
-                iterator = entries_.erase(iterator);
-                requirements_changed = true;
+    std::unordered_set<std::string> route_identifiers;
+    for (const auto& request : route_requests_) {
+        if (!request.identifier.empty()) {
+            route_identifiers.insert(request.identifier);
+        }
+    }
+    if (route_identifiers.size() > safety_limits::kMidiControlSources) {
+        throw std::runtime_error("MIDI source union limit exceeded");
+    }
+
+    const auto union_size = [this] {
+        std::unordered_set<std::string> identifiers;
+        for (const auto* subset : {&route_requests_, &control_requests_,
+                                   &learn_requests_}) {
+            for (const auto& request : *subset) {
+                if (!request.identifier.empty()) {
+                    identifiers.insert(request.identifier);
+                }
+            }
+        }
+        return identifiers.size();
+    };
+    // Graph routing is authoritative and must never be altered by host
+    // controls. A graph change that consumes the remaining capacity releases
+    // temporary learn sources first, then makes bindings explicitly inert;
+    // MidiControlEngine reports/retries the rejected auxiliary set.
+    bool auxiliary_dropped = false;
+    if (union_size() > safety_limits::kMidiControlSources) {
+        auxiliary_dropped = auxiliary_dropped || !learn_requests_.empty();
+        learn_requests_.clear();
+    }
+    if (union_size() > safety_limits::kMidiControlSources) {
+        auxiliary_dropped = auxiliary_dropped || !control_requests_.empty();
+        control_requests_.clear();
+    }
+    if (auxiliary_dropped) ++auxiliary_drop_revision_;
+    reconcile_requirements_locked();
+    refresh_locked(true);
+}
+
+bool MidiDeviceRegistry::set_auxiliary_requirements_locked(
+    std::vector<MidiSourceRequest>& subset,
+    const std::vector<MidiSourceRequest>& requests) {
+    const bool unchanged = subset.size() == requests.size() &&
+        std::equal(subset.begin(), subset.end(), requests.begin(),
+                   [](const auto& lhs, const auto& rhs) {
+                       return lhs.identifier == rhs.identifier &&
+                              lhs.name == rhs.name &&
+                              lhs.node_ids == rhs.node_ids;
+                   });
+    if (unchanged) return true;
+    std::unordered_set<std::string> identifiers;
+    const auto append = [&identifiers](
+                            const std::vector<MidiSourceRequest>& values) {
+        for (const auto& request : values) {
+            if (request.identifier.empty() ||
+                request.identifier.size() >
+                    safety_limits::kMidiIdentifierBytes) {
+                return false;
+            }
+            identifiers.insert(request.identifier);
+        }
+        return true;
+    };
+    if (!append(route_requests_)) return false;
+    if (&subset != &control_requests_ && !append(control_requests_)) {
+        return false;
+    }
+    if (&subset != &learn_requests_ && !append(learn_requests_)) {
+        return false;
+    }
+    if (!append(requests) ||
+        identifiers.size() > safety_limits::kMidiControlSources) {
+        return false;
+    }
+    subset = requests;
+    reconcile_requirements_locked();
+    refresh_locked(true);
+    return true;
+}
+
+bool MidiDeviceRegistry::set_control_required_sources(
+    const std::vector<MidiSourceRequest>& requests) {
+    std::lock_guard lock(mutex_);
+    return set_auxiliary_requirements_locked(control_requests_, requests);
+}
+
+bool MidiDeviceRegistry::set_learn_required_sources(
+    const std::vector<MidiSourceRequest>& requests) {
+    std::lock_guard lock(mutex_);
+    return set_auxiliary_requirements_locked(learn_requests_, requests);
+}
+
+void MidiDeviceRegistry::clear_control_required_sources() {
+    std::lock_guard lock(mutex_);
+    control_requests_.clear();
+    reconcile_requirements_locked();
+}
+
+void MidiDeviceRegistry::clear_learn_required_sources() {
+    std::lock_guard lock(mutex_);
+    learn_requests_.clear();
+    reconcile_requirements_locked();
+}
+
+void MidiDeviceRegistry::reconcile_requirements_locked() {
+    struct UnionRequest {
+        std::string name;
+        std::vector<std::string> node_ids;
+        bool route{};
+        bool binding{};
+        bool learn{};
+    };
+    std::unordered_map<std::string, UnionRequest> requested;
+    const auto append = [&requested](
+                            const std::vector<MidiSourceRequest>& values,
+                            int reason) {
+        for (const auto& request : values) {
+            if (request.identifier.empty()) continue;
+            auto& merged = requested[request.identifier];
+            if (merged.name.empty() && !request.name.empty()) {
+                merged.name = request.name;
+            }
+            if (reason == 0) {
+                merged.route = true;
+                merged.node_ids.insert(merged.node_ids.end(),
+                                       request.node_ids.begin(),
+                                       request.node_ids.end());
+            } else if (reason == 1) {
+                merged.binding = true;
             } else {
-                ++iterator;
+                merged.learn = true;
             }
         }
+    };
+    append(route_requests_, 0);
+    append(control_requests_, 1);
+    append(learn_requests_, 2);
 
-        for (auto& [identifier, request] : requested) {
-            auto iterator = entries_.find(identifier);
-            if (iterator == entries_.end()) {
-                Entry entry;
-                entry.handle = std::make_shared<MidiSourceHandle>(identifier);
-                entry.requested_name = request.name;
-                entry.node_ids = std::move(request.node_ids);
-                entries_.emplace(identifier, std::move(entry));
-                requirements_changed = true;
-                continue;
-            }
-            if (iterator->second.requested_name != request.name) {
-                requirements_changed = true;
-                iterator->second.requested_name = request.name;
-            }
-            iterator->second.node_ids = std::move(request.node_ids);
+    for (auto iterator = entries_.begin(); iterator != entries_.end();) {
+        if (!requested.contains(iterator->first)) {
+            close_input(iterator->second);
+            iterator->second.handle->set_control_tap_armed(false);
+            iterator->second.handle->set_routing_armed(false);
+            iterator->second.handle->set_state(MidiSourceState::Missing,
+                                               "not_required");
+            iterator = entries_.erase(iterator);
+        } else {
+            ++iterator;
         }
+    }
 
-        refresh_locked(requirements_changed);
+    for (auto& [identifier, request] : requested) {
+        auto iterator = entries_.find(identifier);
+        if (iterator == entries_.end()) {
+            Entry entry;
+            entry.handle = std::make_shared<MidiSourceHandle>(identifier,
+                                                              request.route);
+            iterator = entries_.emplace(identifier, std::move(entry)).first;
+        }
+        auto& entry = iterator->second;
+        entry.requested_name = request.name;
+        entry.node_ids = std::move(request.node_ids);
+        entry.route_required = request.route;
+        entry.binding_required = request.binding;
+        entry.learn_required = request.learn;
+        entry.handle->set_routing_armed(entry.route_required);
+        entry.handle->set_control_tap_armed(
+            entry.binding_required || entry.learn_required);
     }
 }
 
@@ -214,9 +359,14 @@ void MidiDeviceRegistry::close_all() {
     std::lock_guard lock(mutex_);
     for (auto& [_, entry] : entries_) {
         close_input(entry);
+        entry.handle->set_control_tap_armed(false);
+        entry.handle->set_routing_armed(false);
         entry.handle->set_state(MidiSourceState::Missing, "engine_stopped");
     }
     entries_.clear();
+    route_requests_.clear();
+    control_requests_.clear();
+    learn_requests_.clear();
 }
 
 std::shared_ptr<MidiSourceHandle> MidiDeviceRegistry::source_for(
@@ -228,11 +378,7 @@ std::shared_ptr<MidiSourceHandle> MidiDeviceRegistry::source_for(
 
 std::vector<MidiSourceRequest> MidiDeviceRegistry::required_sources() const {
     std::lock_guard lock(mutex_);
-    std::vector<MidiSourceRequest> result;
-    result.reserve(entries_.size());
-    for (const auto& [identifier, entry] : entries_) {
-        result.push_back({identifier, entry.requested_name, entry.node_ids});
-    }
+    auto result = route_requests_;
     std::sort(result.begin(), result.end(), [](const auto& lhs, const auto& rhs) {
         return lhs.identifier < rhs.identifier;
     });
@@ -247,6 +393,38 @@ bool MidiDeviceRegistry::has_required_sources() const {
 std::uint64_t MidiDeviceRegistry::catalog_revision() const {
     std::lock_guard lock(mutex_);
     return catalog_revision_;
+}
+
+std::uint64_t MidiDeviceRegistry::auxiliary_drop_revision() const {
+    std::lock_guard lock(mutex_);
+    return auxiliary_drop_revision_;
+}
+
+std::vector<MidiInputDescriptor> MidiDeviceRegistry::catalog_inputs() const {
+    std::lock_guard lock(mutex_);
+    return catalog_;
+}
+
+std::vector<MidiControlSource> MidiDeviceRegistry::control_sources() const {
+    std::lock_guard lock(mutex_);
+    std::vector<MidiControlSource> result;
+    result.reserve(entries_.size());
+    for (const auto& [identifier, entry] : entries_) {
+        if (!entry.binding_required && !entry.learn_required) continue;
+        result.push_back({identifier, entry.requested_name, entry.handle,
+                          entry.binding_required, entry.learn_required});
+    }
+    std::sort(result.begin(), result.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.identifier < rhs.identifier;
+    });
+    return result;
+}
+
+void MidiDeviceRegistry::discard_control_taps() {
+    std::lock_guard lock(mutex_);
+    for (auto& [_, entry] : entries_) {
+        entry.handle->reset_control_tap();
+    }
 }
 
 std::string MidiDeviceRegistry::catalog_json() const {
@@ -291,6 +469,11 @@ std::string MidiDeviceRegistry::source_states_json() const {
         juce::Array<juce::var> node_ids;
         for (const auto& node_id : entry.node_ids) node_ids.add(jstr(node_id));
         value->setProperty("node_ids", node_ids);
+        juce::Array<juce::var> reasons;
+        if (entry.route_required) reasons.add("graph_route");
+        if (entry.binding_required) reasons.add("enabled_binding");
+        if (entry.learn_required) reasons.add("active_learn");
+        value->setProperty("reference_reasons", reasons);
         sources.add(std::move(item));
     }
     object->setProperty("sources", sources);
@@ -326,6 +509,9 @@ std::string MidiDeviceRegistry::activity_json() {
                            static_cast<juce::int64>(overflow_count));
         value->setProperty("sysex_drop_count",
                            static_cast<juce::int64>(entry.handle->sysex_drop_count()));
+        value->setProperty(
+            "control_tap_overflow_count",
+            static_cast<juce::int64>(entry.handle->control_overflow_count()));
         const auto last_event_ns = entry.handle->last_event_ns();
         value->setProperty(
             "last_event_age_ms",

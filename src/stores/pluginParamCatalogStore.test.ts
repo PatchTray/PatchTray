@@ -68,6 +68,8 @@ test("metadata clones only targeted descriptors and cannot revert a user move", 
     id: 1,
     widgetType: "Dropdown",
     discreteOptions: ["off", "on"],
+    plainMinimum: "0",
+    plainMaximum: "500",
     isHydrated: true,
     valueSeed: { normalized: 0.5, plain: "on" },
   }]);
@@ -75,6 +77,8 @@ test("metadata clones only targeted descriptors and cannot revert a user move", 
   assert.deepEqual(result, { accepted: true, knownIds: [1] });
   const after = catalogs.getPluginParamCatalogState("node");
   assert.notEqual(after.byId.get(1), before.byId.get(1));
+  assert.equal(after.byId.get(1)?.plainMinimum, "0");
+  assert.equal(after.byId.get(1)?.plainMaximum, "500");
   assert.equal(after.byId.get(2), untouched);
   assert.equal(parameterStore.getSnapshot("node:1"), 0.9);
   assert.equal(parameterStore.getPlainSnapshot("node:1"), "");

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Minus, Square, X } from "lucide-react";
 
 import appIcon from "../../src-tauri/icons/32x32.png";
@@ -23,7 +24,8 @@ type HeaderProps = {
   onClose: () => void;
 };
 
-export function Header({
+/** Memoized to stay out of node-drag rerenders; see the note on `Sidebar`. */
+export const Header = memo(function Header({
   isProActive,
   presets,
   selectedPreset,
@@ -48,8 +50,8 @@ export function Header({
       <div className="flex items-center gap-4">
         <div className="flex items-center gap-2">
           <img src={appIcon} className="h-5 w-5 object-contain" alt="" />
-          <span className="font-sans text-xs font-semibold tracking-tight text-[#f5f5f5] lowercase">patchtray</span>
-          <span className={`font-mono text-[9px] tracking-normal lowercase border px-1.5 py-0.5 ${
+          <span className="font-sans text-label font-semibold tracking-tight text-[#f5f5f5] lowercase">patchtray</span>
+          <span className={`font-mono text-tiny tracking-normal lowercase border px-1.5 py-0.5 ${
             isProActive
               ? "text-[#ff6600] border-[#ff6600]/30"
               : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
@@ -64,7 +66,7 @@ export function Header({
           <select
             value={selectedPreset}
             onChange={(e) => { onPresetChange(e.target.value); }}
-            className="h-7 bg-[#0f0e12] font-sans text-xs tracking-tight lowercase text-[#f5f5f5] border border-[#e5e5e5]/15 px-2 py-1 outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] cursor-pointer hover:border-[#e5e5e5]/30 transition-colors"
+            className="h-7 bg-[#0f0e12] font-sans text-label tracking-tight lowercase text-[#f5f5f5] border border-[#e5e5e5]/15 px-2 py-1 outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] cursor-pointer hover:border-[#e5e5e5]/30 transition-colors"
           >
             <option value="">no preset</option>
             {presets.map((preset) => <option key={preset} value={preset}>{preset.toLowerCase()}</option>)}
@@ -73,7 +75,7 @@ export function Header({
           <button
             onClick={onLoadPreset}
             disabled={!selectedPreset}
-            className="h-7 px-2 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+            className="h-7 px-2 font-mono text-label tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="Load Preset"
           >
             [ load ]
@@ -85,7 +87,7 @@ export function Header({
             <button
               onClick={onSavePreset}
               data-tour="save-preset"
-              className="px-2 font-mono text-[10px] tracking-normal lowercase text-[#b2b2b2] hover:text-[#f5f5f5] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] focus-visible:ring-inset"
+              className="px-2 font-mono text-label tracking-normal lowercase text-[#b2b2b2] hover:text-[#f5f5f5] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] focus-visible:ring-inset"
               title="Save Preset"
             >
               [ save ]
@@ -110,7 +112,7 @@ export function Header({
               aria-haspopup="menu"
               aria-expanded={saveMenuOpen}
               aria-label="more save options"
-              className={`px-1.5 font-mono text-[9px] tracking-normal transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] focus-visible:ring-inset ${
+              className={`px-1.5 font-mono text-tiny tracking-normal transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] focus-visible:ring-inset ${
                 saveMenuOpen ? "text-[#ff6600]" : "text-[#b2b2b2] hover:text-[#f5f5f5]"
               }`}
               title="More save options"
@@ -122,7 +124,7 @@ export function Header({
           <button
             onClick={onRenamePreset}
             disabled={!selectedPreset}
-            className="h-7 px-2 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+            className="h-7 px-2 font-mono text-label tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="Rename Preset"
           >
             [ rename ]
@@ -131,7 +133,7 @@ export function Header({
           <button
             onClick={onDeletePreset}
             disabled={!selectedPreset}
-            className="h-7 px-2 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#ef4444] hover:border-[#ef4444]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+            className="h-7 px-2 font-mono text-label tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#ef4444] hover:border-[#ef4444]/30 disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="Delete Preset"
           >
             [ del ]
@@ -142,7 +144,7 @@ export function Header({
       <div className="flex items-center gap-3">
         <button
           onClick={onOpenSettings}
-          className="h-7 px-2.5 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#ff6600] hover:border-[#ff6600]/30 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+          className="h-7 px-2.5 font-mono text-label tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#ff6600] hover:border-[#ff6600]/30 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="ASIO Settings"
         >
           [ settings ]
@@ -150,7 +152,7 @@ export function Header({
 
         <button
           onClick={onMinimizeToTray}
-          className="h-7 px-2.5 font-mono text-[10px] tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+          className="h-7 px-2.5 font-mono text-label tracking-normal lowercase border border-[#e5e5e5]/15 text-[#b2b2b2] hover:text-[#f5f5f5] hover:border-[#e5e5e5]/30 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
           title="Minimize to Tray"
         >
           [ to tray ]
@@ -184,4 +186,4 @@ export function Header({
       </div>
     </header>
   );
-}
+});

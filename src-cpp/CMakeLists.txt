@@ -74,6 +74,8 @@ add_library(patchtray_engine STATIC
   src/engine/AudioEngineTelemetry.cpp
   src/engine/Diagnostics.cpp
   src/engine/MidiDeviceRegistry.cpp
+  src/engine/MidiControlEngine.cpp
+  src/engine/MidiControlRuntime.cpp
   src/engine/WindowsEndpointIdentity.cpp
   src/engine/WindowsRtBoost.cpp
   src/JsonUtils.cpp

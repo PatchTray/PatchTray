@@ -4,17 +4,19 @@ import type { Edge, Node } from "@xyflow/react";
 import { parseIpcError, type IpcErrorInfo } from "../../audio/deviceCatalog";
 import { resolveStartupSampleRate } from "../../audio/startupSampleRate";
 import type { ToastOptions } from "../../components/AppToast";
+import { getGraphSnapshot } from "../../stores/graphStore";
 import type {
   AppSettings,
   AudioDeviceConfig,
   DeviceAffinity,
   DeviceCapabilities,
+  MidiControlBindingRecord,
   PatchNodeData,
   SettingsUpdate,
   VoiceMeeterObservation,
 } from "../../types";
 import { DEFAULT_APP_SETTINGS } from "../../types";
-import { graphSignature, serializeGraph } from "../../utils/graphUtils";
+import { graphSignature, serializeGraphValue } from "../../utils/graphUtils";
 import { LatestOnlyTaskQueue } from "../latestOnlyTaskQueue";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
@@ -27,9 +29,8 @@ type UseAudioSessionSyncOptions = {
   voiceMeeterObservation: VoiceMeeterObservation | null;
   matchDeviceSampleRateOnStartup: boolean;
   setMatchDeviceSampleRateOnStartup: (value: boolean) => void;
-  nodesRef: MutableRefObject<Node<PatchNodeData>[]>;
-  edgesRef: MutableRefObject<Edge[]>;
   currentDeviceAffinityRef: MutableRefObject<DeviceAffinity | undefined>;
+  midiControlBindingsRef: MutableRefObject<MidiControlBindingRecord[]>;
   settingsRef: MutableRefObject<AppSettings>;
   /** Suppresses the normal graph debounce while load_preset owns the apply. */
   presetLoadInProgressRef: MutableRefObject<number>;
@@ -49,9 +50,8 @@ export function useAudioSessionSync({
   voiceMeeterObservation,
   matchDeviceSampleRateOnStartup,
   setMatchDeviceSampleRateOnStartup,
-  nodesRef,
-  edgesRef,
   currentDeviceAffinityRef,
+  midiControlBindingsRef,
   settingsRef,
   presetLoadInProgressRef,
   pluginQuarantineReady,
@@ -123,14 +123,15 @@ export function useAudioSessionSync({
           layout_fingerprint: layoutFingerprint,
         }
       : undefined;
+    const { nodes, edges } = getGraphSnapshot();
     lastAppliedSessionKeyRef.current = JSON.stringify({
       device: config,
       capabilityRevision: capabilities.capability_revision,
-      graph: graphSignature(nodesRef.current, edgesRef.current, affinity),
+      graph: graphSignature(nodes, edges, affinity),
       pluginRetryRevision,
     });
     settingsRef.current = { ...settingsRef.current, audio_device: config };
-  }, [edgesRef, nodesRef, pluginRetryRevision, settingsRef]);
+  }, [pluginRetryRevision, settingsRef]);
 
   /**
    * load_preset can commit the replacement graph as part of its backend
@@ -240,11 +241,13 @@ export function useAudioSessionSync({
       if (presetLoadInProgressRef.current > 0) return;
       if (isStartupApply) startupSampleRateMatchDoneRef.current = true;
 
-      const graphPayload: unknown = JSON.parse(serializeGraph(
-        nodesRef.current,
-        edgesRef.current,
+      const { nodes, edges } = getGraphSnapshot();
+      const graphPayload: unknown = serializeGraphValue(
+        nodes,
+        edges,
         currentDeviceAffinityRef.current,
-      ));
+        midiControlBindingsRef.current,
+      );
       const commitSuccessfulCandidate = async (candidate: AudioDeviceConfig) => {
         lastAppliedSessionKeyRef.current = appliedKeyFor(candidate);
         if (!isStartupApply || !mountedRef.current) return;

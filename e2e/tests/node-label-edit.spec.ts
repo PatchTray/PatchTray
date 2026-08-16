@@ -135,6 +135,11 @@ test("pressing and moving over the displayed label drags the node", async ({ pag
   const dy = 70;
   await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2);
   await page.mouse.down();
+  await expect(node).toHaveClass(/selected/);
+  expect(
+    await node.evaluate((element) => getComputedStyle(element).backfaceVisibility),
+    "a moved selection needs WebView compositor isolation to avoid stale paint trails",
+  ).toBe("hidden");
   await page.mouse.move(start.x + start.width / 2 + dx, start.y + start.height / 2 + dy, { steps: 12 });
   await page.mouse.up();
 

@@ -79,7 +79,7 @@ export function SetupIntro({ onComplete }: SetupIntroProps) {
 
   return (
     <div
-      className={`fixed inset-0 z-[200] flex h-screen w-screen flex-col overflow-hidden bg-[#0f0e12] font-sans text-[13px] leading-[1.4] text-[#e5e5e5] antialiased select-none ${
+      className={`fixed inset-0 z-[200] flex h-screen w-screen flex-col overflow-hidden bg-[#0f0e12] font-sans text-body leading-[1.4] text-[#e5e5e5] antialiased select-none ${
         exiting ? "te-backdrop-exit" : ""
       } ${playing ? "setup-intro-play" : "setup-intro-idle"}`}
       role="dialog"
@@ -88,7 +88,7 @@ export function SetupIntro({ onComplete }: SetupIntroProps) {
     >
       <div
         data-tauri-drag-region
-        className="z-20 flex h-8 w-full shrink-0 cursor-default items-center justify-between border-b border-[#b2b2b2]/10 px-3 font-mono text-[11px] text-[#b2b2b2]"
+        className="z-20 flex h-8 w-full shrink-0 cursor-default items-center justify-between border-b border-[#b2b2b2]/10 px-3 font-mono text-label text-[#b2b2b2]"
       >
         <div data-tauri-drag-region className="flex items-center gap-2">
           <svg
@@ -197,13 +197,13 @@ export function SetupIntro({ onComplete }: SetupIntroProps) {
               <span className="setup-intro-led-pulse absolute inline-flex h-full w-full bg-[#ff6600]/60" />
               <span className="relative inline-flex h-2 w-2 bg-[#ff6600]" />
             </span>
-            <h1 className="font-mono text-xl font-medium tracking-[0.2em] text-[#e5e5e5]">
+            <h1 className="font-mono text-display font-medium tracking-[0.2em] text-[#e5e5e5]">
               patchtray
             </h1>
           </div>
 
           <div
-            className="flex h-16 w-64 flex-col gap-0.5 overflow-hidden border border-[#b2b2b2]/20 bg-[#0a090d]/85 p-2 text-left font-mono text-[11px] text-[#b2b2b2]"
+            className="flex h-16 w-64 flex-col gap-0.5 overflow-hidden border border-[#b2b2b2]/20 bg-[#0a090d]/85 p-2 text-left font-mono text-label text-[#b2b2b2]"
             aria-hidden="true"
           >
             <div className="setup-intro-diag-1 opacity-0">loading settings.json...</div>
@@ -229,7 +229,7 @@ export function SetupIntro({ onComplete }: SetupIntroProps) {
               type="button"
               onClick={finish}
               disabled={!actionsReady || exiting}
-              className="font-mono text-xs lowercase tracking-normal text-[#ff6600] hover:text-[#ff8833] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 disabled:cursor-default"
+              className="font-mono text-label lowercase tracking-normal text-[#ff6600] hover:text-[#ff8833] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 disabled:cursor-default"
             >
               [ start configuration ]
             </button>
@@ -237,7 +237,7 @@ export function SetupIntro({ onComplete }: SetupIntroProps) {
         </div>
       </div>
 
-      <div className="z-20 flex h-8 w-full shrink-0 items-center justify-between border-t border-[#b2b2b2]/10 px-3 font-mono text-[10px] text-[#b2b2b2]/60">
+      <div className="z-20 flex h-8 w-full shrink-0 items-center justify-between border-t border-[#b2b2b2]/10 px-3 font-mono text-label text-[#b2b2b2]/60">
         <span>boot · first run</span>
         <div className="flex items-center gap-3">
           <span className="hidden sm:inline">esc / enter when ready</span>

@@ -4,6 +4,7 @@ import { isEditableContextTarget } from "../app/graphModel";
 import { useTutorial, type TutorialMachineState } from "./TutorialProvider";
 import type { TutorialSignal } from "./signals";
 import type { TutorialState } from "../types";
+import { getGraphSnapshot, useGraphStructureRevision } from "../stores/graphStore";
 
 export interface FlowInteraction {
   /** Mouse button(s) that pan the canvas — [2] = right button (left-drag is the marquee). */
@@ -16,8 +17,6 @@ export interface FlowInteraction {
 }
 
 export interface UseTutorialBridgeOptions {
-  nodes: Node<PatchNodeDataBridge>[];
-  edges: Edge[];
   /** Persisted tutorial state from settings (read-only here; bridge writes via persistTutorial). */
   tutorialSettings: TutorialState;
   /** Persist a partial or full tutorial patch through the parent settings pipeline. */
@@ -84,8 +83,6 @@ const LOCKED_FLOW_INTERACTION: FlowInteraction = {
 
 export function useTutorialBridge(opts: UseTutorialBridgeOptions) {
   const {
-    nodes,
-    edges,
     tutorialSettings,
     persistTutorial,
     portConfigOpen,
@@ -96,6 +93,7 @@ export function useTutorialBridge(opts: UseTutorialBridgeOptions) {
 
   const { state, dispatch } = useTutorial();
   const { status, step } = state;
+  const structureRevision = useGraphStructureRevision();
 
   // ─── Persistence on status transitions ───────────────────────────────
   // Avoid double-write on mount: only persist when the machine status/step
@@ -149,7 +147,7 @@ export function useTutorialBridge(opts: UseTutorialBridgeOptions) {
     if (status === "active" && step === 4) {
       // Arm: snapshot edge signature when first entering step 4.
       if (stepEnterEdgesRef.current === null) {
-        stepEnterEdgesRef.current = edgeSignature(edges);
+        stepEnterEdgesRef.current = edgeSignature(getGraphSnapshot().edges);
       }
     } else {
       // Disarm whenever we leave step 4.
@@ -161,6 +159,7 @@ export function useTutorialBridge(opts: UseTutorialBridgeOptions) {
   useEffect(() => {
     if (status !== "active" || step !== 4) return;
     if (stepEnterEdgesRef.current === null) return;
+    const { nodes, edges } = getGraphSnapshot();
     const sig = edgeSignature(edges);
     if (sig === stepEnterEdgesRef.current) return; // no mutation yet
     // Edges mutated while armed — evaluate the route predicate.
@@ -170,7 +169,7 @@ export function useTutorialBridge(opts: UseTutorialBridgeOptions) {
       // Re-arm to the new signature so a second route change won't re-fire.
       stepEnterEdgesRef.current = sig;
     }
-  }, [edges, nodes, status, step, dispatch]);
+  }, [dispatch, status, step, structureRevision]);
 
   // ─── Esc policy (dialog-first, then exit tutorial) ───────────────────
   useEffect(() => {

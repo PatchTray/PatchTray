@@ -24,6 +24,7 @@ import {
 } from "../utils/graphUtils";
 
 import { ParamWidget } from "./controls/ParamWidget";
+import { MidiLearnTarget } from "./MidiLearnTarget";
 import { useMidiActivityPulse } from "./useMidiActivityPulse";
 import { parameterStore } from "../stores/parameterStore";
 import { ioMeterStore, type IoMeterDirection, type IoMeterValue } from "../stores/ioMeterStore";
@@ -120,7 +121,7 @@ function DeviceChannelMeters({ direction, channels }: { direction: IoMeterDirect
 
   return <div className="flex flex-col gap-1" data-io-meters={direction}>
     {channels.map((channel) => <div key={channel} className="flex items-center gap-1">
-      <span className="w-5 font-mono text-[11px] text-[#777]">{channel + 1}</span>
+      <span className="w-5 font-mono text-label text-[#777]">{channel + 1}</span>
       <div className="h-1 flex-1 bg-[#1a1a1a] overflow-hidden">
         <div ref={(node) => { if (node) bars.current.set(channel, node); else bars.current.delete(channel); }}
           className="h-full bg-[#00ff66]" style={{ width: 0 }} data-io-meter-channel={channel} />
@@ -238,7 +239,7 @@ function EditableNodeLabel({
       <input
         ref={inputRef}
         autoFocus
-        className="nodrag h-[22px] w-full min-w-0 select-text border border-transparent bg-[#0f0e12] px-1 font-mono text-[14px] tracking-[0.08em] text-[#f5f5f5] outline-none focus:border-[#ff6600]"
+        className="nodrag h-[22px] w-full min-w-0 select-text border border-transparent bg-[#0f0e12] px-1 font-mono text-body tracking-[0.08em] text-[#f5f5f5] outline-none focus:border-[#ff6600]"
         value={draft}
         title={label}
         aria-label="node label"
@@ -278,7 +279,7 @@ function EditableNodeLabel({
   return (
     <button
       type="button"
-      className="w-full min-w-0 truncate bg-transparent p-0 text-left font-mono text-[14px] tracking-[0.08em] text-[#f5f5f5] decoration-[#ff6600]/60 underline-offset-[3px] transition-colors hover:text-white hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+      className="w-full min-w-0 truncate bg-transparent p-0 text-left font-mono text-body tracking-[0.08em] text-[#f5f5f5] decoration-[#ff6600]/60 underline-offset-[3px] transition-colors hover:text-white hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
       data-node-primary-focus
       title={`${label} - double-click to rename`}
       aria-label={`rename ${label}`}
@@ -467,6 +468,7 @@ function OverviewPatchNode({ id, data }: NodeProps<Node<PatchNodeData>>) {
       <button
         type="button"
         data-semantic-node-primary
+        data-midi-learn-safe-node-primary
         aria-controls={`semantic-node-inspector-${id}`}
         aria-expanded={inspectedNodeId === id}
         aria-label={`${accessibleNodeLabel(data, id)}. Activate to open the inspector, or press Enter to zoom in for editing.`}
@@ -643,7 +645,7 @@ function ParamSearchPopover({
           aria-controls={listboxId}
           aria-activedescendant={highlighted ? `${listboxId}-opt-${highlighted.id}` : undefined}
           aria-label="search parameters"
-          className="w-full bg-[#0f0e12] text-[#f5f5f5] font-mono text-[13px] tracking-[0.08em] px-2 py-1 rounded-none outline-none border border-transparent focus:border-[#ff6600]"
+          className="w-full bg-[#0f0e12] text-[#f5f5f5] font-mono text-body tracking-[0.08em] px-2 py-1 rounded-none outline-none border border-transparent focus:border-[#ff6600]"
           placeholder={
             totalCount > PARAM_POPOVER_SUGGESTION_LIMIT
               ? `search ${totalCount} parameters…`
@@ -677,7 +679,7 @@ function ParamSearchPopover({
         className="overflow-y-auto flex-1 flex flex-col pt-1"
       >
         {results.length === 0 ? (
-          <div className="px-3 py-2 text-[11px] text-[#b2b2b2] font-mono text-center lowercase">no matches</div>
+          <div className="px-3 py-2 text-label text-[#b2b2b2] font-mono text-center lowercase">no matches</div>
         ) : (
           results.map((param, index) => (
             <div
@@ -688,7 +690,7 @@ function ParamSearchPopover({
               data-highlighted={index === highlightIndex ? "true" : undefined}
               onMouseMove={() => { setHighlightIndex(index); }}
               onClick={() => { onPick(param); }}
-              className={`px-3 py-1.5 text-left text-[13px] font-mono transition-colors truncate flex-shrink-0 lowercase tracking-[0.08em] cursor-pointer ${
+              className={`px-3 py-1.5 text-left text-body font-mono transition-colors truncate flex-shrink-0 lowercase tracking-[0.08em] cursor-pointer ${
                 index === highlightIndex
                   ? "bg-[#ff6600]/10 text-[#f5f5f5]"
                   : "text-[#b2b2b2] hover:bg-[#ff6600]/10 hover:text-[#f5f5f5]"
@@ -762,7 +764,7 @@ function ParamDiscoveryBlock({
       role={presentation === "error" ? "alert" : "status"}
     >
       {presentation === "error" && (
-        <span className="flex items-center gap-2 font-mono text-[11px] lowercase tracking-[0.08em]">
+        <span className="flex items-center gap-2 font-mono text-label lowercase tracking-[0.08em]">
           <span className="text-[#ef4444]" title={error}>parameter discovery failed</span>
           <button
             type="button"
@@ -779,12 +781,12 @@ function ParamDiscoveryBlock({
         </span>
       )}
       {presentation === "empty" && (
-        <span className="font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]">
+        <span className="font-mono text-label lowercase tracking-[0.08em] text-[#b2b2b2]">
           no parameters discovered
         </span>
       )}
       {presentation === "idle" && (
-        <span className="font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]">
+        <span className="font-mono text-label lowercase tracking-[0.08em] text-[#b2b2b2]">
           no parameters yet
         </span>
       )}
@@ -806,7 +808,7 @@ function PluginLoadFailureBlock({
       role="alert"
       title={message}
     >
-      <span className="flex max-w-[320px] items-center gap-2 text-center font-mono text-[11px] lowercase tracking-[0.08em] text-[#ef4444]">
+      <span className="flex max-w-[320px] items-center gap-2 text-center font-mono text-label lowercase tracking-[0.08em] text-[#ef4444]">
         {status === "quarantined" ? "plugin quarantined — enable and retry from the node menu" : "plugin load failed — retry from the node menu"}
       </span>
     </div>
@@ -1040,7 +1042,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           <span className="h-2 w-2 rotate-45 border border-[#ff9f43] bg-[#0f0e12]" aria-hidden="true" />
           <EditableNodeLabel label={data.label} nodeId={id} selected={!!selected} commandRename onRename={(label) => data.onRename?.(id, label)} />
         </div>
-        <div className="flex flex-col gap-3 px-3 py-3 font-mono text-[11px]">
+        <div className="flex flex-col gap-3 px-3 py-3 font-mono text-label">
           <label className="nodrag flex flex-col gap-1 text-[#b2b2b2]">
             source
             <select
@@ -1050,7 +1052,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                 const input = inputs.find((candidate) => candidate.identifier === event.target.value);
                 if (input) data.onMidiBindingChange?.(id, input);
               }}
-              className="nowheel h-8 w-full border border-[#e5e5e5]/20 bg-[#0f0e12] px-2 text-[11px] text-[#f5f5f5] outline-none focus:border-[#ff6600]"
+              className="nowheel h-8 w-full border border-[#e5e5e5]/20 bg-[#0f0e12] px-2 text-label text-[#f5f5f5] outline-none focus:border-[#ff6600]"
             >
               {bound && !boundInCatalog && (
                 <option value={bound.identifier}>{bound.name} [ missing ]</option>
@@ -1153,21 +1155,21 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           {/* Body */}
           <div className="px-3 py-3 flex flex-col gap-3">
             <div>
-              <div className="font-mono text-[11px] text-[#b2b2b2] lowercase tracking-[0.1em]">source</div>
-              <div className="text-[13px] text-[#f5f5f5] font-medium truncate" title={driverName}>
+              <div className="font-mono text-label text-[#b2b2b2] lowercase tracking-[0.1em]">source</div>
+              <div className="text-body text-[#f5f5f5] font-medium truncate" title={driverName}>
                 {driverName}
               </div>
             </div>
             <div>
-              <div className="font-mono text-[11px] text-[#b2b2b2] lowercase tracking-[0.1em]">status</div>
-              <div className={`text-[13px] font-medium flex items-center gap-1 ${statusRunning ? "text-[#00ff66]" : sessionMuted ? "text-[#ff9f43]" : "text-[#b2b2b2]"}`}>
+              <div className="font-mono text-label text-[#b2b2b2] lowercase tracking-[0.1em]">status</div>
+              <div className={`text-body font-medium flex items-center gap-1 ${statusRunning ? "text-[#00ff66]" : sessionMuted ? "text-[#ff9f43]" : "text-[#b2b2b2]"}`}>
                 {statusLabel}
               </div>
             </div>
 
             <div className="border-t border-[#e5e5e5]/10 pt-3 mt-1">
-              <div className="font-mono text-[11px] text-[#b2b2b2] lowercase tracking-[0.1em] mb-1">output</div>
-              <div className="text-[13px] text-[#f5f5f5] font-mono relative">
+              <div className="font-mono text-label text-[#b2b2b2] lowercase tracking-[0.1em] mb-1">output</div>
+              <div className="text-body text-[#f5f5f5] font-mono relative">
                 {data.portType === "mono" ? "mono" : "stereo"}
                 {data.selectedChannels && data.selectedChannels.length > 0 && (
                   <span className="text-[#b2b2b2]"> · ch {data.selectedChannels.map((c) => c + 1).join("+")}</span>
@@ -1185,7 +1187,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
             </div>
             <DeviceChannelMeters direction="input" channels={data.selectedChannels ?? []} />
             {data.bindingError && (
-              <div role="alert" className="border-t border-[#ef4444]/30 pt-2 text-[11px] leading-4 text-[#ef4444]">
+              <div role="alert" className="border-t border-[#ef4444]/30 pt-2 text-label leading-4 text-[#ef4444]">
                 {data.bindingError.toLowerCase()}
               </div>
             )}
@@ -1216,21 +1218,21 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           {/* Body */}
           <div className="px-3 py-3 flex flex-col gap-3">
             <div>
-              <div className="font-mono text-[11px] text-[#b2b2b2] lowercase tracking-[0.1em]">destination</div>
-              <div className="text-[13px] text-[#f5f5f5] font-medium truncate" title={driverName}>
+              <div className="font-mono text-label text-[#b2b2b2] lowercase tracking-[0.1em]">destination</div>
+              <div className="text-body text-[#f5f5f5] font-medium truncate" title={driverName}>
                 {driverName}
               </div>
             </div>
             <div>
-              <div className="font-mono text-[11px] text-[#b2b2b2] lowercase tracking-[0.1em]">status</div>
-              <div className={`text-[13px] font-medium flex items-center gap-1 ${statusRunning ? "text-[#00ff66]" : sessionMuted ? "text-[#ff9f43]" : "text-[#b2b2b2]"}`}>
+              <div className="font-mono text-label text-[#b2b2b2] lowercase tracking-[0.1em]">status</div>
+              <div className={`text-body font-medium flex items-center gap-1 ${statusRunning ? "text-[#00ff66]" : sessionMuted ? "text-[#ff9f43]" : "text-[#b2b2b2]"}`}>
                 {statusLabel}
               </div>
             </div>
 
             <div className="border-t border-[#e5e5e5]/10 pt-3 mt-1">
-              <div className="font-mono text-[11px] text-[#b2b2b2] lowercase tracking-[0.1em] mb-1">input</div>
-              <div className="text-[13px] text-[#f5f5f5] font-mono relative">
+              <div className="font-mono text-label text-[#b2b2b2] lowercase tracking-[0.1em] mb-1">input</div>
+              <div className="text-body text-[#f5f5f5] font-mono relative">
                 {data.portType === "mono" ? "mono" : "stereo"}
                 {data.selectedChannels && data.selectedChannels.length > 0 && (
                   <span className="text-[#b2b2b2]"> · ch {data.selectedChannels.map((c) => c + 1).join("+")}</span>
@@ -1248,7 +1250,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
             </div>
             <DeviceChannelMeters direction="output" channels={data.selectedChannels ?? []} />
             {data.bindingError && (
-              <div role="alert" className="border-t border-[#ef4444]/30 pt-2 text-[11px] leading-4 text-[#ef4444]">
+              <div role="alert" className="border-t border-[#ef4444]/30 pt-2 text-label leading-4 text-[#ef4444]">
                 {data.bindingError.toLowerCase()}
               </div>
             )}
@@ -1432,7 +1434,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           </Handle>
           {!data.configureMode && (
             <span
-              className="pointer-events-none absolute left-2 top-1/2 z-10 -translate-y-1/2 font-mono text-[9px] tracking-[0.08em] text-[#ff9f43]"
+              className="pointer-events-none absolute left-2 top-1/2 z-10 -translate-y-1/2 font-mono text-tiny tracking-[0.08em] text-[#ff9f43]"
               data-edit-plugin-midi-label
               aria-hidden="true"
             >
@@ -1459,7 +1461,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           <EditableNodeLabel label={data.label} nodeId={id} selected={!!selected} commandRename onRename={(label) => data.onRename?.(id, label)} />
           {data.pluginLoadFailure && (
             <span
-              className="shrink-0 font-mono text-[9px] text-[#ef4444]"
+              className="shrink-0 font-mono text-tiny text-[#ef4444]"
               title={data.pluginLoadFailure.message}
               data-plugin-load-badge={data.pluginLoadFailure.status}
             >
@@ -1467,41 +1469,53 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
             </span>
           )}
           {!data.pluginLoadFailure && data.midiCapabilities?.status === "pending" && (
-            <span className="shrink-0 font-mono text-[9px] text-[#b2b2b2]">[ midi pending ]</span>
+            <span className="shrink-0 font-mono text-tiny text-[#b2b2b2]">[ midi pending ]</span>
           )}
           {!data.pluginLoadFailure && data.midiCapabilities?.status === "error" && (
-            <span className="shrink-0 font-mono text-[9px] text-[#ef4444]" title={data.midiCapabilities.error}>[ midi error ]</span>
+            <span className="shrink-0 font-mono text-tiny text-[#ef4444]" title={data.midiCapabilities.error}>[ midi error ]</span>
           )}
         </div>
 
         <div className="flex shrink-0 items-center justify-end gap-2.5 nodrag">
           {/* Flat bypass icon — no background chrome, just hover color */}
-          <button
-            onClick={() => data.onToggleBypass?.(id)}
-            className={`font-mono text-[13px] tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
-              isBypassed
-                ? "text-[#ff6600]"
-                : "text-[#f5f5f5] hover:text-[#ff6600]"
-            }`}
-            title="bypass"
-            aria-label={isBypassed ? "Unbypass" : "Bypass"}
+          <MidiLearnTarget
+            target={{ type: "node_action", node_id: id, action: "bypass" }}
+            label={`${data.label} → bypass`}
+            eligible={data.type === "plugin"}
           >
-            [ b ]
-          </button>
+            <button
+              onClick={() => data.onToggleBypass?.(id)}
+              className={`font-mono text-body tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
+                isBypassed
+                  ? "text-[#ff6600]"
+                  : "text-[#f5f5f5] hover:text-[#ff6600]"
+              }`}
+              title="bypass"
+              aria-label={isBypassed ? "Unbypass" : "Bypass"}
+            >
+              [ b ]
+            </button>
+          </MidiLearnTarget>
 
           {/* Flat mute icon — mirrors the bypass button */}
-          <button
-            onClick={() => data.onToggleMute?.(id)}
-            className={`font-mono text-[13px] tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
-              isMuted
-                ? "text-[#9ca3af]"
-                : "text-[#f5f5f5] hover:text-[#ff6600]"
-            }`}
-            title="mute"
-            aria-label={isMuted ? "Unmute" : "Mute"}
+          <MidiLearnTarget
+            target={{ type: "node_action", node_id: id, action: "mute" }}
+            label={`${data.label} → mute`}
+            eligible={data.type === "plugin"}
           >
-            [ m ]
-          </button>
+            <button
+              onClick={() => data.onToggleMute?.(id)}
+              className={`font-mono text-body tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
+                isMuted
+                  ? "text-[#9ca3af]"
+                  : "text-[#f5f5f5] hover:text-[#ff6600]"
+              }`}
+              title="mute"
+              aria-label={isMuted ? "Unmute" : "Mute"}
+            >
+              [ m ]
+            </button>
+          </MidiLearnTarget>
 
           {/* Compact GUI toggle for the single-row plugin header. */}
           <button
@@ -1514,7 +1528,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                 data.onOpenEditor?.(id, data.label);
               }
             }}
-            className={`font-mono text-[13px] tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] disabled:cursor-not-allowed disabled:opacity-30 ${
+            className={`font-mono text-body tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] disabled:cursor-not-allowed disabled:opacity-30 ${
               data.editorOpen ? "text-[#00ff66]" : "text-[#b2b2b2] hover:text-[#f5f5f5]"
             }`}
             title={data.editorOpen ? "Close GUI" : "Open GUI"}
@@ -1525,7 +1539,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
 
           <button
             onClick={() => data.onDelete?.(id)}
-            className="font-mono text-[13px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#ef4444] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+            className="font-mono text-body tracking-[0.08em] text-[#b2b2b2] hover:text-[#ef4444] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="Delete Plugin"
             aria-label="Delete Plugin"
           >
@@ -1582,7 +1596,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                               openParamPopover(index, e.currentTarget);
                             }
                           }}
-                          className="absolute top-1 left-1 font-mono text-[13px] text-[#b2b2b2] hover:text-[#ff9f43] bg-[#0a090d] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                          className="absolute top-1 left-1 font-mono text-body text-[#b2b2b2] hover:text-[#ff9f43] bg-[#0a090d] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                           title="Replace Parameter"
                           aria-label={`replace ${slot.title}`}
                         >
@@ -1593,7 +1607,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                             e.stopPropagation();
                             handleRemove(index);
                           }}
-                          className="absolute top-1 right-1 font-mono text-[13px] text-[#b2b2b2] hover:text-[#ef4444] bg-[#0a090d] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                          className="absolute top-1 right-1 font-mono text-body text-[#b2b2b2] hover:text-[#ef4444] bg-[#0a090d] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                           title="Remove Parameter"
                           aria-label={`remove ${slot.title}`}
                         >
@@ -1604,6 +1618,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                     {slot.isHydrated ? (
                       <ParamWidget
                         nodeId={id}
+                        nodeLabel={data.label}
                         param={slot}
                         onCommit={(v) => onCommitParam(slot.id, v)}
                       />
@@ -1612,7 +1627,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                       // failed, so offer a local retry instead of a widget on
                       // incomplete metadata.
                       <div
-                        className="flex flex-col items-center gap-1 font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]"
+                        className="flex flex-col items-center gap-1 font-mono text-label lowercase tracking-[0.08em] text-[#b2b2b2]"
                         data-param-slot-status="unavailable"
                       >
                         <span>parameter unavailable</span>
@@ -1637,6 +1652,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                       >
                         <ParamWidget
                           nodeId={id}
+                          nodeLabel={data.label}
                           param={safePartialDescriptor(slot)}
                           onCommit={(v) => onCommitParam(slot.id, v)}
                         />
@@ -1694,8 +1710,8 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                   title={data.configureMode ? "Empty Parameter Slot" : undefined}
                 >
                   {data.configureMode && <>
-                    <span className="font-mono text-[13px] leading-none pointer-events-none">[ + ]</span>
-                    <span className="text-[11px] font-mono mt-1 lowercase tracking-[0.08em] pointer-events-none">add</span>
+                    <span className="font-mono text-body leading-none pointer-events-none">[ + ]</span>
+                    <span className="text-label font-mono mt-1 lowercase tracking-[0.08em] pointer-events-none">add</span>
                   </>}
 
                   {addingAtIndex === index && data.configureMode && (
@@ -1718,7 +1734,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
             the 32px footer and 400px card width stay untouched. */}
         {data.configureMode && (configureNote !== "" || isPageConfigured) && (
           <div
-            className="flex items-center justify-between gap-3 px-4 pb-3 font-mono text-[11px] lowercase tracking-[0.08em] text-[#b2b2b2]"
+            className="flex items-center justify-between gap-3 px-4 pb-3 font-mono text-label lowercase tracking-[0.08em] text-[#b2b2b2]"
             data-edit-plugin-status
           >
             <span className="min-w-0 truncate" aria-live="polite">
@@ -1757,7 +1773,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
         >
           <PluginFooterJack side="left" />
         </Handle>
-        <div className="pointer-events-none absolute left-[10px] top-1/2 -translate-y-1/2 font-mono text-[11px] lowercase tracking-[0.1em] text-[#b2b2b2]">
+        <div className="pointer-events-none absolute left-[10px] top-1/2 -translate-y-1/2 font-mono text-label lowercase tracking-[0.1em] text-[#b2b2b2]">
           in
         </div>
 
@@ -1771,7 +1787,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           <PluginFooterJack side="right" />
         </Handle>
         <div
-          className="pointer-events-none absolute right-[10px] top-1/2 -translate-y-1/2 font-mono text-[11px] lowercase tracking-[0.1em] text-[#b2b2b2]"
+          className="pointer-events-none absolute right-[10px] top-1/2 -translate-y-1/2 font-mono text-label lowercase tracking-[0.1em] text-[#b2b2b2]"
           data-plugin-output-label
         >
           out
@@ -1790,7 +1806,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                       }
                     }}
                     disabled={currentPage === 0}
-                    className="font-mono text-[13px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#f5f5f5] disabled:opacity-30 disabled:pointer-events-none cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                    className="font-mono text-body tracking-[0.08em] text-[#b2b2b2] hover:text-[#f5f5f5] disabled:opacity-30 disabled:pointer-events-none cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                     title="Previous Page"
                     aria-label={`previous parameter page for ${data.label}`}
                   >
@@ -1799,7 +1815,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                   <span
                     role="status"
                     aria-label={`parameter page ${currentPage + 1} of ${totalPages}`}
-                    className="font-mono text-[13px] tracking-[0.08em] select-none text-[#b2b2b2] whitespace-nowrap"
+                    className="font-mono text-body tracking-[0.08em] select-none text-[#b2b2b2] whitespace-nowrap"
                   >
                     <span className="text-[#ff6600] font-semibold">{currentPage + 1}</span>/{totalPages}
                   </span>
@@ -1810,7 +1826,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                       }
                     }}
                     disabled={currentPage === totalPages - 1}
-                    className="font-mono text-[13px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#f5f5f5] disabled:opacity-30 disabled:pointer-events-none cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+                    className="font-mono text-body tracking-[0.08em] text-[#b2b2b2] hover:text-[#f5f5f5] disabled:opacity-30 disabled:pointer-events-none cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
                     title="Next Page"
                     aria-label={`next parameter page for ${data.label}`}
                   >
@@ -1822,7 +1838,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                 <span
                   role="status"
                   aria-label="parameter page 1 of 1"
-                  className="font-mono text-[13px] tracking-[0.08em] select-none text-[#b2b2b2] whitespace-nowrap"
+                  className="font-mono text-body tracking-[0.08em] select-none text-[#b2b2b2] whitespace-nowrap"
                 >
                   <span className="text-[#ff6600] font-semibold">1</span>/1
                 </span>
@@ -1834,7 +1850,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
                   onClick={() => data.onAddParamPage?.(id)}
                   disabled={totalPages >= MAX_PARAM_PAGES}
                   aria-disabled={totalPages >= MAX_PARAM_PAGES ? "true" : undefined}
-                  className="font-mono text-[13px] tracking-[0.08em] text-[#b2b2b2] hover:text-[#ff6600] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] disabled:opacity-30 disabled:pointer-events-none"
+                  className="font-mono text-body tracking-[0.08em] text-[#b2b2b2] hover:text-[#ff6600] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] disabled:opacity-30 disabled:pointer-events-none"
                   title={totalPages >= MAX_PARAM_PAGES ? "maximum of 5 pages" : "Add Page"}
                   aria-label="Add parameter page"
                 >
@@ -1850,7 +1866,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
           <button
             onClick={() => data.onToggleConfigure?.(id)}
             data-plugin-configure-button
-            className={`font-mono text-[13px] tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
+            className={`font-mono text-body tracking-[0.08em] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
               data.configureMode
                 ? "text-[#ff6600]"
                 : "text-[#b2b2b2] hover:text-[#f5f5f5]"
@@ -1864,7 +1880,7 @@ function DetailedPatchNode({ id, data, selected }: NodeProps<Node<PatchNodeData>
         <div className="flex justify-end shrink-0">
           {data.latency !== undefined && data.latency > 0 && (
             <span
-              className="edit-plugin-latency font-mono text-[11px] tracking-[0.08em] text-[#b2b2b2] select-none whitespace-nowrap"
+              className="edit-plugin-latency font-mono text-label tracking-[0.08em] text-[#b2b2b2] select-none whitespace-nowrap"
               data-plugin-latency
             >
               {data.latency} smp

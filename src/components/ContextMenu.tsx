@@ -76,7 +76,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
         top: coords.y,
         zIndex: 9999,
       }}
-      className="te-menu-enter flex min-w-[160px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] py-1 font-mono text-[9px] lowercase tracking-[0.08em] text-[#b2b2b2]"
+      className="te-menu-enter flex min-w-[160px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] py-1 font-mono text-tiny lowercase tracking-[0.08em] text-[#b2b2b2]"
       onClick={stopPropagation}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -94,7 +94,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
           return (
             <div
               key={index}
-              className="mb-1 cursor-default select-none border-b border-[#e5e5e5]/5 bg-[#0f0e12] px-3 py-1 text-[8px] lowercase tracking-[0.1em] text-[#ff6600]"
+              className="mb-1 cursor-default select-none border-b border-[#e5e5e5]/5 bg-[#0f0e12] px-3 py-1 text-tiny lowercase tracking-[0.1em] text-[#ff6600]"
             >
               {item.label}
             </div>
@@ -130,7 +130,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
             >
               <span>{item.label}</span>
               {item.shortcut && (
-                <span className="ml-4 text-[8px] opacity-50">
+                <span className="ml-4 text-tiny opacity-50">
                   {item.shortcut}
                 </span>
               )}
@@ -174,7 +174,7 @@ function SubMenu({ items, onClose, parentX }: SubMenuProps) {
         top: 0,
         maxHeight: "240px",
       }}
-      className={`absolute z-[10000] flex min-w-[170px] max-w-[320px] select-none flex-col overflow-y-auto border border-[#e5e5e5]/15 bg-[#0a090d] py-1 font-mono text-[9px] lowercase tracking-[0.08em] text-[#b2b2b2] ${
+      className={`absolute z-[10000] flex min-w-[170px] max-w-[320px] select-none flex-col overflow-y-auto border border-[#e5e5e5]/15 bg-[#0a090d] py-1 font-mono text-tiny lowercase tracking-[0.08em] text-[#b2b2b2] ${
         placement === "right" ? "left-full ml-[-1px]" : "right-full mr-[-1px]"
       }`}
     >
@@ -187,7 +187,7 @@ function SubMenu({ items, onClose, parentX }: SubMenuProps) {
           return (
             <div
               key={index}
-              className="mb-1 cursor-default select-none border-b border-[#e5e5e5]/5 bg-[#0f0e12] px-3 py-1 text-[8px] lowercase tracking-[0.1em] text-[#ff6600]"
+              className="mb-1 cursor-default select-none border-b border-[#e5e5e5]/5 bg-[#0f0e12] px-3 py-1 text-tiny lowercase tracking-[0.1em] text-[#ff6600]"
             >
               {item.label}
             </div>
@@ -215,7 +215,7 @@ function SubMenu({ items, onClose, parentX }: SubMenuProps) {
           >
             <span className="truncate pr-1">{item.label}</span>
             {item.shortcut && (
-              <span className="ml-4 text-[8px] opacity-50">
+              <span className="ml-4 text-tiny opacity-50">
                 {item.shortcut}
               </span>
             )}

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -91,6 +92,14 @@ struct NodeState {
     double y{};
     bool bypassed{};
     bool muted{};
+    // Runtime controls mutate the requested booleans on the control thread;
+    // the callback reads only these atomics. A pending hard transition gives a
+    // MIDI-routed plug-in one final panic/reset block before it becomes silent.
+    std::atomic<bool> bypass_active{false};
+    std::atomic<bool> mute_active{false};
+    std::atomic<bool> bypass_pending{false};
+    std::atomic<bool> mute_pending{false};
+    std::atomic<bool> runtime_reset_required{false};
     DeviceBinding device_binding;
     MidiBinding midi_binding;
     int num_inputs{};
@@ -99,6 +108,10 @@ struct NodeState {
     bool produces_midi{};
     bool is_midi_effect{};
     bool supports_mpe{};
+    std::array<std::uint32_t,
+               safety_limits::kMidiControlAssignedParametersPerNode>
+        assigned_param_ids{};
+    std::uint8_t assigned_param_count{};
     std::atomic<bool> failed{false};
     std::atomic<bool> midi_panic_required{false};
     juce::AudioPluginInstance* plugin{};
@@ -115,6 +128,18 @@ struct NodeState {
         y = other.y;
         bypassed = other.bypassed;
         muted = other.muted;
+        bypass_active.store(other.bypass_active.load(std::memory_order_acquire),
+                            std::memory_order_release);
+        mute_active.store(other.mute_active.load(std::memory_order_acquire),
+                          std::memory_order_release);
+        bypass_pending.store(
+            other.bypass_pending.load(std::memory_order_acquire),
+            std::memory_order_release);
+        mute_pending.store(other.mute_pending.load(std::memory_order_acquire),
+                           std::memory_order_release);
+        runtime_reset_required.store(
+            other.runtime_reset_required.load(std::memory_order_acquire),
+            std::memory_order_release);
         device_binding = other.device_binding;
         midi_binding = other.midi_binding;
         num_inputs = other.num_inputs;
@@ -123,6 +148,8 @@ struct NodeState {
         produces_midi = other.produces_midi;
         is_midi_effect = other.is_midi_effect;
         supports_mpe = other.supports_mpe;
+        assigned_param_ids = other.assigned_param_ids;
+        assigned_param_count = other.assigned_param_count;
         failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
         midi_panic_required.store(
             other.midi_panic_required.load(std::memory_order_acquire),
@@ -141,6 +168,20 @@ struct NodeState {
             y = other.y;
             bypassed = other.bypassed;
             muted = other.muted;
+            bypass_active.store(
+                other.bypass_active.load(std::memory_order_acquire),
+                std::memory_order_release);
+            mute_active.store(other.mute_active.load(std::memory_order_acquire),
+                              std::memory_order_release);
+            bypass_pending.store(
+                other.bypass_pending.load(std::memory_order_acquire),
+                std::memory_order_release);
+            mute_pending.store(
+                other.mute_pending.load(std::memory_order_acquire),
+                std::memory_order_release);
+            runtime_reset_required.store(
+                other.runtime_reset_required.load(std::memory_order_acquire),
+                std::memory_order_release);
             device_binding = other.device_binding;
             midi_binding = other.midi_binding;
             num_inputs = other.num_inputs;
@@ -149,6 +190,8 @@ struct NodeState {
             produces_midi = other.produces_midi;
             is_midi_effect = other.is_midi_effect;
             supports_mpe = other.supports_mpe;
+            assigned_param_ids = other.assigned_param_ids;
+            assigned_param_count = other.assigned_param_count;
             failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
             midi_panic_required.store(
                 other.midi_panic_required.load(std::memory_order_acquire),
@@ -168,6 +211,18 @@ struct NodeState {
         y = other.y;
         bypassed = other.bypassed;
         muted = other.muted;
+        bypass_active.store(other.bypass_active.load(std::memory_order_acquire),
+                            std::memory_order_release);
+        mute_active.store(other.mute_active.load(std::memory_order_acquire),
+                          std::memory_order_release);
+        bypass_pending.store(
+            other.bypass_pending.load(std::memory_order_acquire),
+            std::memory_order_release);
+        mute_pending.store(other.mute_pending.load(std::memory_order_acquire),
+                           std::memory_order_release);
+        runtime_reset_required.store(
+            other.runtime_reset_required.load(std::memory_order_acquire),
+            std::memory_order_release);
         device_binding = std::move(other.device_binding);
         midi_binding = std::move(other.midi_binding);
         num_inputs = other.num_inputs;
@@ -176,6 +231,8 @@ struct NodeState {
         produces_midi = other.produces_midi;
         is_midi_effect = other.is_midi_effect;
         supports_mpe = other.supports_mpe;
+        assigned_param_ids = other.assigned_param_ids;
+        assigned_param_count = other.assigned_param_count;
         failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
         midi_panic_required.store(
             other.midi_panic_required.load(std::memory_order_acquire),
@@ -194,6 +251,20 @@ struct NodeState {
             y = other.y;
             bypassed = other.bypassed;
             muted = other.muted;
+            bypass_active.store(
+                other.bypass_active.load(std::memory_order_acquire),
+                std::memory_order_release);
+            mute_active.store(other.mute_active.load(std::memory_order_acquire),
+                              std::memory_order_release);
+            bypass_pending.store(
+                other.bypass_pending.load(std::memory_order_acquire),
+                std::memory_order_release);
+            mute_pending.store(
+                other.mute_pending.load(std::memory_order_acquire),
+                std::memory_order_release);
+            runtime_reset_required.store(
+                other.runtime_reset_required.load(std::memory_order_acquire),
+                std::memory_order_release);
             device_binding = std::move(other.device_binding);
             midi_binding = std::move(other.midi_binding);
             num_inputs = other.num_inputs;
@@ -202,6 +273,8 @@ struct NodeState {
             produces_midi = other.produces_midi;
             is_midi_effect = other.is_midi_effect;
             supports_mpe = other.supports_mpe;
+            assigned_param_ids = other.assigned_param_ids;
+            assigned_param_count = other.assigned_param_count;
             failed.store(other.failed.load(std::memory_order_acquire), std::memory_order_release);
             midi_panic_required.store(
                 other.midi_panic_required.load(std::memory_order_acquire),

@@ -120,7 +120,7 @@ export function PortConfigDialog({
     >
       <div
         data-tour="port-config-dialog"
-        className="flex max-h-[calc(100%-4rem)] w-full max-w-xl select-none flex-col overflow-hidden border border-[#e5e5e5]/20 bg-[#0f0e12] font-mono text-[11px] font-light lowercase tracking-[0.08em] text-[#b2b2b2]"
+        className="flex max-h-[calc(100%-4rem)] w-full max-w-xl select-none flex-col overflow-hidden border border-[#e5e5e5]/20 bg-[#0f0e12] font-mono text-label font-light lowercase tracking-[0.08em] text-[#b2b2b2]"
       >
         <div className="flex h-10 shrink-0 items-center justify-between border-b border-[#e5e5e5]/20 px-5">
           <span className="text-white">configure {node.data.label.toLowerCase()} binding</span>
@@ -144,7 +144,7 @@ export function PortConfigDialog({
                 [ {value} ]
               </button>
             ))}
-            <span className="ml-auto text-[9px] text-[#3a3a41]">
+            <span className="ml-auto text-tiny text-[#3a3a41]">
               // {mode === "mono" ? "one point per channel" : "l/r pairs, even-aligned"}
             </span>
           </div>
@@ -153,11 +153,11 @@ export function PortConfigDialog({
           <div className="border border-[#e5e5e5]/12 bg-[#0a090d]">
             <div className="flex items-center gap-2.5 border-b border-[#e5e5e5]/10 px-4 py-2">
               <span aria-hidden="true" className="size-1.5 rounded-full border border-[#e5e5e5]/25 bg-[#141419]" />
-              <span className="text-[10px] tracking-[0.2em] text-[#f5f5f5]">patchtray</span>
-              <span className="text-[9px] tracking-[0.14em] text-[#3a3a41]">
+              <span className="text-label tracking-[0.2em] text-[#f5f5f5]">patchtray</span>
+              <span className="text-tiny tracking-[0.14em] text-[#3a3a41]">
                 {node.data.type === "output" ? "out" : "in"} · {mode} bay
               </span>
-              <span className="ml-auto text-[9px] text-[#3a3a41]">{choices.length} points</span>
+              <span className="ml-auto text-tiny text-[#3a3a41]">{choices.length} points</span>
               <span aria-hidden="true" className="size-1.5 rounded-full border border-[#e5e5e5]/25 bg-[#141419]" />
             </div>
 
@@ -194,7 +194,7 @@ export function PortConfigDialog({
                           <span key={side} className="flex flex-col items-center gap-1">
                             <Jack state={jackState} size="sm" />
                             <span
-                              className={`text-[8px] leading-none ${
+                              className={`text-tiny leading-none ${
                                 selected ? "text-[#ff6600]" : owned ? "text-[#3a3a41]" : "text-[#6a6a72]"
                               }`}
                             >
@@ -212,7 +212,7 @@ export function PortConfigDialog({
                         legend — the driver's name repeats it, so it stays on
                         the tooltip and in the readout instead. */}
                     <span
-                      className={`mt-2 text-[10px] leading-none transition-colors duration-150 ${
+                      className={`mt-2 text-label leading-none transition-colors duration-150 ${
                         selected
                           ? "text-[#ff6600]"
                           : owned
@@ -253,7 +253,7 @@ export function PortConfigDialog({
                 <span className="shrink-0 text-[#00ff66]">
                   {mode} · ch {channels.map((channel) => channel + 1).join("+")}
                 </span>
-                <span className="truncate text-[9px] text-[#00ff66]/50">{selectedLabel}</span>
+                <span className="truncate text-tiny text-[#00ff66]/50">{selectedLabel}</span>
               </>
             ) : (
               <span className="text-[#ef4444]">select a valid channel binding</span>

@@ -62,7 +62,7 @@ export function Toggle({ nodeId, param, onCommit }: ToggleProps) {
         }}
       >
         <span
-          className="font-mono text-[13px] font-semibold lowercase"
+          className="font-mono text-body font-semibold lowercase"
           style={{
             color: isOn ? ON_COLOR : "#b2b2b2",
             letterSpacing: "0.08em",
@@ -72,13 +72,13 @@ export function Toggle({ nodeId, param, onCommit }: ToggleProps) {
         </span>
       </div>
       <span
-        className="param-control-label font-mono text-[13px] lowercase truncate max-w-[120px]"
+        className="param-control-label font-mono text-body lowercase truncate max-w-[120px]"
         style={{ color: "#b2b2b2", letterSpacing: "0.08em" }}
         title={param.title}
       >
         {label}
       </span>
-      <span className="font-mono text-[13px] truncate max-w-[120px]" style={{ color: "#b2b2b2" }} title={param.currentValuePlain}>
+      <span className="font-mono text-body truncate max-w-[120px]" style={{ color: "#b2b2b2" }} title={param.currentValuePlain}>
         {param.currentValuePlain}
       </span>
     </div>

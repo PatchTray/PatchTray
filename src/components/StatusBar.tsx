@@ -1,4 +1,4 @@
-import { useState, type MouseEvent } from "react";
+import { memo, useState, type MouseEvent } from "react";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import type { DeviceState } from "../types";
 
@@ -21,7 +21,8 @@ type StatusBarProps = {
   onResumeGuide?: () => void;
 };
 
-export function StatusBar({
+/** Memoized to stay out of node-drag rerenders; see the note on `Sidebar`. */
+export const StatusBar = memo(function StatusBar({
   deviceState,
   statusRunning,
   totalLatencyMs,
@@ -56,7 +57,7 @@ export function StatusBar({
       <footer
         data-tour="tutorial-status"
         onContextMenu={handleContextMenu}
-        className="min-h-[28px] py-1 bg-[#0a090d] border-t border-[#e5e5e5]/10 flex items-center justify-between px-4 font-mono text-[10px] tracking-normal lowercase text-[#b2b2b2] z-20 select-none shrink-0"
+        className="min-h-[28px] py-1 bg-[#0a090d] border-t border-[#e5e5e5]/10 flex items-center justify-between px-4 font-mono text-label tracking-normal lowercase text-[#b2b2b2] z-20 select-none shrink-0"
       >
         <div className="flex items-center gap-4">
           <span>
@@ -141,4 +142,4 @@ export function StatusBar({
       )}
     </>
   );
-}
+});

@@ -75,7 +75,7 @@ export function UpdateNotice({
 
   // Bottom-right, above status bar (~28px). Below dialogs (9999) but clear of top-right toasts.
   const anchorClass =
-    "fixed bottom-10 right-4 z-[200] font-mono text-[10px] lowercase tracking-[0.06em] text-[#b2b2b2]";
+    "fixed bottom-10 right-4 z-[200] font-mono text-label lowercase tracking-[0.06em] text-[#b2b2b2]";
 
   if (!showPanel) return null;
 
@@ -350,7 +350,7 @@ export function UpdateRecoveryScreen({
       <section
         ref={panelRef}
         tabIndex={-1}
-        className="w-full max-w-[460px] border border-[#e5e5e5]/20 bg-[#0f0e12] text-[11px] text-[#b2b2b2] outline-none"
+        className="w-full max-w-[460px] border border-[#e5e5e5]/20 bg-[#0f0e12] text-label text-[#b2b2b2] outline-none"
         role={recoveryRequired ? "alertdialog" : "dialog"}
         aria-modal="true"
         aria-labelledby={titleId}
@@ -372,7 +372,7 @@ export function UpdateRecoveryScreen({
                   "patchtray needs your confirmation before it starts normally after an update."
                 ).toLowerCase()}
               </p>
-              <div className="border border-[#e5e5e5]/10 bg-black px-3 py-2 text-[10px] text-[#777]">
+              <div className="border border-[#e5e5e5]/10 bg-black px-3 py-2 text-label text-[#777]">
                 <p>
                   running {status.running_version}
                   {status.target_version ? ` / update target ${status.target_version}` : ""}
@@ -403,7 +403,7 @@ export function UpdateRecoveryScreen({
                   "patchtray is finishing a short post-update health check before normal startup."
                 ).toLowerCase()}
               </p>
-              <div className="border border-[#e5e5e5]/10 bg-black px-3 py-2 text-[10px] text-[#777]">
+              <div className="border border-[#e5e5e5]/10 bg-black px-3 py-2 text-label text-[#777]">
                 <p>
                   running {status.running_version}
                   {status.target_version ? ` / update target ${status.target_version}` : ""}

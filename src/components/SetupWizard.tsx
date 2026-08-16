@@ -7,10 +7,18 @@ import {
   useState,
 } from "react";
 
-import type { AudioDeviceConfig, DeviceCapabilities, LicenseInfo } from "../types";
+import type {
+  AudioDeviceConfig,
+  DeviceAffinity,
+  DeviceCapabilities,
+  LicenseInfo,
+  MidiControlBindingRecord,
+} from "../types";
 import { DEFAULT_APP_SETTINGS } from "../types";
 import { FREE_TIER_VST3_NODE_LIMIT } from "../constants";
 import { V1_MESSAGE } from "../audio/deviceCatalog";
+import { getGraphSnapshot } from "../stores/graphStore";
+import { serializeGraph } from "../utils/graphUtils";
 import { DevicePicker } from "./DevicePicker";
 
 const TOTAL_STEPS = 5;
@@ -41,7 +49,11 @@ export type SetupWizardDraft = {
 export type SetupWizardProps = {
   /** Initial values from hydrated settings (defaults for cold install). */
   initialDevice: string;
-  sessionGraphJson: string;
+  /** Read the latest graph at the device-apply boundary. */
+  getGraphJson?: () => string;
+  /** Existing app-level values folded into the latest graph serialization. */
+  currentDeviceAffinity?: DeviceAffinity;
+  midiControlBindings?: readonly MidiControlBindingRecord[];
   initialUiScale: number;
   initialStartWithWindows: boolean;
   initialMinimizeToTray: boolean;
@@ -75,7 +87,9 @@ const STEP_TITLES = [
 
 export function SetupWizard({
   initialDevice,
-  sessionGraphJson,
+  getGraphJson,
+  currentDeviceAffinity,
+  midiControlBindings = [],
   initialUiScale,
   initialStartWithWindows,
   initialMinimizeToTray,
@@ -99,6 +113,12 @@ export function SetupWizard({
    * state only and never opens a device.
    */
   const [appliedDevice, setAppliedDevice] = useState<AudioDeviceConfig | null>(null);
+
+  const resolveGraphJson = useCallback(() => {
+    if (getGraphJson) return getGraphJson();
+    const snapshot = getGraphSnapshot();
+    return serializeGraph(snapshot.nodes, snapshot.edges, currentDeviceAffinity, midiControlBindings);
+  }, [currentDeviceAffinity, getGraphJson, midiControlBindings]);
 
   const [draft, setDraft] = useState<SetupWizardDraft>(() => ({
     selectedDevice: initialDevice,
@@ -307,7 +327,7 @@ export function SetupWizard({
             <span
               data-tauri-drag-region
               id={titleId}
-              className="font-mono text-[11px] lowercase tracking-normal text-[#b2b2b2]"
+              className="font-mono text-label lowercase tracking-normal text-[#b2b2b2]"
             >
               setup · {step} / {TOTAL_STEPS}
             </span>
@@ -330,7 +350,7 @@ export function SetupWizard({
           </div>
           <span
             data-tauri-drag-region
-            className="font-mono text-[10px] lowercase tracking-normal text-[#ff6600]"
+            className="font-mono text-label lowercase tracking-normal text-[#ff6600]"
           >
             [ first run ]
           </span>
@@ -339,12 +359,12 @@ export function SetupWizard({
         {/* Body */}
         <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-6 py-5">
           <div className="flex flex-col gap-1.5">
-            <h2 className="font-mono text-xs uppercase tracking-wider text-[#e5e5e5]">
+            <h2 className="font-mono text-label uppercase tracking-wider text-[#e5e5e5]">
               {String(step).padStart(2, "0")}. {stepLabel}
             </h2>
             <p
               id={`${titleId}-desc`}
-              className="text-[13px] leading-[1.4] text-[#b2b2b2] lowercase"
+              className="text-body leading-[1.4] text-[#b2b2b2] lowercase"
             >
               {stepHelp(step)}
             </p>
@@ -357,7 +377,7 @@ export function SetupWizard({
             {step === 1 && (
               <DevicePicker
                 confirmLabel="[ use device ]"
-                graphJson={sessionGraphJson}
+                getGraphJson={resolveGraphJson}
                 onApplied={(config, capabilities) => {
                   setAppliedDevice(config);
                   patchDraft({
@@ -425,7 +445,7 @@ export function SetupWizard({
           <button
             type="button"
             onClick={skipStep}
-            className="font-mono text-xs lowercase tracking-normal text-[#b2b2b2] hover:text-[#e5e5e5] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
+            className="font-mono text-label lowercase tracking-normal text-[#b2b2b2] hover:text-[#e5e5e5] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
           >
             [ skip ]
           </button>
@@ -434,7 +454,7 @@ export function SetupWizard({
               <button
                 type="button"
                 onClick={goBack}
-                className="font-mono text-xs lowercase tracking-normal text-[#b2b2b2] hover:text-[#e5e5e5] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
+                className="font-mono text-label lowercase tracking-normal text-[#b2b2b2] hover:text-[#e5e5e5] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
               >
                 [ back ]
               </button>
@@ -446,7 +466,7 @@ export function SetupWizard({
                   onClick={() => {
                     finishAndClose(draft, { startTutorial: false });
                   }}
-                  className="font-mono text-xs lowercase tracking-normal text-[#b2b2b2] hover:text-[#e5e5e5] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
+                  className="font-mono text-label lowercase tracking-normal text-[#b2b2b2] hover:text-[#e5e5e5] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
                 >
                   [ open blank canvas ]
                 </button>
@@ -455,7 +475,7 @@ export function SetupWizard({
                   onClick={() => {
                     finishAndClose(draft, { startTutorial: true });
                   }}
-                  className="font-mono text-xs lowercase tracking-normal text-[#ff6600] hover:text-[#ff8833] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
+                  className="font-mono text-label lowercase tracking-normal text-[#ff6600] hover:text-[#ff8833] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
                 >
                   [ start interactive guide ]
                 </button>
@@ -464,7 +484,7 @@ export function SetupWizard({
               <button
                 type="button"
                 onClick={goNext}
-                className="font-mono text-xs lowercase tracking-normal text-[#ff6600] hover:text-[#ff8833] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
+                className="font-mono text-label lowercase tracking-normal text-[#ff6600] hover:text-[#ff8833] cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 whitespace-nowrap shrink-0"
               >
                 [ {primaryLabel} ]
               </button>
@@ -567,7 +587,7 @@ function StepUiScale({
         {SCALE_OPTIONS.map((opt) => {
           const isSelected = value === opt.value;
           const previewSize =
-            opt.value === 90 ? "text-[9px]" : opt.value === 125 ? "text-[11px]" : "text-[10px]";
+            opt.value === 90 ? "text-tiny" : opt.value === 125 ? "text-body" : "text-label";
           return (
             <button
               key={opt.value}
@@ -583,13 +603,13 @@ function StepUiScale({
             >
               <div className="flex flex-col gap-1">
                 <span
-                  className={`font-mono text-[11px] lowercase tracking-normal ${
+                  className={`font-mono text-label lowercase tracking-normal ${
                     isSelected ? "text-[#ff6600]" : "text-[#b2b2b2]"
                   }`}
                 >
                   [ scale: {opt.value}% ]
                 </span>
-                <span className="text-xs text-[#e5e5e5] lowercase">{opt.label}</span>
+                <span className="text-label text-[#e5e5e5] lowercase">{opt.label}</span>
               </div>
               <div
                 className={`w-full border border-[#e5e5e5]/15 bg-[#0a090d]/40 p-2 font-mono text-[#b2b2b2] ${previewSize}`}
@@ -599,7 +619,7 @@ function StepUiScale({
                 {opt.sample}
               </div>
               <span
-                className={`font-mono text-[10px] lowercase tracking-normal ${
+                className={`font-mono text-label lowercase tracking-normal ${
                   isSelected ? "text-[#ff6600]" : "text-[#b2b2b2]/60"
                 }`}
               >
@@ -609,7 +629,7 @@ function StepUiScale({
           );
         })}
       </div>
-      <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+      <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
         // you can change this anytime in settings
       </p>
     </div>
@@ -678,11 +698,11 @@ function WizardToggleRow({
       <div className="flex min-w-0 flex-col gap-0.5 text-left">
         <label
           htmlFor={id}
-          className="font-mono text-xs lowercase tracking-normal text-[#e5e5e5] cursor-pointer"
+          className="font-mono text-label lowercase tracking-normal text-[#e5e5e5] cursor-pointer"
         >
           {title}
         </label>
-        <p className="text-[12px] leading-snug text-[#b2b2b2] lowercase">{description}</p>
+        <p className="text-label leading-snug text-[#b2b2b2] lowercase">{description}</p>
       </div>
       <button
         type="button"
@@ -744,15 +764,15 @@ function StepLicense({
         }`}
       >
         <div className="flex flex-col gap-1">
-          <span className="font-mono text-xs lowercase tracking-normal text-[#e5e5e5]">
+          <span className="font-mono text-label lowercase tracking-normal text-[#e5e5e5]">
             free
           </span>
-          <span className="text-[12px] text-[#b2b2b2] lowercase">
+          <span className="text-label text-[#b2b2b2] lowercase">
             stereo routing · {FREE_TIER_VST3_NODE_LIMIT} vst3 node slots
           </span>
         </div>
         <span
-          className={`font-mono text-xs lowercase tracking-normal shrink-0 ml-3 ${
+          className={`font-mono text-label lowercase tracking-normal shrink-0 ml-3 ${
             freeSelected ? "text-[#ff6600]" : "text-[#b2b2b2]/60"
           }`}
         >
@@ -775,15 +795,15 @@ function StepLicense({
           className="flex w-full items-center justify-between text-left cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
         >
           <div className="flex flex-col gap-1">
-            <span className="font-mono text-xs lowercase tracking-normal text-[#e5e5e5]">
+            <span className="font-mono text-label lowercase tracking-normal text-[#e5e5e5]">
               pro
             </span>
-            <span className="text-[12px] text-[#b2b2b2] lowercase">
+            <span className="text-label text-[#b2b2b2] lowercase">
               unlimited nodes · presets · full routing
             </span>
           </div>
           <span
-            className={`font-mono text-xs lowercase tracking-normal shrink-0 ml-3 ${
+            className={`font-mono text-label lowercase tracking-normal shrink-0 ml-3 ${
               proActive
                 ? "text-[#00ff66]"
                 : proSelected
@@ -808,13 +828,13 @@ function StepLicense({
                 autoComplete="off"
                 spellCheck={false}
                 aria-label="license key"
-                className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-xs tracking-normal text-[#e5e5e5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-100 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px]"
+                className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-label tracking-normal text-[#e5e5e5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-100 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px]"
               />
               <button
                 type="button"
                 disabled={!licenseKey.trim() || activating}
                 onClick={onActivate}
-                className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-100 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-xs tracking-normal"
+                className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-100 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-label tracking-normal"
               >
                 {activating ? "[ … ]" : "[ activate ]"}
               </button>
@@ -823,12 +843,12 @@ function StepLicense({
               <p
                 role="status"
                 aria-live="polite"
-                className="font-mono text-[10px] tracking-normal text-[#ef4444] lowercase"
+                className="font-mono text-label tracking-normal text-[#ef4444] lowercase"
               >
                 {activateError}
               </p>
             )}
-            <p className="font-mono text-[10px] tracking-normal text-[#a0a0a5] lowercase">
+            <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
               // failed activation does not block the canvas — fix later in settings
             </p>
           </div>
@@ -886,7 +906,7 @@ function StepFinish({
   );
 
   return (
-    <div className="border border-[#e5e5e5]/15 bg-[#0a090d]/50 p-4 font-mono text-[11px] leading-[1.6] text-[#b2b2b2]">
+    <div className="border border-[#e5e5e5]/15 bg-[#0a090d]/50 p-4 font-mono text-label leading-[1.6] text-[#b2b2b2]">
       <div className="mb-2 border-b border-[#e5e5e5]/10 pb-2 text-center text-[#e5e5e5] lowercase">
         configuration receipt
       </div>
@@ -908,7 +928,7 @@ function StepFinish({
           </div>
         ))}
       </div>
-      <p className="mt-3 border-t border-[#e5e5e5]/10 pt-2 font-mono text-[10px] text-[#a0a0a5] lowercase">
+      <p className="mt-3 border-t border-[#e5e5e5]/10 pt-2 font-mono text-label text-[#a0a0a5] lowercase">
         // open canvas to start routing — change any of these later in settings
       </p>
     </div>

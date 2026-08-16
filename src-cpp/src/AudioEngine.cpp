@@ -61,6 +61,11 @@ constexpr std::uint32_t kApplyAudioSession = 19;
 constexpr std::uint32_t kReloadPlugin = 20;
 constexpr std::uint32_t kSetVoiceMeeterEngineState = 21;
 constexpr std::uint32_t kMidiPanic = 22;
+constexpr std::uint32_t kApplyMidiControlBindings = 23;
+constexpr std::uint32_t kStartMidiLearn = 24;
+constexpr std::uint32_t kCancelMidiLearn = 25;
+constexpr std::uint32_t kRetryMidiLearn = 26;
+constexpr std::uint32_t kSetNodeRuntimeControl = 27;
 }  // namespace cmd_kind
 
 namespace {
@@ -77,7 +82,9 @@ double db_to_linear(double db) noexcept {
 bool is_replaceable_event(std::uint32_t kind) noexcept {
     return kind == EVENT_TELEMETRY || kind == EVENT_METER_UPDATE ||
            kind == EVENT_PARAMETER_CHANGED || kind == EVENT_IO_METERS ||
-           kind == EVENT_MIDI_ACTIVITY;
+           kind == EVENT_MIDI_ACTIVITY || kind == EVENT_MIDI_CONTROL_STATE ||
+           kind == EVENT_MIDI_LEARN_CANDIDATE ||
+           kind == EVENT_MIDI_CONTROL_ACTIVITY;
 }
 
 #if !defined(NDEBUG)
@@ -927,11 +934,22 @@ void AudioEngine::Impl::control_loop() {
             // Retry editor closes that could not be posted while the message
             // pump was down; cheap empty-vector early-out.
             retry_pending_editor_closes();
+            const bool learn_was_active = midi_control.learn_active();
+            midi_control.process(midi_registry, *this, now);
+            if (learn_was_active && !midi_control.learn_active()) {
+                publish_midi_catalog_and_states();
+            }
+            service_runtime_control_resets();
             publish_midi_activity();
             next_telemetry = now + std::chrono::milliseconds(33);
         }
         if (now >= next_midi_catalog) {
-            if (midi_registry.refresh()) publish_midi_catalog_and_states();
+            const bool changed = midi_registry.refresh();
+            const bool learn_was_active = midi_control.learn_active();
+            midi_control.refresh_sources(midi_registry, *this);
+            if (changed || learn_was_active || midi_control.learn_active()) {
+                publish_midi_catalog_and_states();
+            }
             next_midi_catalog = now + std::chrono::seconds(1);
         }
     }
@@ -965,6 +983,7 @@ void AudioEngine::Impl::control_loop() {
     } else {
         dbg_log("control_loop: device already closed, skipping epilogue close_device");
     }
+    midi_control.shutdown(midi_registry);
     midi_registry.close_all();
     push_event(Event{EVENT_STATUS, 0, "engine control thread stopped"});
     dbg_log("control_loop: EXIT");
@@ -1027,6 +1046,25 @@ void AudioEngine::Impl::handle_command(const Command& c) {
             break;
         case cmd_kind::kMidiPanic:
             midi_panic(c.payload);
+            break;
+        case cmd_kind::kApplyMidiControlBindings:
+            midi_control.apply_bindings(c.payload, midi_registry, *this);
+            publish_midi_catalog_and_states();
+            break;
+        case cmd_kind::kStartMidiLearn:
+            midi_control.start_learn(c.payload, midi_registry, *this);
+            publish_midi_catalog_and_states();
+            break;
+        case cmd_kind::kCancelMidiLearn:
+            midi_control.cancel_learn(c.payload, midi_registry, *this);
+            publish_midi_catalog_and_states();
+            break;
+        case cmd_kind::kRetryMidiLearn:
+            midi_control.retry_learn(c.payload, midi_registry, *this);
+            publish_midi_catalog_and_states();
+            break;
+        case cmd_kind::kSetNodeRuntimeControl:
+            set_node_runtime_control(c.payload);
             break;
         case cmd_kind::kNoop:
         default:

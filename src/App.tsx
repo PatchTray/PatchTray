@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -22,15 +22,17 @@ import { MidiEdgeConfigDialog } from "./components/MidiEdgeConfigDialog";
 import { useAppDialog } from "./components/AppDialog";
 import { useAppToast } from "./components/AppToast";
 import { GraphCanvas } from "./components/GraphCanvas";
+import { LearnMode } from "./components/LearnMode";
 import {
   FREE_TIER_VST3_NODE_LIMIT,
 } from "./constants";
-import type { AppSettings, DeviceBinding, GraphEdgeData, KeyBinding, MidiBinding, MidiChannelFilter, PatchNodeData, PluginLoadFailure, SettingsUpdate, TutorialState } from "./types";
+import type { AppSettings, DeviceBinding, EngineEvent, FontSizeSetting, GraphEdgeData, KeyBinding, MidiBinding, MidiChannelFilter, MidiControlApplyResult, MidiControlBinding, MidiControlBindingRecord, MidiControlIssue, MidiControlStateEvent, MidiRuntimeControlBatchEvent, MidiRuntimeControlEvent, PatchNodeData, PluginLoadFailure, SettingsUpdate, TutorialState } from "./types";
 import { DEFAULT_APP_SETTINGS, DEFAULT_TUTORIAL_STATE, KEYBINDING_MOD } from "./types";
 import { TutorialChrome } from "./tutorial/TutorialChrome";
 import { useTutorialBridge } from "./tutorial/useTutorialBridge";
-import { serializeGraph, graphSignature, midiEdgePresentation } from "./utils/graphUtils";
+import { serializeGraphValue, graphSignature, midiEdgePresentation } from "./utils/graphUtils";
 import type { FlowPosition, SettingsPatch } from "./app/types";
+import { unwrapEngineEventPayload } from "./app/engineEventPayload";
 import { genericChannelNames, nodeBinding } from "./app/graphModel";
 import { useAppTheme } from "./app/hooks/useAppTheme";
 import { useWindowReveal } from "./app/hooks/useWindowReveal";
@@ -39,6 +41,7 @@ import { usePluginLibrary } from "./app/hooks/usePluginLibrary";
 import { useGainControls } from "./app/hooks/useGainControls";
 import { useLicenseManager } from "./app/hooks/useLicenseManager";
 import { useGraphEditor } from "./app/hooks/useGraphEditor";
+import { useShallowStableArray } from "./app/hooks/useShallowStableArray";
 import { useEngineEvents } from "./app/hooks/useEngineEvents";
 import { useMainWindowActivity } from "./app/hooks/useMainWindowActivity";
 import { useGraphContextMenu } from "./app/hooks/useGraphContextMenu";
@@ -69,7 +72,17 @@ import {
   type GraphShortcutOverrides,
 } from "./app/graphCommands";
 import { createMidiNodeId, createPluginNodeId } from "./app/graphCommands";
-import { setPluginParamCatalogPending } from "./stores/pluginParamCatalogStore";
+import { setPluginParamCatalogPending, usePluginParamCatalogRevision } from "./stores/pluginParamCatalogStore";
+import {
+  getGraphNodes,
+  getGraphSnapshot,
+  setGraphEdges,
+  setGraphNodes,
+  setGraphState,
+  useGraphStructureRevision,
+} from "./stores/graphStore";
+import { collectMidiControlTargets } from "./midiControl";
+import { useMidiLearnSession } from "./app/hooks/useMidiLearnSession";
 
 /* ---------------------------------------------------------------------- */
 /* Graph-shortcut persistence bridge                                      */
@@ -269,6 +282,11 @@ function overridesToPersisted(
 }
 
 function App() {
+  // Explicitly opt in so production-preview E2E can enforce the architectural
+  // render boundary without adding any persistent instrumentation state.
+  if (window.__PATCHTRAY_RENDER_PROBE__ === true) {
+    window.__PATCHTRAY_APP_RENDER_COUNT__ = (window.__PATCHTRAY_APP_RENDER_COUNT__ ?? 0) + 1;
+  }
   const {
     alert: showDialogAlert,
     confirm: showDialogConfirm,
@@ -276,7 +294,14 @@ function App() {
     choice: showDialogChoice,
   } = useAppDialog();
   const { showToast } = useAppToast();
-  const appWindow = getCurrentWindow();
+  const pluginParamCatalogRevision = usePluginParamCatalogRevision();
+  // Stable identity so the window-control callbacks below stay stable, which
+  // is what lets the memoized Header skip node-drag rerenders.
+  const appWindow = useMemo(() => getCurrentWindow(), []);
+
+
+
+
 
   const { theme, toggleTheme } = useAppTheme();
   const {
@@ -332,6 +357,55 @@ function App() {
   const [midiEdgeConfigId, setMidiEdgeConfigId] = useState<string | null>(null);
   const midiEdgeConfigReturnFocusRef = useRef<HTMLElement | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTab>("audio");
+  const [midiControlBindingsState, setMidiControlBindingsState] = useState<MidiControlBindingRecord[]>([]);
+  const midiControlBindingsRef = useRef<MidiControlBindingRecord[]>([]);
+  const [midiControlRustIssues, setMidiControlRustIssues] = useState<MidiControlIssue[]>([]);
+  const [midiControlNativeIssues, setMidiControlNativeIssues] = useState<MidiControlIssue[]>([]);
+  const [midiControlRootIssue, setMidiControlRootIssue] = useState<MidiControlIssue>();
+  const [midiControlFocusBindingId, setMidiControlFocusBindingId] = useState<string>();
+  const midiControlValidationGenerationRef = useRef(0);
+  const midiControlPresetGenerationRef = useRef(0);
+  const midiControlApplyQueueRef = useRef<Promise<void> | null>(null);
+  const midiControlNativeBaselineRef = useRef<{
+    bindings: MidiControlBindingRecord[];
+    rootIssue?: MidiControlIssue;
+  }>({ bindings: [] });
+  const setMidiControlBindings = useCallback((update: SetStateAction<MidiControlBindingRecord[]>) => {
+    setMidiControlBindingsState((current) => {
+      const next = typeof update === "function" ? update(current) : update;
+      midiControlBindingsRef.current = next;
+      return next;
+    });
+  }, []);
+  const midiControlIssues = useMemo(() => {
+    const combined: MidiControlIssue[] = [];
+    const seen = new Set<string>();
+    for (const issue of [...midiControlRustIssues, ...midiControlNativeIssues]) {
+      const indexedRecord = issue.binding_index === undefined
+        ? undefined
+        : midiControlBindingsState[issue.binding_index];
+      const indexedId = typeof indexedRecord === "object" && indexedRecord !== null &&
+        "id" in indexedRecord && typeof indexedRecord.id === "string"
+        ? indexedRecord.id
+        : undefined;
+      const bindingKey = issue.binding_id ?? indexedId;
+      const key = `${issue.code}:${bindingKey ?? `#${issue.binding_index ?? "root"}`}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combined.push(issue);
+    }
+    return combined;
+  }, [midiControlBindingsState, midiControlNativeIssues, midiControlRustIssues]);
+  const enqueueMidiControlApply = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
+    const pending = midiControlApplyQueueRef.current
+      ? midiControlApplyQueueRef.current.then(operation)
+      : operation();
+    midiControlApplyQueueRef.current = pending.then(
+      () => undefined,
+      () => undefined,
+    );
+    return pending;
+  }, []);
   const [tutorialState, setTutorialState] = useState<TutorialState>(DEFAULT_TUTORIAL_STATE);
   const [showMiniMap, setShowMiniMap] = useState(false);
   const [reactFlowInstance, setReactFlowInstance] = useState<ReactFlowInstance<Node<PatchNodeData>, Edge> | null>(null);
@@ -348,6 +422,10 @@ function App() {
   const [hardwareAcceleration, setHardwareAcceleration] = useState(true);
   const [matchDeviceSampleRateOnStartup, setMatchDeviceSampleRateOnStartup] = useState(true);
   const [uiScale, setUiScale] = useState(100);
+  const [uiFontFamily, setUiFontFamily] = useState("");
+  const [monoFontFamily, setMonoFontFamily] = useState("");
+  const [fontSize, setFontSize] = useState<FontSizeSetting>("default");
+  const [systemFonts, setSystemFonts] = useState<string[]>([]);
 
   const openLicenseSettings = useCallback(() => {
     setActiveTab("license");
@@ -395,14 +473,9 @@ function App() {
   const isProActive = licenseInfo.is_pro;
 
   const {
-    nodes,
     setNodes,
     onNodesChange,
-    nodesRef,
-    edges,
-    setEdges,
     onEdgesChange,
-    edgesRef,
     baselineFingerprintRef,
     paramsDirtyRef,
     suppressParamDirtyRef,
@@ -434,6 +507,7 @@ function App() {
     onReconnect,
     onReconnectEnd,
   } = useGraphEditor(showToast);
+  const graphStructureRevision = useGraphStructureRevision();
   // Backend preset loads can publish native graph events before their invoke
   // resolves. This shared depth counter lets event handlers distinguish that
   // transition from ordinary graph applies, including overlapping loads.
@@ -477,17 +551,16 @@ function App() {
   useEffect(() => {
     const clearMissing = lastPluginRetryRevisionRef.current !== pluginRetryRevision;
     lastPluginRetryRevisionRef.current = pluginRetryRevision;
-    const current = nodesRef.current;
+    const current = getGraphNodes();
     const next = applyPluginQuarantine(current, clearMissing);
     if (next === current) return;
-    nodesRef.current = next;
-    setNodes(next);
-  }, [applyPluginQuarantine, nodes, nodesRef, pluginRetryRevision, setNodes]);
+    setGraphNodes(next);
+  }, [applyPluginQuarantine, graphStructureRevision, pluginRetryRevision]);
 
   const handlePluginApplyError = useCallback((info: IpcErrorInfo) => {
     recordPluginPreflightFailure(info);
     const failure = pluginLoadFailureFromError(info);
-    const current = nodesRef.current;
+    const current = getGraphNodes();
     let changed = false;
     const next = current.map((node) => {
       if (node.data.type !== "plugin") return node;
@@ -501,9 +574,8 @@ function App() {
     });
     if (!changed) return;
     // Runtime status only: preserve every node, edge, state blob, and position.
-    nodesRef.current = next;
-    setNodes(next);
-  }, [nodesRef, recordPluginPreflightFailure, setNodes]);
+    setGraphNodes(next);
+  }, [recordPluginPreflightFailure]);
 
   const {
     deviceState,
@@ -512,6 +584,7 @@ function App() {
     deviceCatalog,
     voiceMeeterObservation,
     midiInputCatalog,
+    midiControlDeviceStates,
     latencySamples,
     capabilityProbeTargetRef,
     setProbedDeviceCapabilities: setDeviceCapabilities,
@@ -520,13 +593,58 @@ function App() {
     settingsRef,
     setupInProgressRef,
     presetLoadInProgressRef,
-    nodesRef,
-    setNodes,
     paramsDirtyRef,
     suppressParamDirtyRef,
     backgroundedRef: mainWindowBackgroundedRef,
     showToast,
   });
+
+  useEffect(() => {
+    let disposed = false;
+    let stopControlState: (() => void) | undefined;
+    let stopRuntimeControl: (() => void) | undefined;
+    void listen<MidiControlStateEvent | EngineEvent>("midi-control-state", ({ payload: rawPayload }) => {
+      if (disposed) return;
+      const payload = unwrapEngineEventPayload<MidiControlStateEvent>(rawPayload);
+      if (!payload) return;
+      const nativeIssues: MidiControlIssue[] = [
+        ...(Array.isArray(payload.issues) ? payload.issues : []),
+        ...(Array.isArray(payload.bindings) ? payload.bindings.flatMap((binding) =>
+          binding.error_code
+            ? [{ code: binding.error_code, binding_id: binding.id }]
+            : [],
+        ) : []),
+        ...(payload.error_code ? [{ code: payload.error_code }] : []),
+      ];
+      // Kind 25 is an authoritative latest-wins native snapshot. Replacing
+      // this layer lets a clean table clear prior C++ guard failures without
+      // erasing the richer Rust validation result for inert raw records.
+      setMidiControlNativeIssues(nativeIssues);
+    }).then((stop) => { stopControlState = stop; });
+    void listen<MidiRuntimeControlEvent | MidiRuntimeControlBatchEvent | EngineEvent>("midi-runtime-control", ({ payload: rawPayload }) => {
+      const payload = unwrapEngineEventPayload<MidiRuntimeControlEvent | MidiRuntimeControlBatchEvent>(rawPayload);
+      if (disposed || !payload) return;
+      const updates = "updates" in payload ? payload.updates : [payload];
+      const byTarget = new Map(updates
+        .filter((update) => update.action === "bypass" || update.action === "mute")
+        .map((update) => [`${update.node_id}:${update.action}`, update]));
+      if (byTarget.size === 0) return;
+      setNodes((current) => current.map((node) => {
+        const bypass = byTarget.get(`${node.id}:bypass`);
+        const mute = byTarget.get(`${node.id}:mute`);
+        if (!bypass && !mute) return node;
+        const bypassed = bypass?.value ?? node.data.bypassed;
+        const muted = mute?.value ?? node.data.muted;
+        if (node.data.bypassed === bypassed && node.data.muted === muted) return node;
+        return { ...node, data: { ...node.data, bypassed, muted } };
+      }));
+    }).then((stop) => { stopRuntimeControl = stop; });
+    return () => {
+      disposed = true;
+      stopControlState?.();
+      stopRuntimeControl?.();
+    };
+  }, [setNodes]);
 
   const sendMidiPanic = useCallback((target: {
     kind: "plugin" | "source" | "all";
@@ -550,7 +668,7 @@ function App() {
       name: descriptor.name,
       protocol: descriptor.protocol,
     };
-    const current = nodesRef.current;
+    const current = getGraphNodes();
     const target = current.find((node) => node.id === nodeId && node.data.type === "midi_input");
     if (!target || target.data.midi_binding?.identifier === binding.identifier) return;
     if (target.data.midi_binding?.identifier) {
@@ -570,9 +688,8 @@ function App() {
           },
         }
       : node);
-    nodesRef.current = next;
-    setNodes(next);
-  }, [commitGraphHistory, midiInputCatalog.inputs, nodesRef, setNodes, showToast]);
+    setGraphNodes(next);
+  }, [commitGraphHistory, midiInputCatalog.inputs, showToast]);
 
   const attachMidiRuntime = useCallback((flowNodes: Node<PatchNodeData>[]) => {
     let changed = false;
@@ -603,13 +720,13 @@ function App() {
     return changed ? attached : flowNodes;
   }, [changeMidiBinding, midiInputCatalog.inputs, sendMidiPanic]);
 
-  const needsMidiRuntimeAttachment = nodes.some((node) =>
+  const needsMidiRuntimeAttachment = useMemo(() => getGraphNodes().some((node) =>
     node.data.type === "midi_input"
       ? node.data.midiInputs !== midiInputCatalog.inputs ||
         node.data.onMidiBindingChange !== changeMidiBinding ||
         node.data.onMidiPanic !== sendMidiPanic
-      : node.data.type === "plugin" && node.data.onMidiPanic !== sendMidiPanic,
-  );
+      : node.data.type === "plugin" && node.data.onMidiPanic !== sendMidiPanic
+  ), [changeMidiBinding, graphStructureRevision, midiInputCatalog.inputs, sendMidiPanic]);
 
   useEffect(() => {
     if (!needsMidiRuntimeAttachment) return;
@@ -649,9 +766,6 @@ function App() {
     currentDeviceAffinity,
     currentDeviceAffinityRef,
   } = useIoNodes({
-    nodes,
-    nodesRef,
-    setNodes,
     deleteGraphElementsWithHistory,
     onBeforeGraphMutation: commitGraphHistory,
     deviceCapabilities,
@@ -663,10 +777,95 @@ function App() {
     showToast,
     openLicenseSettings,
   });
-  const graphSig = useMemo(
-    () => graphSignature(nodes, edges, currentDeviceAffinity),
-    [nodes, edges, currentDeviceAffinity],
-  );
+
+  const applyMidiControlBindings = useCallback(async (next: MidiControlBindingRecord[]) => {
+    const presetGeneration = midiControlPresetGenerationRef.current;
+    midiControlBindingsRef.current = next;
+    setMidiControlBindings(next);
+    setMidiControlRootIssue(undefined);
+    const generation = ++midiControlValidationGenerationRef.current;
+    try {
+      const result = await enqueueMidiControlApply(() => {
+        if (presetGeneration !== midiControlPresetGenerationRef.current) {
+          return Promise.reject(new Error("MIDI mapping session changed"));
+        }
+        const { nodes, edges } = getGraphSnapshot();
+        return invoke<MidiControlApplyResult>("set_midi_control_bindings", {
+          bindings: next,
+          graph: serializeGraphValue(
+            nodes,
+            edges,
+            currentDeviceAffinityRef.current,
+            next,
+          ),
+        });
+      });
+      if (presetGeneration === midiControlPresetGenerationRef.current) {
+        // Native commands are serialized, so every success advances this
+        // rollback point in the exact order the compiled table was published.
+        midiControlNativeBaselineRef.current = { bindings: next };
+      }
+      if (generation === midiControlValidationGenerationRef.current) {
+        setMidiControlRustIssues(Array.isArray(result?.issues) ? result.issues : []);
+      }
+      return result;
+    } catch (error) {
+      const currentPreset = presetGeneration === midiControlPresetGenerationRef.current;
+      if (currentPreset && generation === midiControlValidationGenerationRef.current) {
+        const baseline = midiControlNativeBaselineRef.current;
+        midiControlBindingsRef.current = baseline.bindings;
+        setMidiControlBindings(baseline.bindings);
+        setMidiControlRootIssue(baseline.rootIssue);
+        setMidiControlRustIssues([{ code: "BIND_INVALID_RECORD", message: String(error) }]);
+      }
+      if (currentPreset) {
+        showToast(`MIDI mappings could not be applied: ${String(error).toLowerCase()}`, { type: "error" });
+      }
+      throw error;
+    }
+  }, [currentDeviceAffinityRef, enqueueMidiControlApply, setMidiControlBindings, showToast]);
+
+  const validateMidiControlBindingsForGraph = useCallback(async () => {
+    const presetGeneration = midiControlPresetGenerationRef.current;
+    const bindings = midiControlBindingsRef.current;
+    const generation = ++midiControlValidationGenerationRef.current;
+    try {
+      const result = await enqueueMidiControlApply(() => {
+        if (presetGeneration !== midiControlPresetGenerationRef.current) {
+          return Promise.reject(new Error("MIDI mapping session changed"));
+        }
+        const { nodes, edges } = getGraphSnapshot();
+        return invoke<MidiControlApplyResult>("set_midi_control_bindings", {
+          bindings,
+          graph: serializeGraphValue(
+            nodes,
+            edges,
+            currentDeviceAffinityRef.current,
+            bindings,
+          ),
+        });
+      });
+      if (presetGeneration === midiControlPresetGenerationRef.current) {
+        midiControlNativeBaselineRef.current = { bindings };
+      }
+      if (generation === midiControlValidationGenerationRef.current) {
+        setMidiControlRustIssues(Array.isArray(result?.issues) ? result.issues : []);
+      }
+    } catch (error) {
+      const currentPreset = presetGeneration === midiControlPresetGenerationRef.current;
+      if (currentPreset && generation === midiControlValidationGenerationRef.current) {
+        setMidiControlRustIssues([{ code: "BIND_INVALID_RECORD", message: String(error) }]);
+      }
+      if (currentPreset) {
+        showToast(`MIDI mappings could not be validated: ${String(error).toLowerCase()}`, { type: "error" });
+      }
+    }
+  }, [currentDeviceAffinityRef, enqueueMidiControlApply, showToast]);
+
+  const graphSig = useMemo(() => {
+    const { nodes, edges } = getGraphSnapshot();
+    return graphSignature(nodes, edges, currentDeviceAffinity);
+  }, [currentDeviceAffinity, graphStructureRevision]);
 
   const {
     resetStartupPolicy,
@@ -684,9 +883,8 @@ function App() {
     voiceMeeterObservation,
     matchDeviceSampleRateOnStartup,
     setMatchDeviceSampleRateOnStartup,
-    nodesRef,
-    edgesRef,
     currentDeviceAffinityRef,
+    midiControlBindingsRef,
     settingsRef,
     presetLoadInProgressRef,
     pluginQuarantineReady,
@@ -734,6 +932,9 @@ function App() {
       setMinimizeToTray(saved.preferences.minimize_to_system_tray);
       setHardwareAcceleration(saved.preferences.hardware_acceleration);
       setMatchDeviceSampleRateOnStartup(saved.preferences.match_device_sample_rate_on_startup !== false);
+      setUiFontFamily(saved.preferences.font_family_ui ?? "");
+      setMonoFontFamily(saved.preferences.font_family_mono ?? "");
+      setFontSize(saved.preferences.font_size ?? "default");
       setPluginDirs(saved.plugin_directories);
       setTutorialState(saved.tutorial ?? DEFAULT_TUTORIAL_STATE);
       return saved;
@@ -752,8 +953,6 @@ function App() {
 
   // ─── Tutorial bridge: route effect, Esc, persistence, pan/zoom locks ──
   const tutorial = useTutorialBridge({
-    nodes,
-    edges,
     tutorialSettings: tutorialState,
     persistTutorial,
     portConfigOpen: portConfigNodeId !== null,
@@ -764,7 +963,7 @@ function App() {
 
   const handleSavePortConfig = useCallback((nodeId: string, binding: DeviceBinding) => {
     // Single stereo/mono port per side — the handle id is always "out-stereo" (input node) or "in-stereo" (output node).
-    const configuredNode = nodes.find((node) => node.id === nodeId);
+    const configuredNode = getGraphNodes().find((node) => node.id === nodeId);
     if (!configuredNode) return;
     // Port binding is a persisted graph edit: one history entry, committed
     // after the target is located and before any node/edge mutation.
@@ -772,8 +971,8 @@ function App() {
     const activeHandle = configuredNode.data.type === "input" ? "out-stereo" : "in-stereo";
     const activeHandles = new Set<string>([activeHandle]);
 
-    setNodes((nds) =>
-      nds.map((node) => {
+    setGraphState((current) => ({
+      nodes: current.nodes.map((node) => {
         if (node.id === nodeId) {
           return {
             ...node,
@@ -787,12 +986,9 @@ function App() {
           };
         }
         return node;
-      })
-    );
-
-    // Remove any edges that were connected to handles that are no longer active on the node.
-    setEdges((eds) =>
-      eds.filter((edge) => {
+      }),
+      // Remove any edges that were connected to handles that are no longer active on the node.
+      edges: current.edges.filter((edge) => {
         if (edge.source === nodeId) {
           return activeHandles.has(edge.sourceHandle ?? "");
         }
@@ -800,18 +996,18 @@ function App() {
           return activeHandles.has(edge.targetHandle ?? "");
         }
         return true;
-      })
-    );
+      }),
+    }));
 
     setPortConfigNodeId(null);
     if (configuredNode.data.type === "input" || configuredNode.data.type === "output") {
       tutorial.notifyPortSaved(configuredNode.data.type, binding.channels.length);
     }
-  }, [nodes, setNodes, setEdges, tutorial, commitGraphHistory]);
+  }, [tutorial, commitGraphHistory]);
 
   const configNode = useMemo(() => {
-    return nodes.find((n) => n.id === portConfigNodeId);
-  }, [nodes, portConfigNodeId]);
+    return getGraphNodes().find((node) => node.id === portConfigNodeId);
+  }, [graphStructureRevision, portConfigNodeId]);
 
   const configChannelNames = useMemo(() => {
     if (!configNode) return [];
@@ -821,18 +1017,18 @@ function App() {
     if (names && names.length > 0) return names;
     const highestBound = Math.max(
       1,
-      ...nodes
+      ...getGraphNodes()
         .filter((node) => node.data.type === configNode.data.type)
         .flatMap((node) => nodeBinding(node)?.channels ?? []),
     );
     return genericChannelNames(highestBound + 1, configNode.data.type === "input" ? "input" : "output");
-  }, [configNode, deviceCapabilities, nodes]);
+  }, [configNode, deviceCapabilities, graphStructureRevision]);
 
   const occupiedOutputChannels = useMemo(() => new Set(
-    nodes
+    getGraphNodes()
       .filter((node) => node.data.type === "output" && node.id !== configNode?.id)
       .flatMap((node) => nodeBinding(node)?.channels ?? []),
-  ), [configNode?.id, nodes]);
+  ), [configNode?.id, graphStructureRevision]);
 
   useEffect(() => {
     const scale = uiScale / 100;
@@ -886,6 +1082,34 @@ function App() {
     void persistSettings({ preferences: { ui_scale: scale } });
   }, [persistSettings]);
 
+  const handleUiFontFamilyChange = useCallback((family: string) => {
+    setUiFontFamily(family);
+    void persistSettings({ preferences: { font_family_ui: family } });
+  }, [persistSettings]);
+
+  const handleMonoFontFamilyChange = useCallback((family: string) => {
+    setMonoFontFamily(family);
+    void persistSettings({ preferences: { font_family_mono: family } });
+  }, [persistSettings]);
+
+  const handleFontSizeChange = useCallback((size: FontSizeSetting) => {
+    setFontSize(size);
+    void persistSettings({ preferences: { font_size: size } });
+  }, [persistSettings]);
+
+  const handleResetFontSettings = useCallback(() => {
+    setUiFontFamily("");
+    setMonoFontFamily("");
+    setFontSize("default");
+    void persistSettings({
+      preferences: {
+        font_family_ui: "",
+        font_family_mono: "",
+        font_size: "default",
+      },
+    });
+  }, [persistSettings]);
+
   useEffect(() => {
     const initApp = async () => {
       try {
@@ -910,6 +1134,12 @@ function App() {
           setMinimizeToTray(prefs.minimize_to_system_tray !== false);
           setHardwareAcceleration(prefs.hardware_acceleration !== false);
           setMatchDeviceSampleRateOnStartup(prefs.match_device_sample_rate_on_startup !== false);
+          setUiFontFamily(prefs.font_family_ui ?? "");
+          setMonoFontFamily(prefs.font_family_mono ?? "");
+          setFontSize(prefs.font_size ?? "default");
+          // Installed system fonts for the font customization UI. Best-effort:
+          // outside Tauri (or on failure) the list simply stays empty.
+          invoke<string[]>("list_system_fonts").then(setSystemFonts).catch(() => {});
           if (Array.isArray(settings.plugin_directories) && settings.plugin_directories.length > 0) {
             setPluginDirs(settings.plugin_directories);
           }
@@ -970,15 +1200,18 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bootAttempt, checkForUpdateWithStartupRetry, loadLicenseInfo, loadStartupStatus, resetStartupPolicy, showToast]);
 
-  const runCommand = async (fn: () => Promise<unknown>) => {
+  // Memoized because callbacks handed to memoized children (Sidebar's engine
+  // toggle) depend on it; a fresh function each render would reopen those
+  // subtrees on every node-drag pointer move.
+  const runCommand = useCallback(async (fn: () => Promise<unknown>) => {
     try {
       await fn();
     } catch (e) {
       showToast(String(e).toLowerCase(), { type: "error" });
     }
-  };
+  }, [showToast]);
 
-  const handleToggleEngine = () => runCommand(async () => {
+  const handleToggleEngine = useCallback(() => runCommand(async () => {
     // Either branch ends with the native session torn down or being rebuilt, so
     // the previously committed request must no longer suppress a re-send.
     resetAppliedSession();
@@ -1002,10 +1235,18 @@ function App() {
       setEngineRunning(true);
       await invoke("enumerate_devices");
     }
-  });
+  }), [
+    deviceState.status,
+    engineRunning,
+    hasInvalidBindings,
+    resetAppliedSession,
+    runCommand,
+    setEngineRunning,
+    showToast,
+  ]);
 
   const addPluginByPath = useCallback(async (name: string, path: string, customPosition?: FlowPosition) => {
-    const current = nodesRef.current;
+    const current = getGraphNodes();
     if (
       !isProActive
       && current.filter((node) => node.data.type === "plugin").length >= FREE_TIER_VST3_NODE_LIMIT
@@ -1051,15 +1292,14 @@ function App() {
         onRename: renameNode,
       },
     };
-    // One history entry per add; write refs + state together so rapid
-    // commands always see the freshest graph.
+    // One history entry per add; publish synchronously so rapid commands see
+    // the freshest graph.
     setPluginParamCatalogPending(id);
     commitGraphHistory();
     const next = [...current, pluginNode];
-    nodesRef.current = next;
-    setNodes(next);
+    setGraphNodes(next);
     tutorial.notifyPluginAdded(id);
-  }, [isProActive, nodesRef, toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, addParamPage, handleSetParam, renameNode, commitGraphHistory, setNodes, showDialogAlert, tutorial]);
+  }, [isProActive, toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, addParamPage, handleSetParam, renameNode, commitGraphHistory, showDialogAlert, tutorial]);
 
   const addMidiInputNode = useCallback((position: FlowPosition) => {
     const descriptor = midiInputCatalog.inputs.find((input) => input.available) ?? midiInputCatalog.inputs[0];
@@ -1068,7 +1308,7 @@ function App() {
       return;
     }
     const id = createMidiNodeId();
-    const current = nodesRef.current;
+    const current = getGraphNodes();
     const node: Node<PatchNodeData> = {
       id,
       type: "patch",
@@ -1094,9 +1334,8 @@ function App() {
     };
     commitGraphHistory();
     const next = [...current, node];
-    nodesRef.current = next;
-    setNodes(next);
-  }, [changeMidiBinding, commitGraphHistory, midiInputCatalog.inputs, nodesRef, renameNode, sendMidiPanic, setNodes, showToast]);
+    setGraphNodes(next);
+  }, [changeMidiBinding, commitGraphHistory, midiInputCatalog.inputs, renameNode, sendMidiPanic, showToast]);
 
   const handleAddPluginDir = useCallback((dir: string) => {
     if (pluginDirs.includes(dir)) return;
@@ -1180,17 +1419,16 @@ function App() {
     renamePreset,
     deletePreset,
     clearCanvasToBlank,
+    guardUnsavedChanges,
   } = usePresets({
     engineRunning: engineRunning && pluginQuarantineReady,
     isProActive,
-    nodes,
-    edges,
-    nodesRef,
-    edgesRef,
     settingsRef,
     presetLoadInProgressRef,
-    setNodes,
-    setEdges,
+    midiControlBindings: midiControlBindingsState,
+    midiControlRootIssue,
+    setMidiControlBindings,
+    setMidiControlRootIssue,
     currentDeviceAffinity,
     prepareLoadedNodes,
     recordPresetSessionApplied,
@@ -1211,12 +1449,90 @@ function App() {
     openLicenseSettings,
   });
 
+  useEffect(() => {
+    // Preset load/blank/rollback installs a new native authority. Invalidate
+    // queued work from the prior session and seed rollback from the installed
+    // preset before its post-load validation is enqueued below.
+    midiControlPresetGenerationRef.current += 1;
+    midiControlValidationGenerationRef.current += 1;
+    midiControlNativeBaselineRef.current = {
+      bindings: midiControlBindingsRef.current,
+      rootIssue: midiControlRootIssue,
+    };
+    setMidiControlRustIssues([]);
+    setMidiControlNativeIssues([]);
+    // Root-issue edits within a preset are part of the queued transaction;
+    // only a preset lifecycle epoch establishes a new external baseline.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presetLoadedEpoch]);
+
+  useEffect(() => {
+    if (presetLoadedEpoch === 0 || midiControlRootIssue) return;
+    // load_preset and routing edits publish only valid compiled rows. Re-run
+    // the public validator so preserved invalid rows and newly stale targets
+    // retain their stable BIND_* issues without treating this as a user edit.
+    void validateMidiControlBindingsForGraph();
+  }, [graphSig, midiControlRootIssue, presetLoadedEpoch, validateMidiControlBindingsForGraph]);
+
+  const midiControlTargetOptions = useMemo(
+    () => collectMidiControlTargets(getGraphNodes()),
+    // Opening Settings is a deliberate refresh point for the external
+    // parameter-catalog store, whose descriptor updates do not mutate nodes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [graphStructureRevision, pluginParamCatalogRevision, settingsOpen, presetLoadedEpoch],
+  );
+  const openMidiControlSettings = useCallback((focusBindingId?: string) => {
+    setMidiControlFocusBindingId(focusBindingId);
+    setActiveTab("midi");
+    setSettingsOpen(true);
+  }, []);
+
+  const midiLearnAvailableSources = useMemo(
+    () => midiInputCatalog.inputs
+      .filter((input) => input.available)
+      .map((input) => ({ identifier: input.identifier, name: input.name })),
+    [midiInputCatalog.inputs],
+  );
+
+  /**
+   * Routed MIDI source identifiers whose array identity survives a node drag.
+   * `nodes` is replaced on every pointer move, but the bindings this derives
+   * from are not — and the identity feeds the learn session's native listener
+   * subscriptions.
+   */
+  const midiLearnRoutedSources = useShallowStableArray(useMemo(
+    () => getGraphNodes().flatMap((node) =>
+      node.data.type === "midi_input" && node.data.midi_binding?.identifier
+        ? [node.data.midi_binding.identifier]
+        : [],
+    ),
+    [graphStructureRevision],
+  ));
+
+  const confirmMidiControlConflicts = useCallback((message: string) => showDialogConfirm({
+    title: "system // MIDI mapping conflict",
+    message,
+    confirmLabel: "replace mappings",
+    cancelLabel: "cancel",
+    danger: true,
+  }), [showDialogConfirm]);
+  const midiLearn = useMidiLearnSession({
+    bindings: midiControlBindingsState,
+    targetOptions: midiControlTargetOptions,
+    selectedPreset,
+    applyBindings: applyMidiControlBindings,
+    confirmConflicts: confirmMidiControlConflicts,
+    openMidiSettings: openMidiControlSettings,
+    availableSources: midiLearnAvailableSources,
+    routedSourceIdentifiers: midiLearnRoutedSources,
+    isBackgrounded: mainWindowBackgrounded,
+  });
+
   const tutorialStatus = tutorial.state.status;
   const tutorialStep = tutorial.state.step;
   const userMovedCamera = useGraphViewport({
     flowContainerRef,
     reactFlowInstance,
-    nodes,
     windowRevealed,
     presetLoadedEpoch,
     tutorialStatus,
@@ -1368,6 +1684,7 @@ function App() {
   }, [commitGraphHistory]);
 
   const clearGraph = useCallback(async () => {
+    const nodes = getGraphNodes();
     const extraIoNodes =
       Math.max(0, nodes.filter((node) => node.data.type === "input").length - 1) +
       Math.max(0, nodes.filter((node) => node.data.type === "output").length - 1);
@@ -1380,14 +1697,14 @@ function App() {
       cancelLabel: "cancel",
       danger: true,
     });
-    if (confirmed) clearCanvasToBlank();
-  }, [nodes, showDialogConfirm, clearCanvasToBlank]);
+    if (confirmed) {
+      // Latest semantics: confirmation may stay open while the graph changes.
+      // The clear operation itself therefore re-reads the store.
+      clearCanvasToBlank();
+    }
+  }, [showDialogConfirm, clearCanvasToBlank]);
 
   const graphCommands = useGraphCommands({
-    nodesRef,
-    edgesRef,
-    setNodes,
-    setEdges,
     capturePluginStates,
     deleteGraphElementsWithHistory,
     commitGraphHistory,
@@ -1432,6 +1749,7 @@ function App() {
   // (Open app dialogs are additionally checked at keypress time via
   // [role="dialog"].)
   const shortcutsSuppressed =
+    midiLearn.active ||
     settingsOpen ||
     contextMenu !== null ||
     portConfigNodeId !== null ||
@@ -1489,13 +1807,14 @@ function App() {
    * right-click on an unselected node keeps targeting just that node.
    */
   const contextNodeIsSelected = useCallback(
-    (id: string) => nodes.some((node) => node.id === id && node.selected === true),
-    [nodes],
+    (id: string) => getGraphNodes().some((node) => node.id === id && node.selected === true),
+    [],
   );
 
-  const configuredMidiEdge = midiEdgeConfigId
-    ? edges.find((edge) => edge.id === midiEdgeConfigId) ?? null
-    : null;
+  const configuredMidiEdge = useMemo(() => {
+    if (!midiEdgeConfigId) return null;
+    return getGraphSnapshot().edges.find((edge) => edge.id === midiEdgeConfigId) ?? null;
+  }, [graphStructureRevision, midiEdgeConfigId]);
 
   useEffect(() => {
     if (midiEdgeConfigId && !configuredMidiEdge) {
@@ -1505,29 +1824,27 @@ function App() {
 
   const saveMidiEdgeFilter = useCallback((filter?: MidiChannelFilter) => {
     if (!midiEdgeConfigId) return;
-    const target = edgesRef.current.find((edge) => edge.id === midiEdgeConfigId);
+    const snapshot = getGraphSnapshot();
+    const target = snapshot.edges.find((edge) => edge.id === midiEdgeConfigId);
     if (!target || (target.data as GraphEdgeData | undefined)?.kind !== "midi") {
       setMidiEdgeConfigId(null);
       return;
     }
     void invoke("midi_panic", { target: { kind: "plugin", node_id: target.target } }).catch(() => {});
     commitGraphHistory();
-    const next = edgesRef.current.map((edge) => edge.id === midiEdgeConfigId
+    const next = snapshot.edges.map((edge) => edge.id === midiEdgeConfigId
       ? {
           ...edge,
           data: { kind: "midi" as const, ...(filter ? { filter } : {}) },
           ...midiEdgePresentation(filter),
         }
       : edge);
-    edgesRef.current = next;
-    setEdges(next);
+    setGraphEdges(next);
     setMidiEdgeConfigId(null);
-  }, [commitGraphHistory, edgesRef, midiEdgeConfigId, setEdges]);
+  }, [commitGraphHistory, midiEdgeConfigId]);
 
   const contextMenuItems = useContextMenuItems({
     contextMenu,
-    nodes,
-    edges,
     filteredPlugins,
     isProActive,
     selectedPreset,
@@ -1585,6 +1902,34 @@ function App() {
     : tutorial.state.status === "offering" ? "offer"
     : "hidden";
 
+  // Chrome callbacks are hoisted out of the JSX so the memoized Header and
+  // StatusBar see stable props. Inline arrows here would hand them a fresh
+  // identity on every node-drag pointer move and undo the memo.
+  const openSettingsDialog = useCallback(() => { setSettingsOpen(true); }, []);
+
+  const openSaveMenu = useCallback((anchor: { x: number; y: number }) => {
+    setContextMenu((current) =>
+      current?.type === "preset-save" ? null : { type: "preset-save", ...anchor });
+  }, [setContextMenu]);
+
+  const handleMinimizeToTray = useCallback(() => {
+    void invoke<void>("hide_main_to_tray").catch((error) => {
+      console.error("Failed to hide main window to tray:", error);
+    });
+  }, []);
+
+  const minimizeWindow = useCallback(() => appWindow.minimize(), [appWindow]);
+  const toggleMaximizeWindow = useCallback(() => appWindow.toggleMaximize(), [appWindow]);
+  const closeWindow = useCallback(async () => {
+    if (!(await guardUnsavedChanges("closing"))) return;
+    await appWindow.close();
+  }, [appWindow, guardUnsavedChanges]);
+
+  const openUpdates = useCallback(() => {
+    setActiveTab("about");
+    setSettingsOpen(true);
+  }, []);
+
   return (
     <main className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground font-sans">
       <Header
@@ -1595,23 +1940,16 @@ function App() {
         onPresetChange={handlePresetChange}
         onLoadPreset={loadPreset}
         onSavePreset={savePreset}
-        onOpenSaveMenu={(anchor) => {
-          setContextMenu((current) =>
-            current?.type === "preset-save" ? null : { type: "preset-save", ...anchor });
-        }}
+        onOpenSaveMenu={openSaveMenu}
         saveMenuOpen={contextMenu?.type === "preset-save"}
         onRenamePreset={renamePreset}
         onDeletePreset={deletePreset}
         onToggleTheme={toggleTheme}
-        onOpenSettings={() => { setSettingsOpen(true); }}
-        onMinimizeToTray={() => {
-          void invoke<void>("hide_main_to_tray").catch((error) => {
-            console.error("Failed to hide main window to tray:", error);
-          });
-        }}
-        onMinimize={() => appWindow.minimize()}
-        onToggleMaximize={() => appWindow.toggleMaximize()}
-        onClose={() => appWindow.close()}
+        onOpenSettings={openSettingsDialog}
+        onMinimizeToTray={handleMinimizeToTray}
+        onMinimize={minimizeWindow}
+        onToggleMaximize={toggleMaximizeWindow}
+        onClose={closeWindow}
       />
       <div className="flex min-h-0 flex-1">
         <Sidebar
@@ -1637,8 +1975,6 @@ function App() {
 
         <GraphCanvas
           flowContainerRef={flowContainerRef}
-          nodes={nodes}
-          edges={edges}
           graphAnimationsEnabled={hardwareAcceleration && !mainWindowBackgrounded}
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesChange}
@@ -1659,6 +1995,7 @@ function App() {
           onConfigureIoNode={setPortConfigNodeId}
           onUserCameraChange={handleUserCameraChange}
           onNodeDragStart={handleNodeDragStart}
+          midiLearnActive={midiLearn.active}
         />
       </div>
 
@@ -1669,12 +2006,9 @@ function App() {
         totalLatencySamples={totalLatencySamples}
         pluginLatencyMs={pluginLatencyMs}
         hardwareLatencyMs={hardwareLatencyMs}
-        onOpenSettings={() => { setSettingsOpen(true); }}
+        onOpenSettings={openSettingsDialog}
         updateVersion={updateUi.phase === "available" && updateUi.dismissed ? updateUi.version : undefined}
-        onOpenUpdates={() => {
-          setActiveTab("about");
-          setSettingsOpen(true);
-        }}
+        onOpenUpdates={openUpdates}
         tutorialMode={tutorialMode}
         tutorialStep={tutorial.state.step}
         onRunGuide={tutorial.startGuide}
@@ -1702,7 +2036,8 @@ function App() {
       {showSetupWizard === true && !showSetupIntro && (
         <SetupWizard
           initialDevice={selectedDevice}
-          sessionGraphJson={serializeGraph(nodes, edges, currentDeviceAffinity)}
+          currentDeviceAffinity={currentDeviceAffinity}
+          midiControlBindings={midiControlBindingsState}
           initialUiScale={uiScale}
           initialStartWithWindows={startWithWindows}
           initialMinimizeToTray={minimizeToTray}
@@ -1726,7 +2061,7 @@ function App() {
           activeTab={activeTab}
           onActiveTabChange={setActiveTab}
           isProActive={isProActive}
-          sessionGraphJson={serializeGraph(nodes, edges, currentDeviceAffinity)}
+          currentDeviceAffinity={currentDeviceAffinity}
           deviceCatalog={deviceCatalog}
           deviceCapabilities={probedDeviceCapabilities}
           onBindingsRemapped={applyBindingRemap}
@@ -1748,6 +2083,14 @@ function App() {
           onHardwareAccelerationChange={handleHardwareAccelerationChange}
           uiScale={uiScale}
           onUiScaleChange={handleUiScaleChange}
+          systemFonts={systemFonts}
+          uiFontFamily={uiFontFamily}
+          monoFontFamily={monoFontFamily}
+          fontSize={fontSize}
+          onUiFontFamilyChange={handleUiFontFamilyChange}
+          onMonoFontFamilyChange={handleMonoFontFamilyChange}
+          onFontSizeChange={handleFontSizeChange}
+          onResetFontSettings={handleResetFontSettings}
           licenseInfo={licenseInfo}
           licenseKey={licenseKey}
           onLicenseKeyChange={setLicenseKey}
@@ -1778,6 +2121,30 @@ function App() {
           graphShortcutPlatform={shortcutPlatform}
           onGraphShortcutsChange={handleGraphShortcutsChange}
           onGraphShortcutsResetAll={handleGraphShortcutsResetAll}
+          midiControlBindings={midiControlBindingsState}
+          midiControlIssues={midiControlIssues}
+          midiControlRootIssue={midiControlRootIssue}
+          midiInputCatalog={midiInputCatalog}
+          midiControlDeviceStates={midiControlDeviceStates}
+          midiControlFocusBindingId={midiControlFocusBindingId}
+          onMidiControlBindingsChange={applyMidiControlBindings}
+          onMidiControlLearn={(origin) => {
+            setSettingsOpen(false);
+            setMidiControlFocusBindingId(undefined);
+            midiLearn.startSelectingTarget(origin);
+          }}
+          onMidiControlRelearn={(binding: MidiControlBinding, targetLabel, origin) => {
+            setSettingsOpen(false);
+            setMidiControlFocusBindingId(undefined);
+            midiLearn.startRelearn(binding, targetLabel, origin);
+          }}
+          onMidiControlConfirm={(message) => showDialogConfirm({
+            title: "system // MIDI mappings",
+            message,
+            confirmLabel: "confirm",
+            cancelLabel: "cancel",
+            danger: true,
+          })}
         />
       )}
 
@@ -1832,6 +2199,7 @@ function App() {
       )}
 
       <TutorialChrome isPro={isProActive} />
+      <LearnMode />
     </main>
   );
 }

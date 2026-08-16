@@ -5,7 +5,10 @@ use crate::state::{
     DeviceCatalogCache, EngineEventPayload, EngineState, MainWindowActivityState,
     MidiInputCatalogCache, PendingGraphRequest, PendingSave,
 };
+use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
@@ -27,12 +30,28 @@ const EVENT_PLUGIN_PARAM_DISCOVERY: u32 = 23;
 /// EVENT_PLUGIN_PARAM_METADATA (kind 24): generation-scoped metadata patches.
 /// Kind 13 remains the single catalog snapshot; hydrate-only work arrives here.
 const EVENT_PLUGIN_PARAM_METADATA: u32 = 24;
+const EVENT_MIDI_CONTROL_STATE: u32 = 25;
+const EVENT_MIDI_LEARN_SESSION: u32 = 26;
+const EVENT_MIDI_LEARN_CANDIDATE: u32 = 27;
+const EVENT_MIDI_RUNTIME_CONTROL: u32 = 28;
+const EVENT_MIDI_CONTROL_ACTIVITY: u32 = 29;
 
 fn plugin_param_event_channel(kind: u32) -> Option<&'static str> {
     match kind {
         EVENT_PLUGIN_PARAMS => Some("plugin-params"),
         EVENT_PLUGIN_PARAM_DISCOVERY => Some("plugin-param-discovery"),
         EVENT_PLUGIN_PARAM_METADATA => Some("plugin-param-metadata"),
+        _ => None,
+    }
+}
+
+fn midi_control_event_channel(kind: u32) -> Option<&'static str> {
+    match kind {
+        EVENT_MIDI_CONTROL_STATE => Some("midi-control-state"),
+        EVENT_MIDI_LEARN_SESSION => Some("midi-learn-session"),
+        EVENT_MIDI_LEARN_CANDIDATE => Some("midi-learn-candidate"),
+        EVENT_MIDI_RUNTIME_CONTROL => Some("midi-runtime-control"),
+        EVENT_MIDI_CONTROL_ACTIVITY => Some("midi-control-activity"),
         _ => None,
     }
 }
@@ -50,7 +69,268 @@ const FRONTEND_FORWARD_INTERVAL: Duration = Duration::from_millis(30);
 /// used to log every duplicate frame to Chromium's production console.
 fn needs_generic_frontend_event(kind: u32) -> bool {
     plugin_param_event_channel(kind).is_none()
+        && midi_control_event_channel(kind).is_none()
         && !matches!(kind, 9 | 11 | 12 | 14 | 15 | 16 | 17 | 18)
+}
+
+fn ingest_midi_learn_session(state: &EngineState, message: &str) -> bool {
+    ingest_midi_learn_session_tokens(
+        &state.active_midi_learn_token,
+        &state.latest_midi_learn_token,
+        &state.completed_midi_learn_token,
+        message,
+    )
+}
+
+fn ingest_midi_learn_session_tokens(
+    active: &AtomicU64,
+    latest: &AtomicU64,
+    completed: &AtomicU64,
+    message: &str,
+) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(message) else {
+        return false;
+    };
+    let Some(token) = value
+        .get("token")
+        .and_then(Value::as_u64)
+        .filter(|token| *token != 0)
+    else {
+        return false;
+    };
+    let Some(phase) = value.get("state").and_then(Value::as_str).filter(|phase| {
+        matches!(
+            *phase,
+            "capturing_source" | "confirming" | "cancelled" | "expired" | "error"
+        )
+    }) else {
+        return false;
+    };
+
+    // Native tokens are monotonic. `fetch_max` makes a delayed older event a
+    // no-op even if it races a new session event at the pump boundary.
+    if latest.fetch_max(token, Ordering::AcqRel) > token {
+        return false;
+    }
+    let terminal = matches!(phase, "cancelled" | "expired" | "error");
+    if terminal {
+        completed.fetch_max(token, Ordering::AcqRel);
+        loop {
+            let current = active.load(Ordering::Acquire);
+            if current > token {
+                return false;
+            }
+            if current == 0 {
+                break;
+            }
+            if active
+                .compare_exchange(current, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        return true;
+    }
+
+    // A nonterminal event for a generation already observed as terminal is a
+    // delayed event and must not resurrect capture or admit candidates.
+    if token <= completed.load(Ordering::Acquire) {
+        return false;
+    }
+    loop {
+        let current = active.load(Ordering::Acquire);
+        if current > token {
+            return false;
+        }
+        if current == token {
+            return true;
+        }
+        if active
+            .compare_exchange(current, token, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+fn valid_midi_learn_candidate(active_token: u64, message: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(message) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.keys().any(|field| {
+        !matches!(
+            field.as_str(),
+            "token"
+                | "device_identifier"
+                | "device_name"
+                | "protocol"
+                | "channel"
+                | "message"
+                | "settled"
+        )
+    }) {
+        return false;
+    }
+    let Some(token) = object
+        .get("token")
+        .and_then(Value::as_u64)
+        .filter(|token| *token != 0)
+    else {
+        return false;
+    };
+    if active_token != token {
+        return false;
+    }
+    let Some(identifier) = object
+        .get("device_identifier")
+        .and_then(Value::as_str)
+        .filter(|identifier| !identifier.is_empty() && identifier.len() <= 1024)
+    else {
+        return false;
+    };
+    if identifier.chars().any(char::is_control) {
+        return false;
+    }
+    let Some(name) = object.get("device_name").and_then(Value::as_str) else {
+        return false;
+    };
+    if name.len() > 256 || name.chars().any(char::is_control) {
+        return false;
+    }
+    if object.get("protocol").and_then(Value::as_str) != Some("midi1")
+        || object.get("settled").and_then(Value::as_bool).is_none()
+    {
+        return false;
+    }
+    let Some(channel) = object.get("channel").and_then(Value::as_u64) else {
+        return false;
+    };
+    if !(1..=16).contains(&channel) {
+        return false;
+    }
+    let Some(message_value) = object.get("message").and_then(Value::as_object) else {
+        return false;
+    };
+    if message_value
+        .keys()
+        .any(|field| !matches!(field.as_str(), "kind" | "number"))
+    {
+        return false;
+    }
+    let Some(kind) = message_value.get("kind").and_then(Value::as_str) else {
+        return false;
+    };
+    match kind {
+        "cc" | "note" | "program_change" => message_value
+            .get("number")
+            .and_then(Value::as_u64)
+            .is_some_and(|number| number <= 127),
+        "pitch_bend" | "channel_pressure" => message_value.get("number").is_none(),
+        _ => false,
+    }
+}
+
+fn valid_midi_control_activity(message: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(message) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.keys().any(|field| {
+        !matches!(
+            field.as_str(),
+            "dispatch_count"
+                | "total_dispatch_count"
+                | "tap_overflow_count"
+                | "edge_overflow_count"
+                | "matched_count"
+                | "pickup_wait_count"
+                | "binding_id"
+                | "controller_norm"
+                | "target_norm"
+        )
+    }) {
+        return false;
+    }
+
+    let required_count = |field| object.get(field).and_then(Value::as_u64);
+    let (Some(dispatch_count), Some(total_dispatch_count), Some(_), Some(_)) = (
+        required_count("dispatch_count"),
+        required_count("total_dispatch_count"),
+        required_count("tap_overflow_count"),
+        required_count("edge_overflow_count"),
+    ) else {
+        return false;
+    };
+    if dispatch_count > total_dispatch_count {
+        return false;
+    }
+
+    let matched_count = match object.get("matched_count") {
+        Some(value) => match value.as_u64() {
+            Some(value) => Some(value),
+            None => return false,
+        },
+        None => None,
+    };
+    let pickup_wait_count = match object.get("pickup_wait_count") {
+        Some(value) => match value.as_u64() {
+            Some(value) => Some(value),
+            None => return false,
+        },
+        None => None,
+    };
+    if matched_count.is_some() != pickup_wait_count.is_some() {
+        return false;
+    }
+    if matched_count
+        .zip(pickup_wait_count)
+        .is_some_and(|(matched, waiting)| waiting > matched)
+    {
+        return false;
+    }
+
+    let binding_id = object.get("binding_id");
+    let controller_norm = object.get("controller_norm");
+    let target_norm = object.get("target_norm");
+    let has_norms = controller_norm.is_some() || target_norm.is_some();
+    let has_match = matched_count.is_some_and(|count| count > 0);
+    let pickup_is_waiting = pickup_wait_count.is_some_and(|count| count > 0);
+    if binding_id.is_some() && !has_match
+        || pickup_is_waiting != has_norms
+        || (has_norms && (controller_norm.is_none() || target_norm.is_none()))
+        || (pickup_is_waiting && binding_id.is_none())
+    {
+        return false;
+    }
+
+    if let Some(binding_id) = binding_id {
+        let Some(binding_id) = binding_id.as_str() else {
+            return false;
+        };
+        if binding_id.is_empty()
+            || binding_id.len() > 64
+            || binding_id.chars().any(char::is_control)
+        {
+            return false;
+        }
+    }
+
+    for value in [controller_norm, target_norm].into_iter().flatten() {
+        let Some(value) = value.as_f64() else {
+            return false;
+        };
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(debug_assertions)]
@@ -68,7 +348,12 @@ fn should_forward_to_frontend(kind: u32, backgrounded: bool) -> bool {
     !backgrounded
         || !matches!(
             kind,
-            EVENT_TELEMETRY | EVENT_PLUGIN_METERS | EVENT_IO_METERS | EVENT_MIDI_ACTIVITY
+            EVENT_TELEMETRY
+                | EVENT_PLUGIN_METERS
+                | EVENT_IO_METERS
+                | EVENT_MIDI_ACTIVITY
+                | EVENT_MIDI_LEARN_CANDIDATE
+                | EVENT_MIDI_CONTROL_ACTIVITY
         )
 }
 
@@ -80,6 +365,79 @@ fn throttle_forward(last: &mut Instant, interval: Duration) -> bool {
         return false;
     }
     *last = now;
+    true
+}
+
+fn flush_latest_midi_event(
+    app: &tauri::AppHandle,
+    channel: &'static str,
+    last: &mut Instant,
+    pending: &mut Option<EngineEventPayload>,
+    backgrounded: bool,
+    active_learn_token: u64,
+) -> bool {
+    let Some(payload) = pending.as_ref() else {
+        return false;
+    };
+    if !should_forward_to_frontend(payload.kind, backgrounded)
+        || (payload.kind == EVENT_MIDI_LEARN_CANDIDATE
+            && !valid_midi_learn_candidate(active_learn_token, &payload.message))
+    {
+        pending.take();
+        return false;
+    }
+    if !throttle_forward(last, FRONTEND_FORWARD_INTERVAL) {
+        return false;
+    }
+    let payload = pending.take().expect("pending payload checked above");
+    let _ = app.emit_to("main", channel, payload);
+    true
+}
+
+fn parse_runtime_control_update(message: &str) -> Option<(String, Value)> {
+    let value = serde_json::from_str::<Value>(message).ok()?;
+    let object = value.as_object()?;
+    let node_id = object.get("node_id")?.as_str()?;
+    let action = object.get("action")?.as_str()?;
+    object.get("value")?.as_bool()?;
+    if node_id.is_empty()
+        || node_id.len() > 128
+        || node_id.chars().any(char::is_control)
+        || !matches!(action, "bypass" | "mute")
+    {
+        return None;
+    }
+    Some((format!("{node_id}\0{action}"), value))
+}
+
+fn retain_runtime_control_update(pending: &mut HashMap<String, Value>, message: &str) -> bool {
+    let Some((key, value)) = parse_runtime_control_update(message) else {
+        return false;
+    };
+    // One node/action pair has one authoritative final state. The native edge
+    // FIFO is 64, but allow the full graph's two actions while a batch waits.
+    if pending.len() >= 512 && !pending.contains_key(&key) {
+        return false;
+    }
+    pending.insert(key, value);
+    true
+}
+
+fn flush_runtime_control_batch(
+    app: &tauri::AppHandle,
+    last: &mut Instant,
+    pending: &mut HashMap<String, Value>,
+) -> bool {
+    if pending.is_empty() || !throttle_forward(last, FRONTEND_FORWARD_INTERVAL) {
+        return false;
+    }
+    let updates = pending.drain().map(|(_, value)| value).collect::<Vec<_>>();
+    let payload = EngineEventPayload {
+        kind: EVENT_MIDI_RUNTIME_CONTROL,
+        code: 0,
+        message: serde_json::json!({"updates":updates}).to_string(),
+    };
+    let _ = app.emit_to("main", "midi-runtime-control", payload);
     true
 }
 
@@ -316,6 +674,17 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
         let mut last_meter_forward = Instant::now();
         let mut last_io_meter_forward = Instant::now();
         let mut last_midi_activity_forward = Instant::now();
+        let initial_midi_control_forward = Instant::now()
+            .checked_sub(FRONTEND_FORWARD_INTERVAL)
+            .unwrap_or_else(Instant::now);
+        let mut last_midi_control_state_forward = initial_midi_control_forward;
+        let mut last_midi_candidate_forward = initial_midi_control_forward;
+        let mut last_midi_runtime_forward = initial_midi_control_forward;
+        let mut last_midi_control_activity_forward = initial_midi_control_forward;
+        let mut pending_midi_control_state = None;
+        let mut pending_midi_candidate = None;
+        let mut pending_midi_runtime = HashMap::<String, Value>::with_capacity(64);
+        let mut pending_midi_control_activity = None;
         loop {
             if shutdown_clone.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -476,6 +845,52 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                     #[cfg(debug_assertions)]
                     log_plugin_param_transport(payload.kind, payload.message.len(), polled_at);
                     let _ = app.emit_to("main", channel, payload);
+                    continue;
+                }
+                if let Some(channel) = midi_control_event_channel(payload.kind) {
+                    let Some(ref state) = state_opt else {
+                        continue;
+                    };
+                    let valid = match payload.kind {
+                        EVENT_MIDI_LEARN_SESSION => {
+                            ingest_midi_learn_session(state, &payload.message)
+                        }
+                        EVENT_MIDI_LEARN_CANDIDATE => valid_midi_learn_candidate(
+                            state.active_midi_learn_token.load(Ordering::Acquire),
+                            &payload.message,
+                        ),
+                        EVENT_MIDI_RUNTIME_CONTROL => retain_runtime_control_update(
+                            &mut pending_midi_runtime,
+                            &payload.message,
+                        ),
+                        EVENT_MIDI_CONTROL_ACTIVITY => {
+                            valid_midi_control_activity(&payload.message)
+                        }
+                        _ => serde_json::from_str::<Value>(&payload.message).is_ok(),
+                    };
+                    if !valid {
+                        eprintln!(
+                            "event_pump: dropping malformed or stale MIDI control event kind {}",
+                            payload.kind
+                        );
+                        continue;
+                    }
+                    if payload.kind == EVENT_MIDI_LEARN_SESSION {
+                        let _ = app.emit_to("main", channel, payload);
+                        continue;
+                    }
+                    if !should_forward_to_frontend(payload.kind, main_window_backgrounded) {
+                        continue;
+                    }
+                    match payload.kind {
+                        EVENT_MIDI_CONTROL_STATE => pending_midi_control_state = Some(payload),
+                        EVENT_MIDI_LEARN_CANDIDATE => pending_midi_candidate = Some(payload),
+                        EVENT_MIDI_CONTROL_ACTIVITY => {
+                            pending_midi_control_activity = Some(payload)
+                        }
+                        EVENT_MIDI_RUNTIME_CONTROL => {}
+                        _ => {}
+                    }
                     continue;
                 }
                 if payload.kind == EVENT_PLUGIN_METERS {
@@ -663,6 +1078,48 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                     let _ = app.emit_to("main", "engine-event", payload);
                 }
             }
+
+            // Fixed latest-wins slots retain the final semantic update rather
+            // than dropping it when multiple native events arrive inside one
+            // 30 ms cadence. Runtime state batches the latest value per
+            // node/action so distinct targets are never collapsed together.
+            let active_learn_token = state_opt
+                .as_ref()
+                .map(|state| state.active_midi_learn_token.load(Ordering::Acquire))
+                .unwrap_or(0);
+            forwarded_any |= flush_latest_midi_event(
+                &app,
+                "midi-control-state",
+                &mut last_midi_control_state_forward,
+                &mut pending_midi_control_state,
+                main_window_backgrounded,
+                active_learn_token,
+            );
+            forwarded_any |= flush_latest_midi_event(
+                &app,
+                "midi-learn-candidate",
+                &mut last_midi_candidate_forward,
+                &mut pending_midi_candidate,
+                main_window_backgrounded,
+                active_learn_token,
+            );
+            forwarded_any |= flush_runtime_control_batch(
+                &app,
+                &mut last_midi_runtime_forward,
+                &mut pending_midi_runtime,
+            );
+            forwarded_any |= flush_latest_midi_event(
+                &app,
+                "midi-control-activity",
+                &mut last_midi_control_activity_forward,
+                &mut pending_midi_control_activity,
+                main_window_backgrounded,
+                active_learn_token,
+            );
+            forwarded_any |= pending_midi_control_state.is_some()
+                || pending_midi_candidate.is_some()
+                || !pending_midi_runtime.is_empty()
+                || pending_midi_control_activity.is_some();
 
             if shutdown_clone.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -919,12 +1376,130 @@ mod tests {
             plugin_param_event_channel(24),
             Some("plugin-param-metadata")
         );
-        for kind in [9, 11, 12, 13, 14, 15, 16, 17, 18, 23, 24] {
+        for kind in [
+            9, 11, 12, 13, 14, 15, 16, 17, 18, 23, 24, 25, 26, 27, 28, 29,
+        ] {
             assert!(!needs_generic_frontend_event(kind), "event kind {kind}");
         }
         for kind in [1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22] {
             assert!(needs_generic_frontend_event(kind), "event kind {kind}");
         }
+    }
+
+    #[test]
+    fn learn_candidate_validation_drops_stale_tokens() {
+        let candidate = serde_json::json!({
+            "token": 9,
+            "device_identifier": "device-1",
+            "device_name": "Controller",
+            "protocol": "midi1",
+            "channel": 1,
+            "message": {"kind":"cc","number":74},
+            "settled": false
+        })
+        .to_string();
+        assert!(valid_midi_learn_candidate(9, &candidate));
+        assert!(!valid_midi_learn_candidate(8, &candidate));
+        assert!(!valid_midi_learn_candidate(0, &candidate));
+        let mut invalid: Value = serde_json::from_str(&candidate).unwrap();
+        invalid["protocol"] = Value::String("midi2".into());
+        assert!(!valid_midi_learn_candidate(9, &invalid.to_string()));
+        invalid["protocol"] = Value::String("midi1".into());
+        invalid["settled"] = Value::String("false".into());
+        assert!(!valid_midi_learn_candidate(9, &invalid.to_string()));
+    }
+
+    #[test]
+    fn learn_session_lifecycle_rejects_stale_and_post_terminal_events() {
+        let active = AtomicU64::new(0);
+        let latest = AtomicU64::new(0);
+        let completed = AtomicU64::new(0);
+        let ingest = |token, state| {
+            ingest_midi_learn_session_tokens(
+                &active,
+                &latest,
+                &completed,
+                &serde_json::json!({"token":token,"state":state}).to_string(),
+            )
+        };
+        assert!(ingest(8, "capturing_source"));
+        assert!(ingest(9, "capturing_source"));
+        assert!(!ingest(8, "confirming"));
+        assert!(ingest(9, "expired"));
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert!(!ingest(9, "confirming"));
+        assert!(!ingest(10, "unknown"));
+    }
+
+    #[test]
+    fn runtime_control_coalescing_keeps_latest_per_distinct_target() {
+        let mut pending = HashMap::new();
+        assert!(retain_runtime_control_update(
+            &mut pending,
+            r#"{"node_id":"a","action":"bypass","value":false}"#,
+        ));
+        assert!(retain_runtime_control_update(
+            &mut pending,
+            r#"{"node_id":"b","action":"mute","value":true}"#,
+        ));
+        assert!(retain_runtime_control_update(
+            &mut pending,
+            r#"{"node_id":"a","action":"bypass","value":true}"#,
+        ));
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending["a\0bypass"]["value"], true);
+        assert_eq!(pending["b\0mute"]["value"], true);
+    }
+
+    #[test]
+    fn midi_control_activity_accepts_bounded_optional_diagnostics() {
+        let legacy = serde_json::json!({
+            "dispatch_count": 1,
+            "total_dispatch_count": 9,
+            "tap_overflow_count": 0,
+            "edge_overflow_count": 0
+        });
+        assert!(valid_midi_control_activity(&legacy.to_string()));
+
+        let diagnostic = serde_json::json!({
+            "dispatch_count": 0,
+            "total_dispatch_count": 9,
+            "tap_overflow_count": 0,
+            "edge_overflow_count": 0,
+            "matched_count": 1,
+            "pickup_wait_count": 1,
+            "binding_id": "grace",
+            "controller_norm": 0.75,
+            "target_norm": 0.04
+        });
+        assert!(valid_midi_control_activity(&diagnostic.to_string()));
+
+        let dispatched = serde_json::json!({
+            "dispatch_count": 1,
+            "total_dispatch_count": 10,
+            "tap_overflow_count": 0,
+            "edge_overflow_count": 0,
+            "matched_count": 1,
+            "pickup_wait_count": 0,
+            "binding_id": "grace"
+        });
+        assert!(valid_midi_control_activity(&dispatched.to_string()));
+
+        let mut invalid = diagnostic.clone();
+        invalid["pickup_wait_count"] = Value::from(0);
+        assert!(!valid_midi_control_activity(&invalid.to_string()));
+        invalid = diagnostic.clone();
+        invalid.as_object_mut().unwrap().remove("target_norm");
+        assert!(!valid_midi_control_activity(&invalid.to_string()));
+        invalid = diagnostic.clone();
+        invalid["binding_id"] = Value::String("x".repeat(65));
+        assert!(!valid_midi_control_activity(&invalid.to_string()));
+        invalid = diagnostic.clone();
+        invalid["target_norm"] = Value::from(1.01);
+        assert!(!valid_midi_control_activity(&invalid.to_string()));
+        invalid = diagnostic;
+        invalid["unexpected"] = Value::Bool(true);
+        assert!(!valid_midi_control_activity(&invalid.to_string()));
     }
 
     #[test]
@@ -934,6 +1509,8 @@ mod tests {
             EVENT_PLUGIN_METERS,
             EVENT_IO_METERS,
             EVENT_MIDI_ACTIVITY,
+            EVENT_MIDI_LEARN_CANDIDATE,
+            EVENT_MIDI_CONTROL_ACTIVITY,
         ] {
             assert!(!should_forward_to_frontend(kind, true), "event kind {kind}");
             assert!(should_forward_to_frontend(kind, false), "event kind {kind}");

@@ -499,6 +499,8 @@ void writeCatalogValue(JsonWriter& writer, const ParameterCatalogValue& raw) {
     writer.literal(",\"currentValueNormalized\":");
     writer.number(finiteNormalized(raw.current_value_normalized));
     writer.literal(",\"currentValuePlain\":"); writer.string(raw.current_value_plain);
+    writer.literal(",\"plainMinimum\":"); writer.string(raw.plain_minimum);
+    writer.literal(",\"plainMaximum\":"); writer.string(raw.plain_maximum);
     writer.literal(",\"stepCount\":"); writer.int64(step_count);
     writer.literal(",\"unitId\":"); writer.uint64(raw.unit_id);
     writer.literal(",\"unitName\":"); writer.string(raw.unit_name);
@@ -532,6 +534,8 @@ void writePatch(JsonWriter& writer, const ParameterMetadataPatch& patch) {
     writeArray(writer, patch.discrete_options,
                safety_limits::kPluginDiscreteOptions,
                [&writer](const auto& option) { writer.string(option); });
+    writer.literal(",\"plainMinimum\":"); writer.string(patch.plain_minimum);
+    writer.literal(",\"plainMaximum\":"); writer.string(patch.plain_maximum);
     writer.literal(",\"isHydrated\":"); writer.boolean(patch.is_hydrated);
     if (patch.has_value_seed) {
         writer.literal(",\"valueSeed\":{\"normalized\":");
@@ -612,6 +616,8 @@ ParameterCatalogValue::ParameterCatalogValue(const ParamDescriptor& descriptor)
       units(utf8(descriptor.units)),
       unit_name(utf8(descriptor.unitName)),
       current_value_plain(utf8(descriptor.currentValuePlain)),
+      plain_minimum(utf8(descriptor.plainMinimum)),
+      plain_maximum(utf8(descriptor.plainMaximum)),
       default_value_normalized(descriptor.defaultValueNormalized),
       current_value_normalized(descriptor.currentValueNormalized),
       mod_depth(descriptor.modDepth),
@@ -637,6 +643,8 @@ void ParameterCatalogValue::applyTo(ParamDescriptor& descriptor) const {
     descriptor.units = fromUtf8(units);
     descriptor.unitName = fromUtf8(unit_name);
     descriptor.currentValuePlain = fromUtf8(current_value_plain);
+    descriptor.plainMinimum = fromUtf8(plain_minimum);
+    descriptor.plainMaximum = fromUtf8(plain_maximum);
     descriptor.defaultValueNormalized = default_value_normalized;
     descriptor.currentValueNormalized = current_value_normalized;
     descriptor.modDepth = mod_depth;
@@ -659,6 +667,8 @@ ParameterMetadataPatch::ParameterMetadataPatch(
     : id(descriptor.id),
       widget_type(widgetTypeToString(descriptor.widgetType)),
       taper(taperTypeToString(descriptor.taper)),
+      plain_minimum(utf8(descriptor.plainMinimum)),
+      plain_maximum(utf8(descriptor.plainMaximum)),
       is_hydrated(descriptor.isHydrated),
       has_value_seed(include_value_seed),
       value_seed{descriptor.currentValueNormalized,

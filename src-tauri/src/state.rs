@@ -47,6 +47,11 @@ pub mod cmd_kind {
     pub const RELOAD_PLUGIN: u32 = 20;
     pub const SET_VOICEMEETER_ENGINE_STATE: u32 = 21;
     pub const MIDI_PANIC: u32 = 22;
+    pub const APPLY_MIDI_CONTROL_BINDINGS: u32 = 23;
+    pub const START_MIDI_LEARN: u32 = 24;
+    pub const CANCEL_MIDI_LEARN: u32 = 25;
+    pub const RETRY_MIDI_LEARN: u32 = 26;
+    pub const SET_NODE_RUNTIME_CONTROL: u32 = 27;
 }
 
 /// Runtime mirror of the EVENT_DEVICE_CATALOG (kind 16) payload (spec §5.1).
@@ -227,6 +232,18 @@ pub struct EngineState {
     pub device_catalog: RwLock<DeviceCatalogCache>,
     /// Latest exact-identifier MIDI 1.0 input catalog (native event kind 19).
     pub midi_input_catalog: RwLock<MidiInputCatalogCache>,
+    /// Latest native-owned MIDI-learn generation observed by the event pump.
+    /// Zero means no token has been observed. Candidate events must match it.
+    pub active_midi_learn_token: AtomicU64,
+    /// Monotonic learn-token high-water marks prevent delayed lifecycle events
+    /// from resurrecting a superseded or already-terminal native session.
+    pub latest_midi_learn_token: AtomicU64,
+    pub completed_midi_learn_token: AtomicU64,
+    /// Serializes MIDI binding intent reservation with the final
+    /// generation-check-plus-enqueue section. An older async audio/preset
+    /// apply can therefore never publish after a newer immediate edit.
+    pub midi_binding_publish_gate: Mutex<()>,
+    pub latest_midi_binding_generation: AtomicU64,
     /// Last probed device capabilities from EVENT_DEVICE_CAPABILITIES
     /// (kind 17), correlated by `DeviceCapabilities::catalog_id`. Advisory:
     /// native open revalidates everything (spec §3.2).
@@ -674,8 +691,9 @@ fn apply_timeout_error(disposition: ApplyTimeoutDisposition) -> String {
 ///
 /// WIN-11: result-bearing. Registers a waiter keyed by a fresh nonzero
 /// request ID, enqueues the command, and returns only after the event pump
-/// delivers the terminal native `ApplyResult` for that ID — `Ok(())` only
-/// when the complete device+graph transaction committed. `session_request` is
+/// delivers the terminal native `ApplyResult` for that ID. Success returns
+/// the optional MIDI publication generation reserved at native enqueue.
+/// `session_request` is
 /// deliberately NOT written here: the pump's result coordinator
 /// commits/retains/clears it before waking this waiter (§B3), which stays
 /// correct even if the frontend drops its IPC future after native accepted
@@ -683,10 +701,15 @@ fn apply_timeout_error(disposition: ApplyTimeoutDisposition) -> String {
 pub async fn apply_authorized_session(
     state: &EngineState,
     license: &AppLicenseState,
-    request: ApplyAudioSessionRequest,
+    mut request: ApplyAudioSessionRequest,
     capabilities: Option<&DeviceCapabilities>,
     preserve_plugin_instances: bool,
-) -> Result<(), String> {
+    reserve_midi_publication: bool,
+) -> Result<Option<u64>, String> {
+    // Preset-only host-control state is never authorized or serialized as an
+    // audio graph. The separately validated table is published only after
+    // this transaction reports Applied.
+    crate::midi_control::strip_for_audio_session(&mut request.graph);
     let max_plugin_nodes = crate::graph_policy::authorize_session_graph(
         &request.graph,
         has_pro_license(license),
@@ -748,7 +771,7 @@ pub async fn apply_authorized_session(
     // the waiter (§B1). The capacity-1 channel makes the pump's send
     // non-blocking even if the IPC future was already dropped.
     let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<NativeApplyResult, String>>(1);
-    {
+    let midi_generation = {
         // Pair the final epoch check with registration/enqueue. A newer apply
         // either reserves its intent before this section (and supersedes us),
         // or waits until this request has already been enqueued in order.
@@ -775,30 +798,54 @@ pub async fn apply_authorized_session(
                 },
             );
 
-        if let Err(error) = enqueue_with_id(
-            state,
-            cmd_kind::APPLY_AUDIO_SESSION,
-            request_id,
-            payload,
-            max_plugin_nodes,
-        ) {
-            // Never accepted: remove the waiter so a stray result carrying
-            // this ID cannot resolve it later, and report the failure now.
-            if let Ok(mut pending) = state.pending_applies.lock() {
-                pending.remove(&request_id);
+        let enqueue_result = if reserve_midi_publication {
+            crate::midi_control::reserve_publication_after(state, || {
+                enqueue_with_id(
+                    state,
+                    cmd_kind::APPLY_AUDIO_SESSION,
+                    request_id,
+                    payload,
+                    max_plugin_nodes,
+                )
+            })
+            .map(Some)
+        } else {
+            enqueue_with_id(
+                state,
+                cmd_kind::APPLY_AUDIO_SESSION,
+                request_id,
+                payload,
+                max_plugin_nodes,
+            )
+            .map(|()| None)
+        };
+        match enqueue_result {
+            Ok(generation) => generation,
+            Err(error) => {
+                // Never accepted: remove the waiter so a stray result carrying
+                // this ID cannot resolve it later, and report the failure now.
+                if let Ok(mut pending) = state.pending_applies.lock() {
+                    pending.remove(&request_id);
+                }
+                return Err(error);
             }
-            return Err(error);
         }
-    }
+    };
 
-    // No engine, pending-map, settings, or session_request lock is held
-    // across the wait: the transaction can take several seconds (a
-    // WASAPI-exclusive cadence re-probe). A generous watchdog (far beyond
-    // any legitimate device open) still bounds the wait: a transaction that
-    // never completes must not pin its full-graph request for the whole
-    // session. Timeout swaps that request and sender for a bounded tombstone
-    // after signaling native cancellation; the terminal result later consumes
-    // the tombstone without committing stale session state.
+    // The generation is reserved only after every Rust preflight has passed
+    // and the native apply command was accepted. This prevents a rejected
+    // newer request from suppressing an older successful table.
+    wait_for_apply_result(state, request_id, receiver, midi_generation).await
+}
+
+async fn wait_for_apply_result(
+    state: &EngineState,
+    request_id: u64,
+    receiver: std::sync::mpsc::Receiver<Result<NativeApplyResult, String>>,
+    midi_generation: Option<u64>,
+) -> Result<Option<u64>, String> {
+    // No engine, pending-map, settings, or session_request lock is held across
+    // this wait. A generous watchdog bounds genuinely stuck transactions.
     let (received, receiver) = tauri::async_runtime::spawn_blocking(move || {
         let received = receiver.recv_timeout(APPLY_RESULT_TIMEOUT);
         (received, receiver)
@@ -806,7 +853,7 @@ pub async fn apply_authorized_session(
     .await
     .map_err(|e| format!("{ENGINE_STOPPED_APPLY_MESSAGE}: {e}"))?;
 
-    match received {
+    let outcome = match received {
         Ok(Ok(result)) => apply_result_outcome(result),
         // Pump-shutdown orphan guard delivered the failure.
         Ok(Err(message)) => Err(message),
@@ -827,19 +874,21 @@ pub async fn apply_authorized_session(
                 // tombstone here could discard an Applied result after the
                 // graph is already public. Engine-pump shutdown is the bound
                 // for this terminal-owned phase and wakes every live waiter.
-                return match receiver.recv() {
+                match receiver.recv() {
                     Ok(Ok(result)) => apply_result_outcome(result),
                     Ok(Err(message)) => Err(message),
                     Err(_) => Err(ENGINE_STOPPED_APPLY_MESSAGE.to_owned()),
-                };
+                }
+            } else {
+                Err(apply_timeout_error(disposition))
             }
-            Err(apply_timeout_error(disposition))
         }
         // Sender dropped without a result: still an orphan, never success.
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Err(ENGINE_STOPPED_APPLY_MESSAGE.to_owned())
         }
-    }
+    };
+    outcome.map(|()| midi_generation)
 }
 
 /// Event-pump apply-result coordinator (WIN-11 §B4). Converts one drained
@@ -1095,6 +1144,11 @@ mod tests {
             lifecycle: Arc::new(ApplicationLifecycle::new(false)),
             device_catalog: RwLock::new(DeviceCatalogCache::default()),
             midi_input_catalog: RwLock::new(MidiInputCatalogCache::default()),
+            active_midi_learn_token: AtomicU64::new(0),
+            latest_midi_learn_token: AtomicU64::new(0),
+            completed_midi_learn_token: AtomicU64::new(0),
+            midi_binding_publish_gate: Mutex::new(()),
+            latest_midi_binding_generation: AtomicU64::new(0),
             device_capabilities: RwLock::new(None),
             voicemeeter_observation: RwLock::new(None),
             session_request: RwLock::new(None),
@@ -1144,6 +1198,11 @@ mod tests {
         assert_eq!(cmd_kind::APPLY_AUDIO_SESSION, 19);
         assert_eq!(cmd_kind::SET_VOICEMEETER_ENGINE_STATE, 21);
         assert_eq!(cmd_kind::MIDI_PANIC, 22);
+        assert_eq!(cmd_kind::APPLY_MIDI_CONTROL_BINDINGS, 23);
+        assert_eq!(cmd_kind::START_MIDI_LEARN, 24);
+        assert_eq!(cmd_kind::CANCEL_MIDI_LEARN, 25);
+        assert_eq!(cmd_kind::RETRY_MIDI_LEARN, 26);
+        assert_eq!(cmd_kind::SET_NODE_RUNTIME_CONTROL, 27);
     }
 
     #[test]
@@ -1709,6 +1768,7 @@ mod tests {
             sample_request("B"),
             None,
             true,
+            false,
         ))
         .expect_err("engine not initialized");
         assert!(error.contains("engine not initialized"));

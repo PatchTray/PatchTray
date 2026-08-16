@@ -17,6 +17,12 @@ import {
 import "@xyflow/react/dist/style.css";
 
 import type { PatchNodeData } from "../types";
+import {
+  getGraphSnapshot,
+  useGraphEdges,
+  useGraphNodes,
+  useGraphStructureRevision,
+} from "../stores/graphStore";
 import type { FlowInteraction } from "../tutorial/useTutorialBridge";
 import { FloatingToolbar } from "./FloatingToolbar";
 import {
@@ -36,11 +42,20 @@ import { SemanticNodeInspector } from "./SemanticNodeInspector";
 type FlowProps = ReactFlowProps<Node<PatchNodeData>, Edge>;
 
 const GRAPH_WHEEL_DELTA_THRESHOLD = 50;
+const GRAPH_MULTI_SELECTION_KEYS = ["Shift", "Meta", "Control"];
+
+function findOnlySelectedNode(nodes: Node<PatchNodeData>[]): Node<PatchNodeData> | null {
+  let selected: Node<PatchNodeData> | null = null;
+  for (const node of nodes) {
+    if (!node.selected) continue;
+    if (selected) return null;
+    selected = node;
+  }
+  return selected;
+}
 
 type GraphCanvasProps = {
   flowContainerRef: RefObject<HTMLElement | null>;
-  nodes: Node<PatchNodeData>[];
-  edges: Edge[];
   onNodesChange: NonNullable<FlowProps["onNodesChange"]>;
   onEdgesChange: NonNullable<FlowProps["onEdgesChange"]>;
   onConnect: NonNullable<FlowProps["onConnect"]>;
@@ -63,12 +78,11 @@ type GraphCanvasProps = {
   onNodeDragStart: () => void;
   /** Enables the continuously animated signal-flow cable strokes. */
   graphAnimationsEnabled: boolean;
+  midiLearnActive?: boolean;
 };
 
 export const GraphCanvas = memo(function GraphCanvas({
   flowContainerRef,
-  nodes,
-  edges,
   onNodesChange,
   onEdgesChange,
   onConnect,
@@ -89,7 +103,11 @@ export const GraphCanvas = memo(function GraphCanvas({
   onUserCameraChange,
   onNodeDragStart,
   graphAnimationsEnabled,
+  midiLearnActive = false,
 }: GraphCanvasProps) {
+  const structureRevision = useGraphStructureRevision();
+  const semanticGraph = useMemo(() => getGraphSnapshot(), [structureRevision]);
+  const edges = useGraphEdges();
   const [zoomTier, setZoomTier] = useState<GraphZoomTier>("edit");
   const reactFlowRef = useRef<ReactFlowInstance<Node<PatchNodeData>, Edge> | null>(null);
   const wheelDeltaRef = useRef(0);
@@ -100,27 +118,34 @@ export const GraphCanvas = memo(function GraphCanvas({
     lastStepAt: number;
   }>({ direction: null, consecutiveSteps: 0, lastStepAt: 0 });
   const wheelIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const selectedNode = useMemo(() => {
-    const selected = nodes.filter((node) => node.selected);
-    return selected.length === 1 ? selected[0] : null;
-  }, [nodes]);
+  // Edit-tier drag frames never consume selection details. Avoid executing a
+  // memo callback on every controlled position update; overview keeps the
+  // small, explicit semantic scan it needs for focus presentation.
+  const selectedNode = zoomTier === "edit"
+    ? null
+    : findOnlySelectedNode(semanticGraph.nodes);
   const selectedNodeId = selectedNode?.id ?? null;
 
+  // These read the live graph from the React Flow instance rather than the
+  // `nodes`/`edges` props. React Flow hands back a new array on every pointer
+  // move, so depending on the props here would give every drag frame a fresh
+  // callback identity — which rebuilds `graphZoomContext` below and rerenders
+  // every node through context, defeating PatchNode's memo comparator.
   const clearSelectedEdges = useCallback(() => {
-    const changes = edges
+    const changes = (reactFlowRef.current?.getEdges() ?? [])
       .filter((edge) => edge.selected)
       .map((edge) => ({ id: edge.id, type: "select" as const, selected: false }));
     if (changes.length > 0) onEdgesChange(changes);
-  }, [edges, onEdgesChange]);
+  }, [onEdgesChange]);
 
   const selectNode = useCallback((nodeId: string) => {
     clearSelectedEdges();
-    onNodesChange(nodes.map((node) => ({
+    onNodesChange((reactFlowRef.current?.getNodes() ?? []).map((node) => ({
       id: node.id,
       type: "select" as const,
       selected: node.id === nodeId,
     })));
-  }, [clearSelectedEdges, nodes, onNodesChange]);
+  }, [clearSelectedEdges, onNodesChange]);
 
   const focusNodeControl = useCallback((nodeId: string, summary = false) => {
     const escapedId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(nodeId) : nodeId;
@@ -134,11 +159,11 @@ export const GraphCanvas = memo(function GraphCanvas({
 
   const clearSelection = useCallback((restoreNodeId: string) => {
     clearSelectedEdges();
-    onNodesChange(nodes
+    onNodesChange((reactFlowRef.current?.getNodes() ?? [])
       .filter((node) => node.selected)
       .map((node) => ({ id: node.id, type: "select" as const, selected: false })));
     focusNodeControl(restoreNodeId, zoomTier !== "edit");
-  }, [clearSelectedEdges, focusNodeControl, nodes, onNodesChange, zoomTier]);
+  }, [clearSelectedEdges, focusNodeControl, onNodesChange, zoomTier]);
 
   const zoomToNode = useCallback((nodeId: string) => {
     const instance = reactFlowRef.current;
@@ -159,6 +184,51 @@ export const GraphCanvas = memo(function GraphCanvas({
     reactFlowRef.current = instance;
     onInit(instance);
   }, [onInit]);
+
+  /**
+   * Marks the canvas as mid-gesture so the animated cable strokes can pause.
+   * Toggled via classList rather than state for the same reason `rf-zoomed-out`
+   * is: a gesture must not push a React render of its own.
+   */
+  const setInteracting = useCallback((active: boolean) => {
+    flowContainerRef.current?.classList.toggle("rf-interacting", active);
+  }, [flowContainerRef]);
+
+  const handleNodeDragStart = useCallback(() => {
+    setInteracting(true);
+    onNodeDragStart();
+  }, [onNodeDragStart, setInteracting]);
+
+  const handleNodeDragStop = useCallback(() => {
+    setInteracting(false);
+  }, [setInteracting]);
+
+  const handleMoveStart: NonNullable<FlowProps["onMoveStart"]> = useCallback((event) => {
+    setInteracting(true);
+    if (event) onUserCameraChange();
+  }, [onUserCameraChange, setInteracting]);
+
+  const handleMoveEnd = useCallback(() => {
+    setInteracting(false);
+  }, [setInteracting]);
+
+  useEffect(() => () => { setInteracting(false); }, [setInteracting]);
+
+  // Safety net: every gesture ends in a pointerup/cancel, so this clears the
+  // flag even if React Flow skips onNodeDragStop or onMoveEnd (an interrupted
+  // viewport transition can). Without it a missed callback would leave the
+  // cables frozen for the rest of the session.
+  useEffect(() => {
+    const container = flowContainerRef.current;
+    if (!container) return;
+    const clear = () => { setInteracting(false); };
+    window.addEventListener("pointerup", clear);
+    window.addEventListener("pointercancel", clear);
+    return () => {
+      window.removeEventListener("pointerup", clear);
+      window.removeEventListener("pointercancel", clear);
+    };
+  }, [flowContainerRef, setInteracting]);
 
   useEffect(() => () => {
     if (wheelIdleTimerRef.current !== null) clearTimeout(wheelIdleTimerRef.current);
@@ -315,63 +385,133 @@ export const GraphCanvas = memo(function GraphCanvas({
           : ""}
       </span>
       <GraphZoomProvider value={graphZoomContext}>
-        <ReactFlow
-          nodes={nodes}
-          edges={renderedEdges}
-          onNodesChange={onNodesChange}
-          onEdgesChange={onEdgesChange}
-          onConnect={onConnect}
-          onReconnect={onReconnect}
-          onReconnectStart={onReconnectStart}
-          onReconnectEnd={onReconnectEnd}
-          onEdgeContextMenu={onEdgeContextMenu}
-          onNodeContextMenu={onNodeContextMenu}
-          edgesReconnectable
-          reconnectRadius={8}
-          nodeTypes={nodeTypes}
-          onInit={handleInit}
-          onMoveStart={(event) => {
-            if (event) onUserCameraChange();
+        <GraphFlowSurface
+          flowProps={{
+            onNodesChange,
+            onEdgesChange,
+            onConnect,
+            onReconnect,
+            onReconnectStart,
+            onReconnectEnd,
+            onEdgeContextMenu,
+            onNodeContextMenu,
+            edgesReconnectable: !midiLearnActive,
+            nodesConnectable: !midiLearnActive,
+            nodesDraggable: !midiLearnActive,
+            reconnectRadius: 8,
+            nodeTypes,
+            onInit: handleInit,
+            onMoveStart: handleMoveStart,
+            onMoveEnd: handleMoveEnd,
+            onNodeDragStart: handleNodeDragStart,
+            onNodeDragStop: handleNodeDragStop,
+            onMove: handleMove,
+            panOnDrag: flowInteraction.panOnDrag,
+            selectionOnDrag: flowInteraction.selectionOnDrag,
+            selectionMode: SelectionMode.Partial,
+            multiSelectionKeyCode: GRAPH_MULTI_SELECTION_KEYS,
+            deleteKeyCode: null,
+            // PatchTray's named inner controls own focus and its configurable
+            // keymap owns movement; the anonymous wrapper stays out of tab order.
+            nodesFocusable: false,
+            disableKeyboardA11y: true,
+            minZoom: GRAPH_MIN_ZOOM,
+            maxZoom: GRAPH_MAX_ZOOM,
+            zoomOnScroll: false,
+            zoomOnPinch: flowInteraction.zoomOnPinch,
+            zoomOnDoubleClick: flowInteraction.zoomOnDoubleClick,
           }}
-          onNodeDragStart={onNodeDragStart}
-          onMove={handleMove}
-          panOnDrag={flowInteraction.panOnDrag}
-          selectionOnDrag={flowInteraction.selectionOnDrag}
-          selectionMode={SelectionMode.Partial}
-          multiSelectionKeyCode={["Shift", "Meta", "Control"]}
-          deleteKeyCode={null}
-          // PatchTray's named inner controls own focus and its configurable keymap owns
-          // movement. The anonymous React Flow wrapper is removed from the tab order.
-          nodesFocusable={false}
-          disableKeyboardA11y={true}
-          minZoom={GRAPH_MIN_ZOOM}
-          maxZoom={GRAPH_MAX_ZOOM}
-          zoomOnScroll={false}
-          zoomOnPinch={flowInteraction.zoomOnPinch}
-          zoomOnDoubleClick={flowInteraction.zoomOnDoubleClick}
-          className="bg-transparent"
-        >
-          <FloatingToolbar
-            showMiniMap={showMiniMap}
-            onToggleMiniMap={onToggleMiniMap}
-            onUserCameraChange={onUserCameraChange}
-          />
-          <SemanticNodeInspector
-            nodes={nodes}
-            edges={edges}
-            tier={zoomTier}
-            onClearSelection={clearSelection}
-            onConfigureIoNode={onConfigureIoNode}
-          />
-          {showMiniMap && <GraphMiniMap />}
-        </ReactFlow>
+          zoomTier={zoomTier}
+          edges={renderedEdges}
+          showMiniMap={showMiniMap}
+          onToggleMiniMap={onToggleMiniMap}
+          onUserCameraChange={onUserCameraChange}
+          onClearSelection={clearSelection}
+          onConfigureIoNode={onConfigureIoNode}
+        />
       </GraphZoomProvider>
     </section>
   );
 });
-function GraphMiniMap() {
+
+type ControlledFlowProps = Omit<FlowProps, "nodes" | "edges" | "children" | "className">;
+
+type GraphFlowSurfaceProps = {
+  flowProps: ControlledFlowProps;
+  zoomTier: GraphZoomTier;
+  edges: Edge[];
+  showMiniMap: boolean;
+  onToggleMiniMap: () => void;
+  onUserCameraChange: () => void;
+  onClearSelection: (nodeId: string) => void;
+  onConfigureIoNode: (nodeId: string) => void;
+};
+
+/** The only position-subscribing render surface in the canvas module. */
+const GraphFlowSurface = memo(function GraphFlowSurface({
+  flowProps,
+  zoomTier,
+  edges,
+  showMiniMap,
+  onToggleMiniMap,
+  onUserCameraChange,
+  onClearSelection,
+  onConfigureIoNode,
+}: GraphFlowSurfaceProps) {
+  const nodes = useGraphNodes();
+
   return (
-    <div className="absolute bottom-4 right-4 z-50 flex w-[180px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] font-mono text-[9px] lowercase tracking-[0.08em] text-[#b2b2b2]">
+    <ReactFlow
+      {...flowProps}
+      nodes={nodes}
+      edges={edges}
+      className="bg-transparent"
+    >
+      <FloatingToolbar
+        showMiniMap={showMiniMap}
+        onToggleMiniMap={onToggleMiniMap}
+        onUserCameraChange={onUserCameraChange}
+      />
+      <GraphSemanticNodeInspector
+        tier={zoomTier}
+        onClearSelection={onClearSelection}
+        onConfigureIoNode={onConfigureIoNode}
+      />
+      {showMiniMap && <GraphMiniMap />}
+    </ReactFlow>
+  );
+});
+
+/**
+ * Semantic inspector data changes only when graph structure changes. Keeping
+ * this subscription below GraphCanvas prevents position frames from executing
+ * its catalog/discovery hook tree while preserving tear-safe graph reads.
+ */
+const GraphSemanticNodeInspector = memo(function GraphSemanticNodeInspector({
+  tier,
+  onClearSelection,
+  onConfigureIoNode,
+}: {
+  tier: GraphZoomTier;
+  onClearSelection: (nodeId: string) => void;
+  onConfigureIoNode: (nodeId: string) => void;
+}) {
+  const structureRevision = useGraphStructureRevision();
+  const graph = useMemo(() => getGraphSnapshot(), [structureRevision]);
+  return (
+    <SemanticNodeInspector
+      nodes={graph.nodes}
+      edges={graph.edges}
+      tier={tier}
+      onClearSelection={onClearSelection}
+      onConfigureIoNode={onConfigureIoNode}
+    />
+  );
+});
+
+const GraphMiniMap = memo(function GraphMiniMap() {
+  return (
+    <div className="absolute bottom-4 right-4 z-50 flex w-[180px] select-none flex-col border border-[#e5e5e5]/15 bg-[#0a090d] font-mono text-tiny lowercase tracking-[0.08em] text-[#b2b2b2]">
       <div className="flex h-6 items-center justify-between border-b border-[#e5e5e5]/10 bg-[#0f0e12] px-2.5">
         <span>viewport scope</span>
         <span className="flex items-center gap-1.5 text-[#666666]">
@@ -407,4 +547,4 @@ function GraphMiniMap() {
       </div>
     </div>
   );
-}
+});

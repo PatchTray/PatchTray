@@ -122,18 +122,18 @@ function ToastCard({ message, type, duration, onDismiss }: Omit<ToastItem, "id">
       role="alert"
     >
       <div className="flex h-7 items-center justify-between border-b border-[#e5e5e5]/10 bg-[#0a090d] px-3">
-        <span className="font-mono text-[9px] lowercase tracking-[0.08em] text-[#b2b2b2] flex items-center gap-1.5">
+        <span className="font-mono text-tiny lowercase tracking-[0.08em] text-[#b2b2b2] flex items-center gap-1.5">
           <span className={`h-1.5 w-1.5 ${ledClass}`} />
           system // {type}
         </span>
         <button
           onClick={onDismiss}
-          className="font-mono text-[10px] lowercase text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] select-none transition-colors"
+          className="font-mono text-label lowercase text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] select-none transition-colors"
         >
           [ dismiss ]
         </button>
       </div>
-      <div className="p-3 text-xs lowercase text-[#e5e5e5] leading-relaxed break-words font-sans">
+      <div className="p-3 text-label lowercase text-[#e5e5e5] leading-relaxed break-words font-sans">
         {message}
       </div>
     </div>

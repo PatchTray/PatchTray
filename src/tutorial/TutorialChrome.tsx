@@ -40,13 +40,13 @@ export function TutorialChrome({ isPro = false }: TutorialChromeProps) {
 
           {/* Header */}
           <div className="flex items-center justify-between border-b border-[#e5e5e5]/10 pb-2 mb-3 select-none">
-            <div className="font-mono text-[11px] lowercase tracking-wide flex items-center gap-1.5">
+            <div className="font-mono text-label lowercase tracking-wide flex items-center gap-1.5">
               <span className="text-te-green font-semibold">// guide complete</span>
             </div>
           </div>
 
           {/* Content */}
-          <div className="text-[12px] leading-relaxed text-[#b2b2b2] lowercase mb-4 select-text font-mono">
+          <div className="text-label leading-relaxed text-[#b2b2b2] lowercase mb-4 select-text font-mono">
             {isPro
               ? "preset saved. routing canvas unlocked."
               : "preset saved. routing canvas unlocked. // free: 1 preset slot — upgrade for unlimited"}
@@ -57,7 +57,7 @@ export function TutorialChrome({ isPro = false }: TutorialChromeProps) {
             <button
               type="button"
               onClick={() => setCompletionClosed(true)}
-              className="font-mono text-[11px] lowercase tracking-normal text-te-green hover:text-te-green/80 transition-colors cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-te-orange font-semibold"
+              className="font-mono text-label lowercase tracking-normal text-te-green hover:text-te-green/80 transition-colors cursor-pointer outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-te-orange font-semibold"
             >
               [ close ]
             </button>

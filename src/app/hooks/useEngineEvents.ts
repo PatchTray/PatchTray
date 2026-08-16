@@ -4,13 +4,10 @@ import {
   useMemo,
   useRef,
   useState,
-  type Dispatch,
   type MutableRefObject,
-  type SetStateAction,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Node } from "@xyflow/react";
 import { eventLabels } from "../../constants";
 import { configMatchesDescriptor, resolveVoiceMeeterChannelMap } from "../../audio/deviceCatalog";
 import { displayedDeviceDriver, isHeldMutedSession } from "../../audio/deviceSessionPresentation";
@@ -19,6 +16,7 @@ import { ioMeterStore, type IoMeterFrame } from "../../stores/ioMeterStore";
 import { meterStore } from "../../stores/meterStore";
 import { parameterStore } from "../../stores/parameterStore";
 import { telemetryStore } from "../../stores/telemetryStore";
+import { getGraphNodes, setGraphNodes } from "../../stores/graphStore";
 import {
   flushStagedPresetParamRequests,
   markPluginParamApplyComplete,
@@ -50,9 +48,9 @@ import type {
   EngineEvent,
   MidiInputCatalog,
   MidiInputDescriptor,
+  MidiControlDeviceState,
   MidiSourceStatus,
   ParamDescriptor,
-  PatchNodeData,
   PluginMidiCapabilities,
   Telemetry,
   VoiceMeeterObservation,
@@ -111,8 +109,6 @@ type UseEngineEventsOptions = {
   settingsRef: MutableRefObject<AppSettings>;
   setupInProgressRef: MutableRefObject<boolean>;
   presetLoadInProgressRef: MutableRefObject<number>;
-  nodesRef: MutableRefObject<Node<PatchNodeData>[]>;
-  setNodes: Dispatch<SetStateAction<Node<PatchNodeData>[]>>;
   paramsDirtyRef: MutableRefObject<boolean>;
   suppressParamDirtyRef: MutableRefObject<boolean>;
   backgroundedRef: MutableRefObject<boolean>;
@@ -125,8 +121,6 @@ export function useEngineEvents({
   settingsRef,
   setupInProgressRef,
   presetLoadInProgressRef,
-  nodesRef,
-  setNodes,
   paramsDirtyRef,
   suppressParamDirtyRef,
   backgroundedRef,
@@ -137,6 +131,7 @@ export function useEngineEvents({
   const [deviceCatalog, setDeviceCatalog] = useState<DeviceCatalogSnapshot | null>(null);
   const [voiceMeeterObservation, setVoiceMeeterObservation] = useState<VoiceMeeterObservation | null>(null);
   const [midiInputCatalog, setMidiInputCatalog] = useState<MidiInputCatalog>({ revision: 0, inputs: [] });
+  const [midiControlDeviceStates, setMidiControlDeviceStates] = useState<MidiControlDeviceState[]>([]);
   const [latencySamples, setLatencySamples] = useState(0);
   const [pluginLatencies, setPluginLatencies] = useState<Record<string, number>>({});
   const capabilityProbeTargetRef = useRef<string | null>(null);
@@ -189,7 +184,7 @@ export function useEngineEvents({
     midiCatalogContentRef.current = catalog;
     setMidiInputCatalog(catalog);
     const available = new Set(catalog.inputs.filter((input) => input.available).map((input) => input.identifier));
-    setNodes((nodes) => {
+    setGraphNodes((nodes) => {
       let changed = false;
       const next = nodes.map((node) => {
         if (node.data.type !== "midi_input") return node;
@@ -202,7 +197,7 @@ export function useEngineEvents({
       });
       return changed ? next : nodes;
     });
-  }, [setNodes]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -312,7 +307,7 @@ export function useEngineEvents({
         void flushStagedPresetParamRequests().catch((error) => {
           console.error("Staged preset param requests failed:", error);
         });
-        nodesRef.current.forEach((node) => {
+        getGraphNodes().forEach((node) => {
           if (
             node.data.type === "plugin" &&
             getPluginParamCatalogState(node.id).status !== "ready"
@@ -329,7 +324,7 @@ export function useEngineEvents({
         if (message.startsWith(openedPrefix) || message.startsWith(closedPrefix)) {
           const isOpen = message.startsWith(openedPrefix);
           const nodeId = message.substring((isOpen ? openedPrefix : closedPrefix).length);
-          setNodes((nodes) => nodes.map((node) =>
+          setGraphNodes((nodes) => nodes.map((node) =>
             node.id === nodeId ? { ...node, data: { ...node.data, editorOpen: isOpen } } : node,
           ));
         } else if (event.payload.code === 1) {
@@ -343,14 +338,31 @@ export function useEngineEvents({
       if (kind === 20) {
         type MidiSourceStateEvent = {
           identifier: string;
+          name?: string;
           node_id?: string;
           node_ids?: string[];
           state: string;
           error_code?: string;
+          reference_reasons?: Array<"graph_route" | "enabled_binding" | "active_learn">;
         };
         const parsed = parseJson<MidiSourceStateEvent | { sources: MidiSourceStateEvent[] }>(message);
-        const updates = parsed && "sources" in parsed ? parsed.sources : parsed ? [parsed] : [];
-        if (updates.length > 0) {
+        const isSnapshot = Boolean(parsed && "sources" in parsed && Array.isArray(parsed.sources));
+        const updates = parsed && "sources" in parsed
+          ? Array.isArray(parsed.sources) ? parsed.sources : []
+          : parsed ? [parsed] : [];
+        if (isSnapshot || updates.length > 0) {
+          setMidiControlDeviceStates(updates
+            .filter((update) => typeof update.identifier === "string" && update.identifier.length > 0)
+            .map((update) => ({
+              device_identifier: update.identifier,
+              state: (update.state === "unresolved"
+                ? "missing"
+                : ["missing", "opening", "connected", "disconnected", "reconnecting", "error"].includes(update.state)
+                  ? update.state
+                : "error") as MidiControlDeviceState["state"],
+              ...(update.error_code ? { error_code: update.error_code } : {}),
+              ...(Array.isArray(update.reference_reasons) ? { reasons: update.reference_reasons } : {}),
+            })));
           const byNodeId = new Map<string, MidiSourceStateEvent>();
           const byIdentifier = new Map<string, MidiSourceStateEvent>();
           for (const update of updates) {
@@ -358,12 +370,16 @@ export function useEngineEvents({
             if (update.node_id) byNodeId.set(update.node_id, update);
             for (const nodeId of update.node_ids ?? []) byNodeId.set(nodeId, update);
           }
-          setNodes((nodes) => {
+          setGraphNodes((nodes) => {
             let changed = false;
             const next = nodes.map((node) => {
               if (node.data.type !== "midi_input") return node;
               const update = byNodeId.get(node.id) ?? byIdentifier.get(node.data.midi_binding?.identifier ?? "");
-              if (!update) return node;
+              if (!update) {
+                if (!isSnapshot || node.data.midiStatus === "disconnected") return node;
+                changed = true;
+                return { ...node, data: { ...node.data, midiStatus: "disconnected" as const, midiErrorCode: undefined } };
+              }
               const state: MidiSourceStatus = update.state === "unresolved"
                 ? "missing"
                 : (["missing", "opening", "connected", "disconnected", "reconnecting", "error"].includes(update.state)
@@ -398,7 +414,7 @@ export function useEngineEvents({
             if (update.node_id) byNodeId.set(update.node_id, update);
             for (const nodeId of update.node_ids ?? []) byNodeId.set(nodeId, update);
           }
-          setNodes((nodes) => {
+          setGraphNodes((nodes) => {
             let changed = false;
             const next = nodes.map((node) => {
               if (node.data.type !== "midi_input") return node;
@@ -467,7 +483,7 @@ export function useEngineEvents({
           // Kind-22 is asynchronous and can arrive after deletion or node-ID
           // reuse. The exact catalog identity is authoritative; path remains a
           // second guard inside the functional React update.
-          const currentPlugin = nodesRef.current.find(
+          const currentPlugin = getGraphNodes().find(
             (node) => node.id === parsed.node_id && node.data.type === "plugin",
           );
           if (!currentPlugin) return;
@@ -480,7 +496,7 @@ export function useEngineEvents({
             supports_mpe: parsed.supports_mpe === true,
             error: parsed.error,
           };
-          setNodes((nodes) => {
+          setGraphNodes((nodes) => {
             let changed = false;
             const next = nodes.map((node) => {
               if (
@@ -532,7 +548,7 @@ export function useEngineEvents({
       // A terminal event may already be queued when its node is deleted or
       // its ID is reused by a non-plugin node. Ignore it before touching the
       // generation store, coordinator, or parameter value store.
-      const target = nodesRef.current.find((node) => node.id === nodeId);
+      const target = getGraphNodes().find((node) => node.id === nodeId);
       if (!target || target.data.type !== "plugin") return;
       const installed = measurePluginParamWork("snapshot-apply", () =>
         installPluginParamCatalog(nodeId, identity, parsed.params!));
@@ -555,7 +571,7 @@ export function useEngineEvents({
         !identity ||
         !Array.isArray(parsed.patches)
       ) return;
-      const target = nodesRef.current.find((node) => node.id === parsed.node_id);
+      const target = getGraphNodes().find((node) => node.id === parsed.node_id);
       if (!target || target.data.type !== "plugin") return;
       const result = measurePluginParamWork("delta-apply", () =>
         applyPluginParamMetadata(parsed.node_id!, identity, parsed.patches!));
@@ -581,7 +597,7 @@ export function useEngineEvents({
       const nodeId = parsed?.node_id;
       const identity = parsed ? pluginParamIdentity(parsed) : undefined;
       if (!parsed || typeof nodeId !== "string" || nodeId.length === 0) return;
-      const target = nodesRef.current.find((node) => node.id === nodeId);
+      const target = getGraphNodes().find((node) => node.id === nodeId);
       if (!identity) {
         // A valid request can race removal before native has any hosted
         // instance from which to derive a generation. Accept only that narrow
@@ -649,7 +665,7 @@ export function useEngineEvents({
         // exists (or whose id was reused by a non-plugin node).
         if (!target || target.data.type !== "plugin") return;
         const invalidatedPluginPath = target.data.path;
-        setNodes((nodes) => {
+        setGraphNodes((nodes) => {
           let changed = false;
           const next = nodes.map((node) => {
             if (
@@ -751,26 +767,26 @@ export function useEngineEvents({
   useEffect(() => {
     const driverName = displayedDeviceDriver(deviceState, selectedDevice);
     const sessionMuted = isHeldMutedSession(deviceState);
-    setNodes((nodes) => nodes.map((node) =>
+    setGraphNodes((nodes) => nodes.map((node) =>
       node.data.type === "input" || node.data.type === "output"
         ? { ...node, data: { ...node.data, driverName, sessionMuted } }
         : node,
     ));
-  }, [deviceState.driver_name, deviceState.retry_delay_ms, deviceState.status, selectedDevice, setNodes]);
+  }, [deviceState.driver_name, deviceState.retry_delay_ms, deviceState.status, selectedDevice]);
 
   useEffect(() => {
     if (deviceState.status !== "Running") ioMeterStore.reset();
   }, [deviceState.status]);
 
   useEffect(() => {
-    setNodes((nodes) => nodes.map((node) => {
+    setGraphNodes((nodes) => nodes.map((node) => {
       if (node.data.type !== "plugin") return node;
       const latency = pluginLatencies[node.id] ?? 0;
       return (node.data.latency ?? 0) === latency
         ? node
         : { ...node, data: { ...node.data, latency } };
     }));
-  }, [pluginLatencies, setNodes]);
+  }, [pluginLatencies]);
 
   return {
     deviceState,
@@ -779,6 +795,7 @@ export function useEngineEvents({
     deviceCatalog,
     voiceMeeterObservation,
     midiInputCatalog,
+    midiControlDeviceStates,
     latencySamples,
     capabilityProbeTargetRef,
     setProbedDeviceCapabilities,

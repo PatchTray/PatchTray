@@ -2,17 +2,27 @@ import { useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   addEdge,
+  applyEdgeChanges,
+  applyNodeChanges,
   reconnectEdge,
-  useEdgesState,
-  useNodesState,
   type Connection,
   type Edge,
+  type EdgeChange,
   type Node,
+  type NodeChange,
   type ReactFlowProps,
 } from "@xyflow/react";
 import type { ToastOptions } from "../../components/AppToast";
 import { meterStore } from "../../stores/meterStore";
 import { parameterStore } from "../../stores/parameterStore";
+import {
+  getGraphNodes,
+  getGraphSnapshot,
+  setGraphEdges,
+  setGraphNodes,
+  setGraphState,
+  useGraphStructureRevision,
+} from "../../stores/graphStore";
 import {
   getPluginParamCatalogParams,
   setPluginParamCatalogPending,
@@ -33,7 +43,6 @@ import {
   GraphHistory,
   type GraphSnapshot,
 } from "../graphCommands";
-import { createInitialNodes } from "../graphModel";
 import { resetPluginParamRequestState } from "../pluginParamRequests";
 import { useParameterControls } from "./useParameterControls";
 
@@ -73,21 +82,18 @@ export function useGraphEditor(showToast: ShowToast) {
     handleSetParam,
     cancelPendingParamsForNodes,
   } = useParameterControls();
-  const [nodes, setNodes, onNodesChange] = useNodesState<Node<PatchNodeData>>(createInitialNodes());
-  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
-  const nodesRef = useRef(nodes);
-  const edgesRef = useRef(edges);
+  const structureRevision = useGraphStructureRevision();
+  const setNodes = setGraphNodes;
+  const setEdges = setGraphEdges;
+  const onNodesChange = useCallback((changes: NodeChange<Node<PatchNodeData>>[]) => {
+    setGraphNodes((current) => applyNodeChanges(changes, current));
+  }, []);
+  const onEdgesChange = useCallback((changes: EdgeChange<Edge>[]) => {
+    setGraphEdges((current) => applyEdgeChanges(changes, current));
+  }, []);
 
   /** Single stable undo/redo stack; one entry per user intent. */
   const historyRef = useRef(new GraphHistory());
-
-  useEffect(() => {
-    nodesRef.current = nodes;
-  }, [nodes]);
-
-  useEffect(() => {
-    edgesRef.current = edges;
-  }, [edges]);
 
   const runCommand = useCallback((command: () => Promise<unknown>) => {
     void command().catch((error) => {
@@ -101,8 +107,9 @@ export function useGraphEditor(showToast: ShowToast) {
    * live engine state) before mutating; otherwise the current refs are used.
    */
   const commitGraphHistory = useCallback((snapshot?: GraphSnapshot) => {
+    const current = getGraphSnapshot();
     historyRef.current.push(
-      snapshot ?? createGraphSnapshot(nodesRef.current, edgesRef.current),
+      snapshot ?? { nodes: current.nodes, edges: current.edges },
     );
   }, []);
 
@@ -154,37 +161,49 @@ export function useGraphEditor(showToast: ShowToast) {
   }, []);
 
   const toggleBypass = useCallback((id: string) => {
-    const target = nodesRef.current.find((node) => node.id === id);
-    if (!target) return;
-    if (!target.data.bypassed && edgesRef.current.some((edge) => edge.target === id && edgeSignalKind(edge) === "midi")) {
-      void invoke("midi_panic", { target: { kind: "plugin", node_id: id } }).catch(() => {});
-    }
+    const target = getGraphNodes().find((node) => node.id === id);
+    if (!target || target.data.type !== "plugin") return;
+    const value = !target.data.bypassed;
     commitGraphHistory();
     setNodes((current) => current.map((node) =>
       node.id === id
-        ? { ...node, data: { ...node.data, bypassed: !node.data.bypassed } }
+        ? { ...node, data: { ...node.data, bypassed: value } }
         : node,
     ));
-  }, [commitGraphHistory, setNodes]);
+    void invoke("set_node_runtime_control", { nodeId: id, action: "bypass", value }).catch((error) => {
+      setNodes((current) => current.map((node) =>
+        node.id === id && node.data.bypassed === value
+          ? { ...node, data: { ...node.data, bypassed: !value } }
+          : node,
+      ));
+      showToast(`bypass failed: ${String(error).toLowerCase()}`, { type: "error" });
+    });
+  }, [commitGraphHistory, setNodes, showToast]);
 
   const toggleMute = useCallback((id: string) => {
-    const target = nodesRef.current.find((node) => node.id === id);
-    if (!target) return;
-    if (!target.data.muted && edgesRef.current.some((edge) => edge.target === id && edgeSignalKind(edge) === "midi")) {
-      void invoke("midi_panic", { target: { kind: "plugin", node_id: id } }).catch(() => {});
-    }
+    const target = getGraphNodes().find((node) => node.id === id);
+    if (!target || target.data.type !== "plugin") return;
+    const value = !target.data.muted;
     commitGraphHistory();
     setNodes((current) => current.map((node) =>
       node.id === id
-        ? { ...node, data: { ...node.data, muted: !node.data.muted } }
+        ? { ...node, data: { ...node.data, muted: value } }
         : node,
     ));
-  }, [commitGraphHistory, setNodes]);
+    void invoke("set_node_runtime_control", { nodeId: id, action: "mute", value }).catch((error) => {
+      setNodes((current) => current.map((node) =>
+        node.id === id && node.data.muted === value
+          ? { ...node, data: { ...node.data, muted: !value } }
+          : node,
+      ));
+      showToast(`mute failed: ${String(error).toLowerCase()}`, { type: "error" });
+    });
+  }, [commitGraphHistory, setNodes, showToast]);
 
   const renameNode = useCallback((id: string, label: string) => {
     const nextLabel = label.trim();
     if (!nextLabel) return;
-    const target = nodesRef.current.find((node) => node.id === id);
+    const target = getGraphNodes().find((node) => node.id === id);
     if (!target || target.data.label === nextLabel) return;
     commitGraphHistory();
     setNodes((current) => current.map((node) => {
@@ -230,9 +249,9 @@ export function useGraphEditor(showToast: ShowToast) {
   }, [cancelPendingParamsForNodes, runCommand]);
 
   /**
-   * Synchronous, batch-capable graph deletion. Reads current graph from the
-   * refs (not render closures) and writes refs + state before returning, so
-   * rapid consecutive commands always operate on the freshest graph.
+   * Synchronous, batch-capable graph deletion. Reads one atomic store snapshot
+   * and publishes both collections together, so rapid consecutive commands
+   * always operate on the freshest graph.
    * Invariants: unknown IDs are ignored, `deletable === false` nodes are
    * protected, at least one input and one output node always survive, and
    * every edge incident to a removed node is removed. No toast is shown here;
@@ -241,8 +260,7 @@ export function useGraphEditor(showToast: ShowToast) {
   const deleteGraphElements = useCallback((request: DeleteGraphElementsRequest): DeleteGraphElementsResult => {
     const requestedNodeIds = new Set(Array.from(request.nodeIds ?? []));
     const requestedEdgeIds = new Set(Array.from(request.edgeIds ?? []));
-    const currentNodes = nodesRef.current;
-    const currentEdges = edgesRef.current;
+    const { nodes: currentNodes, edges: currentEdges } = getGraphSnapshot();
 
     const protectedNodeIds: string[] = [];
     const removableIds = new Set<string>();
@@ -293,23 +311,33 @@ export function useGraphEditor(showToast: ShowToast) {
       const nextNodes = currentNodes.filter((node) => !removedNodeIdSet.has(node.id));
       const nextEdges = currentEdges.filter((edge) => !removedEdgeIdSet.has(edge.id));
       cleanupRemovedPluginNodes(removedNodes);
-      nodesRef.current = nextNodes;
-      edgesRef.current = nextEdges;
-      setNodes(nextNodes);
-      setEdges(nextEdges);
+      setGraphState({ nodes: nextNodes, edges: nextEdges });
     }
 
     return { removedNodeIds, removedEdgeIds, protectedNodeIds };
-  }, [cleanupRemovedPluginNodes, setEdges, setNodes]);
+  }, [cleanupRemovedPluginNodes]);
 
   /**
    * Apply a target snapshot as one transition: clean resources for plugin
-   * nodes present in the current graph but absent from the target, then write
-   * refs + state synchronously. Derived/derived-style effects heal restored
-   * edge styling and routing flags afterwards.
+   * nodes present in the current graph but absent from the target, then publish
+   * one atomic graph state. Derived effects heal restored edge styling and
+   * routing flags afterwards.
    */
   const applyGraphSnapshot = useCallback((snapshot: GraphSnapshot) => {
-    const currentNodes = nodesRef.current;
+    const currentNodes = getGraphNodes();
+    const currentById = new Map(currentNodes.map((node) => [node.id, node]));
+    for (const node of snapshot.nodes) {
+      if (node.data.type !== "plugin") continue;
+      const current = currentById.get(node.id);
+      if (!current || current.data.type !== "plugin" || current.data.path !== node.data.path) continue;
+      for (const [action, field] of [["bypass", "bypassed"], ["mute", "muted"]] as const) {
+        const value = Boolean(node.data[field]);
+        if (Boolean(current.data[field]) === value) continue;
+        void invoke("set_node_runtime_control", { nodeId: node.id, action, value }).catch((error) => {
+          showToast(`${action} restore failed: ${String(error).toLowerCase()}`, { type: "error" });
+        });
+      }
+    }
     const targetNodeIds = new Set(snapshot.nodes.map((node) => node.id));
     const removedNodes = currentNodes.filter((node) => !targetNodeIds.has(node.id));
     cleanupRemovedPluginNodes(removedNodes);
@@ -338,11 +366,8 @@ export function useGraphEditor(showToast: ShowToast) {
         setPluginParamCatalogPending(node.id);
       }
     }
-    nodesRef.current = snapshot.nodes;
-    edgesRef.current = snapshot.edges;
-    setNodes(snapshot.nodes);
-    setEdges(snapshot.edges);
-  }, [cleanupRemovedPluginNodes, setEdges, setNodes]);
+    setGraphState({ nodes: snapshot.nodes, edges: snapshot.edges });
+  }, [cleanupRemovedPluginNodes, showToast]);
 
   /**
    * Move one step backward through history. Before mutating, the current
@@ -353,14 +378,20 @@ export function useGraphEditor(showToast: ShowToast) {
   const undoGraph = useCallback(async () => {
     const target = historyRef.current.peekUndo();
     if (!target) return;
-    const current = createGraphSnapshot(nodesRef.current, edgesRef.current);
+    const initialGraph = getGraphSnapshot();
     const targetIds = new Set(target.nodes.map((node) => node.id));
-    const disappearingPlugins = current.nodes
+    const disappearingPlugins = initialGraph.nodes
       .filter((node) => node.data.type === "plugin" && !targetIds.has(node.id))
       .map((node) => node.id);
+    let capturedStates: Record<string, string> = {};
     if (disappearingPlugins.length > 0) {
-      patchSnapshotStates(current, await capturePluginStates(disappearingPlugins));
+      capturedStates = await capturePluginStates(disappearingPlugins);
     }
+    // Latest semantics: history must store the graph that is actually being
+    // replaced, including edits made while native state capture was pending.
+    const latestGraph = getGraphSnapshot();
+    const current = createGraphSnapshot(latestGraph.nodes, latestGraph.edges);
+    patchSnapshotStates(current, capturedStates);
     const resolved = historyRef.current.undo(current);
     if (!resolved) return;
     applyGraphSnapshot(resolved);
@@ -373,14 +404,19 @@ export function useGraphEditor(showToast: ShowToast) {
   const redoGraph = useCallback(async () => {
     const target = historyRef.current.peekRedo();
     if (!target) return;
-    const current = createGraphSnapshot(nodesRef.current, edgesRef.current);
+    const initialGraph = getGraphSnapshot();
     const targetIds = new Set(target.nodes.map((node) => node.id));
-    const disappearingPlugins = current.nodes
+    const disappearingPlugins = initialGraph.nodes
       .filter((node) => node.data.type === "plugin" && !targetIds.has(node.id))
       .map((node) => node.id);
+    let capturedStates: Record<string, string> = {};
     if (disappearingPlugins.length > 0) {
-      patchSnapshotStates(current, await capturePluginStates(disappearingPlugins));
+      capturedStates = await capturePluginStates(disappearingPlugins);
     }
+    // Latest semantics, matching undoGraph above.
+    const latestGraph = getGraphSnapshot();
+    const current = createGraphSnapshot(latestGraph.nodes, latestGraph.edges);
+    patchSnapshotStates(current, capturedStates);
     const resolved = historyRef.current.redo(current);
     if (!resolved) return;
     applyGraphSnapshot(resolved);
@@ -398,8 +434,7 @@ export function useGraphEditor(showToast: ShowToast) {
     request: DeleteGraphElementsRequest,
     options?: DeleteGraphElementsWithHistoryOptions,
   ): Promise<DeleteGraphElementsResult> => {
-    const currentNodes = nodesRef.current;
-    const currentEdges = edgesRef.current;
+    const { nodes: currentNodes, edges: currentEdges } = getGraphSnapshot();
     const requestedNodeIds = new Set(Array.from(request.nodeIds ?? []));
     const requestedEdgeIds = new Set(Array.from(request.edgeIds ?? []));
 
@@ -438,7 +473,10 @@ export function useGraphEditor(showToast: ShowToast) {
       }
     }
 
-    const snapshot = createGraphSnapshot(currentNodes, currentEdges);
+    // Latest semantics: deleteGraphElements operates on the current store, so
+    // capture the matching pre-delete history snapshot after all awaits.
+    const latestGraph = getGraphSnapshot();
+    const snapshot = createGraphSnapshot(latestGraph.nodes, latestGraph.edges);
     patchSnapshotStates(snapshot, states);
 
     const result = deleteGraphElements(request);
@@ -547,70 +585,83 @@ export function useGraphEditor(showToast: ShowToast) {
   }, [setNodes]);
 
   useEffect(() => {
-    let edgesChanged = false;
-    let nodesChanged = false;
-    const reachableFromInput = new Set(
-      nodes.filter((node) => node.data.type === "input").map((node) => node.id),
-    );
-    let changed = true;
-    while (changed) {
-      changed = false;
-      edges.forEach((edge) => {
-        if (edgeSignalKind(edge) !== "audio") return;
-        if (reachableFromInput.has(edge.source) && !reachableFromInput.has(edge.target)) {
-          reachableFromInput.add(edge.target);
-          changed = true;
-        }
-      });
-    }
-
-    const canReachOutput = new Set(
-      nodes.filter((node) => node.data.type === "output").map((node) => node.id),
-    );
-    changed = true;
-    while (changed) {
-      changed = false;
-      edges.forEach((edge) => {
-        if (edgeSignalKind(edge) !== "audio") return;
-        if (canReachOutput.has(edge.target) && !canReachOutput.has(edge.source)) {
-          canReachOutput.add(edge.source);
-          changed = true;
-        }
-      });
-    }
-
-    const nextNodes = nodes.map((node) => {
-      if (node.data.type !== "plugin") return node;
-      const isRouted = reachableFromInput.has(node.id) && canReachOutput.has(node.id);
-      if (node.data.isRouted === isRouted) return node;
-      nodesChanged = true;
-      return { ...node, data: { ...node.data, isRouted } };
-    });
-    const nextEdges = edges.map((edge) => {
-      if (edgeSignalKind(edge) === "midi") return edge;
-      const sourceNode = nodes.find((node) => node.id === edge.source);
-      if (!sourceNode) return edge;
-      const sourceMuted = !!sourceNode.data.muted;
-      const stroke = sourceMuted ? "#9ca3af" : sourceNode.data.type === "input" || sourceNode.data.bypassed ? "#ff6600" : "#00ff66";
-      const animated = !sourceMuted;
-      if (
-        edge.animated === animated &&
-        edge.style?.stroke === stroke &&
-        edge.style?.strokeWidth === 2 &&
-        edge.style?.strokeDasharray === "6, 4"
-      ) {
-        return edge;
+    setGraphState((current) => {
+      const { nodes, edges } = current;
+      const nodeById = new Map(nodes.map((node) => [node.id, node]));
+      const forward = new Map<string, string[]>();
+      const backward = new Map<string, string[]>();
+      for (const edge of edges) {
+        if (edgeSignalKind(edge) !== "audio") continue;
+        const outgoing = forward.get(edge.source);
+        if (outgoing) outgoing.push(edge.target);
+        else forward.set(edge.source, [edge.target]);
+        const incoming = backward.get(edge.target);
+        if (incoming) incoming.push(edge.source);
+        else backward.set(edge.target, [edge.source]);
       }
-      edgesChanged = true;
+
+      const traverse = (seeds: string[], adjacency: Map<string, string[]>) => {
+        const seen = new Set(seeds);
+        const queue = [...seeds];
+        while (queue.length > 0) {
+          for (const next of adjacency.get(queue.pop()!) ?? []) {
+            if (seen.has(next)) continue;
+            seen.add(next);
+            queue.push(next);
+          }
+        }
+        return seen;
+      };
+      const reachableFromInput = traverse(
+        nodes.filter((node) => node.data.type === "input").map((node) => node.id),
+        forward,
+      );
+      const canReachOutput = traverse(
+        nodes.filter((node) => node.data.type === "output").map((node) => node.id),
+        backward,
+      );
+
+      let nodesChanged = false;
+      const nextNodes = nodes.map((node) => {
+        if (node.data.type !== "plugin") return node;
+        const isRouted = reachableFromInput.has(node.id) && canReachOutput.has(node.id);
+        if (node.data.isRouted === isRouted) return node;
+        nodesChanged = true;
+        return { ...node, data: { ...node.data, isRouted } };
+      });
+
+      let edgesChanged = false;
+      const nextEdges = edges.map((edge) => {
+        if (edgeSignalKind(edge) === "midi") return edge;
+        const sourceNode = nodeById.get(edge.source);
+        if (!sourceNode) return edge;
+        const sourceMuted = !!sourceNode.data.muted;
+        const stroke = sourceMuted
+          ? "#9ca3af"
+          : sourceNode.data.type === "input" || sourceNode.data.bypassed
+            ? "#ff6600"
+            : "#00ff66";
+        const animated = !sourceMuted;
+        if (
+          edge.animated === animated &&
+          edge.style?.stroke === stroke &&
+          edge.style?.strokeWidth === 2 &&
+          edge.style?.strokeDasharray === "6, 4"
+        ) return edge;
+        edgesChanged = true;
+        return {
+          ...edge,
+          animated,
+          style: { stroke, strokeWidth: 2, strokeDasharray: "6, 4" },
+        };
+      });
+
       return {
-        ...edge,
-        animated,
-        style: { stroke, strokeWidth: 2, strokeDasharray: "6, 4" },
+        nodes: nodesChanged ? nextNodes : nodes,
+        edges: edgesChanged ? nextEdges : edges,
       };
     });
-    if (nodesChanged) setNodes(nextNodes);
-    if (edgesChanged) setEdges(nextEdges);
-  }, [edges, nodes, setEdges, setNodes]);
+  }, [structureRevision]);
 
   const attachPluginCallbacks = useCallback((flowNodes: Node<PatchNodeData>[]) => {
     let changed = false;
@@ -677,13 +728,22 @@ export function useGraphEditor(showToast: ShowToast) {
   ]);
 
   useEffect(() => {
+    // Calling setNodes unconditionally schedules a second render pass on every
+    // node change — including all ~60/sec of a node drag — because React has to
+    // run the updater before it can discover the array came back identical.
+    // Attachment is already idempotent, so check first and only commit when
+    // something actually needs reattaching. The commit still goes through the
+    // functional form so it cannot clobber a newer array.
+    const nodes = getGraphNodes();
+    if (attachPluginCallbacks(nodes) === nodes) return;
     setNodes((current) => attachPluginCallbacks(current));
-  }, [attachPluginCallbacks, nodes, setNodes]);
+  }, [attachPluginCallbacks, structureRevision, setNodes]);
 
   const onConnect = useCallback<NonNullable<FlowProps["onConnect"]>>((connection: Connection) => {
     if (connection.source === connection.target || !connection.sourceHandle || !connection.targetHandle) return;
-    const sourceNode = nodesRef.current.find((node) => node.id === connection.source);
-    const targetNode = nodesRef.current.find((node) => node.id === connection.target);
+    const { nodes, edges } = getGraphSnapshot();
+    const sourceNode = nodes.find((node) => node.id === connection.source);
+    const targetNode = nodes.find((node) => node.id === connection.target);
     const usesMidiHandle = connection.sourceHandle === "out-midi" || connection.targetHandle === "in-midi";
     if (usesMidiHandle) {
       const validShape =
@@ -703,7 +763,7 @@ export function useGraphEditor(showToast: ShowToast) {
         showToast(`${targetNode.data.label.toLowerCase()} does not accept midi input`, { type: "warning" });
         return;
       }
-      if (edgesRef.current.some((edge) => edge.source === connection.source && edge.target === connection.target && edgeSignalKind(edge) === "midi")) {
+      if (edges.some((edge) => edge.source === connection.source && edge.target === connection.target && edgeSignalKind(edge) === "midi")) {
         showToast("the midi route is invalid: this route already exists", { type: "warning" });
         return;
       }
@@ -726,7 +786,7 @@ export function useGraphEditor(showToast: ShowToast) {
       animated: !sourceMuted,
       style: { stroke, strokeWidth: 2, strokeDasharray: "6, 4" },
     }, current));
-  }, [commitGraphHistory, edgesRef, nodesRef, setEdges, showToast]);
+  }, [commitGraphHistory, setEdges, showToast]);
 
   const onReconnectStart = useCallback<NonNullable<FlowProps["onReconnectStart"]>>(() => {
     edgeReconnectSuccessful.current = false;
@@ -738,8 +798,9 @@ export function useGraphEditor(showToast: ShowToast) {
   const onReconnect = useCallback<NonNullable<FlowProps["onReconnect"]>>((oldEdge, connection) => {
     const wasMidi = edgeSignalKind(oldEdge) === "midi";
     const usesMidiHandle = connection.sourceHandle === "out-midi" || connection.targetHandle === "in-midi";
-    const sourceNode = nodesRef.current.find((node) => node.id === connection.source);
-    const targetNode = nodesRef.current.find((node) => node.id === connection.target);
+    const { nodes, edges } = getGraphSnapshot();
+    const sourceNode = nodes.find((node) => node.id === connection.source);
+    const targetNode = nodes.find((node) => node.id === connection.target);
     if (wasMidi !== usesMidiHandle || (wasMidi && (
       connection.sourceHandle !== "out-midi" ||
       connection.targetHandle !== "in-midi" ||
@@ -747,7 +808,7 @@ export function useGraphEditor(showToast: ShowToast) {
       targetNode?.data.type !== "plugin" ||
       targetNode.data.midiCapabilities?.status !== "ready" ||
       targetNode.data.midiCapabilities.accepts_midi !== true ||
-      edgesRef.current.some((edge) => edge.id !== oldEdge.id && edge.source === connection.source && edge.target === connection.target && edgeSignalKind(edge) === "midi")
+      edges.some((edge) => edge.id !== oldEdge.id && edge.source === connection.source && edge.target === connection.target && edgeSignalKind(edge) === "midi")
     ))) {
       edgeReconnectSuccessful.current = true;
       showToast("the midi route is invalid", { type: "warning" });
@@ -755,7 +816,7 @@ export function useGraphEditor(showToast: ShowToast) {
     }
     edgeReconnectSuccessful.current = true;
     setEdges((current) => reconnectEdge(oldEdge, connection, current));
-  }, [edgesRef, nodesRef, setEdges, showToast]);
+  }, [setEdges, showToast]);
 
   const onReconnectEnd = useCallback<NonNullable<FlowProps["onReconnectEnd"]>>((_, edge) => {
     if (!edgeReconnectSuccessful.current) {
@@ -770,14 +831,10 @@ export function useGraphEditor(showToast: ShowToast) {
   }, [setEdges]);
 
   return {
-    nodes,
     setNodes,
     onNodesChange,
-    nodesRef,
-    edges,
     setEdges,
     onEdgesChange,
-    edgesRef,
     baselineFingerprintRef,
     paramsDirtyRef,
     suppressParamDirtyRef,

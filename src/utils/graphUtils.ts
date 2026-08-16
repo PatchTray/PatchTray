@@ -5,6 +5,8 @@ import type {
   GraphEdgeData,
   MidiBinding,
   MidiChannelFilter,
+  MidiControlBindingRecord,
+  MidiControlIssue,
   ParamDescriptor,
   ParamPageGrid,
   ParamPages,
@@ -13,8 +15,9 @@ import type {
 import { MAX_PARAM_PAGES, PARAM_GRID_SLOTS } from "../types";
 
 type SerializedGraph = {
-  schema_version?: 1 | 2 | 3;
+  schema_version?: 1 | 2 | 3 | 4;
   device_affinity?: DeviceAffinity;
+  midi_control_bindings?: unknown;
   nodes: Array<{
     id: string;
     type: "input" | "output" | "plugin" | "midi_input";
@@ -93,7 +96,7 @@ export function midiEdgePresentation(filter?: MidiChannelFilter) {
       : "MIDI route, all channels",
     animated: false,
     style: { stroke: "#ff9f43", strokeWidth: 2.5, strokeDasharray: "2, 5" },
-    labelStyle: { fill: "#f5f5f5", fontFamily: "monospace", fontSize: 10 },
+    labelStyle: { fill: "#f5f5f5", fontFamily: "var(--font-mono)", fontSize: "var(--text-tiny)" },
     labelBgStyle: { fill: "#0a090d", fillOpacity: 0.94 },
     labelBgPadding: [5, 3] as [number, number],
     labelBgBorderRadius: 0,
@@ -494,11 +497,13 @@ export function resolvePluginLabel(
   );
 }
 
-export function serializeGraph(
+/** Structured v4 graph for Tauri commands whose Rust parameter is JSON Value. */
+export function serializeGraphValue(
   nodes: Node<PatchNodeData>[],
   edges: Edge[],
   deviceAffinity?: DeviceAffinity,
-): string {
+  midiControlBindings: readonly MidiControlBindingRecord[] = [],
+): SerializedGraph {
   const connections: SerializedGraph["connections"] = [];
   for (const edge of edges) {
     const sourceNode = nodes.find((n) => n.id === edge.source);
@@ -531,9 +536,10 @@ export function serializeGraph(
     }
   }
 
-  return JSON.stringify({
-    schema_version: 3,
+  return {
+    schema_version: 4,
     ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
+    midi_control_bindings: midiControlBindings,
     nodes: nodes.map((node) => {
       if (node.data.type === "midi_input") {
         return {
@@ -586,7 +592,17 @@ export function serializeGraph(
       };
     }),
     connections,
-  });
+  };
+}
+
+/** JSON text for persistence and audio-session commands that accept strings. */
+export function serializeGraph(
+  nodes: Node<PatchNodeData>[],
+  edges: Edge[],
+  deviceAffinity?: DeviceAffinity,
+  midiControlBindings: readonly MidiControlBindingRecord[] = [],
+): string {
+  return JSON.stringify(serializeGraphValue(nodes, edges, deviceAffinity, midiControlBindings));
 }
 
 export function graphSignature(
@@ -601,8 +617,6 @@ export function graphSignature(
         type: node.data.type,
         path: node.data.path ?? "",
         state: node.data.state ?? "",
-        bypassed: !!node.data.bypassed,
-        muted: !!node.data.muted,
         num_inputs: node.data.type === "input" ? 0 : channelCount(node),
         num_outputs: node.data.type === "output" ? 0 : channelCount(node),
         device_binding: canonicalBinding(node),
@@ -652,7 +666,7 @@ export function graphSignature(
   });
 
   return JSON.stringify({
-    schema_version: 3,
+    schema_version: 4,
     ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
     nodes: serializedNodes,
     connections: serializedConnections,
@@ -672,6 +686,7 @@ export function presetFingerprint(
   nodes: Node<PatchNodeData>[],
   edges: Edge[],
   deviceAffinity?: DeviceAffinity,
+  midiControlBindings: readonly MidiControlBindingRecord[] = [],
 ): string {
   const serializedNodes = nodes.map((node) => node.data.type === "midi_input" ? {
     id: node.id,
@@ -764,8 +779,9 @@ export function presetFingerprint(
   });
 
   return JSON.stringify({
-    schema_version: 3,
+    schema_version: 4,
     ...(deviceAffinity ? { device_affinity: deviceAffinity } : {}),
+    midi_control_bindings: midiControlBindings,
     nodes: serializedNodes,
     connections: serializedConnections,
   });
@@ -773,10 +789,28 @@ export function presetFingerprint(
 
 export function graphToFlow(
   graphJson: string,
-): { nodes: Node<PatchNodeData>[]; edges: Edge[]; deviceAffinity?: DeviceAffinity } {
+): {
+  nodes: Node<PatchNodeData>[];
+  edges: Edge[];
+  deviceAffinity?: DeviceAffinity;
+  midiControlBindings: MidiControlBindingRecord[];
+  midiControlRootIssue?: MidiControlIssue;
+} {
   const graph = parseJson<SerializedGraph>(graphJson);
 
-  if (!graph) return { nodes: [], edges: [] };
+  if (!graph) return { nodes: [], edges: [], midiControlBindings: [] };
+
+  const bindingsRoot = graph.midi_control_bindings;
+  const midiControlBindings = Array.isArray(bindingsRoot)
+    ? bindingsRoot as MidiControlBindingRecord[]
+    : [];
+  const midiControlRootIssue = !Array.isArray(bindingsRoot) &&
+    (graph.schema_version === 4 || bindingsRoot !== undefined)
+    ? {
+        code: "BIND_INVALID_ROOT",
+        message: "midi_control_bindings must be an array in schema v4",
+      }
+    : undefined;
 
   // `authorize_session_graph` rejects a preset whose `nodes`/`connections` are not
   // arrays before load_preset can return, so these guards are defensive only. They
@@ -824,6 +858,8 @@ export function graphToFlow(
 
   return {
     ...(graph.device_affinity ? { deviceAffinity: graph.device_affinity } : {}),
+    midiControlBindings,
+    ...(midiControlRootIssue ? { midiControlRootIssue } : {}),
     nodes: graphNodes.map((node) => {
       if (node.type === "midi_input") {
         const binding = node.midi_binding ?? { identifier: "", name: "Unassigned", protocol: "midi1" };

@@ -241,7 +241,7 @@ export function IOPanel({
           onClick={onExpandSection}
           className="p-3 hover:bg-[#e5e5e5]/10 text-[#b2b2b2] hover:text-[#f5f5f5] rounded-none transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] cursor-pointer flex flex-col items-center gap-1.5 shrink-0"
         >
-          <span className="font-mono text-[10px] tracking-[0.08em] lowercase select-none">i/o</span>
+          <span className="font-mono text-label tracking-[0.08em] lowercase select-none">i/o</span>
 
           <div className="flex gap-[2px] h-3 w-5 bg-black/40 p-[0.5px] items-end justify-center overflow-hidden border border-[#e5e5e5]/10 rounded-none">
             <div className="h-full w-1.5 bg-black/60 overflow-hidden relative rounded-none">
@@ -260,7 +260,7 @@ export function IOPanel({
             </div>
           </div>
         </button>
-        <div className="rail-tooltip bg-[#0f0e12] text-[#f5f5f5] border border-[#e5e5e5]/10 text-[9px] font-mono tracking-[0.08em] lowercase px-2.5 py-1.5 rounded-none shadow-none font-normal">
+        <div className="rail-tooltip bg-[#0f0e12] text-[#f5f5f5] border border-[#e5e5e5]/10 text-tiny font-mono tracking-[0.08em] lowercase px-2.5 py-1.5 rounded-none shadow-none font-normal">
           master i/o gain & meters (in: <span>{formatDb(inputGain)}</span> / out: <span>{formatDb(outputGain)}</span>)
         </div>
       </div>
@@ -273,7 +273,7 @@ export function IOPanel({
         {/* INPUT CHANNEL SECTION */}
         <div className="bg-[#0a090d] border border-[#e5e5e5]/10 rounded-none p-3 flex flex-col items-center gap-3">
           <div className="flex items-center justify-between w-full">
-            <span className="text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2]">input</span>
+            <span className="text-tiny font-mono tracking-[0.08em] lowercase text-[#b2b2b2]">input</span>
             <button
               onClick={() => { setInClipped(false); }}
               className={`w-3 h-3 rounded-none cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
@@ -375,7 +375,7 @@ export function IOPanel({
             </div>
 
 
-            <div className="relative w-6 h-32 text-[8px] font-mono text-[#b2b2b2]/60 select-none tracking-[0.08em] lowercase">
+            <div className="relative w-6 h-32 text-tiny font-mono text-[#b2b2b2]/60 select-none tracking-[0.08em] lowercase">
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "100%" }}>+12</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "83.3%" }}>0</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "66.7%" }}>-12</span>
@@ -394,7 +394,7 @@ export function IOPanel({
               }
             }}
             tabIndex={0}
-            className="text-[10px] font-mono font-semibold text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] select-none tracking-[0.08em] lowercase focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+            className="text-label font-mono font-semibold text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] select-none tracking-[0.08em] lowercase focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="double-click fader or click here to reset to unity"
           >
             {formatDb(inputGain)}
@@ -404,7 +404,7 @@ export function IOPanel({
         {/* OUTPUT CHANNEL SECTION */}
         <div className="bg-[#0a090d] border border-[#e5e5e5]/10 rounded-none p-3 flex flex-col items-center gap-3">
           <div className="flex items-center justify-between w-full">
-            <span className="text-[9px] font-mono tracking-[0.08em] lowercase text-[#b2b2b2]">output</span>
+            <span className="text-tiny font-mono tracking-[0.08em] lowercase text-[#b2b2b2]">output</span>
             <button
               onClick={() => { setOutClipped(false); }}
               className={`w-3 h-3 rounded-none cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600] ${
@@ -506,7 +506,7 @@ export function IOPanel({
             </div>
 
 
-            <div className="relative w-6 h-32 text-[8px] font-mono text-[#b2b2b2]/60 select-none tracking-[0.08em] lowercase">
+            <div className="relative w-6 h-32 text-tiny font-mono text-[#b2b2b2]/60 select-none tracking-[0.08em] lowercase">
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "100%" }}>+12</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "83.3%" }}>0</span>
               <span className="absolute right-0 -translate-y-1/2" style={{ bottom: "66.7%" }}>-12</span>
@@ -525,7 +525,7 @@ export function IOPanel({
               }
             }}
             tabIndex={0}
-            className="text-[10px] font-mono font-semibold text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] select-none tracking-[0.08em] lowercase focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
+            className="text-label font-mono font-semibold text-[#b2b2b2] hover:text-[#f5f5f5] cursor-pointer transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] select-none tracking-[0.08em] lowercase focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#ff6600]"
             title="double-click fader or click here to reset to unity"
           >
             {formatDb(outputGain)}

@@ -27,7 +27,7 @@ export function EditorTitleBar() {
     >
       <span
         data-tauri-drag-region
-        className="text-[10px] tracking-[0.08em] lowercase text-[#b2b2b2] truncate"
+        className="text-label tracking-[0.08em] lowercase text-[#b2b2b2] truncate"
         title={title}
       >
         {title}
@@ -35,7 +35,7 @@ export function EditorTitleBar() {
       <div className="flex items-center gap-0.5">
         <button
           onClick={() => { win.minimize(); }}
-          className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#e5e5e5]/10 transition-colors cursor-pointer text-[11px]"
+          className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#e5e5e5]/10 transition-colors cursor-pointer text-label"
           title="Minimize"
         >
           ‒
@@ -54,7 +54,7 @@ export function EditorTitleBar() {
               }
             }
           }}
-          className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#ef4444] transition-colors cursor-pointer text-[11px]"
+          className="h-7 w-7 flex items-center justify-center text-[#b2b2b2] hover:text-[#f5f5f5] hover:bg-[#ef4444] transition-colors cursor-pointer text-label"
           title="Close"
         >
           ×
