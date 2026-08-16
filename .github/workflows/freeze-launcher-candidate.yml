@@ -23,7 +23,7 @@ concurrency:
 jobs:
   build-sign:
     name: Build, verify, and sign one production candidate
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: windows-2022
     timeout-minutes: 60
     environment: launcher-freeze
     env:
@@ -206,11 +206,12 @@ jobs:
             throw "SignTool timestamp could not be parsed."
           }
 
-          $defender = Get-MpComputerStatus
-          if (-not $defender.AntivirusEnabled) { throw "Microsoft Defender is not enabled on the freeze runner." }
-          Start-MpScan -ScanType CustomScan -ScanPath $exe
-          $recentThreat = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -ge (Get-Date).AddMinutes(-10) })
-          if ($recentThreat.Count -gt 0) { throw "Microsoft Defender reported a threat in the signed candidate." }
+          $mpCmdRun = Get-ChildItem -Path "$env:ProgramData\Microsoft\Windows Defender\Platform" -Filter MpCmdRun.exe -File -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $mpCmdRun) { $mpCmdRun = Get-Item "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -ErrorAction SilentlyContinue }
+          if (-not $mpCmdRun) { throw "Microsoft Defender's command-line scanner was not found." }
+          & $mpCmdRun.FullName -Scan -ScanType 3 -File $exe -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw "Microsoft Defender did not report a clean scan of the signed candidate." }
 
           $sdkVersion = "10.0.22621.0"
           $rc = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\$sdkVersion\x64\rc.exe"
