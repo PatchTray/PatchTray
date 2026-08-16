@@ -2610,6 +2610,24 @@ refresh, rollback, and incident runbooks.
 **Gate:** a workflow-dispatch rehearsal stages a release and production-shaped
 feed without publishing a GitHub release or advancing the production feed.
 
+#### Phase 3 qualification record (2026-08-15)
+
+- Release/feed automation is implemented at `b9522a7`; `df51371` moves the
+  production-parser probes onto the launcher CI runner with the required pinned
+  Windows SDK.
+- Workflow-dispatch rehearsal `31916367996` passed all three jobs: staged the
+  production-shaped fixture, signed the exact feed bytes with the production
+  feed-signing environment, and verified the feed and payload through the
+  production launcher parser. The final evidence artifact digest is
+  `sha256:8961e70795323cd03be1a938273da862dab7d53fc2a6a59edf8c0934311d113b`.
+- The rehearsal is deliberately non-publishing: it created no GitHub release,
+  uploaded no R2 objects, and did not advance the production channel pointer.
+  Local release tests, workflow rehearsal, launcher formatting/checks, and all
+  275 non-environmental launcher tests also passed.
+- The public website link/support-copy change remains rollout-gated: add it in
+  Phase 5 after Phase 4 creates and verifies the live stable launcher URL, so
+  the site never recommends a dead download.
+
 ### Phase 4 — Freeze and signed qualification
 
 - Run dependency and source review.
