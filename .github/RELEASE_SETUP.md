@@ -266,10 +266,10 @@ the successful public feed and payload verification.
 - **R2/broker incident:** freeze promotion, revoke all release/channel parent
   credentials, redeploy reviewed broker code, and audit immutable objects plus
   promotion records. Never fall back to the public Worker or a dashboard upload.
-- **Azure reactivation:** the Phase 2 implementation is complete, but signed
-  Burn/UAC/ARP qualification remains deferred while the paid subscription is
-  disabled. Re-run the signing rehearsal after Azure reports it active; open a
-  support case only if it remains disabled beyond Azure's reactivation window.
+- **Azure reactivation:** resolved on 2026-08-16. Release run `31926323298` and
+  launcher-candidate run `31922127479` both completed Artifact Signing through
+  Azure OIDC, so no support case is required. Keep those runs as the reactivation
+  evidence.
 
 Commit matching application versions, then push the stable tag to the private
 source remote:
