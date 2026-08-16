@@ -52,6 +52,22 @@ jobs:
             throw "The reviewed source SHA must exactly equal the dispatched main commit."
           }
 
+      - name: Require Microsoft Defender scanner
+        shell: powershell
+        run: |
+          Import-Module ServerManager
+          $feature = Install-WindowsFeature -Name Windows-Defender
+          if (-not $feature.Success -or $feature.RestartNeeded.ToString() -ne "No") {
+            throw "Microsoft Defender could not be enabled without restarting the freeze runner."
+          }
+          $mpCmdRun = Get-ChildItem -Path "$env:ProgramData\Microsoft\Windows Defender\Platform" -Filter MpCmdRun.exe -File -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $mpCmdRun) { $mpCmdRun = Get-Item "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -ErrorAction SilentlyContinue }
+          if (-not $mpCmdRun) { throw "Microsoft Defender's command-line scanner was not found." }
+          & $mpCmdRun.FullName -Scan -ScanType 3 -File (Resolve-Path installer/phase0-trust-policy.json).Path -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw "Microsoft Defender could not complete its pre-signing scan probe." }
+          "MP_CMD_RUN=$($mpCmdRun.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Enable long paths
         run: git config --global core.longpaths true
 
@@ -206,11 +222,7 @@ jobs:
             throw "SignTool timestamp could not be parsed."
           }
 
-          $mpCmdRun = Get-ChildItem -Path "$env:ProgramData\Microsoft\Windows Defender\Platform" -Filter MpCmdRun.exe -File -Recurse -ErrorAction SilentlyContinue |
-            Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $mpCmdRun) { $mpCmdRun = Get-Item "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -ErrorAction SilentlyContinue }
-          if (-not $mpCmdRun) { throw "Microsoft Defender's command-line scanner was not found." }
-          & $mpCmdRun.FullName -Scan -ScanType 3 -File $exe -DisableRemediation
+          & $env:MP_CMD_RUN -Scan -ScanType 3 -File $exe -DisableRemediation
           if ($LASTEXITCODE -ne 0) { throw "Microsoft Defender did not report a clean scan of the signed candidate." }
 
           $sdkVersion = "10.0.22621.0"
