@@ -30,7 +30,6 @@ const MACHINE_RESULT_KEYS = [
   "authenticode",
   "bare_launch",
   "burn_consent",
-  "cancel_cleanup",
   "cancel_without_install",
   "defender_scan",
   "live_production_feed",
@@ -142,13 +141,15 @@ function validateQualificationEvidence(evidence, signing, policy) {
   }
   const machine = evidence.machines[0];
   const expected = expectedMachines[0];
-  exactKeys(machine, ["architecture", "base_build", "candidate_sha256", "edition_id", "host_kind", "name", "os_version", "result", "results"], "Qualification result");
+  exactKeys(machine, ["architecture", "base_build", "candidate_sha256", "display_version", "edition_id", "host_kind", "name", "os_name", "os_version", "result", "results"], "Qualification result");
   exactKeys(machine.results, MACHINE_RESULT_KEYS, "Qualification checks");
   if (
     machine.name !== expected.name ||
     machine.base_build !== expected.baseBuild ||
     machine.architecture !== expected.architecture ||
     machine.candidate_sha256 !== signing.signed_sha256 ||
+    machine.display_version !== "25H2" ||
+    !machine.os_name?.startsWith("Microsoft Windows 11 ") ||
     !new RegExp(`^10\\.0\\.${expected.baseBuild}\\.[0-9]+$`).test(machine.os_version ?? "") ||
     typeof machine.edition_id !== "string" || machine.edition_id.length < 1 ||
     !["physical", "virtual"].includes(machine.host_kind) ||

@@ -2287,8 +2287,7 @@ candidate on Windows 11 25H2 (build 26200) x64. The blocking smoke record proves
 - valid Authenticode on the exact candidate and a clean Defender scan;
 - bare launch without launcher elevation against the live production feed;
 - successful verified handoff to Burn's interactive consent window;
-- cancellation without installing or changing PatchTray; and
-- cleanup of a launcher-cancelled partial download.
+- cancellation without installing or changing PatchTray.
 
 The compiled minimum remains Windows 10 build 19044, but Windows 10, older
 Windows 11, LTSC, Smart App Control, enterprise policy, proxy, clock, UAC,

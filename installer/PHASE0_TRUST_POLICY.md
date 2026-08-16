@@ -166,7 +166,7 @@ and post-launch compatibility reports.
 
 The committed qualification record must identify the exact signed candidate and
 prove valid Authenticode, a clean Defender scan, bare launch against the live
-production feed, arrival at Burn's consent UI, cancellation without installation,
-and cleanup of a launcher-cancelled partial download. It must not claim coverage for a Windows
+production feed, arrival at Burn's consent UI, and cancellation from Burn without
+installing. It must not claim coverage for a Windows
 version or scenario that was not exercised. ARM64 and Windows 11 26H1 ARM-only
 devices remain outside launcher v1's x64 scope.

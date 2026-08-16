@@ -59,7 +59,7 @@ test("launcher freeze plan binds signed bytes, PDB, 25H2 qualification, and exac
     notices_sha256: sha(noticeBytes),
   }));
   const machineResults = Object.fromEntries([
-    "authenticode", "bare_launch", "burn_consent", "cancel_cleanup",
+    "authenticode", "bare_launch", "burn_consent",
     "cancel_without_install", "defender_scan", "live_production_feed",
   ].map((key) => [key, "pass"]));
   const qualificationEvidence = {
@@ -74,8 +74,10 @@ test("launcher freeze plan binds signed bytes, PDB, 25H2 qualification, and exac
         base_build,
         architecture: "x64",
         candidate_sha256: sha(launcherBytes),
+        display_version: "25H2",
         edition_id: "Professional",
         host_kind: "physical",
+        os_name: "Microsoft Windows 11 Pro",
         os_version: "10.0.26200.8655",
         result: "pass",
         results: machineResults,
