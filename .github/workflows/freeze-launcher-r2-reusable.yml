@@ -151,7 +151,7 @@ jobs:
           }
           $timestamp = [DateTimeOffset]::MinValue
           if (-not [DateTimeOffset]::TryParseExact(($matches[1] -replace '\s+', ' '), "ddd MMM d HH:mm:ss yyyy", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$timestamp) -or
-              $timestamp.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") -cne $evidence.signed_at) {
+              $timestamp.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") -cne ([DateTimeOffset]$evidence.signed_at).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")) {
             throw "The candidate timestamp does not match the signing evidence."
           }
 
