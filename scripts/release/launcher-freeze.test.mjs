@@ -14,27 +14,19 @@ import {
 
 const sha = (value) => createHash("sha256").update(value).digest("hex");
 
-test("launcher freeze plan binds signed bytes, PDB, matrix, and exact broker scopes", async () => {
+test("launcher freeze plan binds signed bytes, PDB, 25H2 qualification, and exact broker scopes", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "patchtray-freeze-"));
   const launcher = path.join(root, "PatchTrayInstaller.exe");
   const pdb = path.join(root, "PatchTrayInstaller.pdb");
   const signing = path.join(root, "signing-evidence.json");
   const notices = path.join(root, "THIRD_PARTY_NOTICES.txt");
-  const vm = path.join(root, "phase4-vm-matrix.json");
+  const qualification = path.join(root, "phase4-windows-11-25h2.json");
   const policy = path.join(root, "phase0-trust-policy.json");
   const launcherBytes = Buffer.from("signed production launcher");
   const pdbBytes = Buffer.from("exact link symbols");
   const noticeBytes = Buffer.from("exact notices");
   const normalizedSubject = "CN=PatchTray";
-  const oldestMsi = "8a599430dcf8188f91f64ab9124b9d8b7e89547c68dd860186f26ef7e37a25d6";
-  const oldestBurn = "7670dbebf39bb7b7993ebc9695a86d1948532195bcd9fcca76564832fe15b0c7";
-  const machines = [
-    ["minimum-ltsc", 19044],
-    ["windows-10-esu", 19045],
-    ["windows-11-enterprise-oldest-serviced", 22631],
-    ["windows-11-ltsc", 26100],
-    ["windows-11-current-x64", 26200],
-  ];
+  const machines = [["windows-11-current-x64", 26200]];
   await writeFile(launcher, launcherBytes);
   await writeFile(pdb, pdbBytes);
   await writeFile(notices, noticeBytes);
@@ -44,11 +36,7 @@ test("launcher freeze plan binds signed bytes, PDB, matrix, and exact broker sco
       durableIdentityEku: "1.3.6.1.4.1.311.97.1",
       normalizedSubjectDiagnosticOnly: normalizedSubject,
     },
-    phase4QualificationFixtures: {
-      oldestSupportedMsi: { version: "0.4.2", sha256: oldestMsi },
-      oldestSupportedBurn: { version: "0.4.3", sha256: oldestBurn },
-    },
-    windowsVmMatrix: machines.map(([name, baseBuild]) => ({ name, baseBuild, architecture: "x64" })),
+    phase4QualificationTargets: machines.map(([name, baseBuild]) => ({ name, baseBuild, architecture: "x64" })),
   }));
   await writeFile(signing, JSON.stringify({
     schema_version: 1,
@@ -70,64 +58,31 @@ test("launcher freeze plan binds signed bytes, PDB, matrix, and exact broker sco
     pdb_sha256: sha(pdbBytes),
     notices_sha256: sha(noticeBytes),
   }));
-  const acceptance = Object.fromEntries([
-    "administrator", "arp", "cancel_launcher", "clean_install", "dns_failure",
-    "finish_launch", "invalid_clock", "live_production_feed", "maintenance",
-    "offline_start", "repair", "standard_user", "temp_cleanup", "uac_approval",
-    "uac_denial", "uninstall", "upgrade_burn", "upgrade_msi",
-  ].map((key) => [key, "pass"]));
   const machineResults = Object.fromEntries([
-    "administrator_account", "authenticated_proxy", "burn_cancel", "burn_consent",
-    "chrome_acquisition", "clean_install", "direct_website_acquisition", "dns_failure",
-    "domain_applocker_or_wdac", "edge_acquisition", "firefox_acquisition", "finish_launch",
-    "github_mirror_acquisition", "incorrect_clock", "installed_version", "interrupted_network",
-    "launcher_cancel", "maintenance", "no_launcher_elevation", "no_proxy", "only_burn_uac",
-    "offline_start", "patchtray_active_audio", "patchtray_idle", "publisher_identity", "repair", "single_arp_entry",
-    "slow_network", "standard_user_account", "temp_cleanup", "uac_approval", "uac_denial",
-    "uac_default", "uac_maximum", "uninstall", "upgrade_burn", "upgrade_msi",
-    "updater_next_release", "wpad_proxy", "live_production_feed",
+    "authenticode", "bare_launch", "burn_consent", "cancel_cleanup",
+    "cancel_without_install", "defender_scan", "live_production_feed",
   ].map((key) => [key, "pass"]));
-  const evidenceByUrl = new Map();
-  const vmEvidence = {
-    schema_version: 1,
+  const qualificationEvidence = {
+    schema_version: 2,
     candidate_sha256: sha(launcherBytes),
     candidate_workflow_run_id: "123",
     candidate_workflow_run_attempt: 1,
     completed_at: "2026-08-16T12:00:00Z",
     machines: machines.map(([name, base_build]) => {
-      const evidenceUrl = `https://evidence.patchtray.test/${name}.json`;
-      const evidenceBytes = Buffer.from(`exact ${name} evidence`);
-      const evidenceHash = sha(evidenceBytes);
-      evidenceByUrl.set(evidenceUrl, evidenceBytes);
       return {
         name,
         base_build,
         architecture: "x64",
         candidate_sha256: sha(launcherBytes),
-        evidence_sha256: evidenceHash,
-        snapshot_digest: "2".repeat(64),
-        imported_dll_evidence_sha256: base_build === 19044 ? evidenceHash : null,
-        fixtures: {
-          upgrade_msi: { version: "0.4.2", sha256: oldestMsi },
-          upgrade_burn: { version: "0.4.3", sha256: oldestBurn },
-          maintenance: { version: "0.5.6", sha256: "6".repeat(64) },
-        },
+        edition_id: "Professional",
+        host_kind: "physical",
+        os_version: "10.0.26200.8655",
         result: "pass",
         results: machineResults,
-        smart_app_control: base_build >= 22000 ? "pass" : "not_applicable",
-        smartscreen: "warning",
-        evidence_url: evidenceUrl,
       };
     }),
-    acceptance,
   };
-  await writeFile(vm, JSON.stringify(vmEvidence));
-  const fetchImpl = async (url) => {
-    const bytes = evidenceByUrl.get(String(url));
-    return bytes
-      ? new Response(bytes, { headers: { "Content-Length": String(bytes.length) } })
-      : new Response("missing", { status: 404 });
-  };
+  await writeFile(qualification, JSON.stringify(qualificationEvidence));
 
   try {
     const plan = await createLauncherPlan({
@@ -135,11 +90,10 @@ test("launcher freeze plan binds signed bytes, PDB, matrix, and exact broker sco
       pdbPath: pdb,
       noticesPath: notices,
       signingEvidencePath: signing,
-      vmEvidencePath: vm,
+      qualificationEvidencePath: qualification,
       policyPath: policy,
       githubRunId: "456",
       githubRunAttempt: "2",
-      fetchImpl,
     });
     assert.equal(plan.objects[0].bucket, LAUNCHER_BUCKET);
     assert.equal(plan.objects[1].bucket, SYMBOLS_BUCKET);
@@ -153,64 +107,59 @@ test("launcher freeze plan binds signed bytes, PDB, matrix, and exact broker sco
       () => validateLauncherPlan({ ...plan, sha256: "0".repeat(64) }),
       /unapproved target/,
     );
-    const originalVm = await readFile(vm, "utf8");
-    const wrongCandidateVm = JSON.parse(originalVm);
-    wrongCandidateVm.machines[0].candidate_sha256 = "0".repeat(64);
-    await writeFile(vm, JSON.stringify(wrongCandidateVm));
+    const originalQualification = await readFile(qualification, "utf8");
+    const wrongCandidate = JSON.parse(originalQualification);
+    wrongCandidate.machines[0].candidate_sha256 = "0".repeat(64);
+    await writeFile(qualification, JSON.stringify(wrongCandidate));
     await assert.rejects(createLauncherPlan({
       launcherPath: launcher,
       pdbPath: pdb,
       noticesPath: notices,
       signingEvidencePath: signing,
-      vmEvidencePath: vm,
+      qualificationEvidencePath: qualification,
       policyPath: policy,
       githubRunId: "456",
       githubRunAttempt: "2",
-      fetchImpl,
-    }), /invalid for minimum-ltsc/);
-    await writeFile(vm, originalVm);
-    const wrongEvidenceVm = JSON.parse(originalVm);
-    wrongEvidenceVm.machines[0].evidence_sha256 = "0".repeat(64);
-    wrongEvidenceVm.machines[0].imported_dll_evidence_sha256 = "0".repeat(64);
-    await writeFile(vm, JSON.stringify(wrongEvidenceVm));
+    }), /invalid for windows-11-current-x64/);
+    await writeFile(qualification, originalQualification);
+    const wrongOs = JSON.parse(originalQualification);
+    wrongOs.machines[0].os_version = "10.0.26100.1";
+    await writeFile(qualification, JSON.stringify(wrongOs));
     await assert.rejects(createLauncherPlan({
       launcherPath: launcher,
       pdbPath: pdb,
       noticesPath: notices,
       signingEvidencePath: signing,
-      vmEvidencePath: vm,
+      qualificationEvidencePath: qualification,
       policyPath: policy,
       githubRunId: "456",
       githubRunAttempt: "2",
-      fetchImpl,
-    }), /evidence hash is invalid for minimum-ltsc/);
-    await writeFile(vm, originalVm);
-    const impossibleVm = JSON.parse(await readFile(vm, "utf8"));
-    impossibleVm.completed_at = "2026-02-30T12:00:00Z";
-    await writeFile(vm, JSON.stringify(impossibleVm));
+    }), /invalid for windows-11-current-x64/);
+    await writeFile(qualification, originalQualification);
+    const impossibleDate = JSON.parse(await readFile(qualification, "utf8"));
+    impossibleDate.completed_at = "2026-02-30T12:00:00Z";
+    await writeFile(qualification, JSON.stringify(impossibleDate));
     await assert.rejects(createLauncherPlan({
       launcherPath: launcher,
       pdbPath: pdb,
       noticesPath: notices,
       signingEvidencePath: signing,
-      vmEvidencePath: vm,
+      qualificationEvidencePath: qualification,
       policyPath: policy,
       githubRunId: "456",
       githubRunAttempt: "2",
-      fetchImpl,
     }), /does not approve/);
-    impossibleVm.completed_at = "2026-08-14T12:00:00Z";
-    await writeFile(vm, JSON.stringify(impossibleVm));
+    impossibleDate.completed_at = "2026-08-14T12:00:00Z";
+    await writeFile(qualification, JSON.stringify(impossibleDate));
     await assert.rejects(createLauncherPlan({
       launcherPath: launcher,
       pdbPath: pdb,
       noticesPath: notices,
       signingEvidencePath: signing,
-      vmEvidencePath: vm,
+      qualificationEvidencePath: qualification,
       policyPath: policy,
       githubRunId: "456",
       githubRunAttempt: "2",
-      fetchImpl,
     }), /does not approve/);
   } finally {
     await rm(root, { recursive: true, force: true });

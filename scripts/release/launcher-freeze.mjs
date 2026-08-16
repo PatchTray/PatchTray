@@ -21,76 +21,20 @@ export const CANONICAL_URL = "https://download.patchtray.io/PatchTrayInstaller.e
 const ARCHIVE_ORIGIN = "https://download.patchtray.io";
 const MAX_LAUNCHER_BYTES = 5_000_000;
 const MAX_PDB_BYTES = 100_000_000;
-const MAX_VM_EVIDENCE_BYTES = 10_000_000;
 const SHA256 = /^[a-f0-9]{64}$/;
 const RUN_ID = /^\d{1,20}$/;
 const COMMIT = /^[a-f0-9]{40}$/;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const ACTIONS = ["PutObject", "HeadObject", "GetObject"];
-const ACCEPTANCE_KEYS = [
-  "administrator",
-  "arp",
-  "cancel_launcher",
-  "clean_install",
-  "dns_failure",
-  "finish_launch",
-  "invalid_clock",
-  "live_production_feed",
-  "maintenance",
-  "offline_start",
-  "repair",
-  "standard_user",
-  "temp_cleanup",
-  "uac_approval",
-  "uac_denial",
-  "uninstall",
-  "upgrade_burn",
-  "upgrade_msi",
-];
 const MACHINE_RESULT_KEYS = [
-  "administrator_account",
-  "authenticated_proxy",
-  "burn_cancel",
+  "authenticode",
+  "bare_launch",
   "burn_consent",
-  "chrome_acquisition",
-  "clean_install",
-  "direct_website_acquisition",
-  "dns_failure",
-  "domain_applocker_or_wdac",
-  "edge_acquisition",
-  "firefox_acquisition",
-  "finish_launch",
-  "github_mirror_acquisition",
-  "incorrect_clock",
-  "installed_version",
-  "interrupted_network",
-  "launcher_cancel",
-  "maintenance",
-  "no_launcher_elevation",
-  "no_proxy",
-  "offline_start",
-  "only_burn_uac",
-  "patchtray_active_audio",
-  "patchtray_idle",
-  "publisher_identity",
-  "repair",
-  "single_arp_entry",
-  "slow_network",
+  "cancel_cleanup",
+  "cancel_without_install",
+  "defender_scan",
   "live_production_feed",
-  "standard_user_account",
-  "temp_cleanup",
-  "uac_approval",
-  "uac_denial",
-  "uac_default",
-  "uac_maximum",
-  "uninstall",
-  "upgrade_burn",
-  "upgrade_msi",
-  "updater_next_release",
-  "wpad_proxy",
 ];
-const FIXTURE_KEYS = ["maintenance", "upgrade_burn", "upgrade_msi"];
-const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 function exactKeys(value, expected, name) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -110,28 +54,6 @@ function validTimestamp(value) {
   if (typeof value !== "string" || !RFC3339.test(value)) return false;
   const parsed = new Date(value);
   return !Number.isNaN(parsed.valueOf()) && parsed.toISOString().replace(".000Z", "Z") === value;
-}
-
-async function readBoundedResponse(response, limit) {
-  if (!response.body) throw new Error("VM evidence response has no body.");
-  const reader = response.body.getReader();
-  const chunks = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > limit) throw new Error("VM evidence exceeds 10,000,000 bytes.");
-      chunks.push(Buffer.from(value));
-    }
-  } catch (error) {
-    await reader.cancel();
-    throw error;
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, size);
 }
 
 function validateSigningEvidence(evidence, facts, policy) {
@@ -190,11 +112,10 @@ function validateSigningEvidence(evidence, facts, policy) {
   return evidence;
 }
 
-async function validateVmEvidence(evidence, signing, policy, fetchImpl) {
+function validateQualificationEvidence(evidence, signing, policy) {
   exactKeys(
     evidence,
     [
-      "acceptance",
       "candidate_sha256",
       "candidate_workflow_run_attempt",
       "candidate_workflow_run_id",
@@ -202,78 +123,39 @@ async function validateVmEvidence(evidence, signing, policy, fetchImpl) {
       "machines",
       "schema_version",
     ],
-    "VM evidence",
+    "Qualification evidence",
   );
-  exactKeys(evidence.acceptance, ACCEPTANCE_KEYS, "VM acceptance results");
   if (
-    evidence.schema_version !== 1 ||
+    evidence.schema_version !== 2 ||
     evidence.candidate_sha256 !== signing.signed_sha256 ||
     evidence.candidate_workflow_run_id !== signing.candidate_workflow_run_id ||
     evidence.candidate_workflow_run_attempt !== signing.candidate_workflow_run_attempt ||
     !validTimestamp(evidence.completed_at) ||
-    Date.parse(evidence.completed_at) < Date.parse(signing.signed_at) ||
-    !ACCEPTANCE_KEYS.every((key) => evidence.acceptance[key] === "pass")
+    Date.parse(evidence.completed_at) < Date.parse(signing.signed_at)
   ) {
-    throw new Error("VM evidence does not approve the exact signed candidate.");
+    throw new Error("Qualification evidence does not approve the exact signed candidate.");
   }
-  const expectedMachines = policy?.windowsVmMatrix;
-  const reviewedFixtures = policy?.phase4QualificationFixtures;
+  const expectedMachines = policy?.phase4QualificationTargets;
   if (!Array.isArray(expectedMachines) || !Array.isArray(evidence.machines) ||
-      evidence.machines.length !== expectedMachines.length ||
-      !reviewedFixtures?.oldestSupportedMsi ||
-      !reviewedFixtures?.oldestSupportedBurn) {
-    throw new Error("VM evidence does not cover the reviewed machine matrix.");
+      expectedMachines.length !== 1 || evidence.machines.length !== 1) {
+    throw new Error("Qualification evidence does not cover the reviewed Windows 11 25H2 target.");
   }
-  for (const [index, machine] of evidence.machines.entries()) {
-    exactKeys(machine, ["architecture", "base_build", "candidate_sha256", "evidence_sha256", "evidence_url", "fixtures", "imported_dll_evidence_sha256", "name", "result", "results", "smart_app_control", "smartscreen", "snapshot_digest"], "VM result");
-    exactKeys(machine.results, MACHINE_RESULT_KEYS, "VM dimension results");
-    exactKeys(machine.fixtures, FIXTURE_KEYS, "VM fixture identities");
-    for (const key of FIXTURE_KEYS) {
-      exactKeys(machine.fixtures[key], ["sha256", "version"], "VM fixture identity");
-      if (!SEMVER.test(machine.fixtures[key].version ?? "") || !SHA256.test(machine.fixtures[key].sha256 ?? "")) {
-        throw new Error(`VM fixture identity is invalid for ${machine.name}/${key}.`);
-      }
-    }
-    let evidenceUrl;
-    try { evidenceUrl = new URL(machine.evidence_url); } catch { evidenceUrl = null; }
-    const expected = expectedMachines[index];
-    const expectedMsi = reviewedFixtures.oldestSupportedMsi;
-    const expectedBurn = reviewedFixtures.oldestSupportedBurn;
-    if (
-      machine.name !== expected.name ||
-      machine.base_build !== expected.baseBuild ||
-      machine.architecture !== expected.architecture ||
-      machine.candidate_sha256 !== signing.signed_sha256 ||
-      !SHA256.test(machine.evidence_sha256 ?? "") ||
-      !SHA256.test(machine.snapshot_digest ?? "") ||
-      machine.imported_dll_evidence_sha256 !== (expected.baseBuild === 19044 ? machine.evidence_sha256 : null) ||
-      machine.fixtures.upgrade_msi.version !== expectedMsi.version ||
-      machine.fixtures.upgrade_msi.sha256 !== expectedMsi.sha256 ||
-      machine.fixtures.upgrade_burn.version !== expectedBurn.version ||
-      machine.fixtures.upgrade_burn.sha256 !== expectedBurn.sha256 ||
-      machine.fixtures.maintenance.version !== policy?.launcherV1?.compiledMinimumAppVersion ||
-      machine.result !== "pass" ||
-      !MACHINE_RESULT_KEYS.every((key) => machine.results[key] === "pass") ||
-      !["clear", "warning", "blocked"].includes(machine.smartscreen) ||
-      machine.smart_app_control !== (expected.baseBuild >= 22000 ? "pass" : "not_applicable") ||
-      evidenceUrl?.protocol !== "https:"
-    ) {
-      throw new Error(`VM evidence is invalid for ${expected.name}.`);
-    }
-
-    const response = await fetchImpl(machine.evidence_url, { redirect: "error" });
-    const declared = Number(response.headers.get("content-length"));
-    if (!response.ok || (Number.isFinite(declared) && declared > MAX_VM_EVIDENCE_BYTES)) {
-      throw new Error(`VM evidence could not be fetched for ${expected.name}.`);
-    }
-    const bytes = await readBoundedResponse(response, MAX_VM_EVIDENCE_BYTES);
-    if (
-      bytes.length < 1 ||
-      bytes.length > MAX_VM_EVIDENCE_BYTES ||
-      createHash("sha256").update(bytes).digest("hex") !== machine.evidence_sha256
-    ) {
-      throw new Error(`VM evidence hash is invalid for ${expected.name}.`);
-    }
+  const machine = evidence.machines[0];
+  const expected = expectedMachines[0];
+  exactKeys(machine, ["architecture", "base_build", "candidate_sha256", "edition_id", "host_kind", "name", "os_version", "result", "results"], "Qualification result");
+  exactKeys(machine.results, MACHINE_RESULT_KEYS, "Qualification checks");
+  if (
+    machine.name !== expected.name ||
+    machine.base_build !== expected.baseBuild ||
+    machine.architecture !== expected.architecture ||
+    machine.candidate_sha256 !== signing.signed_sha256 ||
+    !new RegExp(`^10\\.0\\.${expected.baseBuild}\\.[0-9]+$`).test(machine.os_version ?? "") ||
+    typeof machine.edition_id !== "string" || machine.edition_id.length < 1 ||
+    !["physical", "virtual"].includes(machine.host_kind) ||
+    machine.result !== "pass" ||
+    !MACHINE_RESULT_KEYS.every((key) => machine.results[key] === "pass")
+  ) {
+    throw new Error(`Qualification evidence is invalid for ${expected.name}.`);
   }
   return evidence;
 }
@@ -291,11 +173,10 @@ export async function createLauncherPlan({
   pdbPath,
   noticesPath,
   signingEvidencePath,
-  vmEvidencePath,
+  qualificationEvidencePath,
   policyPath,
   githubRunId,
   githubRunAttempt,
-  fetchImpl = fetch,
 }) {
   if (path.basename(launcherPath) !== "PatchTrayInstaller.exe") {
     throw new Error("Launcher input must be named PatchTrayInstaller.exe.");
@@ -320,14 +201,13 @@ export async function createLauncherPlan({
     facts,
     policy,
   );
-  const vmBytes = await readFile(vmEvidencePath);
-  const vmEvidence = await validateVmEvidence(
-    JSON.parse(vmBytes.toString("utf8")),
+  const qualificationBytes = await readFile(qualificationEvidencePath);
+  const qualificationEvidence = validateQualificationEvidence(
+    JSON.parse(qualificationBytes.toString("utf8")),
     signing,
     policy,
-    fetchImpl,
   );
-  const vmEvidenceSha256 = createHash("sha256").update(vmBytes).digest("hex");
+  const qualificationEvidenceSha256 = createHash("sha256").update(qualificationBytes).digest("hex");
   const key = `launcher/v1/${facts.sha256}/PatchTrayInstaller.exe`;
   if (pdbFacts.sha256 !== signing.pdb_sha256) {
     throw new Error("Signing evidence does not identify the exact launcher PDB.");
@@ -416,7 +296,7 @@ export async function createLauncherPlan({
     candidate_workflow_run_attempt: signing.candidate_workflow_run_attempt,
     publication_workflow_run_id: githubRunId,
     publication_workflow_run_attempt: Number(githubRunAttempt),
-    vm_evidence_sha256: vmEvidenceSha256,
+    qualification_evidence_sha256: qualificationEvidenceSha256,
     signed_at: signing.signed_at,
     authenticode_durable_identity: signing.authenticode_durable_identity,
     authenticode_subject: signing.authenticode_subject,
@@ -443,7 +323,7 @@ export async function createLauncherPlan({
     objects: [launcherObject, symbolsObject, noticesObject],
   };
   validateLauncherPlan(plan);
-  void vmEvidence;
+  void qualificationEvidence;
   return plan;
 }
 
@@ -471,7 +351,7 @@ export function validateLauncherPlan(plan) {
       "signed_at",
       "size",
       "source_commit",
-      "vm_evidence_sha256",
+      "qualification_evidence_sha256",
     ],
     "Launcher publication plan",
   );
@@ -498,7 +378,7 @@ export function validateLauncherPlan(plan) {
     plan.candidate_workflow_run_attempt < 1 ||
     !Number.isSafeInteger(plan.publication_workflow_run_attempt) ||
     plan.publication_workflow_run_attempt < 1 ||
-    !SHA256.test(plan.vm_evidence_sha256 ?? "") ||
+    !SHA256.test(plan.qualification_evidence_sha256 ?? "") ||
     !validTimestamp(plan.signed_at) ||
     !Array.isArray(plan.objects) ||
     plan.objects.length !== 3
@@ -691,7 +571,7 @@ async function main() {
       pdbPath: path.resolve(requiredArg(args, "pdb")),
       noticesPath: path.resolve(requiredArg(args, "notices")),
       signingEvidencePath: path.resolve(requiredArg(args, "signing-evidence")),
-      vmEvidencePath: path.resolve(requiredArg(args, "vm-evidence")),
+      qualificationEvidencePath: path.resolve(requiredArg(args, "qualification-evidence")),
       policyPath: path.resolve(requiredArg(args, "policy")),
       githubRunId: requiredArg(args, "github-run-id"),
       githubRunAttempt: requiredArg(args, "github-run-attempt"),

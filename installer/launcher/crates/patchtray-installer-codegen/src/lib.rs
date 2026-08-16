@@ -664,6 +664,7 @@ where
         "githubOwnerId",
         "githubRepositoryId",
         "windowsVmMatrix",
+        "phase4QualificationTargets",
         "r2RoleMaximumTtlSeconds",
     ];
 

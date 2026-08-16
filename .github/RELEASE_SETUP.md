@@ -239,21 +239,27 @@ the successful public feed and payload verification.
   new pair, then conditionally promotes it. A failure leaves the current pointer
   unchanged.
 - **Launcher freeze:** use only the manual Phase 4 freeze workflow and
-  `launcher-freeze` environment. Sign one candidate once, complete the signed VM
-  matrix on those exact bytes, upload the content-addressed object, re-download
-  every mirror, and check in its canonical record. A rejected candidate is a new
-  generation candidate; do not rebuild and reuse the identity.
+  `launcher-freeze` environment. Sign one candidate once, complete the signed
+  Windows 11 25H2 smoke qualification on those exact bytes, upload the
+  content-addressed object, re-download every mirror, and check in its canonical
+  record. A rejected candidate is a new generation candidate; do not rebuild and
+  reuse the identity.
 
   Dispatch `freeze-launcher-candidate.yml` from `main` with the reviewed commit
-  SHA first. Test that run's exact artifact on the full matrix, commit
-  `installer/launcher/qualification/phase4-vm-matrix.json`, deploy the reviewed
+  SHA first. Test that run's exact artifact on Windows 11 25H2, commit
+  `installer/launcher/qualification/phase4-windows-11-25h2.json`, deploy the reviewed
   archive routes with `CANONICAL_LAUNCHER_KEY` still unpublished, and dispatch
   `freeze-launcher.yml`. After it publishes and reads back the locked archive,
   separately commit and deploy the exact stable key, then dispatch
   `finalize-launcher-freeze.yml`. The workflows reject any other candidate,
-  incomplete matrix, inactive Worker commit, rerun, or actor.
-  Each VM row must use a direct, non-redirecting HTTPS evidence URL no larger
-  than 10 MB; publication downloads it and verifies the recorded SHA-256.
+  incomplete qualification record, inactive Worker commit, rerun, or actor. The
+  committed record is self-contained and hashed into the publication plan.
+
+  Launcher v1 deliberately does not block initial publication on Windows 10,
+  older Windows 11, LTSC, enterprise policy, proxy, upgrade, or maintenance
+  qualification. Keep the versioned offline installer available and treat user
+  compatibility reports as Phase 5 rollout signals; do not describe omitted
+  systems as tested.
 - **Rollback:** ordinary automation never promotes an equal/lower release.
   Restoring a prior pointer requires an explicitly approved incident procedure
   and helps only clients that have not recorded a higher version. The normal fix

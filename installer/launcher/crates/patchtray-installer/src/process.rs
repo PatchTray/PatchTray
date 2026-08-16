@@ -27,7 +27,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
 /// Authoritative canonical environment variable allowlist defined by spec section 11.1.
-pub const CANONICAL_ALLOWLIST: [&str; 21] = [
+pub const CANONICAL_ALLOWLIST: [&str; 22] = [
     "ALLUSERSPROFILE",
     "APPDATA",
     "COMMONPROGRAMFILES",
@@ -49,6 +49,7 @@ pub const CANONICAL_ALLOWLIST: [&str; 21] = [
     "USERDOMAIN",
     "USERNAME",
     "USERPROFILE",
+    "windir",
 ];
 
 /// KnownFolder GUID for `ProgramData` / `ALLUSERSPROFILE`.
@@ -354,6 +355,7 @@ pub fn validate_and_sort_environment(
 
         match upper_k.as_str() {
             "SYSTEMROOT"
+            | "WINDIR"
             | "ALLUSERSPROFILE"
             | "PROGRAMDATA"
             | "PROGRAMFILES"
@@ -611,12 +613,13 @@ pub fn build_canonical_environment() -> Result<Vec<(String, String)>, FatalError
             ("PROGRAMFILES(X86)".to_string(), program_files_x86),
             ("PROGRAMW6432".to_string(), program_w6432),
             ("SYSTEMDRIVE".to_string(), system_drive),
-            ("SystemRoot".to_string(), system_root),
+            ("SystemRoot".to_string(), system_root.clone()),
             ("TEMP".to_string(), temp_val),
             ("TMP".to_string(), tmp_val),
             ("USERDOMAIN".to_string(), userdomain),
             ("USERNAME".to_string(), username),
             ("USERPROFILE".to_string(), user_profile),
+            ("windir".to_string(), system_root),
         ];
 
         validate_and_sort_environment(raw_entries)
@@ -738,7 +741,7 @@ mod tests {
 
     #[test]
     fn test_exact_allowlist_contents() {
-        assert_eq!(CANONICAL_ALLOWLIST.len(), 21);
+        assert_eq!(CANONICAL_ALLOWLIST.len(), 22);
         let expected = [
             "ALLUSERSPROFILE",
             "APPDATA",
@@ -761,6 +764,7 @@ mod tests {
             "USERDOMAIN",
             "USERNAME",
             "USERPROFILE",
+            "windir",
         ];
         for var in expected {
             assert!(
@@ -812,15 +816,17 @@ mod tests {
             ),
             ("PATHEXT".to_string(), ".COM;.EXE".to_string()),
             ("PATH".to_string(), r"C:\Windows\System32".to_string()),
+            ("windir".to_string(), r"C:\Windows".to_string()),
         ];
 
         let sorted = validate_and_sort_environment(valid_entries).expect("valid environment");
-        assert_eq!(sorted.len(), 21);
+        assert_eq!(sorted.len(), 22);
         assert_eq!(sorted[0].0, "ALLUSERSPROFILE");
         assert_eq!(sorted[1].0, "APPDATA");
         assert_eq!(sorted[8].0, "PATH");
         assert_eq!(sorted[9].0, "PATHEXT");
         assert_eq!(sorted[20].0, "USERPROFILE");
+        assert_eq!(sorted[21].0, "windir");
 
         // Duplicate rejection
         let mut dup_entries = sorted.clone();
@@ -1094,6 +1100,11 @@ fn main() {
         .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
+    let windir_val = vars
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("windir"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
     let custom_var_present = vars.keys().any(|k| k.eq_ignore_ascii_case("CUSTOM_TEST_VAR"));
     let profiler_present = vars.keys().any(|k| k.eq_ignore_ascii_case("COR_ENABLE_PROFILING"));
     let challenge_val = std::fs::read_to_string("challenge.txt").unwrap_or_default();
@@ -1105,6 +1116,7 @@ fn main() {
         lines.push(format!("ARGV0={a0}"));
     }
     lines.push(format!("PATH={path_val}"));
+    lines.push(format!("WINDIR={windir_val}"));
     lines.push(format!("CUSTOM_VAR_PRESENT={custom_var_present}"));
     lines.push(format!("PROFILER_PRESENT={profiler_present}"));
     lines.push(format!("SET_EVENT_SUCCEEDED={set_event_succeeded}"));
@@ -1404,6 +1416,11 @@ fn main() {
         assert!(
             reported_path.eq_ignore_ascii_case(&expected_path),
             "PATH must be <SystemRoot>\\System32. reported: {reported_path}, expected: {expected_path}"
+        );
+        let reported_windir = report_map.get("WINDIR").expect("WINDIR present in report");
+        assert!(
+            reported_windir.eq_ignore_ascii_case(&system_root),
+            "windir must equal trusted SystemRoot. reported: {reported_windir}, expected: {system_root}"
         );
 
         // Assert excluded parent variables absent

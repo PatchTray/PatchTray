@@ -170,6 +170,6 @@ jobs:
             canonical-launcher-v1.json
             final-readback/
             archive-evidence/freeze-candidate/launcher-publication-plan.json
-            archive-evidence/installer/launcher/qualification/phase4-vm-matrix.json
+            archive-evidence/installer/launcher/qualification/phase4-windows-11-25h2.json
           if-no-files-found: error
           retention-days: 90

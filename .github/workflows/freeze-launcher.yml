@@ -13,7 +13,7 @@ on:
         default: "1"
         type: string
       launcher-sha256:
-        description: Exact lowercase SHA-256 approved by the VM evidence
+        description: Exact lowercase SHA-256 approved by the 25H2 qualification
         required: true
         type: string
       confirmation:

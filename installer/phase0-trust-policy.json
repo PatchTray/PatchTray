@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "reviewedAt": "2026-08-13",
+  "reviewedAt": "2026-08-16",
   "sourceSpecification": "docs/evergreen-online-installer-spec.md#phase-0--provision-trust-and-delivery",
   "launcherV1": {
     "compiledMinimumAppVersion": "0.5.6",
@@ -125,41 +125,13 @@
       "url": "https://github.com/PatchTray/PatchTray/releases/download/v0.4.3/PatchTraySetup.exe"
     }
   },
-  "windowsVmMatrix": [
-    {
-      "name": "minimum-ltsc",
-      "version": "Windows 10 Enterprise LTSC 2021 21H2",
-      "baseBuild": 19044,
-      "architecture": "x64",
-      "purpose": "Compiled minimum, clean install, proxy, clock, UAC, and oldest-supported upgrade cases"
-    },
-    {
-      "name": "windows-10-esu",
-      "version": "Windows 10 22H2 with applicable ESU",
-      "baseBuild": 19045,
-      "architecture": "x64",
-      "purpose": "Most recent Windows 10 consumer/enterprise compatibility"
-    },
-    {
-      "name": "windows-11-enterprise-oldest-serviced",
-      "version": "Windows 11 Enterprise 23H2",
-      "baseBuild": 22631,
-      "architecture": "x64",
-      "purpose": "Oldest serviced Windows 11 enterprise line at Phase 0 review"
-    },
-    {
-      "name": "windows-11-ltsc",
-      "version": "Windows 11 Enterprise LTSC 2024 24H2",
-      "baseBuild": 26100,
-      "architecture": "x64",
-      "purpose": "Current Windows 11 LTSC and enterprise deployment"
-    },
+  "phase4QualificationTargets": [
     {
       "name": "windows-11-current-x64",
       "version": "Windows 11 25H2",
       "baseBuild": 26200,
       "architecture": "x64",
-      "purpose": "Current general Windows 11 x64 release"
+      "purpose": "Initial launcher v1 signed-chain smoke qualification; older supported builds use post-launch compatibility reports"
     }
   ],
   "ownership": {

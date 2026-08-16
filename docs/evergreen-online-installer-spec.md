@@ -8,7 +8,7 @@
 
 **Versioned install payload:** `PatchTraySetup.exe`
 
-**Last updated:** 2026-08-14
+**Last updated:** 2026-08-16
 
 ## 1. Decision
 
@@ -180,7 +180,7 @@ The stable launcher owns only:
 Within launcher development, the implementation boundary between Phase 1 and Phase 2 is strictly defined:
 
 - **Phase 1 owns**: the real `CreateProcessW` execution boundary, the opaque typed capability chain (`VerifiedPayload`), nonvisual cancellation with worker drain bounded by configured active OS call timeouts, session-local acquisition mutex coordination, user-wide rollback finalization locking, marker file cleanup, log retention, controlled-process proof via positive sentinel control, and a real unpublished production composition.
-- **Phase 2 owns**: the accessible native Win32/DPI UI, interactive Cancel/Retry/activation wiring, and live Burn/UAC/ARP/maintenance acceptance on the full VM matrix.
+- **Phase 2 owns**: the accessible native Win32/DPI UI, interactive Cancel/Retry/activation wiring, and the live Burn handoff exercised by Phase 4's Windows 11 25H2 qualification.
 
 The versioned Burn bundle continues to own:
 
@@ -1120,11 +1120,13 @@ To prevent parent process environment variables from subverting payload executio
 the launcher constructs a clean, canonical Unicode environment block strictly from
 an allowlist of validated system and Known Folder values:
 
-- **Preserved system variables**: `SystemRoot`, `SYSTEMDRIVE`, `ALLUSERSPROFILE`,
+- **Preserved system variables**: `SystemRoot`, `windir`, `SYSTEMDRIVE`, `ALLUSERSPROFILE`,
   `PROGRAMDATA`, `PROGRAMFILES`, `PROGRAMFILES(X86)`, `PROGRAMW6432`,
   `COMMONPROGRAMFILES`, `COMMONPROGRAMFILES(X86)`, `LOCALAPPDATA`, `APPDATA`,
   `USERPROFILE`, `USERNAME`, `USERDOMAIN`, `HOMEDRIVE`, `HOMEPATH`, `TEMP`, `TMP`,
   `COMSPEC`, `PATHEXT`.
+  `SystemRoot` and the WPF-compatible `windir` alias are both derived from the same
+  trusted Windows API value; `windir` is not inherited from the parent process.
 - **Restricted PATH**: The `PATH` environment variable is explicitly overridden and
   set strictly to `%SystemRoot%\System32` (e.g. `C:\Windows\System32`), discarding
   any arbitrary parent directories.
@@ -2277,49 +2279,24 @@ The verification suite is structured into two mandatory tiers:
 
 The Phase 1 completion gate requires both tiers to pass with clean evidence.
 
-### 18.5 Signed VM matrix
+### 18.5 Signed Windows 11 25H2 qualification
 
-Before production freeze (Phase 4), the final signed production candidate is tested
-on clean snapshots for:
+For launcher v1's initial publication, Phase 4 tests the exact signed production
+candidate on Windows 11 25H2 (build 26200) x64. The blocking smoke record proves:
 
-- Windows 10 Version 21H2 (Build 19044) x64 (the minimum supported build);
-- every subsequent supported Windows x64 release, including Windows 11 with
-  Smart App Control evaluation;
-- standard user and administrator accounts;
-- domain-joined machines with AppLocker or WDAC policy;
-- Windows LTSC releases;
-- UAC default and maximum notification levels;
-- Edge, Chrome, and Firefox browser acquisition;
-- direct website and GitHub mirror acquisition;
-- no proxy, automatic proxy, and authenticated enterprise proxy;
-- offline start, interrupted network, slow network, and DNS failure;
-- incorrect system clock;
-- UAC approval and denial;
-- clean install, upgrade from oldest supported MSI, and upgrade from oldest Burn bundle;
-- maintenance UI invocation when installed version equals feed version;
-- PatchTray running idle vs running with active audio devices/plugins; and
-- cancellation in the launcher and in Burn.
+- valid Authenticode on the exact candidate and a clean Defender scan;
+- bare launch without launcher elevation against the live production feed;
+- successful verified handoff to Burn's interactive consent window;
+- cancellation without installing or changing PatchTray; and
+- cleanup of a launcher-cancelled partial download.
 
-For each successful install, verify:
-
-- no launcher elevation occurs;
-- only the expected Burn UAC prompt occurs;
-- the expected PatchTray publisher appears in Windows trust UI;
-- Burn displays its full interactive consent window;
-- exactly one visible PatchTray ARP entry exists;
-- the installed application version equals the signed feed version;
-- PatchTray launches through the existing Finish action;
-- repair and uninstall work from Windows Settings;
-- the installed updater detects the next test release; and
-- launcher temp data is cleaned on a later run without touching Burn's cache.
-
-SmartScreen production reputation cannot be created in a private VM, and a
-warning decision is policy-dependent, so "no second SmartScreen warning" is an
-observed result per tested system, not an unconditional release criterion. The
-matrix records and reports the SmartScreen outcome of each clean-snapshot run,
-including any warning or block; a policy-dependent warning does not block
-release acceptance, but every such outcome is logged and reported. Production
-monitoring validates reputation over time.
+The compiled minimum remains Windows 10 build 19044, but Windows 10, older
+Windows 11, LTSC, Smart App Control, enterprise policy, proxy, clock, UAC,
+install/upgrade/maintenance, browser-acquisition, and active-audio combinations
+are not prequalified for this initial rollout. The offline versioned installer
+remains available, and compatibility gaps are collected through user reports
+during Phase 5. This is an explicit reduced-coverage acceptance decision, not a
+claim that the omitted matrix passed.
 
 ### 18.6 Release regression gates
 
@@ -2350,7 +2327,8 @@ Every normal release must prove:
 - A user downloads one stable `PatchTrayInstaller.exe`, runs it, and reaches the
   current branded Burn installer without manually downloading another file.
 - Bare invocation, `--help`, and `--version` return exit code 0; invalid arguments (including aliases such as `-h` or `-v`) return code 2.
-- A clean connected machine installs the latest stable PatchTray release.
+- A connected Windows 11 25H2 machine reaches the current signed Burn consent UI
+  through the live production feed.
 - An older supported installation upgrades through the existing Burn path.
 - A current installation whose installed version equals the feed version
   reaches the existing Burn maintenance UI; an older installation upgrades
@@ -2558,8 +2536,8 @@ boundary.
   separately signed foreign-publisher executable; mutation/rename/delete/replacement
   cases rely on OS handle denial and continue toward finalization if that denial
   regresses; worker quiescence is asserted synchronously by the capability harness.
-  Phase 2 still owns live Burn/UAC/ARP/UI behavior, and Phase 4 still owns the
-  signed clean-VM matrix and publication acceptance.
+  Phase 2 still owns live Burn/UAC/ARP/UI behavior, and Phase 4 owns the signed
+  Windows 11 25H2 smoke qualification and publication acceptance.
 
 ### Phase 2 — UX and Burn handoff
 
@@ -2584,10 +2562,10 @@ onward.
   role remain valid, but rehearsal run `31913226398` received HTTP 403 at the
   signing step. The related invoice is paid with no balance due; Azure documents
   that reactivation can take up to 24 hours.
-- Recheck condition: after Azure reports the subscription active, rerun the
-  signing rehearsal and complete the consent-screen-onward VM matrix before the
-  Phase 4 signed-production acceptance gate. No support case is required unless
-  the subscription remains disabled after that reactivation window.
+- Azure Artifact Signing was restored on 2026-08-16; release run `31926323298`
+  and launcher-candidate run `31922127479` completed signing successfully. The
+  remaining live gate is the reduced Windows 11 25H2 smoke qualification in
+  section 18.5; no Azure support case is required.
 
 ### Phase 3 — Feed and release automation
 
@@ -2633,14 +2611,15 @@ feed without publishing a GitHub release or advancing the production feed.
 
 - Run dependency and source review.
 - Build and sign one candidate through the dedicated manual workflow.
-- Complete the signed VM matrix.
+- Complete the signed Windows 11 25H2 smoke qualification.
 - Publish canonical bytes to immutable archive and stable URL.
 - Re-download, hash, and record the canonical artifact.
 
 **Gate:** the exact signed production bytes, not a locally rebuilt
-approximation and not a staging-trust build, pass the acceptance tests against
-the live production feed; test-only targets with staging trust never enter the
-publication plan.
+approximation and not a staging-trust build, pass section 18.5 against the live
+production feed; test-only targets with staging trust never enter the
+publication plan. Other supported Windows versions are explicitly deferred to
+the Phase 5 report-driven rollout.
 
 ### Phase 5 — Controlled rollout
 

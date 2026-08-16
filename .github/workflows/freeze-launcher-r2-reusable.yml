@@ -154,8 +154,8 @@ jobs:
             throw "The candidate timestamp does not match the signing evidence."
           }
 
-          if (-not (Test-Path installer/launcher/qualification/phase4-vm-matrix.json -PathType Leaf)) {
-            throw "The reviewed Phase 4 VM evidence is not committed."
+          if (-not (Test-Path installer/launcher/qualification/phase4-windows-11-25h2.json -PathType Leaf)) {
+            throw "The reviewed Windows 11 25H2 qualification is not committed."
           }
           $config = Get-Content infra/downloads/wrangler.jsonc -Raw | ConvertFrom-Json
           if ($config.env.production.vars.CANONICAL_LAUNCHER_KEY -cne "UNPUBLISHED_LAUNCHER_V1") {
@@ -176,7 +176,7 @@ jobs:
             --pdb freeze-candidate/PatchTrayInstaller.pdb `
             --notices freeze-candidate/THIRD_PARTY_NOTICES.txt `
             --signing-evidence freeze-candidate/signing-evidence.json `
-            --vm-evidence installer/launcher/qualification/phase4-vm-matrix.json `
+            --qualification-evidence installer/launcher/qualification/phase4-windows-11-25h2.json `
             --policy installer/phase0-trust-policy.json `
             --github-run-id $env:GITHUB_RUN_ID `
             --github-run-attempt $env:GITHUB_RUN_ATTEMPT `
@@ -259,6 +259,6 @@ jobs:
             freeze-candidate/latest-after.json
             github-mirror/PatchTrayInstaller.exe
             github-mirror/THIRD_PARTY_NOTICES.txt
-            installer/launcher/qualification/phase4-vm-matrix.json
+            installer/launcher/qualification/phase4-windows-11-25h2.json
           if-no-files-found: error
           retention-days: 90

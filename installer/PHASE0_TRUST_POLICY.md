@@ -155,13 +155,18 @@ This is an owner authorization, not independent dual control; adopting an
 independent-review policy later requires a deployment gate that supports it for
 private repositories.
 
-## VM qualification matrix
+## Phase 4 qualification target
 
-Phase 4 must test clean snapshots for Windows 10 LTSC 2021 (19044), Windows 10
-22H2 with applicable ESU (19045), Windows 11 Enterprise 23H2 (22631), Windows
-11 Enterprise LTSC 2024/24H2 (26100), and Windows 11 25H2 (26200), all x64.
-Each matrix row is repeated with no proxy, automatic proxy, and authenticated
-enterprise proxy where supported, plus the offline, interruption, clock, UAC,
-install/upgrade/maintenance, running-audio, and cancellation cases in the
-evergreen installer specification. ARM64 and Windows 11 26H1 ARM-only device
-qualification are outside launcher v1's x64 scope.
+Launcher v1's initial publication gate is a signed-chain smoke qualification on
+Windows 11 25H2 (build 26200) x64. The compiled minimum remains Windows 10 build
+19044, but Windows 10, older Windows 11, LTSC, enterprise-policy, proxy, upgrade,
+and maintenance combinations are not prequalified for this first rollout. They
+remain supported targets and are handled through the offline installer fallback
+and post-launch compatibility reports.
+
+The committed qualification record must identify the exact signed candidate and
+prove valid Authenticode, a clean Defender scan, bare launch against the live
+production feed, arrival at Burn's consent UI, cancellation without installation,
+and cleanup of a launcher-cancelled partial download. It must not claim coverage for a Windows
+version or scenario that was not exercised. ARM64 and Windows 11 26H1 ARM-only
+devices remain outside launcher v1's x64 scope.
