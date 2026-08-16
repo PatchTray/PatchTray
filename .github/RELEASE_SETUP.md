@@ -212,9 +212,12 @@ production-shaped feed, validates the exact bytes with the production launcher
 parser, and retains an artifact. It has no GitHub-release or R2 mutation path.
 
 The canonical launcher record will be checked in at
-`installer/canonical-launcher-v1.json` by Phase 4. Tag-driven staging fails if
-that record is missing, malformed, or its first-party download differs in size
-or SHA-256. `infra/downloads/wrangler.jsonc` must remain
+`installer/canonical-launcher-v1.json` by Phase 4. The one-time first-feed
+bootstrap may omit it only when the release version exactly matches
+`launcherV1.compiledMinimumAppVersion` in the reviewed trust policy; this lets
+the live feed exist before launcher qualification as required by the rollout
+order. Every later tag fails if the record is missing, malformed, or its
+first-party download differs in size or SHA-256. `infra/downloads/wrangler.jsonc` must remain
 `UNPUBLISHED_LAUNCHER_V1` until the same Phase 4 approval maps the stable route to
 the reviewed content-addressed launcher key.
 

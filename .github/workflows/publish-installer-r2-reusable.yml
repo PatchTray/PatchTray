@@ -145,12 +145,17 @@ jobs:
             $assetNames += "PatchTrayInstaller.exe"
           }
           $assets = @($assetNames | ForEach-Object { (Resolve-Path "release/$_").Path })
-          $notes = @'
-          Digitally signed Windows build.
-
-          **Recommended:** [PatchTrayInstaller.exe](https://download.patchtray.io/PatchTrayInstaller.exe) — the stable online installer.
-          `PatchTraySetup.exe` is the versioned offline installer. The `.msi` is for enterprise deployment (`msiexec /qn`).
-          '@
+          if ($assetNames -contains "PatchTrayInstaller.exe") {
+            $installerNote = '**Recommended:** [PatchTrayInstaller.exe](https://download.patchtray.io/PatchTrayInstaller.exe) — the stable online installer. `PatchTraySetup.exe` is the versioned offline installer.'
+          } else {
+            $installerNote = '`PatchTraySetup.exe` is the installer for this first-feed bootstrap release. The stable online installer will be listed after launcher v1 qualification.'
+          }
+          $notes = @(
+            'Digitally signed Windows build.'
+            ''
+            $installerNote
+            'The `.msi` is for enterprise deployment (`msiexec /qn`).'
+          ) -join [Environment]::NewLine
           gh release create "${{ inputs.tag }}" @assets `
             --repo $env:RELEASE_REPOSITORY `
             --title "PatchTray ${{ inputs.tag }} (Beta)" `
