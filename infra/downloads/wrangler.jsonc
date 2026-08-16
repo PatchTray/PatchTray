@@ -39,7 +39,7 @@
       "vars": {
         "DEPLOYMENT_ENVIRONMENT": "production",
         "DEPLOYMENT_COMMIT_SHA": "local-unverified",
-        "CANONICAL_LAUNCHER_KEY": "launcher/v1/6646977977963423f7d27e471b0306c1dfa452c10b14fb150c770ffee5be9339/PatchTrayInstaller.exe"
+        "CANONICAL_LAUNCHER_KEY": "launcher/v2/59c59595bab2843a8b0e27bcd3ec39cfc297957afa2482ab08c5522b2b1a3e66/PatchTrayInstaller.exe"
       },
       "r2_buckets": [
         { "binding": "LAUNCHER_BUCKET", "bucket_name": "patchtray-launcher-production" },
