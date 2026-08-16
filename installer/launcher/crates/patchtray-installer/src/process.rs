@@ -380,8 +380,8 @@ pub fn validate_and_sort_environment(
             }
             "HOMEDRIVE" => {
                 let b = v.as_bytes();
-                if !(b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
-                    && !is_valid_absolute_path_str(&v)
+                if !(is_valid_absolute_path_str(&v)
+                    || b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
                 {
                     return Err(FatalErrorCode::ProcessCreationFailed);
                 }
@@ -408,7 +408,7 @@ pub fn validate_and_sort_environment(
         return Err(FatalErrorCode::ProcessCreationFailed);
     }
 
-    validated.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    validated.sort_by_key(|a| a.0.to_ascii_uppercase());
 
     Ok(validated)
 }
@@ -1057,12 +1057,12 @@ mod tests {
         let report_file = temp_dir.join("report.txt");
 
         // Create an inheritable manual-reset event, initially nonsignaled in the parent process
-        let mut sa = SECURITY_ATTRIBUTES {
+        let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: std::ptr::null_mut(),
             bInheritHandle: 1, // TRUE - marked inheritable
         };
-        let parent_event = unsafe { CreateEventW(&mut sa, 1, 0, std::ptr::null()) };
+        let parent_event = unsafe { CreateEventW(&sa, 1, 0, std::ptr::null()) };
         assert!(!parent_event.is_null());
         let _event_guard = HandleGuard(parent_event);
         let handle_val = parent_event as usize;

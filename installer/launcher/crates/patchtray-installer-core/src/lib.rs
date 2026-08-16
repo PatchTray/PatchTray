@@ -1139,7 +1139,7 @@ mod tests {
             v.extend_from_slice(&[0u8; 72]);
             v
         });
-        let valid_b64_line4 = base64::engine::general_purpose::STANDARD.encode(&[0u8; 64]);
+        let valid_b64_line4 = base64::engine::general_purpose::STANDARD.encode([0u8; 64]);
 
         // 1. Untrusted comment without trailing space
         let env_no_space1 = format!(

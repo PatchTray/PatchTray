@@ -256,9 +256,7 @@ impl RuntimePolicy {
         if max_feed_lifetime_days == 0 || max_feed_lifetime_days > MAX_V1_FEED_LIFETIME_DAYS {
             return Err(FatalErrorCode::CompiledPolicyInconsistency);
         }
-        if clock_skew_tolerance_seconds < 0
-            || clock_skew_tolerance_seconds > MAX_V1_CLOCK_SKEW_TOLERANCE_SECONDS
-        {
+        if !(0..=MAX_V1_CLOCK_SKEW_TOLERANCE_SECONDS).contains(&clock_skew_tolerance_seconds) {
             return Err(FatalErrorCode::CompiledPolicyInconsistency);
         }
 

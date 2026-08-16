@@ -479,12 +479,12 @@ fn create_challenge(run_dir: &Path) -> (String, OwnedHandle) {
         generate_secure_random_hex().expect("challenge nonce")
     );
     assert_eq!(nonce.len(), 64);
-    let mut sa = SECURITY_ATTRIBUTES {
+    let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: null_mut(),
         bInheritHandle: 1,
     };
-    let event = unsafe { CreateEventW(&mut sa, 1, 0, null()) };
+    let event = unsafe { CreateEventW(&sa, 1, 0, null()) };
     assert!(!event.is_null());
     fs::write(
         run_dir.join("challenge.txt"),
@@ -642,20 +642,16 @@ fn run_case(case: &Case, temp_root: &Path) -> Evidence {
         // regresses, this driver keeps going so the production identity/hash rechecks must stop it.
         // The security recheck remains independently inducible because WRITE_DAC is not file data.
         match case.kind {
-            CaseKind::Mutate => {
-                if OpenOptions::new().write(true).open(&final_path).is_err() {
-                    return Err(Stop::Terminal("MUTATION_DENIED"));
-                }
+            CaseKind::Mutate if OpenOptions::new().write(true).open(&final_path).is_err() => {
+                return Err(Stop::Terminal("MUTATION_DENIED"));
             }
-            CaseKind::Rename => {
-                if fs::rename(&final_path, run_dir.path().join("renamed.exe")).is_err() {
-                    return Err(Stop::Terminal("RENAME_DENIED"));
-                }
+            CaseKind::Rename
+                if fs::rename(&final_path, run_dir.path().join("renamed.exe")).is_err() =>
+            {
+                return Err(Stop::Terminal("RENAME_DENIED"));
             }
-            CaseKind::Delete => {
-                if fs::remove_file(&final_path).is_err() {
-                    return Err(Stop::Terminal("DELETE_DENIED"));
-                }
+            CaseKind::Delete if fs::remove_file(&final_path).is_err() => {
+                return Err(Stop::Terminal("DELETE_DENIED"));
             }
             CaseKind::Replace => {
                 let replacement = run_dir.path().join("replacement.exe");

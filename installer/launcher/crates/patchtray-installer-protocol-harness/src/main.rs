@@ -87,7 +87,7 @@ impl TestSigner {
         let line3 = format!("trusted comment: {trusted_comment_text}");
 
         // 5. Line 4: global signature over (signature bytes + trusted comment payload text)
-        let mut global_input = Vec::with_capacity(64 + trusted_comment_text.as_bytes().len());
+        let mut global_input = Vec::with_capacity(64 + trusted_comment_text.len());
         global_input.extend_from_slice(&sig_bytes);
         global_input.extend_from_slice(trusted_comment_text.as_bytes());
         let global_sig = self.signing_key.sign(&global_input);
@@ -2445,7 +2445,7 @@ mod tests {
 
         let ver = semver::Version::new(1, 0, 0);
         let transport = WinHttpTransport::new(&ver);
-        let sleep = DefaultSleepCollaborator::default();
+        let sleep = DefaultSleepCollaborator;
 
         let active_pub =
             MinisignPublicKey::new("launcher-feed-active", "E8789DFBA32A981A", [1u8; 32]).unwrap();
@@ -3548,9 +3548,7 @@ mod tests {
         assert_eq!(err_sha, FatalErrorCode::FeedManifestSchemaInvalid);
 
         // 3. Corrupted base64 in payload updater signature envelope rejected in approval
-        let manifest_bad_sig = format!(
-            "{{\n  \"schema_version\": 1,\n  \"channel\": \"stable\",\n  \"published_at\": \"2026-08-14T00:00:00Z\",\n  \"expires_at\": \"2026-09-14T00:00:00Z\",\n  \"minimum_launcher_version\": \"1.0.0\",\n  \"payload\": {{\n    \"architecture\": \"x86_64\",\n    \"version\": \"0.5.6\",\n    \"url\": \"https://download.patchtray.io/releases/0.5.6/PatchTraySetup.exe\",\n    \"size\": 100,\n    \"sha256\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n    \"updater_signature\": \"NOT_VALID_BASE64!\"\n  }}\n}}\n"
-        );
+        let manifest_bad_sig = "{\n  \"schema_version\": 1,\n  \"channel\": \"stable\",\n  \"published_at\": \"2026-08-14T00:00:00Z\",\n  \"expires_at\": \"2026-09-14T00:00:00Z\",\n  \"minimum_launcher_version\": \"1.0.0\",\n  \"payload\": {\n    \"architecture\": \"x86_64\",\n    \"version\": \"0.5.6\",\n    \"url\": \"https://download.patchtray.io/releases/0.5.6/PatchTraySetup.exe\",\n    \"size\": 100,\n    \"sha256\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n    \"updater_signature\": \"NOT_VALID_BASE64!\"\n  }\n}\n".to_string();
         let mb_sig = manifest_bad_sig.into_bytes();
         let feed_id_sig = hex::encode(Sha256::digest(&mb_sig));
         let sig_bad = feed_active.sign_minisign_detached(&mb_sig, "comment");

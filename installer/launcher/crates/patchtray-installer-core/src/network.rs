@@ -835,7 +835,7 @@ mod winhttp {
 
         // First sizing failure must be ERROR_INSUFFICIENT_BUFFER with a sane even nonzero bounded byte size;
         // every other error is config fatal.
-        if size == 0 || size % 2 != 0 || size > 8192 {
+        if size == 0 || !size.is_multiple_of(2) || size > 8192 {
             return Err(TransportError::Fatal(config_err));
         }
 
@@ -867,7 +867,7 @@ mod winhttp {
             return Err(TransportError::Fatal(config_err));
         }
 
-        if actual_size % 2 != 0 || actual_size > 8192 {
+        if !actual_size.is_multiple_of(2) || actual_size > 8192 {
             return Err(TransportError::Fatal(config_err));
         }
 

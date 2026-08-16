@@ -927,10 +927,7 @@ pub fn clean_deferred_logs(logs_root: &Path) -> Result<usize, WarningCode> {
             return Err(WarningCode::LogInitializationFailed);
         }
 
-        let verified = match verify_handle_security(handle.raw(), &user_sid) {
-            Ok(true) => true,
-            _ => false,
-        };
+        let verified = matches!(verify_handle_security(handle.raw(), &user_sid), Ok(true));
         if !verified {
             return Err(WarningCode::LogInitializationFailed);
         }
@@ -1004,10 +1001,10 @@ pub fn clean_deferred_logs(logs_root: &Path) -> Result<usize, WarningCode> {
                 return Err(WarningCode::LogInitializationFailed);
             }
 
-            let verified = match verify_file_handle_security(owned_handle.raw(), &user_sid) {
-                Ok(true) => true,
-                _ => false,
-            };
+            let verified = matches!(
+                verify_file_handle_security(owned_handle.raw(), &user_sid),
+                Ok(true)
+            );
             if !verified {
                 return Err(WarningCode::LogInitializationFailed);
             }
@@ -1049,7 +1046,7 @@ pub fn clean_deferred_logs(logs_root: &Path) -> Result<usize, WarningCode> {
     }
 
     // Sort newest first
-    eligible_logs.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    eligible_logs.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp));
 
     let max_age = Duration::from_secs(LOG_RETENTION_MAX_AGE_DAYS * 86400);
     let mut cleaned_count = 0;
@@ -1444,7 +1441,7 @@ mod tests {
                 &mut p_sd,
                 std::ptr::null_mut(),
             );
-            let mut sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            let sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
                     as u32,
                 lpSecurityDescriptor: p_sd,
@@ -1452,7 +1449,7 @@ mod tests {
             };
             windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(
                 to_wide_path(&test_logs_dir).as_ptr(),
-                &mut sa,
+                &sa,
             );
             LocalFree(p_sd as _);
 
@@ -1518,7 +1515,7 @@ mod tests {
                 &mut p_sd,
                 std::ptr::null_mut(),
             );
-            let mut sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            let sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
                     as u32,
                 lpSecurityDescriptor: p_sd,
@@ -1528,7 +1525,7 @@ mod tests {
                 to_wide_path(&insec_path).as_ptr(),
                 GENERIC_WRITE,
                 windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
-                &mut sa,
+                &sa,
                 windows_sys::Win32::Storage::FileSystem::CREATE_NEW,
                 windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
                 std::ptr::null_mut(),

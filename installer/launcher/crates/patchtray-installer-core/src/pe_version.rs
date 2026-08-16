@@ -36,7 +36,7 @@ const VS_VERSION_INFO_KEY: [u8; 32] = [
 /// - `szKey` (32 bytes)
 /// - Padding to 4-byte boundary (2 bytes)
 /// - `VS_FIXEDFILEINFO` (52 bytes)
-/// Total = 92 bytes.
+///   Total = 92 bytes.
 const MIN_VERSION_INFO_LEN: usize = 92;
 
 /// Fixed size of `VS_FIXEDFILEINFO` struct in bytes.
@@ -389,8 +389,7 @@ pub(crate) fn parse_product_version(pe_bytes: &[u8]) -> Result<semver::Version, 
             .checked_add(sec_i.raw_data_size)
             .ok_or(FatalErrorCode::PayloadAppVersionUnsupported)?;
 
-        for j in (i + 1)..sections.len() {
-            let sec_j = &sections[j];
+        for sec_j in sections.iter().skip(i + 1) {
             let raw_j_start = sec_j.raw_data_offset;
             let raw_j_end = raw_j_start
                 .checked_add(sec_j.raw_data_size)

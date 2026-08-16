@@ -560,8 +560,8 @@ pub fn inspect_path_security(
             DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
             &mut p_owner,
             &mut p_group,
-            &mut p_dacl as *mut _ as *mut *mut _,
-            &mut p_sacl as *mut _ as *mut *mut _,
+            &mut p_dacl as *mut _,
+            &mut p_sacl as *mut _,
             &mut p_sd,
         )
     };

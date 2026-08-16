@@ -134,7 +134,7 @@ impl OwnedHandle {
 
     /// Returns whether the handle is valid.
     pub(crate) fn is_valid(&self) -> bool {
-        self.0 != std::ptr::null_mut() && self.0 != INVALID_HANDLE_VALUE
+        !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE
     }
 
     /// Consumes the wrapper and returns the raw HANDLE without closing it.
@@ -413,14 +413,14 @@ pub(crate) fn create_secure_directory(
     }
     let _sd_guard = OwnedLocalMemory(p_sd);
 
-    let mut sa = SECURITY_ATTRIBUTES {
+    let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: p_sd,
         bInheritHandle: 0,
     };
 
     let path_wide = to_wide_path(dir_path);
-    let created = unsafe { CreateDirectoryW(path_wide.as_ptr(), &mut sa) };
+    let created = unsafe { CreateDirectoryW(path_wide.as_ptr(), &sa) };
     if created == 0 {
         let err = unsafe { GetLastError() };
         if err != ERROR_ALREADY_EXISTS {
@@ -478,14 +478,14 @@ pub(crate) fn create_secure_file(
     desired_access: u32,
     share_mode: u32,
 ) -> Result<OwnedHandle, FatalErrorCode> {
-    let (_sd, mut sa) = build_file_security_attributes(user_sid)?;
+    let (_sd, sa) = build_file_security_attributes(user_sid)?;
     let wide = to_wide_path(file_path);
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
             desired_access,
             share_mode,
-            &mut sa,
+            &sa,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             std::ptr::null_mut(),
@@ -550,8 +550,8 @@ pub(crate) fn verify_file_handle_security(
             DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
             &mut p_owner,
             &mut p_group,
-            &mut p_dacl as *mut _ as *mut *mut _,
-            &mut p_sacl as *mut _ as *mut *mut _,
+            &mut p_dacl as *mut _,
+            &mut p_sacl as *mut _,
             &mut p_sd,
         );
 
@@ -738,8 +738,8 @@ pub(crate) fn verify_handle_security(
             DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
             &mut p_owner,
             &mut p_group,
-            &mut p_dacl as *mut _ as *mut *mut _,
-            &mut p_sacl as *mut _ as *mut *mut _,
+            &mut p_dacl as *mut _,
+            &mut p_sacl as *mut _,
             &mut p_sd,
         );
 
@@ -1190,14 +1190,14 @@ impl RunDirectory {
             }
             let _sd_guard = OwnedLocalMemory(p_sd);
 
-            let mut sa = SECURITY_ATTRIBUTES {
+            let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd,
                 bInheritHandle: 0,
             };
 
             let path_wide = to_wide_path(&run_path);
-            let created = unsafe { CreateDirectoryW(path_wide.as_ptr(), &mut sa) };
+            let created = unsafe { CreateDirectoryW(path_wide.as_ptr(), &sa) };
             if created == 0 {
                 // Fails on collision or any creation error
                 return Err(FatalErrorCode::StorageDaclInitFailed);
@@ -2162,10 +2162,7 @@ pub fn clean_deferred_temp_directories(
         }
 
         // Verify exact directory security by handle
-        let dir_sec_ok = match verify_handle_security(dir_handle.raw(), &user_sid) {
-            Ok(s) => s,
-            Err(_) => false,
-        };
+        let dir_sec_ok = verify_handle_security(dir_handle.raw(), &user_sid).unwrap_or_default();
         if !dir_sec_ok {
             summary.retained_dirs += 1;
             summary.warnings.push(WarningCode::DeferredCleanupWarning);
@@ -2263,10 +2260,8 @@ pub fn clean_deferred_temp_directories(
             let child_handle = unsafe { OwnedHandle::from_raw(child_h) };
 
             // Verify exact file security by handle
-            let child_sec_ok = match verify_file_handle_security(child_handle.raw(), &user_sid) {
-                Ok(s) => s,
-                Err(_) => false,
-            };
+            let child_sec_ok =
+                verify_file_handle_security(child_handle.raw(), &user_sid).unwrap_or_default();
             if !child_sec_ok {
                 inventory_failed = true;
                 break;
@@ -2677,13 +2672,13 @@ mod tests {
             );
             let _sd_guard = OwnedLocalMemory(p_sd);
 
-            let mut sa = SECURITY_ATTRIBUTES {
+            let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd,
                 bInheritHandle: 0,
             };
 
-            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &mut sa);
+            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &sa);
             let verified = verify_directory_security(&test_dir, &user_sid).unwrap();
             assert!(
                 !verified,
@@ -2709,13 +2704,13 @@ mod tests {
             );
             let _sd_guard3 = OwnedLocalMemory(p_sd3);
 
-            let mut sa3 = SECURITY_ATTRIBUTES {
+            let sa3 = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd3,
                 bInheritHandle: 0,
             };
 
-            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &mut sa3);
+            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &sa3);
             let verified3 = verify_directory_security(&test_dir, &user_sid).unwrap();
             assert!(
                 !verified3,
@@ -2738,13 +2733,13 @@ mod tests {
             );
             let _sd_guard4 = OwnedLocalMemory(p_sd4);
 
-            let mut sa4 = SECURITY_ATTRIBUTES {
+            let sa4 = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd4,
                 bInheritHandle: 0,
             };
 
-            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &mut sa4);
+            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &sa4);
             let verified4 = verify_directory_security(&test_dir, &user_sid).unwrap();
             assert!(
                 !verified4,
@@ -2781,13 +2776,13 @@ mod tests {
             );
             let _sd_guard = OwnedLocalMemory(p_sd);
 
-            let mut sa = SECURITY_ATTRIBUTES {
+            let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd,
                 bInheritHandle: 0,
             };
 
-            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &mut sa);
+            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &sa);
             let verified = verify_directory_security(&test_dir, &user_sid).unwrap();
             assert!(
                 !verified,
@@ -2822,12 +2817,12 @@ mod tests {
                 std::ptr::null_mut(),
             );
             let _sd_guard1 = OwnedLocalMemory(p_sd1);
-            let mut sa1 = SECURITY_ATTRIBUTES {
+            let sa1 = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd1,
                 bInheritHandle: 0,
             };
-            CreateDirectoryW(to_wide_path(&test_dir1).as_ptr(), &mut sa1);
+            CreateDirectoryW(to_wide_path(&test_dir1).as_ptr(), &sa1);
             let v1 = verify_directory_security(&test_dir1, &user_sid).unwrap();
             assert!(!v1, "Must reject OI-only ACE (missing CI)");
             let _ = RemoveDirectoryW(to_wide_path(&test_dir1).as_ptr());
@@ -2850,12 +2845,12 @@ mod tests {
                 std::ptr::null_mut(),
             );
             let _sd_guard2 = OwnedLocalMemory(p_sd2);
-            let mut sa2 = SECURITY_ATTRIBUTES {
+            let sa2 = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd2,
                 bInheritHandle: 0,
             };
-            CreateDirectoryW(to_wide_path(&test_dir2).as_ptr(), &mut sa2);
+            CreateDirectoryW(to_wide_path(&test_dir2).as_ptr(), &sa2);
             let v2 = verify_directory_security(&test_dir2, &user_sid).unwrap();
             assert!(!v2, "Must reject ACE with absent inheritance");
             let _ = RemoveDirectoryW(to_wide_path(&test_dir2).as_ptr());
@@ -2878,12 +2873,12 @@ mod tests {
                 std::ptr::null_mut(),
             );
             let _sd_guard3 = OwnedLocalMemory(p_sd3);
-            let mut sa3 = SECURITY_ATTRIBUTES {
+            let sa3 = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd3,
                 bInheritHandle: 0,
             };
-            CreateDirectoryW(to_wide_path(&test_dir3).as_ptr(), &mut sa3);
+            CreateDirectoryW(to_wide_path(&test_dir3).as_ptr(), &sa3);
             let v3 = verify_directory_security(&test_dir3, &user_sid).unwrap();
             assert!(!v3, "Must reject Inherit-Only ACE");
             let _ = RemoveDirectoryW(to_wide_path(&test_dir3).as_ptr());
@@ -2919,13 +2914,13 @@ mod tests {
             );
             let _sd_guard = OwnedLocalMemory(p_sd);
 
-            let mut sa = SECURITY_ATTRIBUTES {
+            let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd,
                 bInheritHandle: 0,
             };
 
-            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &mut sa);
+            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &sa);
             let verified = verify_directory_security(&test_dir, &user_sid).unwrap();
             assert!(
                 !verified,
@@ -2951,13 +2946,13 @@ mod tests {
             );
             let _sd_guard2 = OwnedLocalMemory(p_sd2);
 
-            let mut sa2 = SECURITY_ATTRIBUTES {
+            let sa2 = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd2,
                 bInheritHandle: 0,
             };
 
-            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &mut sa2);
+            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &sa2);
             let verified2 = verify_directory_security(&test_dir, &user_sid).unwrap();
             assert!(
                 !verified2,
@@ -2983,13 +2978,13 @@ mod tests {
             );
             let _sd_guard3 = OwnedLocalMemory(p_sd3);
 
-            let mut sa3 = SECURITY_ATTRIBUTES {
+            let sa3 = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd3,
                 bInheritHandle: 0,
             };
 
-            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &mut sa3);
+            CreateDirectoryW(to_wide_path(&test_dir).as_ptr(), &sa3);
             let verified3 = verify_directory_security(&test_dir, &user_sid).unwrap();
             assert!(
                 !verified3,
@@ -3024,12 +3019,12 @@ mod tests {
                 std::ptr::null_mut(),
             );
             let _sd_guard1 = OwnedLocalMemory(p_sd1);
-            let mut sa1 = SECURITY_ATTRIBUTES {
+            let sa1 = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd1,
                 bInheritHandle: 0,
             };
-            CreateDirectoryW(to_wide_path(&test_dir1).as_ptr(), &mut sa1);
+            CreateDirectoryW(to_wide_path(&test_dir1).as_ptr(), &sa1);
             let v1 = verify_directory_security(&test_dir1, &user_sid).unwrap();
             assert!(!v1, "Must reject SACL with extra ACEs");
             let _ = RemoveDirectoryW(to_wide_path(&test_dir1).as_ptr());
@@ -3052,12 +3047,12 @@ mod tests {
                 std::ptr::null_mut(),
             );
             let _sd_guard2 = OwnedLocalMemory(p_sd2);
-            let mut sa2 = SECURITY_ATTRIBUTES {
+            let sa2 = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd2,
                 bInheritHandle: 0,
             };
-            CreateDirectoryW(to_wide_path(&test_dir2).as_ptr(), &mut sa2);
+            CreateDirectoryW(to_wide_path(&test_dir2).as_ptr(), &sa2);
             let v2 = verify_directory_security(&test_dir2, &user_sid).unwrap();
             assert!(!v2, "Must reject MIC with only NR mask (missing NW)");
             let _ = RemoveDirectoryW(to_wide_path(&test_dir2).as_ptr());
@@ -3080,12 +3075,12 @@ mod tests {
                 std::ptr::null_mut(),
             );
             let _sd_guard3 = OwnedLocalMemory(p_sd3);
-            let mut sa3 = SECURITY_ATTRIBUTES {
+            let sa3 = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd3,
                 bInheritHandle: 0,
             };
-            CreateDirectoryW(to_wide_path(&test_dir3).as_ptr(), &mut sa3);
+            CreateDirectoryW(to_wide_path(&test_dir3).as_ptr(), &sa3);
             let v3 = verify_directory_security(&test_dir3, &user_sid).unwrap();
             assert!(!v3, "Must reject MIC with absent OI|CI inheritance flags");
             let _ = RemoveDirectoryW(to_wide_path(&test_dir3).as_ptr());
@@ -3776,13 +3771,13 @@ mod tests {
                 generate_secure_random_hex().unwrap()
             ));
 
-            let (_sd, mut sa) = build_file_security_attributes(&user_sid).expect("build sa");
+            let (_sd, sa) = build_file_security_attributes(&user_sid).expect("build sa");
             let file_wide = to_wide_path(&file_path);
             let handle = CreateFileW(
                 file_wide.as_ptr(),
                 GENERIC_READ | GENERIC_WRITE | DELETE,
                 FILE_SHARE_READ,
-                &mut sa,
+                &sa,
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL,
                 std::ptr::null_mut(),
@@ -3825,7 +3820,7 @@ mod tests {
                     std::ptr::null_mut(),
                 );
                 let _sd_guard = OwnedLocalMemory(p_sd);
-                let mut sa = SECURITY_ATTRIBUTES {
+                let sa = SECURITY_ATTRIBUTES {
                     nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                     lpSecurityDescriptor: p_sd,
                     bInheritHandle: 0,
@@ -3835,7 +3830,7 @@ mod tests {
                     file_wide.as_ptr(),
                     GENERIC_READ | GENERIC_WRITE | DELETE,
                     FILE_SHARE_READ,
-                    &mut sa,
+                    &sa,
                     CREATE_NEW,
                     FILE_ATTRIBUTE_NORMAL,
                     std::ptr::null_mut(),
@@ -3922,7 +3917,7 @@ mod tests {
                     std::ptr::null_mut(),
                 );
                 let _sd_guard = OwnedLocalMemory(p_sd);
-                let mut sa = SECURITY_ATTRIBUTES {
+                let sa = SECURITY_ATTRIBUTES {
                     nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                     lpSecurityDescriptor: p_sd,
                     bInheritHandle: 0,
@@ -3932,7 +3927,7 @@ mod tests {
                     file_wide.as_ptr(),
                     GENERIC_READ | GENERIC_WRITE | DELETE,
                     FILE_SHARE_READ,
-                    &mut sa,
+                    &sa,
                     CREATE_NEW,
                     FILE_ATTRIBUTE_NORMAL,
                     std::ptr::null_mut(),
@@ -4057,13 +4052,13 @@ mod tests {
         let part_path = run_path.join(PAYLOAD_PART_FILENAME);
         #[cfg(windows)]
         unsafe {
-            let (_part_sd, mut part_sa) = build_file_security_attributes(&user_sid).unwrap();
+            let (_part_sd, part_sa) = build_file_security_attributes(&user_sid).unwrap();
             let part_wide = to_wide_path(&part_path);
             let h = CreateFileW(
                 part_wide.as_ptr(),
                 GENERIC_READ | GENERIC_WRITE | DELETE,
                 FILE_SHARE_READ,
-                &mut part_sa,
+                &part_sa,
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL,
                 std::ptr::null_mut(),
@@ -4217,13 +4212,13 @@ mod tests {
             );
             let _sd_guard = OwnedLocalMemory(p_sd);
 
-            let mut sa = SECURITY_ATTRIBUTES {
+            let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: p_sd,
                 bInheritHandle: 0,
             };
 
-            CreateDirectoryW(to_wide_path(&run_path).as_ptr(), &mut sa);
+            CreateDirectoryW(to_wide_path(&run_path).as_ptr(), &sa);
 
             // Write marker file inside
             let marker_path = run_path.join(LAUNCHER_OWNER_MARKER);

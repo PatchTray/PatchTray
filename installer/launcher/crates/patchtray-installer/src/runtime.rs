@@ -348,8 +348,8 @@ fn verify_mutex_security(handle: HANDLE, user_sid: &str) -> Result<bool, FatalEr
             DACL_SECURITY_INFORMATION,
             &mut p_owner,
             &mut p_group,
-            &mut p_dacl as *mut _ as *mut *mut _,
-            &mut p_sacl as *mut _ as *mut *mut _,
+            &mut p_dacl as *mut _,
+            &mut p_sacl as *mut _,
             &mut p_sd,
         );
 
@@ -472,14 +472,14 @@ fn acquire_session_mutex_internal(name: &str) -> Result<SessionAcquisition, Fata
     }
     let _sd_guard = OwnedLocalMemory(p_sd);
 
-    let mut sa = SECURITY_ATTRIBUTES {
+    let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: p_sd,
         bInheritHandle: 0,
     };
 
     let name_wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let handle = unsafe { CreateMutexW(&mut sa, 1, name_wide.as_ptr()) };
+    let handle = unsafe { CreateMutexW(&sa, 1, name_wide.as_ptr()) };
 
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(FatalErrorCode::SessionMutexAcquisitionFailed);
@@ -608,13 +608,13 @@ mod tests {
         assert_ne!(ok, 0);
         let _sd_guard = OwnedLocalMemory(p_sd);
 
-        let mut sa = SECURITY_ATTRIBUTES {
+        let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: p_sd,
             bInheritHandle: 0,
         };
 
-        let handle = unsafe { CreateMutexW(&mut sa, 1, name_wide.as_ptr()) };
+        let handle = unsafe { CreateMutexW(&sa, 1, name_wide.as_ptr()) };
         assert!(!handle.is_null() && handle != INVALID_HANDLE_VALUE);
         let _handle_guard = unsafe { OwnedHandle::from_raw(handle) };
 
