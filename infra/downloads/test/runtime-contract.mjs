@@ -84,14 +84,15 @@ try {
 
   const launcherFull = await mf.dispatchFetch("https://download-staging.patchtray.io/PatchTrayInstaller.exe");
   assert(launcherFull.status === 200, `launcher status ${launcherFull.status}`);
-  assert(launcherFull.headers.get("x-patchtray-cache") === "MISS", "first immutable request is a cache miss");
+  assert(launcherFull.headers.get("cache-control") === "no-store", "stable launcher mapping bypasses cache");
+  assert(launcherFull.headers.get("x-patchtray-cache") === null, "stable launcher has no cache marker");
   assert((await launcherFull.arrayBuffer()).byteLength === launcherBytes.length, "launcher length");
 
   const range = await mf.dispatchFetch("https://download-staging.patchtray.io/PatchTrayInstaller.exe", {
     headers: { Range: "bytes=0-7" },
   });
   assert(range.status === 206, `range status ${range.status}`);
-  assert(range.headers.get("x-patchtray-cache") === "HIT", "cached full response satisfies range request");
+  assert(range.headers.get("x-patchtray-cache") === null, "stable launcher range bypasses cache");
   assert(range.headers.get("content-range") === `bytes 0-7/${launcherBytes.length}`, "content range");
   assert((await range.arrayBuffer()).byteLength === 8, "range length");
 

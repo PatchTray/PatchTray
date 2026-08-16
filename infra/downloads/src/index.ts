@@ -96,7 +96,7 @@ async function resolve(url: URL, env: Env): Promise<Resolution | Response> {
     return {
       bucket: env.LAUNCHER_BUCKET,
       key: env.CANONICAL_LAUNCHER_KEY,
-      cacheControl: IMMUTABLE_CACHE,
+      cacheControl: FEED_CACHE,
       disposition: 'attachment; filename="PatchTrayInstaller.exe"',
       contentType: "application/vnd.microsoft.portable-executable",
       expectedSha: FEED_ID.test(sha) ? sha : undefined,
@@ -271,7 +271,7 @@ async function serve(
   const rangeHeader = isHead ? null : request.headers.get("Range");
   if (rangeHeader && !resolution.immutable) return errorResponse(416, "Range not satisfiable", { "Content-Range": "bytes */*" });
 
-  const cacheEligible = resolution.immutable && isCustomDomain(new URL(request.url).hostname);
+  const cacheEligible = resolution.immutable && resolution.cacheControl === IMMUTABLE_CACHE && isCustomDomain(new URL(request.url).hostname);
   const cacheRequest = new Request(request.url, {
     method: isHead ? "GET" : request.method,
     headers: rangeHeader ? { Range: rangeHeader } : undefined,

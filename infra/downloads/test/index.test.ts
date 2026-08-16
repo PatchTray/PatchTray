@@ -155,6 +155,22 @@ describe("route allowlist", () => {
 });
 
 describe("launcher archive", () => {
+  it("does not cache the mutable stable launcher mapping", async () => {
+    const { env, launcher } = makeEnv();
+    const firstSha = "d".repeat(64);
+    const secondSha = "e".repeat(64);
+    launcher.put(`launcher/v1/${firstSha}/PatchTrayInstaller.exe`, "first", { customMetadata: { sha256: firstSha } });
+    launcher.put(`launcher/v2/${secondSha}/PatchTrayInstaller.exe`, "second", { customMetadata: { sha256: secondSha } });
+
+    const url = "https://download.patchtray.io/PatchTrayInstaller.exe";
+    const first = await handleRequest(new Request(url), env, context().ctx);
+    expect(await first.text()).toBe("first");
+    expect(first.headers.get("cache-control")).toBe("no-store");
+
+    env.CANONICAL_LAUNCHER_KEY = `launcher/v2/${secondSha}/PatchTrayInstaller.exe`;
+    expect(await (await handleRequest(new Request(url), env, context().ctx)).text()).toBe("second");
+  });
+
   it("serves only the exact content-addressed launcher bytes", async () => {
     const { env, launcher } = makeEnv();
     const sha = "e".repeat(64);
