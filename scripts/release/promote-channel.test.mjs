@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   assertPromotionAllowed,
-  provenanceFromEnvironment,
   validateManifest,
   validatePointer,
 } from "./promote-channel.mjs";
@@ -63,25 +62,6 @@ test("normal releases increase and refreshes preserve the exact payload tuple", 
   assert.equal(
     assertPromotionAllowed({
       mode: "release",
-      currentPointer: null,
-      candidateManifest: manifest("1.2.4"),
-      initialBootstrap: true,
-    }),
-    "initial-bootstrap",
-  );
-  assert.throws(
-    () =>
-      assertPromotionAllowed({
-        mode: "release",
-        currentPointer: pointer("1.2.3"),
-        candidateManifest: manifest("1.2.4"),
-        initialBootstrap: true,
-      }),
-    /only when the stable pointer is absent/,
-  );
-  assert.equal(
-    assertPromotionAllowed({
-      mode: "release",
       currentPointer: pointer("1.2.3"),
       candidateManifest: manifest("1.2.4"),
     }),
@@ -134,32 +114,5 @@ test("pointer and manifest validators reject schema and provenance drift", () =>
   assert.throws(
     () => validateManifest({ ...manifest(), channel: "beta" }),
     /wrong schema, channel, or architecture/,
-  );
-});
-
-test("bootstrap ceremony runs on main while preserving source release provenance", () => {
-  const environment = {
-    GITHUB_REPOSITORY: "PatchTray/PatchTray-Source",
-    GITHUB_SHA: "d".repeat(40),
-    GITHUB_RUN_ID: "31927165666",
-    GITHUB_RUN_ATTEMPT: "1",
-    GITHUB_ACTOR_ID: "20752426",
-    GITHUB_REF: "refs/heads/main",
-    GITHUB_REF_TYPE: "branch",
-    GITHUB_EVENT_NAME: "workflow_dispatch",
-  };
-  assert.equal(
-    provenanceFromEnvironment(environment, "release", "0.5.6", true).github_run_id,
-    environment.GITHUB_RUN_ID,
-  );
-  assert.throws(
-    () =>
-      provenanceFromEnvironment(
-        { ...environment, GITHUB_EVENT_NAME: "push" },
-        "release",
-        "0.5.6",
-        true,
-      ),
-    /not authorized/,
   );
 });

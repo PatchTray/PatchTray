@@ -221,6 +221,15 @@ first-party download differs in size or SHA-256. `infra/downloads/wrangler.jsonc
 `UNPUBLISHED_LAUNCHER_V1` until the same Phase 4 approval maps the stable route to
 the reviewed content-addressed launcher key.
 
+The initial stable pointer was created once on 2026-08-16 from source release
+run `31926323298/1` at commit `f7c677eca05f698fd56badd10e68a5635c9e7f3d`.
+Bootstrap run `31927587973/1` selected feed
+`b00da2076d3cae059293e76c7bcdb4b46f5affa917a5c77b9cfab6a092108314` and wrote
+promotion record
+`records/promotions/stable/v1/2026-08-16T045114Z-b00da2076d3cae059293e76c7bcdb4b46f5affa917a5c77b9cfab6a092108314-31927587973.json`.
+The one-time workflow and broker authorization were removed immediately after
+the successful public feed and payload verification.
+
 ### Refresh, rollback, and incident runbooks
 
 - **Feed refresh:** the scheduled wrapper runs at least weekly. It downloads the

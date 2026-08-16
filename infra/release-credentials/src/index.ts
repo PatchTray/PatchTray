@@ -41,13 +41,6 @@ interface ScopeRequest {
   launcher_sha256?: string;
   notices_sha256?: string;
   symbols_sha256?: string;
-  bootstrap?: {
-    version: string;
-    feed_id: string;
-    source_run_id: string;
-    source_run_attempt: number;
-    source_commit: string;
-  };
 }
 
 interface AuthorizedScope {
@@ -178,13 +171,7 @@ export function authorizeScope(body: unknown, claims: GitHubClaims, env: Env): A
     throw new BrokerError(403, "scope_not_allowed");
   }
   if (!stringArrayEquals(body.actions, [...RELEASE_ACTIONS]) || !pathsEqual(body.paths, expected.paths)) throw new BrokerError(403, "scope_not_allowed");
-  validateRoleIdentity(
-    claims,
-    env,
-    role,
-    typeof body.version === "string" ? body.version : undefined,
-    body.bootstrap,
-  );
+  validateRoleIdentity(claims, env, role, typeof body.version === "string" ? body.version : undefined);
   return { ...expected, ttlSeconds: Number(body.ttl_seconds) };
 }
 
@@ -239,30 +226,7 @@ function scope(role: Role, bucket: string, ttlSeconds: number, paths: Credential
   return { role, bucket, ttlSeconds, paths, parentAccessKeyId, parentSecretAccessKey };
 }
 
-function validateRoleIdentity(
-  claims: GitHubClaims,
-  env: Env,
-  role: Role,
-  version?: string,
-  bootstrap?: unknown,
-): void {
-  if (bootstrap !== undefined) {
-    if (env.DEPLOYMENT_ENVIRONMENT !== "production" ||
-        (role !== "channel-promotion" && role !== "promotion-record") ||
-        !isRecord(bootstrap) ||
-        !exactKeys(bootstrap, ["feed_id", "source_commit", "source_run_attempt", "source_run_id", "version"]) ||
-        bootstrap.version !== "0.5.6" ||
-        bootstrap.feed_id !== "b00da2076d3cae059293e76c7bcdb4b46f5affa917a5c77b9cfab6a092108314" ||
-        bootstrap.source_run_id !== "31926323298" || bootstrap.source_run_attempt !== 1 ||
-        bootstrap.source_commit !== "f7c677eca05f698fd56badd10e68a5635c9e7f3d" ||
-        claims.actor_id !== "20752426" || claims.run_attempt !== "1" ||
-        claims.environment !== "production-downloads" || claims.event_name !== "workflow_dispatch" ||
-        claims.ref !== "refs/heads/main" || claims.ref_type !== "branch" ||
-        claims.workflow_ref !== "PatchTray/PatchTray-Source/.github/workflows/bootstrap-installer-stable.yml@refs/heads/main") {
-      throw new BrokerError(403, "identity_not_allowed");
-    }
-    return;
-  }
+function validateRoleIdentity(claims: GitHubClaims, env: Env, role: Role, version?: string): void {
   if (env.DEPLOYMENT_ENVIRONMENT === "staging") {
     requireIdentity(claims, {
       environment: "downloads-staging",
@@ -305,9 +269,9 @@ function validateRoleIdentity(
     jobWorkflow: "PatchTray/PatchTray-Source/.github/workflows/refresh-installer-feed-reusable.yml@refs/heads/main",
     events: ["schedule", "workflow_dispatch"], refs: ["refs/heads/main"], refType: "branch",
   });
+
   if (role === "release-objects") return releaseIdentity();
-  try { releaseIdentity(); return; } catch {}
-  refreshIdentity();
+  try { releaseIdentity(); } catch { refreshIdentity(); }
 }
 
 function requireIdentity(claims: GitHubClaims, expected: {
@@ -351,11 +315,7 @@ function validateRequestShape(value: Record<string, unknown>, role: Role): void 
     "launcher-freeze": ["launcher_sha256", "notices_sha256"],
     "launcher-symbols": ["launcher_sha256", "symbols_sha256"],
   };
-  const hasBootstrap = value.bootstrap !== undefined;
-  if (hasBootstrap && role !== "channel-promotion" && role !== "promotion-record") {
-    throw new BrokerError(400, "invalid_request");
-  }
-  if (!exactKeys(value, ["actions", "bucket", "paths", "role", "ttl_seconds", ...roleKeys[role], ...(hasBootstrap ? ["bootstrap"] : [])])) {
+  if (!exactKeys(value, ["actions", "bucket", "paths", "role", "ttl_seconds", ...roleKeys[role]])) {
     throw new BrokerError(400, "invalid_request");
   }
 }
