@@ -1,15 +1,15 @@
 {
   "schema_version": 2,
-  "candidate_sha256": "6646977977963423f7d27e471b0306c1dfa452c10b14fb150c770ffee5be9339",
-  "candidate_workflow_run_id": "31929337888",
+  "candidate_sha256": "59c59595bab2843a8b0e27bcd3ec39cfc297957afa2482ab08c5522b2b1a3e66",
+  "candidate_workflow_run_id": "31962974565",
   "candidate_workflow_run_attempt": 1,
-  "completed_at": "2026-08-16T05:41:59Z",
+  "completed_at": "2026-08-16T17:59:21Z",
   "machines": [
     {
       "name": "windows-11-current-x64",
       "base_build": 26200,
       "architecture": "x64",
-      "candidate_sha256": "6646977977963423f7d27e471b0306c1dfa452c10b14fb150c770ffee5be9339",
+      "candidate_sha256": "59c59595bab2843a8b0e27bcd3ec39cfc297957afa2482ab08c5522b2b1a3e66",
       "display_version": "25H2",
       "edition_id": "Professional",
       "host_kind": "physical",
