@@ -6,8 +6,8 @@
   "scripts": {
     "check": "npm run types:check && tsc --noEmit && vitest run --config vitest.config.ts",
     "test": "vitest run --config vitest.config.ts",
-    "types": "wrangler types worker-configuration.d.ts --env staging --env-interface ReleaseCredentialEnv --include-runtime=false --strict-vars=false",
-    "types:check": "wrangler types worker-configuration.d.ts --env staging --env-interface ReleaseCredentialEnv --include-runtime=false --strict-vars=false --check"
+    "types": "wrangler types worker-configuration.d.ts --env production --env-interface ReleaseCredentialEnv --include-runtime=false --strict-vars=false",
+    "types:check": "wrangler types worker-configuration.d.ts --env production --env-interface ReleaseCredentialEnv --include-runtime=false --strict-vars=false --check"
   },
   "dependencies": {
     "jose": "6.2.8"
