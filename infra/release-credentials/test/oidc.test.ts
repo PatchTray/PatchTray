@@ -41,7 +41,7 @@ function baseClaims(overrides: Partial<GitHubClaims> = {}): GitHubClaims {
     event_name: "push",
     ref: "refs/tags/v0.5.6",
     ref_type: "tag",
-    job_workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/publish-installer-r2-reusable.yml@refs/heads/main",
+    job_workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/publish-installer-r2-reusable.yml@refs/tags/v0.5.6",
     workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/beta-release.yml@refs/tags/v0.5.6",
     run_id: "123456",
     run_attempt: "1",
@@ -96,6 +96,7 @@ describe("GitHub OIDC policy", () => {
   it("binds a normal release to its exact tag and reusable workflow", () => {
     expect(authorizeScope(releaseRequest(), baseClaims(), env()).paths).toEqual(releaseRequest().paths);
     expect(() => authorizeScope(releaseRequest(), baseClaims({ ref: "refs/tags/v0.5.7" }), env())).toThrow();
+    expect(() => authorizeScope(releaseRequest(), baseClaims({ job_workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/publish-installer-r2-reusable.yml@refs/heads/main" }), env())).toThrow();
     expect(() => authorizeScope(releaseRequest(), baseClaims({ job_workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/other.yml@refs/heads/main" }), env())).toThrow();
   });
 

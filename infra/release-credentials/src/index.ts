@@ -261,7 +261,7 @@ function validateRoleIdentity(claims: GitHubClaims, env: Env, role: Role, versio
 
   const releaseIdentity = () => requireIdentity(claims, {
     environment: "production-downloads",
-    jobWorkflow: "PatchTray/PatchTray-Source/.github/workflows/publish-installer-r2-reusable.yml@refs/heads/main",
+    jobWorkflow: `PatchTray/PatchTray-Source/.github/workflows/publish-installer-r2-reusable.yml@${claims.ref}`,
     events: ["push"], refs: version ? [`refs/tags/v${version}`] : [/^refs\/tags\/v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/], refType: "tag",
   });
   const refreshIdentity = () => requireIdentity(claims, {
