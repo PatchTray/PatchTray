@@ -203,7 +203,7 @@ jobs:
             throw "SignTool did not report an RFC 3161 timestamp."
           }
           $timestamp = [DateTimeOffset]::MinValue
-          if (-not [DateTimeOffset]::TryParseExact(($matches[1] -replace '\s+', ' '), "ddd MMM d HH:mm:ss yyyy", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$timestamp)) {
+          if (-not [DateTimeOffset]::TryParseExact(($matches[1] -replace '\s+', ' '), "ddd MMM d HH:mm:ss yyyy", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$timestamp)) {
             throw "SignTool timestamp could not be parsed."
           }
 
