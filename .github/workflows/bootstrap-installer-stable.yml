@@ -112,6 +112,9 @@ jobs:
           --mode release
           --candidate-manifest release/installer-manifest-v1.json
           --initial-bootstrap true
+          --source-commit ${{ env.SOURCE_COMMIT }}
+          --source-run-id ${{ env.SOURCE_RUN_ID }}
+          --source-run-attempt ${{ env.SOURCE_RUN_ATTEMPT }}
       - name: Verify stable pointer selects the exact feed
         run: >-
           node scripts/release/verify-publication.mjs

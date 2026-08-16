@@ -8,6 +8,13 @@ const RECORD_SHA = "b".repeat(64);
 const LAUNCHER_SHA = "c".repeat(64);
 const SYMBOLS_SHA = "d".repeat(64);
 const NOTICES_SHA = "e".repeat(64);
+const BOOTSTRAP = {
+  version: "0.5.6",
+  feed_id: "b00da2076d3cae059293e76c7bcdb4b46f5affa917a5c77b9cfab6a092108314",
+  source_run_id: "31926323298",
+  source_run_attempt: 1,
+  source_commit: "f7c677eca05f698fd56badd10e68a5635c9e7f3d",
+};
 const NOW = Math.floor(Date.now() / 1000);
 
 function env(environment: "staging" | "production" = "production"): Env {
@@ -201,7 +208,7 @@ describe("role scopes", () => {
   });
 
   it("binds initial channel bootstrap to the fresh owner-dispatched workflow", () => {
-    const request = { role: "channel-promotion", bucket: "patchtray-channels-production", ttl_seconds: 300, actions: [...RELEASE_ACTIONS], paths: { prefixPaths: [], objectPaths: ["stable/v1.json"] } };
+    const request = { role: "channel-promotion", bucket: "patchtray-channels-production", ttl_seconds: 300, actions: [...RELEASE_ACTIONS], paths: { prefixPaths: [], objectPaths: ["stable/v1.json"] }, bootstrap: BOOTSTRAP };
     const claims = baseClaims({
       sub: "repo:PatchTray/PatchTray-Source:ref:refs/heads/main",
       environment: "production-downloads",
@@ -213,9 +220,21 @@ describe("role scopes", () => {
       actor_id: "20752426",
     });
     expect(() => authorizeScope(request, claims, env())).not.toThrow();
+    const promotionKey = `records/promotions/stable/v1/2026-08-15T120000Z-${BOOTSTRAP.feed_id}-123456.json`;
+    expect(() => authorizeScope({
+      role: "promotion-record",
+      bucket: "patchtray-releases-production",
+      ttl_seconds: 300,
+      actions: [...RELEASE_ACTIONS],
+      paths: { prefixPaths: [], objectPaths: [promotionKey] },
+      promotion_record_key: promotionKey,
+      bootstrap: BOOTSTRAP,
+    }, claims, env())).not.toThrow();
     expect(() => authorizeScope(request, { ...claims, actor_id: "1" }, env())).toThrow();
     expect(() => authorizeScope(request, { ...claims, run_attempt: "2" }, env())).toThrow();
     expect(() => authorizeScope(request, { ...claims, workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/other.yml@refs/heads/main" }, env())).toThrow();
+    expect(() => authorizeScope({ ...request, bootstrap: { ...BOOTSTRAP, feed_id: FEED_ID } }, claims, env())).toThrow();
+    expect(() => authorizeScope({ ...releaseRequest(), bootstrap: BOOTSTRAP }, baseClaims(), env())).toThrow();
   });
 
   it("never grants private lifetime symbol custody to staging", () => {

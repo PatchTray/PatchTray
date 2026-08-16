@@ -259,7 +259,12 @@ export function assertPromotionAllowed({
   return "identical-payload-refresh";
 }
 
-function provenanceFromEnvironment(environment, mode, version) {
+export function provenanceFromEnvironment(
+  environment,
+  mode,
+  version,
+  initialBootstrap = false,
+) {
   const value = {
     source_repository: environment.GITHUB_REPOSITORY,
     source_commit: environment.GITHUB_SHA,
@@ -267,9 +272,16 @@ function provenanceFromEnvironment(environment, mode, version) {
     github_run_attempt: Number(environment.GITHUB_RUN_ATTEMPT),
   };
   validateProvenance(value);
-  const expectedRef = mode === "release" ? `refs/tags/v${version}` : "refs/heads/main";
-  const expectedType = mode === "release" ? "tag" : "branch";
-  const allowedEvents = mode === "release" ? ["push"] : ["schedule", "workflow_dispatch"];
+  const expectedRef =
+    mode === "release" && !initialBootstrap
+      ? `refs/tags/v${version}`
+      : "refs/heads/main";
+  const expectedType = mode === "release" && !initialBootstrap ? "tag" : "branch";
+  const allowedEvents = initialBootstrap
+    ? ["workflow_dispatch"]
+    : mode === "release"
+      ? ["push"]
+      : ["schedule", "workflow_dispatch"];
   if (
     environment.GITHUB_REF !== expectedRef ||
     environment.GITHUB_REF_TYPE !== expectedType ||
@@ -402,6 +414,9 @@ export async function promoteChannel({
   candidateManifestPath,
   promotedAt,
   initialBootstrap = false,
+  sourceCommit,
+  sourceRunId,
+  sourceRunAttempt,
   environment = process.env,
 }) {
   const manifestBytes = await readBoundedFile(candidateManifestPath, MAX_MANIFEST_BYTES);
@@ -410,7 +425,21 @@ export async function promoteChannel({
   );
   const feedId = sha256(manifestBytes);
   const version = candidateManifest.payload.version;
-  const provenance = provenanceFromEnvironment(environment, mode, version);
+  const ceremonyProvenance = provenanceFromEnvironment(
+    environment,
+    mode,
+    version,
+    initialBootstrap,
+  );
+  const sourceProvenance = initialBootstrap
+    ? {
+        source_repository: "PatchTray/PatchTray-Source",
+        source_commit: sourceCommit,
+        github_run_id: sourceRunId,
+        github_run_attempt: Number(sourceRunAttempt),
+      }
+    : ceremonyProvenance;
+  validateProvenance(sourceProvenance);
   wholeSecondUtc(promotedAt, "promoted_at");
 
   const pointer = validatePointer({
@@ -419,11 +448,20 @@ export async function promoteChannel({
     feed_id: feedId,
     version,
     promoted_at: promotedAt,
-    ...provenance,
+    ...sourceProvenance,
   });
   const pointerBytes = canonicalJson(pointer);
   const compactTime = promotedAt.replaceAll(":", "");
-  const promotionKey = `records/promotions/stable/v1/${compactTime}-${feedId}-${provenance.github_run_id}.json`;
+  const promotionKey = `records/promotions/stable/v1/${compactTime}-${feedId}-${ceremonyProvenance.github_run_id}.json`;
+  const bootstrap = initialBootstrap
+    ? {
+        version,
+        feed_id: feedId,
+        source_run_id: sourceProvenance.github_run_id,
+        source_run_attempt: sourceProvenance.github_run_attempt,
+        source_commit: sourceProvenance.source_commit,
+      }
+    : undefined;
 
   const oidcToken = await githubOidcToken(environment);
   const channelRequest = {
@@ -432,6 +470,7 @@ export async function promoteChannel({
     ttl_seconds: 300,
     actions: ACTIONS,
     paths: { prefixPaths: [], objectPaths: [POINTER_KEY] },
+    ...(bootstrap ? { bootstrap } : {}),
   };
   const recordRequest = {
     role: "promotion-record",
@@ -440,6 +479,7 @@ export async function promoteChannel({
     actions: ACTIONS,
     paths: { prefixPaths: [], objectPaths: [promotionKey] },
     promotion_record_key: promotionKey,
+    ...(bootstrap ? { bootstrap } : {}),
   };
   const [channelSession, recordSession] = await Promise.all([
     mintSession(oidcToken, channelRequest),
@@ -513,6 +553,7 @@ export async function promoteChannel({
       github_actor_id: environment.GITHUB_ACTOR_ID,
     },
     workflow_identity: workflowIdentity(mode, version, initialBootstrap),
+    ...(initialBootstrap ? { ceremony_provenance: ceremonyProvenance } : {}),
     recorded_at: promotedAt,
     verification_results: {
       candidate_manifest_sha256: feedId,
@@ -540,8 +581,8 @@ export async function promoteChannel({
         IfNoneMatch: "*",
         Metadata: {
           sha256: sha256(recordBytes),
-          "github-run-id": provenance.github_run_id,
-          "github-run-attempt": String(provenance.github_run_attempt),
+          "github-run-id": ceremonyProvenance.github_run_id,
+          "github-run-attempt": String(ceremonyProvenance.github_run_attempt),
         },
       }),
     );
@@ -573,8 +614,8 @@ export async function promoteChannel({
         CacheControl: "no-store",
         Metadata: {
           sha256: sha256(pointerBytes),
-          "github-run-id": provenance.github_run_id,
-          "github-run-attempt": String(provenance.github_run_attempt),
+          "github-run-id": sourceProvenance.github_run_id,
+          "github-run-attempt": String(sourceProvenance.github_run_attempt),
         },
         ...(currentEtag ? { IfMatch: currentEtag } : { IfNoneMatch: "*" }),
       }),
@@ -596,6 +637,9 @@ async function main() {
     "candidate-manifest",
     "promoted-at",
     "initial-bootstrap",
+    "source-commit",
+    "source-run-id",
+    "source-run-attempt",
   ]);
   if ([...args.keys()].some((key) => !allowed.has(key))) {
     throw new Error("Unexpected promote-channel argument.");
@@ -604,6 +648,16 @@ async function main() {
   if (initialBootstrap !== "true" && initialBootstrap !== "false") {
     throw new Error("initial-bootstrap must be true or false.");
   }
+  const sourceArgs = ["source-commit", "source-run-id", "source-run-attempt"];
+  if (
+    sourceArgs.some((name) => args.has(name)) !==
+    sourceArgs.every((name) => args.has(name))
+  ) {
+    throw new Error("Bootstrap source provenance must be supplied completely.");
+  }
+  if (initialBootstrap === "true" !== sourceArgs.every((name) => args.has(name))) {
+    throw new Error("Bootstrap source provenance is allowed only for initial bootstrap.");
+  }
   const promotedAt =
     args.get("promoted-at") ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
   const result = await promoteChannel({
@@ -611,6 +665,9 @@ async function main() {
     candidateManifestPath: path.resolve(requiredArg(args, "candidate-manifest")),
     promotedAt,
     initialBootstrap: initialBootstrap === "true",
+    sourceCommit: args.get("source-commit"),
+    sourceRunId: args.get("source-run-id"),
+    sourceRunAttempt: args.get("source-run-attempt"),
   });
   console.log(`feed_id=${result.feedId}`);
   console.log(`promotion_record_key=${result.promotionKey}`);
