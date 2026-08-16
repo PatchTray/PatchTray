@@ -191,6 +191,7 @@ jobs:
             throw "Production signer subject does not match the reviewed diagnostic identity."
           }
 
+          Set-TimeZone -Id "UTC"
           $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -File -Recurse |
             Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $signtool) { throw "x64 SignTool was not found." }
