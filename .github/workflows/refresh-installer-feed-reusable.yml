@@ -9,7 +9,7 @@ permissions:
 jobs:
   resolve:
     name: Reverify current stable payload
-    runs-on: windows-2025
+    runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 30
     steps:
       - name: Check out source
@@ -101,7 +101,7 @@ jobs:
   publish:
     name: Publish and promote refreshed feed
     needs: sign
-    runs-on: windows-2025
+    runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 25
     environment: production-downloads
     concurrency:

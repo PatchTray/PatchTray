@@ -128,7 +128,7 @@ jobs:
   verify:
     name: Verify launcher parser and non-publishing gate
     needs: sign
-    runs-on: windows-2025
+    runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 20
     steps:
       - name: Check out source
