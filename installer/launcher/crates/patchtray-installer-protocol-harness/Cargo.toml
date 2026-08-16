@@ -22,5 +22,5 @@ semver = { version = "=1.0.25" }
 url = { version = "=2.5.4" }
 windows-sys = { version = "=0.59.0", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Networking_WinHttp"] }
 rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring"] }
-rustls = { version = "=0.23.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = { version = "=1.11.0" }
+rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "=1.15.1" }
