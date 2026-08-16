@@ -149,7 +149,7 @@ jobs:
             throw "SignTool did not report the candidate timestamp."
           }
           $timestamp = [DateTimeOffset]::MinValue
-          if (-not [DateTimeOffset]::TryParse($matches[1], [Globalization.CultureInfo]::CurrentCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$timestamp) -or
+          if (-not [DateTimeOffset]::TryParseExact(($matches[1] -replace '\s+', ' '), "ddd MMM d HH:mm:ss yyyy", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$timestamp) -or
               $timestamp.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") -cne $evidence.signed_at) {
             throw "The candidate timestamp does not match the signing evidence."
           }
