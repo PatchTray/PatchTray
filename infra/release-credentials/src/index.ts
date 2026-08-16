@@ -10,7 +10,7 @@ const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 const MAX_BODY_BYTES = 8192;
 
-type Role = "release-objects" | "channel-promotion" | "promotion-record" | "feed-refresh-objects" | "launcher-freeze";
+type Role = "release-objects" | "channel-promotion" | "promotion-record" | "feed-refresh-objects" | "launcher-freeze" | "launcher-symbols";
 
 export type Env = ReleaseCredentialEnv;
 
@@ -25,6 +25,7 @@ export interface GitHubClaims extends JWTPayload {
   workflow_ref?: string;
   run_id?: string;
   run_attempt?: string;
+  actor_id?: string;
 }
 
 interface ScopeRequest {
@@ -38,6 +39,8 @@ interface ScopeRequest {
   release_record_sha256?: string;
   promotion_record_key?: string;
   launcher_sha256?: string;
+  notices_sha256?: string;
+  symbols_sha256?: string;
 }
 
 interface AuthorizedScope {
@@ -174,9 +177,13 @@ export function authorizeScope(body: unknown, claims: GitHubClaims, env: Env): A
 
 function expectedScope(body: Record<string, unknown>, claims: GitHubClaims, env: Env, role: Role): AuthorizedScope {
   const suffix = env.DEPLOYMENT_ENVIRONMENT;
+  if (suffix === "staging" && role === "launcher-symbols") {
+    throw new BrokerError(403, "scope_not_allowed");
+  }
   const releases = `patchtray-releases-${suffix}`;
   const channels = `patchtray-channels-${suffix}`;
   const launcher = `patchtray-launcher-${suffix}`;
+  const symbols = "patchtray-symbols-private";
   switch (role) {
     case "release-objects": {
       const version = requireString(body.version, SEMVER);
@@ -200,7 +207,16 @@ function expectedScope(body: Record<string, unknown>, claims: GitHubClaims, env:
     }
     case "launcher-freeze": {
       const sha = requireString(body.launcher_sha256, SHA256);
-      return scope(role, launcher, 1200, { prefixPaths: [], objectPaths: [`launcher/v1/${sha}/PatchTrayInstaller.exe`] }, env.R2_LAUNCHER_ACCESS_KEY_ID, env.R2_LAUNCHER_SECRET_ACCESS_KEY);
+      const noticesSha = requireString(body.notices_sha256, SHA256);
+      return scope(role, launcher, 1200, { prefixPaths: [], objectPaths: [
+        `launcher/v1/${sha}/PatchTrayInstaller.exe`,
+        `launcher/v1/${sha}/${noticesSha}/THIRD_PARTY_NOTICES.txt`,
+      ] }, env.R2_LAUNCHER_ACCESS_KEY_ID, env.R2_LAUNCHER_SECRET_ACCESS_KEY);
+    }
+    case "launcher-symbols": {
+      const launcherSha = requireString(body.launcher_sha256, SHA256);
+      const symbolsSha = requireString(body.symbols_sha256, SHA256);
+      return scope(role, symbols, 1200, { prefixPaths: [], objectPaths: [`launcher/v1/${launcherSha}/${symbolsSha}/PatchTrayInstaller.pdb`] }, env.R2_SYMBOLS_ACCESS_KEY_ID, env.R2_SYMBOLS_SECRET_ACCESS_KEY);
     }
   }
 }
@@ -222,7 +238,10 @@ function validateRoleIdentity(claims: GitHubClaims, env: Env, role: Role, versio
     return;
   }
 
-  if (role === "launcher-freeze") {
+  if (role === "launcher-freeze" || role === "launcher-symbols") {
+    if (claims.actor_id !== "20752426" || claims.run_attempt !== "1") {
+      throw new BrokerError(403, "identity_not_allowed");
+    }
     requireIdentity(claims, {
       environment: "launcher-freeze",
       jobWorkflow: "PatchTray/PatchTray-Source/.github/workflows/freeze-launcher-r2-reusable.yml@refs/heads/main",
@@ -293,7 +312,8 @@ function validateRequestShape(value: Record<string, unknown>, role: Role): void 
     "channel-promotion": [],
     "promotion-record": ["promotion_record_key"],
     "feed-refresh-objects": ["feed_id"],
-    "launcher-freeze": ["launcher_sha256"],
+    "launcher-freeze": ["launcher_sha256", "notices_sha256"],
+    "launcher-symbols": ["launcher_sha256", "symbols_sha256"],
   };
   if (!exactKeys(value, ["actions", "bucket", "paths", "role", "ttl_seconds", ...roleKeys[role]])) {
     throw new BrokerError(400, "invalid_request");
@@ -354,7 +374,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isRole(value: unknown): value is Role {
-  return ["release-objects", "channel-promotion", "promotion-record", "feed-refresh-objects", "launcher-freeze"].includes(String(value));
+  return ["release-objects", "channel-promotion", "promotion-record", "feed-refresh-objects", "launcher-freeze", "launcher-symbols"].includes(String(value));
 }
 
 function audit(event: string, env: Env, claims?: GitHubClaims, role?: Role, ttlSeconds?: number): void {

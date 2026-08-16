@@ -187,7 +187,7 @@ private key or Cloudflare parent credential between them:
 | `production-updater-signing` | `TAURI_SIGNING_PRIVATE_KEY` and its password |
 | `production-feed-signing` | `INSTALLER_FEED_SIGNING_PRIVATE_KEY` and its password |
 | `production-downloads` | GitHub OIDC permission to request short-lived, exact-path R2 sessions |
-| `launcher-freeze` | The separately approved canonical-launcher ceremony |
+| `launcher-freeze` | The separately approved canonical-launcher ceremony, including exact-key launcher and private-symbol sessions |
 
 The normal order is Authenticode build/signing, updater signing, deterministic
 feed generation, distinct feed signing, launcher-parser acceptance, canonical
@@ -231,6 +231,17 @@ the reviewed content-addressed launcher key.
   matrix on those exact bytes, upload the content-addressed object, re-download
   every mirror, and check in its canonical record. A rejected candidate is a new
   generation candidate; do not rebuild and reuse the identity.
+
+  Dispatch `freeze-launcher-candidate.yml` from `main` with the reviewed commit
+  SHA first. Test that run's exact artifact on the full matrix, commit
+  `installer/launcher/qualification/phase4-vm-matrix.json`, deploy the reviewed
+  archive routes with `CANONICAL_LAUNCHER_KEY` still unpublished, and dispatch
+  `freeze-launcher.yml`. After it publishes and reads back the locked archive,
+  separately commit and deploy the exact stable key, then dispatch
+  `finalize-launcher-freeze.yml`. The workflows reject any other candidate,
+  incomplete matrix, inactive Worker commit, rerun, or actor.
+  Each VM row must use a direct, non-redirecting HTTPS evidence URL no larger
+  than 10 MB; publication downloads it and verifies the recorded SHA-256.
 - **Rollback:** ordinary automation never promotes an equal/lower release.
   Restoring a prior pointer requires an explicitly approved incident procedure
   and helps only clients that have not recorded a higher version. The normal fix

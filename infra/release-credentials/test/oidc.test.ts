@@ -6,6 +6,8 @@ import { createTemporaryCredentials, RELEASE_ACTIONS } from "../src/temp-credent
 const FEED_ID = "a".repeat(64);
 const RECORD_SHA = "b".repeat(64);
 const LAUNCHER_SHA = "c".repeat(64);
+const SYMBOLS_SHA = "d".repeat(64);
+const NOTICES_SHA = "e".repeat(64);
 const NOW = Math.floor(Date.now() / 1000);
 
 function env(environment: "staging" | "production" = "production"): Env {
@@ -20,6 +22,8 @@ function env(environment: "staging" | "production" = "production"): Env {
     R2_CHANNELS_SECRET_ACCESS_KEY: "CHANNELS_SECRET_MARKER",
     R2_LAUNCHER_ACCESS_KEY_ID: "LAUNCHER_ACCESS_MARKER",
     R2_LAUNCHER_SECRET_ACCESS_KEY: "LAUNCHER_SECRET_MARKER",
+    R2_SYMBOLS_ACCESS_KEY_ID: "SYMBOLS_ACCESS_MARKER",
+    R2_SYMBOLS_SECRET_ACCESS_KEY: "SYMBOLS_SECRET_MARKER",
   };
 }
 
@@ -153,7 +157,7 @@ describe("role scopes", () => {
     expect(() => authorizeScope(promotion, baseClaims(), env())).toThrow();
   });
 
-  it("pins all five role TTLs, buckets, and paths", () => {
+  it("pins all six role TTLs, buckets, and paths", () => {
     const cases = [
       { request: releaseRequest(), claims: baseClaims(), ttl: 1200, bucket: "patchtray-releases-production" },
       {
@@ -170,9 +174,14 @@ describe("role scopes", () => {
         ttl: 600, bucket: "patchtray-releases-production",
       },
       {
-        request: { role: "launcher-freeze", bucket: "patchtray-launcher-production", ttl_seconds: 1200, actions: [...RELEASE_ACTIONS], paths: { prefixPaths: [], objectPaths: [`launcher/v1/${LAUNCHER_SHA}/PatchTrayInstaller.exe`] }, launcher_sha256: LAUNCHER_SHA },
-        claims: baseClaims({ sub: "repo:PatchTray/PatchTray-Source:ref:refs/heads/main", environment: "launcher-freeze", event_name: "workflow_dispatch", ref: "refs/heads/main", ref_type: "branch", job_workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/freeze-launcher-r2-reusable.yml@refs/heads/main" }),
+        request: { role: "launcher-freeze", bucket: "patchtray-launcher-production", ttl_seconds: 1200, actions: [...RELEASE_ACTIONS], paths: { prefixPaths: [], objectPaths: [`launcher/v1/${LAUNCHER_SHA}/PatchTrayInstaller.exe`, `launcher/v1/${LAUNCHER_SHA}/${NOTICES_SHA}/THIRD_PARTY_NOTICES.txt`] }, launcher_sha256: LAUNCHER_SHA, notices_sha256: NOTICES_SHA },
+        claims: baseClaims({ sub: "repo:PatchTray/PatchTray-Source:ref:refs/heads/main", environment: "launcher-freeze", event_name: "workflow_dispatch", ref: "refs/heads/main", ref_type: "branch", actor_id: "20752426", job_workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/freeze-launcher-r2-reusable.yml@refs/heads/main" }),
         ttl: 1200, bucket: "patchtray-launcher-production",
+      },
+      {
+        request: { role: "launcher-symbols", bucket: "patchtray-symbols-private", ttl_seconds: 1200, actions: [...RELEASE_ACTIONS], paths: { prefixPaths: [], objectPaths: [`launcher/v1/${LAUNCHER_SHA}/${SYMBOLS_SHA}/PatchTrayInstaller.pdb`] }, launcher_sha256: LAUNCHER_SHA, symbols_sha256: SYMBOLS_SHA },
+        claims: baseClaims({ sub: "repo:PatchTray/PatchTray-Source:ref:refs/heads/main", environment: "launcher-freeze", event_name: "workflow_dispatch", ref: "refs/heads/main", ref_type: "branch", actor_id: "20752426", job_workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/freeze-launcher-r2-reusable.yml@refs/heads/main" }),
+        ttl: 1200, bucket: "patchtray-symbols-private",
       },
     ];
     for (const item of cases) {
@@ -180,6 +189,19 @@ describe("role scopes", () => {
       expect(result.ttlSeconds).toBe(item.ttl);
       expect(result.bucket).toBe(item.bucket);
     }
+  });
+
+  it("requires the release owner and first attempt for launcher freeze roles", () => {
+    const request = { role: "launcher-freeze", bucket: "patchtray-launcher-production", ttl_seconds: 1200, actions: [...RELEASE_ACTIONS], paths: { prefixPaths: [], objectPaths: [`launcher/v1/${LAUNCHER_SHA}/PatchTrayInstaller.exe`, `launcher/v1/${LAUNCHER_SHA}/${NOTICES_SHA}/THIRD_PARTY_NOTICES.txt`] }, launcher_sha256: LAUNCHER_SHA, notices_sha256: NOTICES_SHA };
+    const claims = baseClaims({ sub: "repo:PatchTray/PatchTray-Source:ref:refs/heads/main", environment: "launcher-freeze", event_name: "workflow_dispatch", ref: "refs/heads/main", ref_type: "branch", actor_id: "20752426", job_workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/freeze-launcher-r2-reusable.yml@refs/heads/main" });
+    expect(() => authorizeScope(request, claims, env())).not.toThrow();
+    expect(() => authorizeScope(request, { ...claims, actor_id: "1" }, env())).toThrow();
+    expect(() => authorizeScope(request, { ...claims, run_attempt: "2" }, env())).toThrow();
+  });
+
+  it("never grants private lifetime symbol custody to staging", () => {
+    const request = { role: "launcher-symbols", bucket: "patchtray-symbols-private", ttl_seconds: 1200, actions: [...RELEASE_ACTIONS], paths: { prefixPaths: [], objectPaths: [`launcher/v1/${LAUNCHER_SHA}/${SYMBOLS_SHA}/PatchTrayInstaller.pdb`] }, launcher_sha256: LAUNCHER_SHA, symbols_sha256: SYMBOLS_SHA };
+    expect(() => authorizeScope(request, baseClaims(), env("staging"))).toThrow();
   });
 });
 

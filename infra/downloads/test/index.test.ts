@@ -154,6 +154,44 @@ describe("route allowlist", () => {
   });
 });
 
+describe("launcher archive", () => {
+  it("serves only the exact content-addressed launcher bytes", async () => {
+    const { env, launcher } = makeEnv();
+    const sha = "e".repeat(64);
+    const key = `launcher/v1/${sha}/PatchTrayInstaller.exe`;
+    launcher.put(key, "launcher", { customMetadata: { sha256: sha } });
+    const response = await handleRequest(
+      new Request(`https://download.patchtray.io/${key}`),
+      env,
+      context().ctx,
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-disposition")).toBe('attachment; filename="PatchTrayInstaller.exe"');
+    expect(await response.text()).toBe("launcher");
+    expect((await handleRequest(
+      new Request(`https://download.patchtray.io/launcher/v1/${sha}/wrong.exe`),
+      env,
+      context().ctx,
+    )).status).toBe(404);
+  });
+
+  it("serves the hash-bound standalone launcher notices", async () => {
+    const { env, launcher } = makeEnv();
+    const launcherSha = "e".repeat(64);
+    const noticesSha = "f".repeat(64);
+    const key = `launcher/v1/${launcherSha}/${noticesSha}/THIRD_PARTY_NOTICES.txt`;
+    launcher.put(key, "notices", { customMetadata: { sha256: noticesSha } });
+    const response = await handleRequest(
+      new Request(`https://download.patchtray.io/${key}`),
+      env,
+      context().ctx,
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await response.text()).toBe("notices");
+  });
+});
+
 describe("feed pairing", () => {
   it("serves stable GET and HEAD with the pointer-bound feed ID", async () => {
     const { env, channels, releases } = makeEnv();

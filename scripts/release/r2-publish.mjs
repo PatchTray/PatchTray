@@ -14,7 +14,7 @@ function status(error) {
   return error?.$metadata?.httpStatusCode ?? error?.statusCode ?? 0;
 }
 
-function maskSecret(value, name, mask) {
+export function maskSecret(value, name, mask) {
   if (
     typeof value !== "string" ||
     value.length < 3 ||
@@ -115,7 +115,7 @@ export async function publishPublicationPlan(plan, operations) {
   return results;
 }
 
-async function requestOidcToken(fetchImpl, environment) {
+export async function requestOidcToken(fetchImpl, environment) {
   const requestUrl = environment.ACTIONS_ID_TOKEN_REQUEST_URL;
   const requestToken = environment.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
   if (!requestUrl || !requestToken) {
@@ -183,7 +183,7 @@ export async function mintReleaseSession(
   return session;
 }
 
-async function sdkOperations(session) {
+export async function sdkOperations(session) {
   const {
     GetObjectCommand,
     HeadObjectCommand,

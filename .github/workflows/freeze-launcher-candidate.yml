@@ -1,0 +1,252 @@
+name: Build and sign launcher freeze candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      source-review-sha:
+        description: Exact reviewed main commit (40 lowercase hex characters)
+        required: true
+        type: string
+      confirmation:
+        description: Type SIGN LAUNCHER V1 CANDIDATE
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: launcher-v1-candidate
+  cancel-in-progress: false
+
+jobs:
+  build-sign:
+    name: Build, verify, and sign one production candidate
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 60
+    environment: launcher-freeze
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out reviewed source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Require fresh owner dispatch and exact reviewed commit
+        shell: pwsh
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          REVIEWED_SHA: ${{ inputs.source-review-sha }}
+          DEPLOYMENT_TARGET: production
+          DEPLOYMENT_EVENT: ${{ github.event_name }}
+          DEPLOYMENT_REF: ${{ github.ref }}
+          DEPLOYMENT_ACTOR_ID: ${{ github.actor_id }}
+          DEPLOYMENT_ACTOR: ${{ github.actor }}
+          DEPLOYMENT_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          node infra/scripts/require-production-owner.mjs
+          if ($env:CONFIRMATION -cne "SIGN LAUNCHER V1 CANDIDATE") {
+            throw "Confirmation must be exactly SIGN LAUNCHER V1 CANDIDATE."
+          }
+          if ($env:REVIEWED_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:REVIEWED_SHA -cne "${{ github.sha }}") {
+            throw "The reviewed source SHA must exactly equal the dispatched main commit."
+          }
+
+      - name: Enable long paths
+        run: git config --global core.longpaths true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Set up pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # pinned stable snapshot
+        with:
+          toolchain: "1.95.0"
+          targets: x86_64-pc-windows-msvc
+          components: clippy,rustfmt
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@41049aa56687c35e0afa74eed4f09cec4f9afabf # v2
+        with:
+          tool: cargo-about@0.9.1
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@41049aa56687c35e0afa74eed4f09cec4f9afabf # v2
+        with:
+          tool: cargo-audit@0.22.2
+
+      - name: Install release dependencies
+        run: npm ci
+
+      - name: Validate trust, licenses, source, and dependencies
+        shell: pwsh
+        run: |
+          ./installer/trust-fixtures/verify-phase0-keys.ps1
+          node scripts/licenses/generate-licenses.mjs --check-launcher --require-tools
+          Push-Location installer/launcher
+          try {
+            cargo fmt --all -- --check
+            if ($LASTEXITCODE -ne 0) { throw "cargo fmt failed." }
+            cargo test --workspace --locked -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw "Launcher tests failed." }
+            cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::too_many_arguments
+            if ($LASTEXITCODE -ne 0) { throw "Launcher static analysis failed." }
+            cargo audit --file Cargo.lock
+            if ($LASTEXITCODE -ne 0) { throw "Launcher dependency audit failed." }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Build twice and prove unsigned reproducibility
+        shell: pwsh
+        run: |
+          $buildA = Join-Path $env:RUNNER_TEMP "launcher-freeze-a"
+          $buildB = Join-Path $env:RUNNER_TEMP "launcher-freeze-b"
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$env:GITHUB_WORKSPACE=."
+          foreach ($target in @($buildA, $buildB)) {
+            $env:CARGO_TARGET_DIR = $target
+            Push-Location installer/launcher
+            try {
+              cargo build --release --locked -p patchtray-installer --bin PatchTrayInstaller --target x86_64-pc-windows-msvc
+              if ($LASTEXITCODE -ne 0) { throw "Production launcher build failed." }
+            } finally {
+              Pop-Location
+            }
+          }
+          Remove-Item Env:CARGO_TARGET_DIR
+          Remove-Item Env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
+          $exeA = Join-Path $buildA "x86_64-pc-windows-msvc/release/PatchTrayInstaller.exe"
+          $exeB = Join-Path $buildB "x86_64-pc-windows-msvc/release/PatchTrayInstaller.exe"
+          $pdbA = Join-Path $buildA "x86_64-pc-windows-msvc/release/PatchTrayInstaller.pdb"
+          foreach ($file in @($exeA, $exeB, $pdbA)) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Expected build output is missing: $file" }
+          }
+          $hashA = (Get-FileHash -LiteralPath $exeA -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hashB = (Get-FileHash -LiteralPath $exeB -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hashA -cne $hashB) { throw "Two clean unsigned launcher builds were not byte reproducible." }
+          $pdbText = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($pdbA))
+          $sourceRoot = Join-Path $env:GITHUB_WORKSPACE "installer\launcher\crates"
+          if ($pdbText.Contains($sourceRoot)) { throw "Launcher PDB contains an unremapped source path." }
+
+          New-Item -ItemType Directory -Path freeze-candidate -Force | Out-Null
+          Copy-Item -LiteralPath $exeA -Destination freeze-candidate/PatchTrayInstaller.exe
+          Copy-Item -LiteralPath $pdbA -Destination freeze-candidate/PatchTrayInstaller.pdb
+          Copy-Item -LiteralPath installer/launcher/resources/THIRD_PARTY_NOTICES.txt -Destination freeze-candidate/THIRD_PARTY_NOTICES.txt
+          $env:CARGO_TARGET_DIR = $buildA
+          Push-Location installer/launcher
+          try {
+            cargo tree --locked --target x86_64-pc-windows-msvc --edges normal -p patchtray-installer | Out-File ../../freeze-candidate/dependency-tree.txt -Encoding utf8
+            if ($LASTEXITCODE -ne 0) { throw "Failed to record the production dependency tree." }
+            cargo tree --locked --target x86_64-pc-windows-msvc --edges normal,features -p patchtray-installer | Out-File ../../freeze-candidate/dependency-features.txt -Encoding utf8
+            if ($LASTEXITCODE -ne 0) { throw "Failed to record the production feature tree." }
+          } finally {
+            Pop-Location
+            Remove-Item Env:CARGO_TARGET_DIR
+          }
+          $forbiddenPackages = Select-String -Path freeze-candidate/dependency-tree.txt -Pattern 'patchtray-installer-(process-harness|protocol-harness|signed-sentinel)'
+          if ($forbiddenPackages) { throw "The production dependency closure contains a harness or signed sentinel." }
+          git archive --format=tar.gz --output=freeze-candidate/reviewed-source.tar.gz $env:GITHUB_SHA -- installer/launcher installer/phase0-trust-policy.json installer/trust-fixtures src-tauri/tauri.conf.json
+          if ($LASTEXITCODE -ne 0) { throw "Failed to archive reviewed launcher source." }
+          "UNSIGNED_SHA256=$hashA" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Verify the unsigned production PE
+        shell: pwsh
+        run: ./installer/launcher/scripts/verify-launcher-pe.ps1 -ExecutablePath freeze-candidate/PatchTrayInstaller.exe
+
+      - name: Sign in to Azure with GitHub OIDC
+        uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign the one production candidate
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\freeze-candidate\PatchTrayInstaller.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify signature, scan, and write immutable candidate evidence
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path freeze-candidate/PatchTrayInstaller.exe).Path
+          ./installer/launcher/scripts/verify-launcher-pe.ps1 -ExecutablePath $exe
+          $signature = Get-AuthenticodeSignature -LiteralPath $exe
+          if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or -not $signature.SignerCertificate) {
+            throw "The signed launcher does not have a valid Authenticode signature."
+          }
+          $policy = Get-Content installer/phase0-trust-policy.json -Raw | ConvertFrom-Json
+          $durableIdentity = $policy.publisherPolicy.durableIdentityEku
+          $ekus = @($signature.SignerCertificate.Extensions | Where-Object { $_ -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension] } | ForEach-Object { $_.EnhancedKeyUsages } | ForEach-Object { $_.Value })
+          if ($durableIdentity -notin $ekus) { throw "Production durable identity EKU is absent from the signer certificate." }
+          if ($signature.SignerCertificate.Subject -cne $policy.publisherPolicy.normalizedSubjectDiagnosticOnly) {
+            throw "Production signer subject does not match the reviewed diagnostic identity."
+          }
+
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -File -Recurse |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "x64 SignTool was not found." }
+          $verifyOutput = @(& $signtool.FullName verify /pa /v $exe)
+          $verifyOutput | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "SignTool verification failed." }
+          $timestampLine = $verifyOutput | Where-Object { $_ -match '^\s*The signature is timestamped:\s*(.+?)\s*$' } | Select-Object -First 1
+          if (-not $timestampLine -or $timestampLine -notmatch '^\s*The signature is timestamped:\s*(.+?)\s*$') {
+            throw "SignTool did not report an RFC 3161 timestamp."
+          }
+          $timestamp = [DateTimeOffset]::MinValue
+          if (-not [DateTimeOffset]::TryParse($matches[1], [Globalization.CultureInfo]::CurrentCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$timestamp)) {
+            throw "SignTool timestamp could not be parsed."
+          }
+
+          $defender = Get-MpComputerStatus
+          if (-not $defender.AntivirusEnabled) { throw "Microsoft Defender is not enabled on the freeze runner." }
+          Start-MpScan -ScanType CustomScan -ScanPath $exe
+          $recentThreat = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -ge (Get-Date).AddMinutes(-10) })
+          if ($recentThreat.Count -gt 0) { throw "Microsoft Defender reported a threat in the signed candidate." }
+
+          $sdkVersion = "10.0.22621.0"
+          $rc = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\$sdkVersion\x64\rc.exe"
+          if (-not (Test-Path -LiteralPath $rc -PathType Leaf)) { throw "Pinned rc.exe is missing." }
+          $pdb = "freeze-candidate/PatchTrayInstaller.pdb"
+          $notices = "freeze-candidate/THIRD_PARTY_NOTICES.txt"
+          $evidence = [ordered]@{
+            schema_version = 1
+            source_commit = $env:GITHUB_SHA
+            source_ref = $env:GITHUB_REF
+            candidate_workflow_run_id = $env:GITHUB_RUN_ID
+            candidate_workflow_run_attempt = [int]$env:GITHUB_RUN_ATTEMPT
+            launcher_version = "1.0.0"
+            unsigned_sha256 = $env:UNSIGNED_SHA256
+            signed_sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            signed_size = (Get-Item -LiteralPath $exe).Length
+            authenticode_durable_identity = $durableIdentity
+            authenticode_subject = $signature.SignerCertificate.Subject.Trim()
+            signed_at = $timestamp.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            rustc_version = (rustc --version).Trim()
+            cargo_version = (cargo --version).Trim()
+            windows_sdk_version = $sdkVersion
+            rc_sha256 = (Get-FileHash -LiteralPath $rc -Algorithm SHA256).Hash.ToLowerInvariant()
+            pdb_sha256 = (Get-FileHash -LiteralPath $pdb -Algorithm SHA256).Hash.ToLowerInvariant()
+            notices_sha256 = (Get-FileHash -LiteralPath $notices -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          [IO.File]::WriteAllText(
+            (Join-Path (Resolve-Path freeze-candidate).Path "signing-evidence.json"),
+            ($evidence | ConvertTo-Json -Depth 4),
+            [Text.UTF8Encoding]::new($false)
+          )
+
+      - name: Upload exact signed candidate, private symbols, and review evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: patchtray-launcher-v1-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: freeze-candidate/
+          if-no-files-found: error
+          retention-days: 90

@@ -24,6 +24,8 @@ const launcherBucket = "patchtray-launcher-staging";
 const version = "0.0.0";
 const launcherBytes = bytes("PatchTray Phase 0 staging launcher fixture\n");
 const launcherSha = sha256(launcherBytes);
+const noticesBytes = bytes("PatchTray Phase 0 staging launcher notices\n");
+const noticesSha = sha256(noticesBytes);
 if (launcherSha !== "86d1eb13752a362434fddbe008005c1d95c0b0dc5dd752245b43ec9bd0aaa827") {
   throw new Error("The reviewed staging launcher fixture changed.");
 }
@@ -120,8 +122,12 @@ const launcherRequest = {
   bucket: launcherBucket,
   ttl_seconds: 1200,
   actions: ACTIONS,
-  paths: { prefixPaths: [], objectPaths: [`launcher/v1/${launcherSha}/PatchTrayInstaller.exe`] },
+  paths: { prefixPaths: [], objectPaths: [
+    `launcher/v1/${launcherSha}/PatchTrayInstaller.exe`,
+    `launcher/v1/${launcherSha}/${noticesSha}/THIRD_PARTY_NOTICES.txt`,
+  ] },
   launcher_sha256: launcherSha,
+  notices_sha256: noticesSha,
 };
 const launcherSession = await mint(launcherRequest);
 const launcherClient = s3(launcherSession);
@@ -130,6 +136,11 @@ await putImmutable(launcherClient, launcherBucket, launcherKey, launcherBytes, {
   contentType: "application/vnd.microsoft.portable-executable",
   disposition: 'attachment; filename="PatchTrayInstaller.exe"',
   sha: launcherSha,
+});
+await putImmutable(launcherClient, launcherBucket, launcherRequest.paths.objectPaths[1], noticesBytes, {
+  contentType: "text/plain; charset=utf-8",
+  disposition: 'attachment; filename="THIRD_PARTY_NOTICES.txt"',
+  sha: noticesSha,
 });
 
 let previous = null;

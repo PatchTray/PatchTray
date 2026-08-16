@@ -98,9 +98,8 @@ Their frozen IDs are:
   installed clients require a separately planned transition.
 - Ethan Bacurio is the primary release owner and incident commander. A
   credential-broker deployer compromise is treated as R2 parent-credential
-  compromise: freeze promotion, revoke all three parent credentials in both
-  environments, redeploy reviewed code, and audit immutable objects and channel
-  records.
+  compromise: freeze promotion, revoke every configured parent credential,
+  redeploy reviewed code, and audit immutable objects and channel records.
 
 ## Release authority separation
 
@@ -110,10 +109,14 @@ Their frozen IDs are:
 | `production-updater-signing` | Existing Tauri updater private key |
 | `production-feed-signing` | Active installer-feed private key |
 | `production-downloads` | OIDC permission to request release/channel sessions |
-| `launcher-freeze` | Approved launcher signing/upload ceremony |
+| `launcher-freeze` | Approved launcher signing/upload and private-symbol custody ceremony |
 | `download-worker-infrastructure` | Per-Worker download Deploy Hooks only |
 | `release-credential-infrastructure` | Per-Worker broker Deploy Hooks and approved secret rotation only |
 | `downloads-staging` | Disposable staging proof OIDC identity |
+
+Phase 4 pins the oldest upgrade fixtures to the public v0.4.2 MSI and v0.4.3
+Burn bundle, including their GitHub release SHA-256 digests, in
+`phase0-trust-policy.json`.
 
 The two infrastructure workflows have different environment-scoped secrets,
 Cloudflare Deploy Hooks, Worker names, routes, and responsibilities. Cloudflare

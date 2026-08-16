@@ -92,7 +92,8 @@
     "channel-promotion": 300,
     "promotion-record": 300,
     "feed-refresh-objects": 600,
-    "launcher-freeze": 1200
+    "launcher-freeze": 1200,
+    "launcher-symbols": 1200
   },
   "workerDeploymentIsolation": {
     "configurationRecord": "infra/workers-builds.bootstrap.json",
@@ -110,6 +111,18 @@
       "releaseOwnerGithubActorId": "20752426",
       "independentReviewer": false,
       "planConstraint": "The private repository remains on GitHub Free, so production uses a fresh owner-triggered manual dispatch rather than an environment required-reviewer rule."
+    }
+  },
+  "phase4QualificationFixtures": {
+    "oldestSupportedMsi": {
+      "version": "0.4.2",
+      "sha256": "8a599430dcf8188f91f64ab9124b9d8b7e89547c68dd860186f26ef7e37a25d6",
+      "url": "https://github.com/PatchTray/PatchTray/releases/download/v0.4.2/PatchTray_0.4.2_x64_en-US.msi"
+    },
+    "oldestSupportedBurn": {
+      "version": "0.4.3",
+      "sha256": "7670dbebf39bb7b7993ebc9695a86d1948532195bcd9fcca76564832fe15b0c7",
+      "url": "https://github.com/PatchTray/PatchTray/releases/download/v0.4.3/PatchTraySetup.exe"
     }
   },
   "windowsVmMatrix": [

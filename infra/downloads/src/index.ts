@@ -4,6 +4,8 @@ const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const MAX_POINTER_BYTES = 4096;
 const MAX_PAYLOAD_BYTES = 500_000_000;
+const MAX_LAUNCHER_BYTES = 5_000_000;
+const MAX_NOTICES_BYTES = 1_000_000;
 const MAX_FEED_MANIFEST_BYTES = 64 * 1024;
 const MAX_SIGNATURE_BYTES = 8 * 1024;
 const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
@@ -100,6 +102,34 @@ async function resolve(url: URL, env: Env): Promise<Resolution | Response> {
       expectedSha: FEED_ID.test(sha) ? sha : undefined,
       immutable: true,
       maxBytes: MAX_PAYLOAD_BYTES,
+    };
+  }
+
+  const archivedLauncher = url.pathname.match(/^\/launcher\/v1\/([a-f0-9]{64})\/PatchTrayInstaller\.exe$/);
+  if (archivedLauncher && noQuery) {
+    return {
+      bucket: env.LAUNCHER_BUCKET,
+      key: `launcher/v1/${archivedLauncher[1]}/PatchTrayInstaller.exe`,
+      cacheControl: IMMUTABLE_CACHE,
+      disposition: 'attachment; filename="PatchTrayInstaller.exe"',
+      contentType: "application/vnd.microsoft.portable-executable",
+      expectedSha: archivedLauncher[1],
+      immutable: true,
+      maxBytes: MAX_LAUNCHER_BYTES,
+    };
+  }
+
+  const archivedNotices = url.pathname.match(/^\/launcher\/v1\/([a-f0-9]{64})\/([a-f0-9]{64})\/THIRD_PARTY_NOTICES\.txt$/);
+  if (archivedNotices && noQuery) {
+    return {
+      bucket: env.LAUNCHER_BUCKET,
+      key: `launcher/v1/${archivedNotices[1]}/${archivedNotices[2]}/THIRD_PARTY_NOTICES.txt`,
+      cacheControl: IMMUTABLE_CACHE,
+      disposition: 'attachment; filename="THIRD_PARTY_NOTICES.txt"',
+      contentType: "text/plain; charset=utf-8",
+      expectedSha: archivedNotices[2],
+      immutable: true,
+      maxBytes: MAX_NOTICES_BYTES,
     };
   }
 

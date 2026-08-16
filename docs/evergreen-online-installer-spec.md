@@ -1744,6 +1744,7 @@ to the exact object or release/feed prefixes and use these maximum lifetimes:
 | `promotion-record` | One exact immutable promotion-record key in releases production | 5 minutes |
 | `feed-refresh-objects` | One new feed-ID prefix in releases production | 10 minutes |
 | `launcher-freeze` | One exact content-addressed launcher key in launcher production | 20 minutes |
+| `launcher-symbols` | One exact content-addressed PDB key in private symbols storage | 20 minutes |
 
 These values are PatchTray-side maxima, not an assumption that the platform
 guarantees every requested lifetime. Phase 0 must validate the current R2
@@ -1778,7 +1779,7 @@ Use these GitHub environments and keep their privileges disjoint:
 | `production-updater-signing` | Tauri updater private key (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) | Authenticode identity, feed key, R2 parent credentials, Worker deploy tokens |
 | `production-feed-signing` | Active feed private key | Authenticode identity, updater key, R2 parent credentials, Worker deploy tokens |
 | `production-downloads` | OIDC permission to request release-object and channel sessions | Any signing private key, launcher-bucket role, Worker deploy tokens |
-| `launcher-freeze` | Launcher signing identity and one launcher-upload session after approval | Release/channel role, any Worker deploy token |
+| `launcher-freeze` | Launcher signing identity plus separate exact-key launcher and private-symbol sessions after approval | Release/channel role, any Worker deploy token |
 | `download-worker-infrastructure` | Narrow Cloudflare token for only the public delivery Worker, its Custom Domains, and R2 binding configuration | Credential-broker deploy token or secrets; artifact, updater, and feed signing keys |
 | `release-credential-infrastructure` | Narrow Cloudflare token for only the credential-broker Worker and its Custom Domain; separately approved bootstrap/rotation may set broker secrets | Public delivery Worker deploy token; artifact, updater, and feed signing keys |
 

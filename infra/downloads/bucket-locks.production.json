@@ -12,7 +12,10 @@
       { "name": "lock-release-records-indefinite", "prefix": "records/releases/", "retention": "indefinite" },
       { "name": "lock-promotion-records-indefinite", "prefix": "records/promotions/", "retention": "indefinite" }
     ],
-    "patchtray-channels-production": []
+    "patchtray-channels-production": [],
+    "patchtray-symbols-private": [
+      { "name": "lock-launcher-symbols-v1-indefinite", "prefix": "launcher/v1/", "retention": "indefinite" }
+    ]
   },
   "stagingLifecycle": {
     "ruleName": "expire-staging-objects-after-30-days",

@@ -1,0 +1,61 @@
+name: Archive qualified launcher v1
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate-run-id:
+        description: Successful signed-candidate workflow run ID
+        required: true
+        type: string
+      candidate-run-attempt:
+        description: Candidate workflow run attempt
+        required: true
+        default: "1"
+        type: string
+      launcher-sha256:
+        description: Exact lowercase SHA-256 approved by the VM evidence
+        required: true
+        type: string
+      confirmation:
+        description: Type PUBLISH LAUNCHER V1 followed by a space and the SHA-256
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+concurrency:
+  group: launcher-v1-freeze
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    name: Authorize exact owner-triggered freeze
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out reviewed main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Require fresh owner dispatch
+        env:
+          DEPLOYMENT_TARGET: production
+          DEPLOYMENT_EVENT: ${{ github.event_name }}
+          DEPLOYMENT_REF: ${{ github.ref }}
+          DEPLOYMENT_ACTOR_ID: ${{ github.actor_id }}
+          DEPLOYMENT_ACTOR: ${{ github.actor }}
+          DEPLOYMENT_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: node infra/scripts/require-production-owner.mjs
+
+  publish:
+    name: Publish reviewed candidate
+    needs: authorize
+    uses: ./.github/workflows/freeze-launcher-r2-reusable.yml
+    with:
+      candidate-run-id: ${{ inputs.candidate-run-id }}
+      candidate-run-attempt: ${{ inputs.candidate-run-attempt }}
+      launcher-sha256: ${{ inputs.launcher-sha256 }}
+      confirmation: ${{ inputs.confirmation }}
+    secrets:
+      release-token: ${{ secrets.PATCHTRAY_RELEASES_TOKEN }}
