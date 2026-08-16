@@ -83,6 +83,7 @@ fn main() {
         // Linker hardening flags
         println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
         println!("cargo:rustc-link-arg=/PDBALTPATH:%_PDB%");
+        println!("cargo:rustc-link-arg=/Brepro");
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!(
             "cargo:rustc-link-arg=/MANIFESTINPUT:{}",
