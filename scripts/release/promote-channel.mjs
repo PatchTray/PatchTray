@@ -205,12 +205,16 @@ function payloadTuple(manifest) {
   ];
 }
 
-function workflowIdentity(mode) {
+function workflowIdentity(mode, version, initialBootstrap) {
+  if (initialBootstrap) {
+    return "PatchTray/PatchTray-Source/.github/workflows/bootstrap-installer-stable.yml@refs/heads/main";
+  }
   const workflow =
     mode === "release"
       ? "publish-installer-r2-reusable.yml"
       : "refresh-installer-feed-reusable.yml";
-  return `PatchTray/PatchTray-Source/.github/workflows/${workflow}@refs/heads/main`;
+  const ref = mode === "release" ? `refs/tags/v${version}` : "refs/heads/main";
+  return `PatchTray/PatchTray-Source/.github/workflows/${workflow}@${ref}`;
 }
 
 export function assertPromotionAllowed({
@@ -218,15 +222,20 @@ export function assertPromotionAllowed({
   currentPointer,
   currentManifest,
   candidateManifest,
+  initialBootstrap = false,
 }) {
   if (mode !== "release" && mode !== "refresh") {
     throw new Error("Promotion mode must be release or refresh.");
   }
   validateManifest(candidateManifest);
   if (!currentPointer) {
+    if (mode === "release" && initialBootstrap) return "initial-bootstrap";
     throw new Error(
       "The initial stable pointer requires the separately approved bootstrap procedure.",
     );
+  }
+  if (initialBootstrap) {
+    throw new Error("Initial bootstrap is allowed only when the stable pointer is absent.");
   }
   validatePointer(currentPointer);
 
@@ -392,6 +401,7 @@ export async function promoteChannel({
   mode,
   candidateManifestPath,
   promotedAt,
+  initialBootstrap = false,
   environment = process.env,
 }) {
   const manifestBytes = await readBoundedFile(candidateManifestPath, MAX_MANIFEST_BYTES);
@@ -488,6 +498,7 @@ export async function promoteChannel({
     currentPointer,
     currentManifest,
     candidateManifest,
+    initialBootstrap,
   });
 
   const record = {
@@ -501,7 +512,7 @@ export async function promoteChannel({
       github_actor: environment.GITHUB_ACTOR,
       github_actor_id: environment.GITHUB_ACTOR_ID,
     },
-    workflow_identity: workflowIdentity(mode),
+    workflow_identity: workflowIdentity(mode, version, initialBootstrap),
     recorded_at: promotedAt,
     verification_results: {
       candidate_manifest_sha256: feedId,
@@ -580,9 +591,18 @@ export async function promoteChannel({
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const allowed = new Set(["mode", "candidate-manifest", "promoted-at"]);
+  const allowed = new Set([
+    "mode",
+    "candidate-manifest",
+    "promoted-at",
+    "initial-bootstrap",
+  ]);
   if ([...args.keys()].some((key) => !allowed.has(key))) {
     throw new Error("Unexpected promote-channel argument.");
+  }
+  const initialBootstrap = args.get("initial-bootstrap") ?? "false";
+  if (initialBootstrap !== "true" && initialBootstrap !== "false") {
+    throw new Error("initial-bootstrap must be true or false.");
   }
   const promotedAt =
     args.get("promoted-at") ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -590,6 +610,7 @@ async function main() {
     mode: requiredArg(args, "mode"),
     candidateManifestPath: path.resolve(requiredArg(args, "candidate-manifest")),
     promotedAt,
+    initialBootstrap: initialBootstrap === "true",
   });
   console.log(`feed_id=${result.feedId}`);
   console.log(`promotion_record_key=${result.promotionKey}`);

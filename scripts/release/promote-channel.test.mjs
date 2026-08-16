@@ -62,6 +62,25 @@ test("normal releases increase and refreshes preserve the exact payload tuple", 
   assert.equal(
     assertPromotionAllowed({
       mode: "release",
+      currentPointer: null,
+      candidateManifest: manifest("1.2.4"),
+      initialBootstrap: true,
+    }),
+    "initial-bootstrap",
+  );
+  assert.throws(
+    () =>
+      assertPromotionAllowed({
+        mode: "release",
+        currentPointer: pointer("1.2.3"),
+        candidateManifest: manifest("1.2.4"),
+        initialBootstrap: true,
+      }),
+    /only when the stable pointer is absent/,
+  );
+  assert.equal(
+    assertPromotionAllowed({
+      mode: "release",
       currentPointer: pointer("1.2.3"),
       candidateManifest: manifest("1.2.4"),
     }),

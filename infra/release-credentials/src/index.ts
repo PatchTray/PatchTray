@@ -269,9 +269,19 @@ function validateRoleIdentity(claims: GitHubClaims, env: Env, role: Role, versio
     jobWorkflow: "PatchTray/PatchTray-Source/.github/workflows/refresh-installer-feed-reusable.yml@refs/heads/main",
     events: ["schedule", "workflow_dispatch"], refs: ["refs/heads/main"], refType: "branch",
   });
+  const initialBootstrapIdentity = () => {
+    if (claims.actor_id !== "20752426" || claims.run_attempt !== "1" ||
+        claims.environment !== "production-downloads" || claims.event_name !== "workflow_dispatch" ||
+        claims.ref !== "refs/heads/main" || claims.ref_type !== "branch" ||
+        claims.workflow_ref !== "PatchTray/PatchTray-Source/.github/workflows/bootstrap-installer-stable.yml@refs/heads/main") {
+      throw new BrokerError(403, "identity_not_allowed");
+    }
+  };
 
   if (role === "release-objects") return releaseIdentity();
-  try { releaseIdentity(); } catch { refreshIdentity(); }
+  try { releaseIdentity(); return; } catch {}
+  try { refreshIdentity(); return; } catch {}
+  initialBootstrapIdentity();
 }
 
 function requireIdentity(claims: GitHubClaims, expected: {

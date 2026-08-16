@@ -200,6 +200,24 @@ describe("role scopes", () => {
     expect(() => authorizeScope(request, { ...claims, run_attempt: "2" }, env())).toThrow();
   });
 
+  it("binds initial channel bootstrap to the fresh owner-dispatched workflow", () => {
+    const request = { role: "channel-promotion", bucket: "patchtray-channels-production", ttl_seconds: 300, actions: [...RELEASE_ACTIONS], paths: { prefixPaths: [], objectPaths: ["stable/v1.json"] } };
+    const claims = baseClaims({
+      sub: "repo:PatchTray/PatchTray-Source:ref:refs/heads/main",
+      environment: "production-downloads",
+      event_name: "workflow_dispatch",
+      ref: "refs/heads/main",
+      ref_type: "branch",
+      job_workflow_ref: undefined,
+      workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/bootstrap-installer-stable.yml@refs/heads/main",
+      actor_id: "20752426",
+    });
+    expect(() => authorizeScope(request, claims, env())).not.toThrow();
+    expect(() => authorizeScope(request, { ...claims, actor_id: "1" }, env())).toThrow();
+    expect(() => authorizeScope(request, { ...claims, run_attempt: "2" }, env())).toThrow();
+    expect(() => authorizeScope(request, { ...claims, workflow_ref: "PatchTray/PatchTray-Source/.github/workflows/other.yml@refs/heads/main" }, env())).toThrow();
+  });
+
   it("never grants private lifetime symbol custody to staging", () => {
     const request = { role: "launcher-symbols", bucket: "patchtray-symbols-private", ttl_seconds: 1200, actions: [...RELEASE_ACTIONS], paths: { prefixPaths: [], objectPaths: [`launcher/v1/${LAUNCHER_SHA}/${SYMBOLS_SHA}/PatchTrayInstaller.pdb`] }, launcher_sha256: LAUNCHER_SHA, symbols_sha256: SYMBOLS_SHA };
     expect(() => authorizeScope(request, baseClaims(), env("staging"))).toThrow();
