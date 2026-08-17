@@ -12,3 +12,4 @@ permissions:
 jobs:
   refresh:
     uses: ./.github/workflows/refresh-installer-feed-reusable.yml
+    secrets: inherit
