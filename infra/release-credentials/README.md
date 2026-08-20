@@ -16,7 +16,7 @@ Phase 0 trust policy. List, delete, copy, and multipart actions are absent.
 
 ## Worker secrets
 
-Set these six secrets independently on both staging and production. Each parent
+Set these four secrets independently on both staging and production. Each parent
 R2 token must be Object Read & Write and scoped to only its named bucket:
 
 ```text
@@ -24,10 +24,6 @@ R2_RELEASES_ACCESS_KEY_ID
 R2_RELEASES_SECRET_ACCESS_KEY
 R2_CHANNELS_ACCESS_KEY_ID
 R2_CHANNELS_SECRET_ACCESS_KEY
-R2_LAUNCHER_ACCESS_KEY_ID
-R2_LAUNCHER_SECRET_ACCESS_KEY
-R2_SYMBOLS_ACCESS_KEY_ID
-R2_SYMBOLS_SECRET_ACCESS_KEY
 ```
 
 The secrets are installed by an approved bootstrap/rotation procedure, never by

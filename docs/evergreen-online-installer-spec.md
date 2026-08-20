@@ -1391,9 +1391,10 @@ the current feed's expiry.
 
 ### 14.4 Launcher freeze workflow
 
-Launcher publication is a separate manually dispatched workflow protected by
-the `launcher-freeze` environment (section 14.10) and an explicit approval. It
-is never triggered by an app version tag.
+Launcher publication used a separate manually dispatched workflow protected by
+the `launcher-freeze` environment (section 14.10) and an explicit approval. The
+one-time v2 workflow and broker roles were retired after the completed freeze;
+this section remains the design record for any newly reviewed generation.
 
 The workflow:
 
@@ -1722,8 +1723,8 @@ against GitHub's issuer and current JWKS and requires all of:
   each requested role is bound to the allowed workflow, ref, and environment
   for that role, so no role can be requested from an unapproved workflow or
   ref;
-- a stable semver tag for an app release, the default branch for a scheduled
-  feed refresh, or an approved manual launcher-freeze run as appropriate; and
+- a stable semver tag for an app release or the default branch for a scheduled
+  feed refresh, as appropriate; and
 - a requested role, bucket, prefixes, object keys, and TTL allowed for that
   workflow identity.
 
@@ -1746,8 +1747,6 @@ to the exact object or release/feed prefixes and use these maximum lifetimes:
 | `channel-promotion` | Exact `stable/v1.json` object in channels production | 5 minutes |
 | `promotion-record` | One exact immutable promotion-record key in releases production | 5 minutes |
 | `feed-refresh-objects` | One new feed-ID prefix in releases production | 10 minutes |
-| `launcher-freeze` | One exact content-addressed launcher key in launcher production | 20 minutes |
-| `launcher-symbols` | One exact content-addressed PDB key in private symbols storage | 20 minutes |
 
 These values are PatchTray-side maxima, not an assumption that the platform
 guarantees every requested lifetime. Phase 0 must validate the current R2
@@ -1782,7 +1781,6 @@ Use these GitHub environments and keep their privileges disjoint:
 | `production-updater-signing` | Tauri updater private key (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) | Authenticode identity, feed key, R2 parent credentials, Worker deploy tokens |
 | `production-feed-signing` | Active feed private key | Authenticode identity, updater key, R2 parent credentials, Worker deploy tokens |
 | `production-downloads` | OIDC permission to request release-object and channel sessions | Any signing private key, launcher-bucket role, Worker deploy tokens |
-| `launcher-freeze` | Launcher signing identity plus separate exact-key launcher and private-symbol sessions after approval | Release/channel role, any Worker deploy token |
 | `download-worker-infrastructure` | Narrow Cloudflare token for only the public delivery Worker, its Custom Domains, and R2 binding configuration | Credential-broker deploy token or secrets; artifact, updater, and feed signing keys |
 | `release-credential-infrastructure` | Narrow Cloudflare token for only the credential-broker Worker and its Custom Domain; separately approved bootstrap/rotation may set broker secrets | Public delivery Worker deploy token; artifact, updater, and feed signing keys |
 
@@ -2272,11 +2270,11 @@ The verification suite is structured into two mandatory tiers:
 - **Deterministic Windows PR tier**: Fast, hermetic unit tests, harness tests,
   and sentinel positive-control tests that run on every pull request. Ordinary PR
   and local test runs do not install a root certificate into `LocalMachine\Root`.
-- **Scheduled / pre-freeze environmental tier**: Full HTTPS fault matrix, real
+- **Manual environmental tier**: Full HTTPS fault matrix, real
   TLS environmental tests (executing the in-memory CA / `LocalMachine\Root` loopback 443
   harness as `SYSTEM` on disposable runners), network latency simulations, active OS call
-  cancellation timeouts, and multi-snapshot VM execution. Scheduled and manual
-  workflows own execution of this environmental tier.
+  cancellation timeouts, and multi-snapshot VM execution. The full tier remains
+  available through manual Launcher CI dispatch after the completed freeze.
 
 The Phase 1 completion gate requires both tiers to pass with clean evidence.
 

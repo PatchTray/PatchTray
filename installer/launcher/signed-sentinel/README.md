@@ -60,17 +60,9 @@ installer/launcher/target/x86_64-pc-windows-msvc/release/PatchTrayLauncherSentin
 
 ## Signing Policy & Production Artifacts
 
-- **Production Signing Pipeline**: Only `.github/workflows/launcher-sentinel-sign.yml` may produce approved production-signed signing artifacts for this sentinel binary.
+- **Production Signing Pipeline**: The approved production-signed fixture is immutable; its source workflow was removed after the successful one-time ceremony.
 - **Signing Sequence Constraint**: Authenticode signing must occur **before** minisign / updater hash signing because Authenticode injection mutates PE file bytes (specifically the PE checksum, certificate table directory entry, and security directory).
 - **Prohibition on Historical Bundles**: Never use historical WiX Burn bundles or obsolete installer executables as verification sentinels. The Phase C verification sentinel must always be built from this exact minimal source package.
 
-### Signing handoff
-
-1. Commit and push the reviewed sentinel source and signing workflow to this private repository.
-2. In GitHub Actions, dispatch **Sign Sentinel (Manual Gate C Handoff)** from that exact commit and enter `SIGN BENIGN SENTINEL` as the confirmation value.
-3. Approve the protected `production-signing` environment request. The workflow builds and tests the source, signs only the sentinel, verifies its PE and certificate properties, creates the updater signature and evidence JSON, and does not execute or publish the binary.
-4. Download the `patchtray-launcher-sentinel-signed-<run>-<attempt>` artifact. It must contain exactly:
-   - `PatchTrayLauncherSentinel.exe`
-   - `PatchTrayLauncherSentinel.exe.sig`
-   - `signing-evidence.json`
-5. Return those files without renaming or modifying them. After independent hash, Authenticode, updater-signature, source-evidence, and behavior verification, they will be placed under `installer/launcher/signed-sentinel/fixtures/` as the immutable positive-control fixture set.
+The completed handoff is preserved under `fixtures/`: the signed executable,
+updater signature, and signing evidence must not be regenerated or modified.

@@ -45,11 +45,6 @@ try {
     Write-Host "Linting GitHub Actions workflow..."
     $releaseWorkflows = @(
         ".github/workflows/beta-release.yml",
-        ".github/workflows/freeze-launcher-candidate.yml",
-        ".github/workflows/finalize-launcher-freeze.yml",
-        ".github/workflows/freeze-launcher.yml",
-        ".github/workflows/freeze-launcher-r2-reusable.yml",
-        ".github/workflows/phase3-feed-rehearsal.yml",
         ".github/workflows/publish-installer-r2-reusable.yml",
         ".github/workflows/refresh-installer-feed.yml",
         ".github/workflows/refresh-installer-feed-reusable.yml"

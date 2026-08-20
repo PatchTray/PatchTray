@@ -187,7 +187,6 @@ private key or Cloudflare parent credential between them:
 | `production-updater-signing` | `TAURI_SIGNING_PRIVATE_KEY` and its password |
 | `production-feed-signing` | `INSTALLER_FEED_SIGNING_PRIVATE_KEY` and its password |
 | `production-downloads` | GitHub OIDC permission to request short-lived, exact-path R2 sessions |
-| `launcher-freeze` | The separately approved canonical-launcher ceremony, including exact-key launcher and private-symbol sessions |
 
 The normal order is Authenticode build/signing, updater signing, deterministic
 feed generation, distinct feed signing, launcher-parser acceptance, canonical
@@ -205,11 +204,6 @@ belong in GitHub. Immutable uploads use `If-None-Match: *`; an existing object i
 accepted only after metadata and downloaded bytes match exactly. Stable
 promotion uses the global `production-installer-stable-v1` concurrency group and
 an ETag precondition, never last-writer-wins.
-
-`workflow_dispatch` on `phase3-feed-rehearsal.yml` is the non-publishing Phase 3
-gate. It uses the immutable signed Phase 1 sentinel to produce and sign a
-production-shaped feed, validates the exact bytes with the production launcher
-parser, and retains an artifact. It has no GitHub-release or R2 mutation path.
 
 `installer/canonical-launcher-v2.json` is the current Phase 4 launcher record;
 `installer/canonical-launcher-v1.json` remains historical. Every release tag
@@ -234,29 +228,10 @@ the successful public feed and payload verification.
   only feed timestamps/ID, signs with the active feed key, publicly verifies the
   new pair, then conditionally promotes it. A failure leaves the current pointer
   unchanged.
-- **Launcher freeze:** use only the manual Phase 4 freeze workflow and
-  `launcher-freeze` environment. Sign one candidate once, complete the signed
-  Windows 11 25H2 smoke qualification on those exact bytes, upload the
-  content-addressed object, re-download every mirror, and check in its canonical
-  record. A rejected candidate is a new generation candidate; do not rebuild and
-  reuse the identity.
-
-  Dispatch `freeze-launcher-candidate.yml` from `main` with the reviewed commit
-  SHA first. Test that run's exact artifact on Windows 11 25H2, commit
-  `installer/launcher/qualification/phase4-windows-11-25h2.json`, deploy the reviewed
-  v2 archive routes while `CANONICAL_LAUNCHER_KEY` still names canonical launcher
-  v1, and dispatch `freeze-launcher.yml`. After it publishes and reads back the locked archive,
-  separately commit and deploy the exact stable key, then dispatch
-  `finalize-launcher-freeze.yml`. The workflows reject any other candidate,
-  incomplete qualification record, inactive Worker commit, rerun, or actor. The
-  committed record is self-contained and hashed into the publication plan.
-
-  The launcher deliberately does not block publication on Windows 10,
-  older Windows 11, LTSC, enterprise policy, proxy, upgrade, or maintenance
-  qualification. Keep the versioned offline installer available and handle
-  compatibility gaps from normal user reports; do not describe omitted systems
-  as tested. The evergreen launcher becomes the primary website download when
-  that link is updated; no separate observation window is required.
+- **Launcher freeze:** v2 was qualified, published, and recorded on 2026-08-16.
+  Its one-time signing, rehearsal, archive, and finalization workflows and broker
+  roles were then retired. A future launcher generation requires a newly reviewed
+  ceremony; do not reuse v2's identity or rebuild its frozen bytes.
 - **Rollback:** ordinary automation never promotes an equal/lower release.
   Restoring a prior pointer requires an explicitly approved incident procedure
   and helps only clients that have not recorded a higher version. The normal fix

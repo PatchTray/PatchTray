@@ -91,9 +91,7 @@
     "release-objects": 1200,
     "channel-promotion": 300,
     "promotion-record": 300,
-    "feed-refresh-objects": 600,
-    "launcher-freeze": 1200,
-    "launcher-symbols": 1200
+    "feed-refresh-objects": 600
   },
   "workerDeploymentIsolation": {
     "configurationRecord": "infra/workers-builds.bootstrap.json",

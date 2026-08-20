@@ -109,10 +109,11 @@ Their frozen IDs are:
 | `production-updater-signing` | Existing Tauri updater private key |
 | `production-feed-signing` | Active installer-feed private key |
 | `production-downloads` | OIDC permission to request release/channel sessions |
-| `launcher-freeze` | Approved launcher signing/upload and private-symbol custody ceremony |
 | `download-worker-infrastructure` | Per-Worker download Deploy Hooks only |
 | `release-credential-infrastructure` | Per-Worker broker Deploy Hooks and approved secret rotation only |
-| `downloads-staging` | Disposable staging proof OIDC identity |
+
+The one-time staging-proof and launcher-freeze identities were retired after
+their successful qualification ceremonies.
 
 Phase 4 pins the oldest upgrade fixtures to the public v0.4.2 MSI and v0.4.3
 Burn bundle, including their GitHub release SHA-256 digests, in
