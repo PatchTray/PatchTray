@@ -2,7 +2,7 @@
 
 **Status:** Implemented candidate; quantitative real-plugin release gate open
 
-**Updated:** 2026-08-09
+**Updated:** 2026-09-07
 
 **Scope:** VST3 graph construction, parameter discovery, metadata hydration,
 native-to-frontend delivery, and the plugin-node loading experience
@@ -14,6 +14,62 @@ globally budgeted controller scheduler, visible-first hydration, a bounded
 value-only metadata worker, generation-scoped snapshot/delta delivery, the
 frontend catalog/value split, token-correlated pre-identity requests, staged
 graph construction, and timeout cancellation through the Rust/C++ boundary.
+
+The JUCE message loop now runs on a dedicated engine-owned thread, separate
+from Tauri/WebView2. JUCE/COM initialization, plugin creation, controller calls,
+native editors, and final destruction stay on that thread. Plugin editors are
+independent JUCE windows with native title bars: no cross-thread parent/owner
+HWND relationship, Tauri titlebar webview, or synchronous resize FFI remains.
+Open/focus/close requests use the command queue. Shutdown joins the control
+thread, stops the JUCE loop, and destroys native owners on their original thread;
+updater teardown waits on its background worker rather than Tauri's UI thread.
+
+The prior shared-loop pacing fix still froze the user's graph during preset
+changes. Pacing cannot split an indivisible vendor call. Dedicated JUCE dispatch
+isolates that blocking work from the graph window; it does not make plugin
+editors responsive during a blocked vendor call or isolate plugin crashes.
+
+A live capture of the previous build confirmed its Tauri main thread inside
+`Pigments -> VST3ComponentHolder::initialise -> createPluginInstance ->
+GraphBuildJob::create_current_plugin`. Repeated preset loading also reproduced a
+Neural DSP message-callback crash in both the previous and dedicated-thread
+builds. Retaining the exact description on each hosted instance and reusing it
+while that module is live avoids the repeated destructive description probe;
+metadata is also reused within an unpublished candidate with duplicate modules.
+This is not a persistent path/mtime cache. The native regression checks class
+identity, fresh replacement instances, and rescanning after active owners vanish.
+
+Desktop acceptance with temporary five-second creation delays completed preset
+reloads with editors closed and with the Neural DSP editor open. Graph zoom and
+minimap panning remained interactive during those delays. The automation's node
+drag only selected nodes, so manual node-drag acceptance remains unconfirmed.
+The temporary delay is removed from the source. The dedicated-thread native
+regression separately verifies host WM_TIMER dispatch and command/event progress
+during two-second creation stalls with and without an independent editor.
+
+Verification for the thread-isolation change on 2026-09-07 passed the production
+frontend build, 283 Rust library cases (5 ignored), and all 160 native cases,
+including 50 graph/discovery audit cases. The real desktop checks above supplement
+those suites; they do not close the full quantitative release gate below. The
+final release executable also passed startup, native Neural DSP editor open/close,
+and another preset reload; the original instruments preset was left running and
+synced at 48 kHz / 128 samples.
+
+Graph construction and parameter discovery now share an engine-owned Windows
+`WM_TIMER` work queue. Continuous `callAsync` reposting did not guarantee a turn
+for hardware input or paint: posted Windows messages have higher priority.
+The shared queue batches cheap continuations for up to 4 ms or 64 callbacks,
+then rearms a 10 ms native timer. It is idle when there is no work. Discovery
+retains its per-slice 2 ms target and vendor-call checks; the shared budget is
+checked between complete slices. One indivisible plugin call can still overrun.
+
+Plugin description lookup, instance creation, each capability query,
+configuration, preparation, and activation are separate continuation steps.
+Synchronous compatibility callers use the same creation state machine without
+yielding. Development `plugin-create timing` records identify each creation
+step's duration. Native regression coverage uses a real Windows timer heartbeat
+(not a posted JUCE callback), checks supersession at every creation step, and
+checks that shutdown releases queued owners without another dispatch.
 
 Automated correctness gates cover atomic snapshot ordering, zero full-catalog
 hydration replay, stale generation/value rejection, queue pressure, worker and
@@ -41,8 +97,8 @@ Two release gates remain deliberately open:
 
 PatchTray must continue honoring the VST3 requirement that `IEditController`
 work runs on the message/UI thread. Responsiveness will therefore come from
-controlling how much host-owned work is performed per message-loop turn, not
-from moving controller calls to arbitrary worker threads.
+keeping JUCE on its own consistent UI thread, with cooperative pacing within
+that loop and asynchronous transport to the independent Tauri graph window.
 
 The implementation has four parts:
 
@@ -61,8 +117,8 @@ The implementation has four parts:
 
 This design removes host-created long stalls and repeated full-catalog work. It
 cannot interrupt one third-party plugin call that itself blocks for seconds.
-A hard responsiveness guarantee against a hung plugin requires out-of-process
-hosting and is deliberately outside this phase.
+The dedicated loop protects graph input from that blocked call; recovery from
+a permanently hung or crashed plugin still requires out-of-process hosting.
 
 ## Baseline at design time
 
@@ -630,8 +686,10 @@ Required stages include:
 
 Rules:
 
-- Creation, state restore, and reset are distinct scheduler quanta with a UI
-  turn between them.
+- Creation, state restore, and reset are distinct scheduler quanta. Cheap
+  quanta may share a bounded batch; no subsequent quantum runs in that batch
+  after the budget is exhausted. The next native timer allows input and paint
+  to run first.
 - Generation is checked before and after each third-party operation.
 - The old graph and its MIDI sources remain valid throughout candidate build.
 - Unpublished plugin owners and controllers are released on the message thread.

@@ -127,7 +127,7 @@ juce::String serializeParamDescriptors(const juce::String& nodeId,
 // enforced BETWEEN operations, so an indivisible slow vendor call is the only
 // permitted overrun, and no second host-controlled operation starts afterward.
 // The job then re-enqueues through the
-// engine-owned scheduler. The JUCE/Tauri/WebView message loop keeps
+// engine-owned scheduler. The JUCE message loop keeps
 // servicing input and other jobs between slices. The IEditController reference
 // is acquired and released on the message thread (VST3 UI-thread contract) and
 // released before the terminal callback.
@@ -157,6 +157,7 @@ inline constexpr int kDiscoveryDeliveryRetryLimit = 16;
 inline constexpr int kDiscoveryDeliveryRetryDelayMs = 10;
 
 class ParameterDiscoveryScheduler;
+class MessageThreadWorkQueue;
 
 enum class ParameterDiscoveryPriority : std::uint8_t {
     Delivery = 0,
@@ -402,15 +403,16 @@ private:
     std::atomic<bool> finished_{false};
 };
 
-// One engine-owned dispatcher for all controller work. It posts at most one
-// callback and runs one bounded job slice per message-loop turn. Queue entries
+// One engine-owned dispatcher for all controller work. It queues at most one
+// callback in the shared, timer-paced graph/discovery budget. Queue entries
 // are deduplicated by job address; FIFO order within priority classes plus a
 // small aging threshold prevents both large catalogs and interactive hydration
 // from starving other nodes.
 class ParameterDiscoveryScheduler
     : public std::enable_shared_from_this<ParameterDiscoveryScheduler> {
 public:
-    ParameterDiscoveryScheduler() = default;
+    explicit ParameterDiscoveryScheduler(std::shared_ptr<MessageThreadWorkQueue> work_queue)
+        : work_queue_(std::move(work_queue)) {}
     ~ParameterDiscoveryScheduler();
 
     ParameterDiscoveryScheduler(const ParameterDiscoveryScheduler&) = delete;
@@ -450,6 +452,7 @@ private:
     std::size_t queue_depth_locked() const noexcept;
 
     mutable std::mutex mutex_;
+    std::shared_ptr<MessageThreadWorkQueue> work_queue_;
     std::array<std::deque<Item>, kPriorityCount> queues_;
     std::unordered_set<ParameterDiscoveryJob*> queued_;
     bool post_pending_{};

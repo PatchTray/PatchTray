@@ -933,61 +933,8 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                     }
                     continue;
                 }
-                if payload.kind == 12 {
-                    // EVENT_EDITOR_RESIZE: resize and lock the Tauri editor window to fit the plugin editor and title-bar strip.
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&payload.message)
-                    {
-                        if let (Some(node_id), Some(width), Some(height)) = (
-                            parsed.get("node_id").and_then(|v| v.as_str()),
-                            parsed.get("width").and_then(|v| v.as_f64()),
-                            parsed.get("height").and_then(|v| v.as_f64()),
-                        ) {
-                            let label = format!("editor-{node_id}");
-                            if let Some(editor_win) = app.get_window(&label) {
-                                // Only handle initial resize if hidden. Subsequent resizes happen synchronously on the Win32 level.
-                                if !editor_win.is_visible().unwrap_or(false) {
-                                    // Set initial size and re-apply position centered on cursor before showing to avoid (0,0) reset.
-                                    let _ =
-                                        editor_win.set_size(tauri::LogicalSize::new(width, height));
-
-                                    // Center using actual plugin size instead of builder default.
-                                    let scale = editor_win.scale_factor().unwrap_or(1.0);
-                                    #[cfg(windows)]
-                                    {
-                                        use windows::Win32::Foundation::POINT;
-                                        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-                                        let mut point = POINT { x: 0, y: 0 };
-                                        if unsafe { GetCursorPos(&mut point) }.is_ok() {
-                                            let cursor_x = point.x as f64 / scale;
-                                            let cursor_y = point.y as f64 / scale;
-                                            let pos_x = (cursor_x - width / 2.0).max(0.0);
-                                            let pos_y = (cursor_y - height / 2.0).max(0.0);
-                                            let _ = editor_win.set_position(
-                                                tauri::LogicalPosition::new(pos_x, pos_y),
-                                            );
-                                        }
-                                    }
-
-                                    // Show immediately — no 50ms delay, no separate thread.
-                                    let _ = editor_win.show();
-
-                                    // Resize the strip webview to match the new window width.
-                                    let strip_label = format!("strip-editor-{node_id}");
-                                    if let Some(strip) = app.get_webview(&strip_label) {
-                                        let _ =
-                                            strip.set_size(tauri::LogicalSize::new(width, 32.0));
-                                    }
-                                } else {
-                                    // Subsequent resizes must use set_size to bypass tao's non-resizable constraints.
-                                    let _ =
-                                        editor_win.set_size(tauri::LogicalSize::new(width, height));
-                                }
-                            }
-                        }
-                    }
-                }
                 if payload.kind == 4 {
-                    // EVENT_WINDOW lifecycle: track open editors and destroy the window upon closure.
+                    // EVENT_WINDOW lifecycle: JUCE owns the independent editor windows.
                     if let Some(ref state) = state_opt {
                         if payload.message.starts_with("plugin editor opened:") {
                             let id = payload
@@ -1009,12 +956,6 @@ pub fn spawn_event_pump(app: tauri::AppHandle) -> EventPumpHandle {
                             if !node_id.is_empty() {
                                 if let Ok(mut guard) = state.open_editors.lock() {
                                     guard.remove(&node_id);
-                                }
-                                // Destroy the Tauri window now that the C++ child is detached (bypassing CloseRequested).
-                                let label = format!("editor-{node_id}");
-                                if let Some(editor_win) = app.get_window(&label) {
-                                    let _ = editor_win.hide();
-                                    let _ = editor_win.destroy();
                                 }
                             }
                         }

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace patchtray {
@@ -311,9 +312,8 @@ std::string device_state_json_ex(const DeviceSessionState& state);
 // ---------------------------------------------------------------------------
 // The audio engine.
 //
-// Owns two threads:
-//   * a control thread that drains the command queue and publishes events, and
-//   * a simulated audio thread that "processes" a buffer every ~5ms.
+// Owns a dedicated JUCE message thread and a command/control thread.
+// Device backends own their real-time audio callbacks.
 //
 // All queues are guarded by mutexes; the pimpl hides the queue/thread members
 // so this header stays free of heavy includes and of the cxx shared structs.
@@ -322,17 +322,18 @@ class GraphBuildJob;
 
 class AudioEngine {
 public:
-    AudioEngine();
+    enum class MessageThread { dedicated, current_for_tests };
+    explicit AudioEngine(MessageThread message_thread = MessageThread::dedicated);
     ~AudioEngine();
 
     AudioEngine(const AudioEngine&) = delete;
     AudioEngine& operator=(const AudioEngine&) = delete;
 
-    // Starts the control + simulated-audio threads. Returns false if already
+    // Starts the control thread. Returns false if already
     // running.
     bool start();
 
-    // Signals the threads to stop and joins them. Safe to call when stopped.
+    // Signals the control thread to stop. Destruction joins both owned threads.
     void stop();
 
     // Enqueues a command for the control thread to drain.
@@ -358,11 +359,6 @@ public:
     // Whether the engine threads are currently running.
     bool is_running() const;
 
-    // Directly resizes a plugin editor child window. Called from the Tauri
-    // Resized event handler (main thread = JUCE message thread) to avoid the
-    // control-thread queue hop that causes choppy resizing.
-    void resize_editor(const std::string& node_id, int width, int height, int strip_height_physical);
-
 private:
     friend class GraphBuildJob;
 
@@ -371,6 +367,8 @@ private:
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::thread message_thread_;
+    void destroy_on_message_thread();
 };
 
 // ---------------------------------------------------------------------------
@@ -403,10 +401,3 @@ std::uint8_t engine_cancel_apply(AudioEngine& engine,
 bool engine_is_running(const AudioEngine& engine);
 
 }  // namespace patchtray
-
-// Direct resize FFI: a plain extern "C" function (not cxx) so Rust can call it
-// directly via extern "C" without name mangling. Declared OUTSIDE the namespace
-// with C linkage to avoid C++ name mangling. Rust calls this to resize the JUCE
-// child on the main thread without the control-thread queue hop that caused
-// choppy resizing.
-extern "C" void patchtray_resize_editor(patchtray::AudioEngine* engine, const char* node_id, size_t node_id_len, int width, int height, int strip_height_physical);

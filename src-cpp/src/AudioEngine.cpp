@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -140,8 +141,9 @@ AudioEngine::Impl::Impl(std::atomic<double>& input_gain_ref, std::atomic<double>
     : input_gain(input_gain_ref),
       output_gain(output_gain_ref),
       audio_callback(telemetry_fifo, io_meter_fifo, input_gain, output_gain) {
+    plugin_work_queue = std::make_shared<MessageThreadWorkQueue>();
     param_discovery_scheduler =
-        std::make_shared<ParameterDiscoveryScheduler>();
+        std::make_shared<ParameterDiscoveryScheduler>(plugin_work_queue);
     param_metadata_worker = std::make_shared<ParameterMetadataWorker>();
     retired_graphs.reserve(safety_limits::kRetiredGraphs);
     plugin_format_manager.addFormat(std::make_unique<juce::VST3PluginFormat>());
@@ -197,6 +199,7 @@ AudioEngine::Impl::~Impl() {
     }
     if (param_metadata_worker) param_metadata_worker->shutdown();
     if (param_discovery_scheduler) param_discovery_scheduler->shutdown();
+    if (plugin_work_queue) plugin_work_queue->shutdown();
     param_discovery_jobs.clear();
     for (auto* type : observed_device_types) {
         if (type != nullptr) type->removeListener(this);
@@ -826,6 +829,7 @@ void AudioEngine::Impl::shutdown_owners_on_message_thread() {
     }
     if (param_metadata_worker) param_metadata_worker->shutdown();
     if (param_discovery_scheduler) param_discovery_scheduler->shutdown();
+    if (plugin_work_queue) plugin_work_queue->shutdown();
     param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
     // Cancel any legacy in-flight cadence qualification job and release its
     // temporary session on the message thread, where resetting it is safe.
@@ -1033,7 +1037,7 @@ void AudioEngine::Impl::handle_command(const Command& c) {
             close_plugin_editor(juce::String(c.payload));
             break;
         case cmd_kind::kResizeEditor:
-            resize_editor(juce::String(c.payload));
+            // Retired wire ID: native JUCE windows own their resizing.
             break;
         case cmd_kind::kGetGraph:
             get_graph();
@@ -1127,33 +1131,57 @@ void AudioEngine::Impl::handle_set_gain(const std::string& payload) {
     }
 }
 
-AudioEngine::AudioEngine() : impl_(std::make_unique<Impl>(input_gain, output_gain)) {
+AudioEngine::AudioEngine(MessageThread mode) {
     install_crash_handler_once();
+    if (mode == MessageThread::current_for_tests) {
+        impl_ = std::make_unique<Impl>(input_gain, output_gain);
+        return;
+    }
+    // Startup is the only host-side wait before commands become available.
+    // Construct and destroy JUCE/COM and every native owner on this thread.
+    std::promise<void> ready;
+    auto started = ready.get_future();
+    message_thread_ = std::thread([this, ready = std::move(ready)]() mutable {
+        try {
+            impl_ = std::make_unique<Impl>(input_gain, output_gain);
+        } catch (...) {
+            ready.set_exception(std::current_exception());
+            return;
+        }
+        auto* mm = juce::MessageManager::getInstance();
+        ready.set_value();
+        mm->runDispatchLoop();
+        destroy_on_message_thread();
+        impl_.reset();
+    });
+    try {
+        started.get();
+    } catch (...) {
+        message_thread_.join();
+        throw;
+    }
 }
 
 AudioEngine::~AudioEngine() {
-    // Engine teardown. In the engine-lifetime control-thread model, stop() is
-    // only ever called here (and from RunEvent::Exit) — NOT on interactive
-    // device stop. stop() signals the control loop to exit; we then join it.
     stop();
-    // If stop() ran on the JUCE message thread it deliberately did NOT join the
-    // control thread (joining there would deadlock). The destructor runs on the
-    // Tauri main thread (which IS the message thread here), so it is safe to
-    // join. This guarantees the control thread has fully exited — and can no
-    // longer touch impl_ members — before impl_ (~Impl) is destroyed. We join
-    // BEFORE ~Impl sets *alive=false so the control thread's legitimate shutdown
-    // epilogue (close_device callAsync) can still run to completion.
     if (impl_ && impl_->control_thread.joinable()) {
-        dbg_log("AudioEngine::~AudioEngine: joining control thread");
         impl_->control_thread.join();
-        dbg_log("AudioEngine::~AudioEngine: control thread joined");
     }
+    if (message_thread_.joinable()) {
+        juce::MessageManager::getInstance()->stopDispatchLoop();
+        message_thread_.join();
+    } else {
+        destroy_on_message_thread();
+        impl_.reset();
+    }
+}
 
+void AudioEngine::destroy_on_message_thread() {
     if (impl_) {
         // Invalidate any callAsync lambda (e.g. the control loop epilogue's
         // fire-and-forget close_device) still sitting in the message queue: bump
         // the generation so those lambdas observe a mismatch and no-op. We are on
-        // the Tauri main (message) thread, so we can then close the device
+        // the JUCE message thread, so we can then close the device
         // synchronously and correctly ourselves.
         std::uint64_t gen = 0;
         {
@@ -1172,7 +1200,7 @@ AudioEngine::~AudioEngine() {
             impl_->device_manager.getCurrentAudioDevice() != nullptr;
         if (device_still_open) {
             dbg_log("AudioEngine::~AudioEngine: device still open — closing directly "
-                    "on Tauri main (message) thread");
+                    "on JUCE message thread");
             impl_->close_device_on_message_thread(false);
         } else {
             dbg_log("AudioEngine::~AudioEngine: device already closed, nothing to do");
@@ -1183,67 +1211,30 @@ AudioEngine::~AudioEngine() {
 }
 
 bool AudioEngine::start() {
-    bool expected = false;
-    if (!impl_->running.compare_exchange_strong(expected, true)) {
+    if (impl_->running.load(std::memory_order_acquire)) {
         return false;
     }
-    // Engine-lifetime model: start() is called ONCE at engine mount to spawn the
-    // control thread. Interactive start applies a complete audio session and
-    // stop uses CLOSE_DEVICE; neither restarts the control thread, so it is never
-    // joinable at this point (no operator= over a live thread -> no terminate).
-    //
-    // Defensive hardening: if stop_engine were ever called (e.g. by future code
-    // or a manual invoke) it signals running=false WITHOUT joining when on the
-    // message thread, leaving control_thread joinable. A subsequent start()
-    // would then assign over a joinable thread -> std::terminate -> __fastfail
-    // (the original H2 crash). Join-if-joinable here guarantees the old thread
-    // is fully reaped before we spawn the new one, permanently killing the
-    // landmine. The prior stop() already signaled running=false, so the old
-    // thread is exiting (or has exited) and this join returns quickly.
+    // Rust serializes lifecycle entrypoints. A prior stop() only signals the
+    // old control thread, so keep running false until it has exited. Restoring
+    // true before joining would let that loop resume and prevent the join.
     if (impl_->control_thread.joinable()) {
         dbg_log("AudioEngine::start: joining leftover control thread "
                 "(stop_engine was called without ~AudioEngine join)");
         impl_->control_thread.join();
+    }
+    bool expected = false;
+    if (!impl_->running.compare_exchange_strong(expected, true)) {
+        return false;
     }
     impl_->control_thread = std::thread([this] { impl_->control_loop(); });
     return true;
 }
 
 void AudioEngine::stop() {
-    // Engine-lifetime model: stop() is now ONLY for engine teardown — it is
-    // called from ~AudioEngine and from RunEvent::Exit, NOT for interactive
-    // device stop (that goes through the CLOSE_DEVICE command). It signals the
-    // control loop to exit; ~AudioEngine performs the join.
-    dbg_log("AudioEngine::stop: ENTER");
-    bool expected = true;
-    if (!impl_->running.compare_exchange_strong(expected, false)) {
-        dbg_log("AudioEngine::stop: not running, no-op");
-        return;
-    }
-    dbg_log("AudioEngine::stop: set running=false, notifying cmd_cv");
+    // Never wait for vendor work while a host command holds the engine mutex.
+    // Destruction joins the control thread before stopping the JUCE pump.
+    impl_->running.store(false, std::memory_order_release);
     impl_->cmd_cv.notify_all();
-
-    // Detect whether stop() is being called from the JUCE message thread. If so
-    // we must NOT join here: the control loop's fire-and-forget epilogue
-    // close_device posts a callAsync to this very thread, and joining before we
-    // return to the message loop would stall that dispatch. ~AudioEngine (which
-    // also runs on the Tauri main thread) performs the actual join afterwards.
-    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-    const bool on_message_thread = (mm != nullptr && mm->isThisTheMessageThread());
-
-    if (impl_->control_thread.joinable()) {
-        if (on_message_thread) {
-            dbg_log("AudioEngine::stop: on MSG thread — signaling running=false, "
-                    "NOT joining (control thread will exit async; ~AudioEngine joins)");
-        } else {
-            dbg_log("AudioEngine::stop: joining control thread (blocks until control_loop exits)...");
-            impl_->control_thread.join();
-            dbg_log("AudioEngine::stop: control thread joined");
-        }
-    } else {
-        dbg_log("AudioEngine::stop: control thread not joinable");
-    }
-    dbg_log("AudioEngine::stop: EXIT");
 }
 
 bool AudioEngine::send_command(Command cmd) {
@@ -1341,18 +1332,6 @@ ApplyCancellationOutcome AudioEngine::cancel_apply(
 
 bool AudioEngine::is_running() const {
     return impl_->running.load(std::memory_order_acquire);
-}
-
-void AudioEngine::resize_editor(const std::string& node_id, int width, int height, int strip_height_physical) {
-    // Called directly from the Tauri Resized event handler, which runs on the
-    // main thread (= JUCE message thread). This bypasses the control-thread
-    // queue hop that caused choppy resizing. Find the editor window and resize
-    // it synchronously.
-    auto& impl = *impl_;
-    auto it = impl.editor_windows.find(node_id);
-    if (it != impl.editor_windows.end() && it->second.window != nullptr) {
-        it->second.window->resize_to(width, height, strip_height_physical);
-    }
 }
 
 }  // namespace patchtray

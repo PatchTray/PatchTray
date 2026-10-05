@@ -15,7 +15,6 @@ use crate::state::{
     PendingSave, GRAPH_REQUEST_BUSY_MESSAGE,
 };
 use crate::state::{ApplyAudioSessionRequest, DeviceCatalogCache};
-use crate::utils;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -137,7 +136,7 @@ pub fn was_launched_with_autostart() -> bool {
     std::env::args().any(|arg| arg == AUTOSTART_ARG)
 }
 
-/// Starts the C++ engine (control + simulated-audio threads).
+/// Starts the C++ engine control thread.
 #[tauri::command]
 pub fn start_engine(state: tauri::State<'_, EngineState>) -> Result<bool, String> {
     state.lifecycle.ensure_engine_work_allowed()?;
@@ -147,7 +146,7 @@ pub fn start_engine(state: tauri::State<'_, EngineState>) -> Result<bool, String
     Ok(ffi::engine_start(engine))
 }
 
-/// Stops the C++ engine and joins its threads.
+/// Signals the C++ engine control thread to stop.
 #[tauri::command]
 pub fn stop_engine(state: tauri::State<'_, EngineState>) -> Result<(), String> {
     state.lifecycle.ensure_engine_work_allowed()?;
@@ -956,164 +955,29 @@ pub fn set_param(
     state::enqueue_engine_command(&state, cmd_kind::SET_PARAM, payload)
 }
 
-/// Grace period for a plugin editor to confirm it opened (the engine's
-/// "plugin editor opened:" event). A window that never confirms is destroyed
-/// to avoid leaking a hidden editor window + strip webview for the session.
-const EDITOR_OPEN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Opens the plugin's native editor in a dedicated frameless Tauri window with a React titlebar.
-/// Must be async to run on the worker pool and avoid deadlocking the main thread during window creation.
+/// Enqueues editor creation/focus on the independent JUCE message thread.
 #[tauri::command]
 pub async fn open_plugin_editor(
     node_id: String,
     plugin_name: String,
-    window: tauri::Window,
     state: tauri::State<'_, EngineState>,
 ) -> Result<(), String> {
-    use tauri::Manager;
-
-    state.lifecycle.ensure_engine_work_allowed()?;
-
-    let label = format!("editor-{node_id}");
-    // Logical dimensions. The engine later emits EVENT_EDITOR_RESIZE to resize the window to fit.
-    let strip_height = 32.0_f64;
-    let win_width = 800.0_f64;
-    let win_height = 570.0_f64;
-
-    // Focus the existing window if it is already open.
-    if let Some(existing) = window.get_window(&label) {
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        return Ok(());
+    if node_id.is_empty() || node_id.len() > 128 || node_id.chars().any(char::is_control) {
+        return Err("invalid plugin node id".to_string());
     }
-
-    // Raw window, always-on-top, non-resizable: plugin owns the size. Hidden until
-    // EVENT_EDITOR_RESIZE to avoid a white flash. Center position must be set in
-    // the builder to initialize Tauri's position cache correctly.
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let mut pos_x = 0.0_f64;
-    let mut pos_y = 0.0_f64;
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-        let mut point = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut point) }.is_ok() {
-            let cursor_x = point.x as f64 / scale;
-            let cursor_y = point.y as f64 / scale;
-            pos_x = (cursor_x - win_width / 2.0).max(0.0);
-            pos_y = (cursor_y - win_height / 2.0).max(0.0);
-        }
+    if plugin_name.len() > 1024 || plugin_name.chars().any(char::is_control) {
+        return Err("invalid plugin name".to_string());
     }
-
-    let editor_win = tauri::WindowBuilder::new(&window, label.clone())
-        .title("Plugin Editor")
-        .decorations(false)
-        .inner_size(win_width, win_height)
-        .resizable(false)
-        .always_on_top(true)
-        .position(pos_x, pos_y)
-        .visible(false)
-        .background_color(tauri::utils::config::Color(0x1e, 0x1e, 0x1e, 0xff))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let editor_scale = editor_win.scale_factor().unwrap_or(scale);
-    let parent_hwnd = utils::window_hwnd(&editor_win)?;
-
-    // Reinforce the cursor-centered position on the OS level as a safety net.
-    #[cfg(windows)]
-    {
-        let _ = editor_win.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
-    }
-
-    // Percent-encode the plugin name for the query string.
-    let encoded_name = utils::url_encode_component(&plugin_name);
-
-    // Add a top title-bar child webview. Match dark background color to prevent a white flash.
-    editor_win
-        .add_child(
-            tauri::WebviewBuilder::new(
-                format!("strip-{label}"),
-                tauri::WebviewUrl::App(
-                    format!("index.html?view=editor-titlebar&nodeId={node_id}&name={encoded_name}")
-                        .into(),
-                ),
-            )
-            .background_color(tauri::utils::config::Color(0x1e, 0x1e, 0x1e, 0xff)),
-            tauri::LogicalPosition::new(0.0, 0.0),
-            tauri::LogicalSize::new(win_width, strip_height),
-        )
-        .map_err(|e| e.to_string())?;
-
-    // Orphan guard: if C++ never confirms the editor opened (no
-    // "plugin editor opened:" event — e.g. a plugin without an editor or a
-    // load failure), the hidden window would otherwise persist for the whole
-    // session. Destroy it after a grace period. Every later engine event for
-    // a destroyed window is a no-op (all handlers guard with get_window), and
-    // the next open recreates the window; the visibility check spares a
-    // window the engine did show (slow confirmation).
-    {
-        let orphan_window = window.clone();
-        let orphan_label = label.clone();
-        let orphan_node_id = node_id.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            // Give a slow-but-live editor open its full grace period.
-            std::thread::sleep(EDITOR_OPEN_CONFIRM_TIMEOUT);
-            // No state or lock failure: keep the window (safe default).
-            let confirmed = orphan_window
-                .app_handle()
-                .try_state::<EngineState>()
-                .map(|state| {
-                    state
-                        .open_editors
-                        .lock()
-                        .map(|guard| guard.contains(&orphan_node_id))
-                        .unwrap_or(true)
-                })
-                .unwrap_or(true);
-            if !confirmed {
-                if let Some(editor_win) = orphan_window.get_window(&orphan_label) {
-                    if !editor_win.is_visible().unwrap_or(true) {
-                        let _ = editor_win.destroy();
-                    }
-                }
-            }
-        });
-    }
-
-    let payload = serde_json::json!({
-        "node_id": node_id,
-        "parent_hwnd": parent_hwnd,
-        "strip_height": 32,
-        "scale": editor_scale,
-    })
-    .to_string();
-    if let Err(error) = state::enqueue_engine_command(&state, cmd_kind::OPEN_PLUGIN_EDITOR, payload)
-    {
-        let _ = editor_win.destroy();
-        return Err(error);
-    }
-    Ok(())
+    let payload = serde_json::json!({ "node_id": node_id, "plugin_name": plugin_name }).to_string();
+    state::enqueue_engine_command(&state, cmd_kind::OPEN_PLUGIN_EDITOR, payload)
 }
 
-/// Enqueues the C++ detach/destroy of the JUCE child. The Tauri window is only
-/// destroyed in the event pump after C++ confirms the child is detached.
-/// Bypasses execution if the editor is not yet confirmed open to guard against open/close races.
+/// Open and close are ordered by the engine queue, including a pending open.
 #[tauri::command]
 pub fn close_plugin_editor(
     node_id: String,
     state: tauri::State<'_, EngineState>,
 ) -> Result<(), String> {
-    // Prevent the open/hide race by checking if C++ has confirmed the editor is open.
-    let is_open = state
-        .open_editors
-        .lock()
-        .map(|guard| guard.contains(&node_id))
-        .unwrap_or(false);
-    if !is_open {
-        return Ok(());
-    }
     state::enqueue_engine_command(&state, cmd_kind::CLOSE_PLUGIN_EDITOR, node_id)
 }
 

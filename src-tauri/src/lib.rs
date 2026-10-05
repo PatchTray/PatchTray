@@ -248,73 +248,14 @@ pub fn run() {
                         // Tray menu closing — uninstall the outside-click hook.
                         #[cfg(windows)]
                         tray_dismiss::uninstall();
-                    } else if label.starts_with("editor-") {
-                        // Editor window: never close directly (Alt+F4 / OS close).
-                        // Intercept close requests, enqueuing C++ CLOSE_PLUGIN_EDITOR; event pump handles destruction.
-                        api.prevent_close();
-                        let app = window.app_handle();
-                        let node_id = label.strip_prefix("editor-").unwrap_or("").to_string();
-                        if !node_id.is_empty() {
-                            if let Some(state) = app.try_state::<state::EngineState>() {
-                                let _ = state::enqueue_engine_command(
-                                    &state,
-                                    state::cmd_kind::CLOSE_PLUGIN_EDITOR,
-                                    node_id,
-                                );
-                            }
-                        }
                     }
                 }
-                tauri::WindowEvent::Resized(physical_size) => {
-                    // Synchronously resize the child webview and JUCE editor via direct FFI to avoid control thread lag.
-                    let label = window.label();
-                    if label == "main" {
-                        let minimized = window.is_minimized().unwrap_or(false);
-                        let visible = window.is_visible().unwrap_or(false);
-                        set_main_window_backgrounded(window.app_handle(), minimized || !visible);
-                    } else if label.starts_with("editor-") {
-                        let app = window.app_handle();
-                        let node_id = label.strip_prefix("editor-").unwrap_or("").to_string();
-                        if !node_id.is_empty() {
-                            let scale = window.scale_factor().unwrap_or(1.0);
-                            let logical_w = physical_size.width as f64 / scale;
-                            let strip_label = format!("strip-editor-{node_id}");
-                            if let Some(strip) = app.get_webview(&strip_label) {
-                                let _ = strip.set_size(tauri::LogicalSize::new(logical_w, 32.0));
-                            }
-                            // Direct FFI call resizes JUCE child synchronously on the main thread.
-                            let strip_phys = (32.0 * scale) as i32;
-                            let w_phys = physical_size.width as i32;
-                            let h_phys = physical_size.height as i32;
-                            if let Some(state) = app.try_state::<state::EngineState>() {
-                                if state.lifecycle.ensure_engine_work_allowed().is_err() {
-                                    return;
-                                }
-                                if let Ok(guard) = state.engine.lock() {
-                                    if state.lifecycle.ensure_engine_work_allowed().is_err() {
-                                        return;
-                                    }
-                                    if let Some(engine) = guard.as_ref() {
-                                        let engine_ref: &crate::bridge::ffi::AudioEngine = engine;
-                                        let engine_ptr = engine_ref as *const _ as *mut _;
-                                        let node_bytes = node_id.as_bytes();
-                                        #[cfg(windows)]
-                                        unsafe {
-                                            crate::bridge::patchtray_resize_editor(
-                                                engine_ptr,
-                                                node_bytes.as_ptr(),
-                                                node_bytes.len(),
-                                                w_phys,
-                                                h_phys,
-                                                strip_phys,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                tauri::WindowEvent::Resized(_) if window.label() == "main" => {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    let visible = window.is_visible().unwrap_or(false);
+                    set_main_window_backgrounded(window.app_handle(), minimized || !visible);
                 }
+
                 tauri::WindowEvent::Focused(focused) if window.label() == "main" => {
                     let minimized = window.is_minimized().unwrap_or(false);
                     let visible = window.is_visible().unwrap_or(false);

@@ -106,16 +106,3 @@ pub mod ffi {
         fn engine_is_running(engine: &AudioEngine) -> bool;
     }
 }
-
-// Bypasses the cxx bridge for resize_editor to avoid type mismatch with CMake-compiled headers, using plain extern "C".
-#[cfg(windows)]
-extern "C" {
-    pub fn patchtray_resize_editor(
-        engine: *mut ffi::AudioEngine,
-        node_id: *const u8,
-        node_id_len: usize,
-        width: i32,
-        height: i32,
-        strip_height_physical: i32,
-    );
-}

@@ -319,7 +319,7 @@ void test_05_command_dispatch_stability() {
     constexpr std::uint32_t kProbeDevice = 18;
     constexpr std::uint32_t kApplyAudioSession = 19;
 
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     PT_REQUIRE(engine.start());
     Event found;
 

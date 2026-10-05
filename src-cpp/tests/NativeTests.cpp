@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -438,6 +439,7 @@ public:
     void findAllTypesForFile(juce::OwnedArray<juce::PluginDescription>& results,
                              const juce::String& identifier) override {
         if (!identifier.startsWith("fake://")) return;
+        ++description_scans;
         auto description = std::make_unique<juce::PluginDescription>();
         description->name = identifier.fromFirstOccurrenceOf("fake://", false, false);
         description->fileOrIdentifier = identifier;
@@ -468,6 +470,7 @@ public:
 
     std::function<void(TestPlugin&)> state_observer;
     std::vector<TestPlugin*> created;
+    int description_scans{};
 
 protected:
     void createPluginInstance(const juce::PluginDescription&, double, int,
@@ -758,7 +761,7 @@ private:
 };
 
 void test_01_transactional_graph_failure() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     TestPlugin* plugin_raw = nullptr;
     const auto handle = make_plugin_handle("missing://reusable", plugin_raw);
@@ -790,7 +793,7 @@ void test_01_transactional_graph_failure() {
 }
 
 void test_02_state_uses_fresh_unpublished_instance() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     const juce::String plugin_path = "fake://stateful";
     auto format = std::make_unique<TestPluginFormat>();
@@ -853,7 +856,7 @@ void test_02_state_uses_fresh_unpublished_instance() {
 }
 
 void test_03_delayed_discovery_keeps_old_owner() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     TestPlugin* old_raw = nullptr;
     auto old = make_plugin_handle("test://old-discovery", old_raw);
@@ -896,7 +899,7 @@ void test_03_delayed_discovery_keeps_old_owner() {
 }
 
 void test_04_delayed_editor_close_is_identity_safe() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     TestPlugin* old_raw = nullptr;
     auto old = make_plugin_handle("test://old-editor", old_raw);
@@ -990,7 +993,7 @@ void test_05_retirement_generations_and_cap() {
     // A nor the skipped generation B may be destroyed until a callback has
     // completed C.
     {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         auto& impl = *engine.impl_;
         TestPlugin* plugin_a_raw = nullptr;
         auto plugin_a = make_plugin_handle("test://retired-a", plugin_a_raw, 1, 1);
@@ -1073,7 +1076,7 @@ void test_05_retirement_generations_and_cap() {
 
     // Exercise each drain predicate independently and verify cap rejection is
     // transactional when the callback cannot advance.
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     impl.retired_graphs.push_back(RetiredGraph{2, graph_with_generation(1)});
     impl.retired_graphs.push_back(RetiredGraph{3, graph_with_generation(2)});
@@ -1120,7 +1123,7 @@ void test_06_latency_message_thread_and_single_update() {
     PT_REQUIRE(callback_source.find("graph.connections") == std::string::npos);
     PT_REQUIRE(parameter_source.find("getLatencySamples") != std::string::npos);
 
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     auto* const message_manager = juce::MessageManager::getInstanceWithoutCreating();
     PT_REQUIRE(message_manager != nullptr);
@@ -1167,7 +1170,7 @@ void test_06_latency_message_thread_and_single_update() {
 }
 
 void test_07_delayed_poll_handle_and_stale_suppression() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     TestPlugin* old_raw = nullptr;
     auto old = make_plugin_handle("test://old-poll", old_raw);
@@ -1225,7 +1228,7 @@ void test_09_payload_and_queue_limits() {
                    limits::kAuthoritativeEventReserve == limits::kQueuedEvents);
 
     {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         for (std::size_t i = 0; i < limits::kQueuedCommands; ++i) {
             PT_REQUIRE(engine.send_command(Command{kPing, i, {}}));
         }
@@ -1235,12 +1238,12 @@ void test_09_payload_and_queue_limits() {
         PT_REQUIRE(engine.impl_->queued_command_bytes <= limits::kQueuedCommandBytes);
     }
     {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         PT_REQUIRE(!engine.send_command(Command{
             kPing, 0, std::string(limits::kCommandPayloadBytes + 1, 'x')}));
     }
     {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         PT_REQUIRE(engine.send_command(Command{
             kPing, 1, std::string(limits::kCommandPayloadBytes, 'a')}));
         PT_REQUIRE(engine.send_command(Command{
@@ -1249,7 +1252,7 @@ void test_09_payload_and_queue_limits() {
         PT_REQUIRE(engine.impl_->queued_command_bytes == limits::kQueuedCommandBytes);
     }
     {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         PT_REQUIRE(engine.start());
         std::size_t accepted = 0;
         std::uint64_t id = 0;
@@ -1273,7 +1276,7 @@ void test_09_payload_and_queue_limits() {
         engine.stop();
     }
     {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         auto& impl = *engine.impl_;
         PT_REQUIRE(!impl.push_event(Event{
             patchtray::EVENT_ACK, 0,
@@ -1281,7 +1284,7 @@ void test_09_payload_and_queue_limits() {
         PT_REQUIRE(impl.evt_queue.empty());
     }
     {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         auto& impl = *engine.impl_;
         for (std::size_t i = 0; i < limits::kReplaceableEventSlots; ++i) {
             PT_REQUIRE(impl.push_event(Event{patchtray::EVENT_METER_UPDATE, 0,
@@ -1301,7 +1304,7 @@ void test_09_payload_and_queue_limits() {
                    limits::kReplaceableEventSlots - 1);
     }
     {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         auto& impl = *engine.impl_;
         PT_REQUIRE(impl.push_event(Event{
             patchtray::EVENT_ACK, 0,
@@ -1374,7 +1377,7 @@ void test_10_json_roundtrip_and_nul_policy() {
     }
     PT_REQUIRE(rejected_nonfinite);
 
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     std::string raw_nul = valid_io_graph();
     raw_nul.insert(raw_nul.begin() + 2, '\0');
     engine.impl_->set_graph(raw_nul, kUnlimitedPlugins);
@@ -1419,7 +1422,7 @@ std::string oversized_state_graph() {
 }
 
 void test_11_graph_validation_precedes_plugin_creation() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     PT_REQUIRE(engine.start());
     engine.impl_->set_graph(valid_io_graph(), kUnlimitedPlugins);
     (void) require_event(engine, patchtray::EVENT_ACK, "graph snapshot applied");
@@ -1638,7 +1641,7 @@ void test_12_compiled_routing_matches_reference() {
 }
 
 void test_13_parameter_budget_and_no_empty_events() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     TestPlugin* plugin_raw = nullptr;
     auto plugin = make_plugin_handle("test://budget", plugin_raw);
@@ -1770,7 +1773,7 @@ std::string plugin_count_graph(std::size_t count) {
 // The entitlement limit decided by the licensing layer is revalidated natively,
 // independently of the absolute safety cap.
 void test_14_authorized_plugin_node_limit() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     const std::string limit_error = "authorized plugin node limit exceeded";
 
@@ -1912,7 +1915,7 @@ void test_15_noncontiguous_absolute_slots_and_session_gate() {
 void test_16_format_reprepare_preserves_instance_without_state_capture() {
     PT_REQUIRE((patchtray::kReconnectBackoffMs ==
                 std::array<int, 5>{1000, 2000, 5000, 10000, 30000}));
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     TestPlugin* raw = nullptr;
     auto handle = make_plugin_handle("test://format-stable", raw, 2, 2);
@@ -1947,7 +1950,7 @@ void test_16_format_reprepare_preserves_instance_without_state_capture() {
 }
 
 void test_19_reconnect_relapse_restarts_short_backoff() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     const auto base = std::chrono::steady_clock::time_point{} + 1h;
 
@@ -2028,7 +2031,7 @@ void test_19_reconnect_relapse_restarts_short_backoff() {
 }
 
 void test_20_self_restarted_callback_reprepares_before_unmute() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     TestPlugin* raw = nullptr;
     auto handle = make_plugin_handle("test://callback-resume", raw, 2, 2);
@@ -2131,7 +2134,7 @@ void test_21_reconnect_preserves_identity_but_adopts_live_format() {
 }
 
 void test_22_voicemeeter_engine_stop_mutes_and_holds_identity() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
 
     // An open VoiceMeeter Insert session. The Insert driver keeps invoking its
@@ -2285,7 +2288,7 @@ void test_23_callback_health_authority_decoupled_from_diagnostic_grace() {
     // auto-reconnect session must mute, arm recovery, and raise the device-state
     // interruption WITHOUT the "no callback activity" status.
     {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         auto& impl = *engine.impl_;
         impl.audio_callback_registered.store(true, std::memory_order_release);
         impl.audio_callback.set_session_ready(true);
@@ -2319,7 +2322,7 @@ void test_23_callback_health_authority_decoupled_from_diagnostic_grace() {
     // distinct ready->muted transition and must publish one fresh Disconnected
     // state; the old !reconnect_armed gate left the canvas falsely Active.
     {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         auto& impl = *engine.impl_;
         impl.audio_callback_registered.store(true, std::memory_order_release);
         impl.audio_callback.set_session_ready(true);
@@ -2359,7 +2362,7 @@ void test_23_callback_health_authority_decoupled_from_diagnostic_grace() {
 
     // Past the diagnostic window the empty-FIFO status is published again.
     {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         auto& impl = *engine.impl_;
         impl.audio_callback_registered.store(true, std::memory_order_release);
         impl.audio_callback.set_session_ready(true);
@@ -2390,7 +2393,7 @@ void test_24_split_reconnect_retry_errors_are_diagnostic_only() {
     // params.reconnect_attempt must be diagnostic EVENT_STATUS only, while manual
     // failures and nonrecoverable errors stay authoritative device-state errors.
     // Both open paths now route through emit_reconnect_diagnostic.
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
 
     AudioEngine::Impl::DeviceOpenParams reconnect;
@@ -2453,7 +2456,7 @@ void test_24_split_reconnect_retry_errors_are_diagnostic_only() {
 }
 
 void test_17_manual_reload_isolates_target_slot() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     const juce::String plugin_path = "fake://reload-target";
     auto format = std::make_unique<TestPluginFormat>();
@@ -2507,7 +2510,7 @@ void test_17_manual_reload_isolates_target_slot() {
 }
 
 void test_18_compiled_device_bindings_reach_plugin_and_output() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     auto format = std::make_unique<TestPluginFormat>();
     auto* format_raw = format.get();
@@ -2611,7 +2614,7 @@ void test_18_compiled_device_bindings_reach_plugin_and_output() {
 }
 
 void test_36_live_playhead_context_advances_for_every_plugin_path() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& callback = engine.impl_->audio_callback;
     callback.sample_rate_.store(48'000.0, std::memory_order_release);
     callback.transport_sample_position_ = 0;
@@ -3048,7 +3051,7 @@ void test_26_exclusive_cadence_warning_is_advisory_and_rate_limited() {
     PT_REQUIRE(patchtray::should_emit_exclusive_instability_warning(
         warning, 48'000.0, 192, true));
 
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     patchtray_test::FakeType type;
     type.config.actual_rate = 48'000.0;
@@ -3126,7 +3129,7 @@ void test_27_native_device_xruns_stay_advisory_for_explicit_buffers() {
     // device: callback cadence remains healthy while the native discontinuity
     // counter grows aggressively. Raw driver xruns stay visible in telemetry,
     // but never mute, warn, cache a verdict, or arm recovery.
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
 
     patchtray_test::FakeType type;
@@ -3247,7 +3250,7 @@ void test_28_device_default_xrun_bursts_stay_advisory() {
     // counter can still grow by 13-23 inside 500 ms. That signal remains in
     // telemetry; it must not mute, blacklist, or exact-reconnect the same
     // Device Default format forever.
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
 
     patchtray_test::FakeType type;
@@ -3332,7 +3335,7 @@ void test_28_device_default_xrun_bursts_stay_advisory() {
 }
 
 void test_29_midi_callback_routing_and_bounded_recovery() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& callback = engine.impl_->audio_callback;
     GraphSnapshot graph;
     graph.max_block_size = 64;
@@ -3762,7 +3765,7 @@ void test_midi_control_transform_edges_and_learn_lifecycle() {
 
 void test_midi_control_parameter_pickup_uses_live_closed_editor_value() {
     constexpr std::uint32_t parameter_id = 0xf1234567u;
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     TestPlugin* plugin_raw = nullptr;
     auto plugin = make_plugin_handle("test://midi-control-param", plugin_raw);
@@ -3954,7 +3957,7 @@ void test_midi_control_parameter_pickup_uses_live_closed_editor_value() {
 }
 
 void test_30_midi_graph_rejects_capabilities_and_invalid_filters() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     impl.plugin_format_manager.addFormat(std::make_unique<TestPluginFormat>());
 
@@ -4259,7 +4262,7 @@ void test_33_cached_catalog_and_hydrate_request_parser() {
     }
 
     // --- engine: cached catalog with exact call counts (async pipeline) ---
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     TestPlugin* raw = nullptr;
     auto plugin = make_plugin_handle("test://catalog", raw);
@@ -4491,7 +4494,7 @@ void test_33_cached_catalog_and_hydrate_request_parser() {
 
 void test_34_async_discovery_pipeline_interleaves_and_coalesces() {
     using namespace patchtray::vst3_param_flags;
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     const auto metadata_patch_ids = [](const std::vector<Event>& events) {
         std::vector<std::uint32_t> ids;
@@ -5018,7 +5021,7 @@ void test_34_async_discovery_pipeline_interleaves_and_coalesces() {
 }
 
 void test_35_discovery_typed_errors_and_commit_exception_cleanup() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
 
     // --- Part 1: a valid node_id with no hosted plugin must emit the typed
@@ -5240,7 +5243,7 @@ void test_35_discovery_typed_errors_and_commit_exception_cleanup() {
     // eviction. Oversized identities/payloads are refused, and a saturated
     // arbitrary cache miss cannot consume or replace any retained result.
     {
-        AudioEngine bounded_engine;
+        AudioEngine bounded_engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         auto& bounded = *bounded_engine.impl_;
         TestPlugin* raw = nullptr;
         auto plugin = make_plugin_handle("test://fallback-bound", raw);
@@ -5314,7 +5317,7 @@ void test_35_discovery_typed_errors_and_commit_exception_cleanup() {
     // deferred lane is latest-request-wins for cache misses while remaining
     // bounded to one entry for the node.
     {
-        AudioEngine reused_engine;
+        AudioEngine reused_engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         auto& reused = *reused_engine.impl_;
         for (std::size_t i = 0; i < limits::kQueuedEvents; ++i) {
             PT_REQUIRE(reused.push_event(
@@ -5841,7 +5844,7 @@ void test_38_probe_contract_and_stale_graph_publication_guard() {
     // Candidate construction may finish after a newer control-thread apply
     // has taken session authority. The final guard rejects it without changing
     // the immutable live graph, ownership cache, or graph generation.
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
     (void) drain_events(engine);
@@ -5863,7 +5866,7 @@ void test_38_probe_contract_and_stale_graph_publication_guard() {
 }
 
 void test_40_graph_build_continuation_yields_and_cancels_after_vendor_call() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     auto format = std::make_unique<TestPluginFormat>();
     auto* format_raw = format.get();
@@ -5906,15 +5909,17 @@ void test_40_graph_build_continuation_yields_and_cancels_after_vendor_call() {
         PT_REQUIRE(found != stages.end());
         return static_cast<std::size_t>(std::distance(stages.begin(), found));
     };
-    PT_REQUIRE(stage_index("create_plugin") < stage_index("restore_state"));
+    PT_REQUIRE(stage_index("describe_plugin") < stage_index("create_plugin"));
+    PT_REQUIRE(stage_index("create_plugin") < stage_index("configure_plugin"));
+    PT_REQUIRE(stage_index("configure_plugin") < stage_index("prepare_plugin"));
+    PT_REQUIRE(stage_index("prepare_plugin") < stage_index("activate_plugin"));
+    PT_REQUIRE(stage_index("activate_plugin") < stage_index("restore_state"));
     PT_REQUIRE(stage_index("restore_state") < stage_index("reset_plugin"));
     PT_REQUIRE(stage_index("reset_plugin") < stage_index("prepare_old_resets"));
     PT_REQUIRE(stage_index("prepare_old_resets") <
                stage_index("finalize_candidate"));
-    // Host-orchestrated restored-state lifecycle calls each get their own UI
-    // turn: suspend, release, state, configure, prepare; reset and resume are
-    // likewise separate. The indivisible JUCE createPluginInstance call stays
-    // one create_plugin turn.
+    // Lifecycle calls have individual continuation boundaries. Cheap steps
+    // may share a bounded UI batch; a slow vendor call ends that batch.
     PT_REQUIRE(std::count(stages.begin(), stages.end(), "restore_state") == 5);
     PT_REQUIRE(std::count(stages.begin(), stages.end(), "reset_plugin") == 2);
     PT_REQUIRE(transaction->progress_sequence.load() >= stages.size());
@@ -5956,8 +5961,10 @@ void test_40_graph_build_continuation_yields_and_cancels_after_vendor_call() {
 }
 
 void test_41_graph_build_supersedes_at_every_yield_stage() {
-    constexpr std::array<const char*, 9> stages{
-        "validate", "midi_union", "select_node", "create_plugin",
+    constexpr std::array<const char*, 17> stages{
+        "validate", "midi_union", "select_node", "describe_plugin", "create_plugin",
+        "plugin_accepts_midi", "plugin_produces_midi", "plugin_midi_effect", "plugin_mpe",
+        "configure_plugin", "prepare_plugin", "activate_plugin",
         "restore_state", "reset_plugin", "insert_node",
         "prepare_old_resets", "finalize_candidate"};
 
@@ -5969,7 +5976,7 @@ void test_41_graph_build_supersedes_at_every_yield_stage() {
 
     for (std::size_t stage_index = 0; stage_index < stages.size();
          ++stage_index) {
-        AudioEngine engine;
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
         auto& impl = *engine.impl_;
         impl.plugin_format_manager.addFormat(
             std::make_unique<TestPluginFormat>());
@@ -6020,8 +6027,241 @@ void test_41_graph_build_supersedes_at_every_yield_stage() {
     }
 }
 
-void test_42_replacement_jobs_share_the_stable_midi_rollback_baseline() {
+void test_live_plugin_description_avoids_reprobing_loaded_modules() {
+    AudioEngine engine{AudioEngine::MessageThread::current_for_tests};
+    auto& impl = *engine.impl_;
+    auto format = std::make_unique<TestPluginFormat>();
+    auto* observed = format.get();
+    impl.plugin_format_manager.addFormat(std::move(format));
+    impl.set_graph(plugin_graph("fake://live-description", true), kUnlimitedPlugins);
+    PT_REQUIRE(impl.last_graph_apply_succeeded);
+    const auto original = impl.plugin_cache.at("p").plugin;
+    PT_REQUIRE(observed->description_scans == 1);
+    PT_REQUIRE(original->description.has_value());
+
+    impl.session_generation.store(41);
+    std::optional<patchtray::GraphApplyOutcome> outcome;
+    impl.set_graph_async(plugin_graph("fake://live-description", true), kUnlimitedPlugins,
+        41, false, nullptr, [&](auto result) { outcome.emplace(std::move(result)); });
+    PT_REQUIRE(pump_messages_until([&] { return outcome.has_value(); }));
+    PT_REQUIRE(outcome->succeeded);
+    PT_REQUIRE(impl.plugin_cache.at("p").plugin != original);
+    PT_REQUIRE(observed->description_scans == 1);
+    PT_REQUIRE(impl.plugin_cache.at("p").plugin->description->uniqueId ==
+               original->description->uniqueId);
+
+    impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
+    PT_REQUIRE(impl.last_graph_apply_succeeded);
+    PT_REQUIRE(!impl.live_plugin_description("fake://live-description"));
+    impl.set_graph(plugin_graph("fake://live-description", true), kUnlimitedPlugins);
+    PT_REQUIRE(impl.last_graph_apply_succeeded);
+    PT_REQUIRE(observed->description_scans == 2);
+    outcome.reset();
+    impl.set_graph_async(R"({"nodes":[
+        {"id":"p","type":"plugin","path":"fake://new-batch","num_inputs":2,"num_outputs":2},
+        {"id":"q","type":"plugin","path":"fake://new-batch","num_inputs":2,"num_outputs":2}
+        ],"connections":[]})", kUnlimitedPlugins, 41, false, nullptr,
+        [&](auto result) { outcome.emplace(std::move(result)); });
+    PT_REQUIRE(pump_messages_until([&] { return outcome.has_value(); }));
+    PT_REQUIRE(outcome->succeeded);
+    PT_REQUIRE(observed->description_scans == 3);
+    PT_REQUIRE(impl.plugin_cache.at("p").plugin != impl.plugin_cache.at("q").plugin);
+}
+
+void test_engine_restart_waits_for_stopped_control_thread() {
     AudioEngine engine;
+    PT_REQUIRE(engine.start());
+    PT_REQUIRE(!engine.start());
+    PT_REQUIRE(engine.send_command(Command{kPing, 0, "before restart"}));
+    require_event(engine, patchtray::EVENT_ACK, "pong: before restart");
+
+    // Block event delivery, including the old loop's final stopped event, so
+    // that thread cannot finish before restart begins. This forces an overlap
+    // instead of relying on a fast stop/start race winning by chance.
+    std::unique_lock<std::mutex> event_lock(engine.impl_->evt_mutex);
+    PT_REQUIRE(engine.send_command(Command{kPing, 0, "blocked before restart"}));
+    engine.stop();
+    PT_REQUIRE(!engine.is_running());
+
+    std::promise<void> restart_entered;
+    auto entered = restart_entered.get_future();
+    auto restarted = std::async(std::launch::async, [&] {
+        restart_entered.set_value();
+        return engine.start();
+    });
+    const bool restart_began = entered.wait_for(2s) == std::future_status::ready;
+    const bool resumed_before_exit = restart_began &&
+        wait_until([&] { return engine.is_running(); }, 250ms);
+    event_lock.unlock();
+
+    const bool restart_completed =
+        restarted.wait_for(2s) == std::future_status::ready;
+    if (!restart_completed) {
+        // Recover the broken ordering: its old loop was revived before join.
+        // Signalling stop again lets that loop exit and keeps this regression
+        // from hanging the entire suite when the fix is removed.
+        engine.stop();
+        if (restarted.wait_for(2s) != std::future_status::ready) {
+            std::cerr << "Engine restart did not finish after recovery stop\n";
+            std::terminate();
+        }
+    }
+    const bool restart_succeeded = restarted.get();
+    PT_REQUIRE(restart_began);
+    PT_REQUIRE(!resumed_before_exit);
+    PT_REQUIRE(restart_completed);
+    PT_REQUIRE(restart_succeeded);
+    PT_REQUIRE(engine.is_running());
+    PT_REQUIRE(!engine.start());
+    PT_REQUIRE(engine.send_command(Command{kPing, 0, "after restart"}));
+    require_event(engine, patchtray::EVENT_ACK, "pong: after restart");
+}
+
+void test_dedicated_juce_thread_keeps_host_dispatching_during_vendor_stalls() {
+    // Use the production constructor; existing unit cases explicitly own/pump
+    // JUCE on the test thread so they can inspect engine internals synchronously.
+    const auto host_thread = GetCurrentThreadId();
+    AudioEngine engine;
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    PT_REQUIRE(mm != nullptr && !mm->isThisTheMessageThread());
+    auto on_juce = [&](auto action) {
+        auto task = std::make_shared<std::packaged_task<void()>>(std::move(action));
+        auto result = task->get_future();
+        PT_REQUIRE(juce::MessageManager::callAsync([task] { (*task)(); }));
+        result.get();
+    };
+    static int host_ticks = 0;
+    host_ticks = 0;
+    const auto timer = SetTimer(nullptr, 0, USER_TIMER_MINIMUM,
+        [](HWND, UINT, UINT_PTR, DWORD) { ++host_ticks; });
+    PT_REQUIRE(timer != 0);
+    struct StopTimer {
+        UINT_PTR id;
+        ~StopTimer() { KillTimer(nullptr, id); }
+    } stop_timer{timer};
+    PT_REQUIRE(engine.start());
+    on_juce([&] {
+        engine.impl_->plugin_format_manager.addFormat(std::make_unique<TestPluginFormat>());
+    });
+    for (const bool editor_open : {false, true}) {
+        std::atomic<bool> blocked{false};
+        std::promise<void> applied;
+        auto finished = applied.get_future();
+        on_juce([&] {
+            auto& impl = *engine.impl_;
+            if (editor_open) {
+                juce::String error;
+                auto plugin = impl.create_plugin_instance("fake://editor", 2, 2, 48000, 512, error);
+                auto window = std::make_unique<patchtray::PluginEditorWindow>(
+                    new juce::GenericAudioProcessorEditor(*plugin->instance), "Isolation test", [] {});
+                auto hwnd = static_cast<HWND>(window->getPeer()->getNativeHandle());
+                PT_REQUIRE(GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId());
+                PT_REQUIRE(GetCurrentThreadId() != host_thread);
+                PT_REQUIRE(GetParent(hwnd) == nullptr);
+                PT_REQUIRE(GetWindow(hwnd, GW_OWNER) == nullptr);
+                impl.editor_windows.emplace("isolation", EditorEntry{plugin, std::move(window)});
+            }
+            impl.session_generation.store(41);
+            impl.graph_build_stage_for_test = [&](std::uint64_t, const char* stage) {
+                if (std::string_view(stage) == "create_plugin") {
+                    blocked.store(true);
+                    std::this_thread::sleep_for(2s);
+                    blocked.store(false);
+                }
+            };
+            impl.set_graph_async(plugin_graph(editor_open ? "fake://open" : "fake://closed", true),
+                kUnlimitedPlugins, 41, false, nullptr, [&](auto outcome) {
+                    if (outcome.succeeded) applied.set_value();
+                    else applied.set_exception(std::make_exception_ptr(std::runtime_error("graph failed")));
+                });
+        });
+        PT_REQUIRE(wait_until([&] { return blocked.load(); }));
+        const int before = host_ticks;
+        PT_REQUIRE(engine.send_command(Command{kPing, 0, "during vendor stall"}));
+        bool pong = false;
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            Event event;
+            while (engine.poll_event(event)) {
+                if (event.message == "pong: during vendor stall") pong = true;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        const bool still_blocked = blocked.load();
+        const int ticks_during_stall = host_ticks - before;
+        finished.get();
+        on_juce([&] {
+            engine.impl_->graph_build_stage_for_test = {};
+            engine.impl_->editor_windows.clear();
+        });
+        PT_REQUIRE(still_blocked);
+        PT_REQUIRE(ticks_during_stall >= 10);
+        PT_REQUIRE(pong);
+    }
+    // Destructor must stop/join both threads and destroy JUCE on its owner.
+}
+
+void test_plugin_work_queue_services_native_timers_and_releases_on_shutdown() {
+    // A callAsync heartbeat would falsely pass with continuous posted work:
+    // Windows gives those messages priority over input/paint/WM_TIMER.
+    static int heartbeats = 0;
+    heartbeats = 0;
+    const auto timer = SetTimer(nullptr, 0, USER_TIMER_MINIMUM,
+        [](HWND, UINT, UINT_PTR, DWORD) { ++heartbeats; });
+    PT_REQUIRE(timer != 0);
+    struct StopTimer {
+        UINT_PTR id;
+        ~StopTimer() { KillTimer(nullptr, id); }
+    } stop_timer{timer};
+
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+    auto& impl = *engine.impl_;
+    impl.plugin_format_manager.addFormat(std::make_unique<TestPluginFormat>());
+    impl.session_generation.store(41);
+    int heartbeat_at_creation = -1;
+    int heartbeat_at_prepare = -1;
+    impl.graph_build_stage_for_test = [&](std::uint64_t, const char* stage) {
+        if (std::string_view(stage) == "create_plugin") heartbeat_at_creation = heartbeats;
+        if (std::string_view(stage) == "prepare_plugin") heartbeat_at_prepare = heartbeats;
+        // Deterministic simulated expensive phases, independent of installed VSTs.
+        std::this_thread::sleep_for(8ms);
+    };
+    std::optional<patchtray::GraphApplyOutcome> outcome;
+    impl.set_graph_async(plugin_graph("fake://timer-yield", true), kUnlimitedPlugins,
+        41, false, nullptr, [&](auto result) { outcome.emplace(std::move(result)); });
+    PT_REQUIRE(pump_messages_until([&] { return outcome.has_value(); }));
+    PT_REQUIRE(outcome->succeeded);
+    PT_REQUIRE(heartbeat_at_creation >= 0);
+    PT_REQUIRE(heartbeat_at_prepare > heartbeat_at_creation);
+    impl.graph_build_stage_for_test = {};
+
+    // Cross-thread admission and shutdown without another timer turn must not
+    // retain captured plugin owners or execute abandoned work.
+    const auto queue = impl.plugin_work_queue;
+    auto owner = std::make_shared<int>(0);
+    std::weak_ptr<int> weak_owner = owner;
+    bool ran = false;
+    bool accepted = false;
+    std::thread producer([&] {
+        accepted = queue->post([owner, &ran] { ran = true; });
+    });
+    producer.join();
+    PT_REQUIRE(accepted);
+    owner.reset();
+    PT_REQUIRE(!weak_owner.expired());
+    queue->shutdown();
+    PT_REQUIRE(weak_owner.expired());
+    PT_REQUIRE(!ran);
+    PT_REQUIRE(!queue->post([] {}));
+}
+
+void test_42_replacement_jobs_share_the_stable_midi_rollback_baseline() {
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
     const auto midi_graph = [](const char* id, const char* identifier) {
         return std::string{"{\"schema_version\":3,\"nodes\":[{\"id\":\""} +
@@ -6084,7 +6324,7 @@ void test_42_replacement_jobs_share_the_stable_midi_rollback_baseline() {
 }
 
 void test_43_old_midi_plugin_resets_yield_one_per_ui_turn() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
 
     TestPlugin* first_raw = nullptr;
@@ -6200,7 +6440,7 @@ void test_43_old_midi_plugin_resets_yield_one_per_ui_turn() {
 }
 
 void test_44_superseded_postpublication_cleanup_skips_reused_handles() {
-    AudioEngine engine;
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
 
     TestPlugin* reused_raw = nullptr;
@@ -6304,7 +6544,7 @@ void test_44_superseded_postpublication_cleanup_skips_reused_handles() {
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 47> tests{{
+    const std::array<NamedTest, 51> tests{{
         {"01 graph-build failure preserves old graph and reusable owners",
          test_01_transactional_graph_failure},
         {"02 graph and standalone state restoration use fresh unpublished instances",
@@ -6387,6 +6627,14 @@ int patchtray_run_native_tests() {
          test_40_graph_build_continuation_yields_and_cancels_after_vendor_call},
         {"41 graph construction supersedes at every continuation stage",
          test_41_graph_build_supersedes_at_every_yield_stage},
+        {"engine restart reaps the stopped control thread before resuming",
+         test_engine_restart_waits_for_stopped_control_thread},
+        {"dedicated JUCE thread keeps host input and IPC live during two-second vendor calls",
+         test_dedicated_juce_thread_keeps_host_dispatching_during_vendor_stalls},
+        {"live plugin descriptions avoid reprobing loaded modules without persisting a path cache",
+         test_live_plugin_description_avoids_reprobing_loaded_modules},
+        {"plugin work services native timers and releases owners on shutdown",
+         test_plugin_work_queue_services_native_timers_and_releases_on_shutdown},
         {"42 replacement graph jobs retain the stable MIDI rollback baseline",
          test_42_replacement_jobs_share_the_stable_midi_rollback_baseline},
         {"43 old MIDI plugin resets yield safely after publication",

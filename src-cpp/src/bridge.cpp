@@ -134,12 +134,3 @@ bool engine_is_running(const AudioEngine& engine) {
 }
 
 }  // namespace patchtray
-
-// extern "C" FFI for direct resize (no cxx bridge).
-extern "C" void patchtray_resize_editor(patchtray::AudioEngine* engine, const char* node_id, size_t node_id_len, int width, int height, int strip_height_physical) {
-    try {
-        if (engine == nullptr || node_id == nullptr) return;
-        engine->resize_editor(std::string(node_id, node_id_len), width, height, strip_height_physical);
-    } catch (...) {
-    }
-}

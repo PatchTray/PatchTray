@@ -1,5 +1,6 @@
 #include "ParameterDiscovery.h"
 #include "engine/Diagnostics.h"
+#include "engine/MessageThreadWorkQueue.h"
 #include "JsonUtils.h"
 #include "SafetyLimits.h"
 
@@ -664,10 +665,9 @@ void ParameterDiscoveryScheduler::shutdown() noexcept {
 }
 
 bool ParameterDiscoveryScheduler::post_locked() {
-    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-    if (mm == nullptr || stopped_) return false;
+    if (stopped_) return false;
     auto self = shared_from_this();
-    if (!mm->callAsync([self]() mutable { self->run_one(); })) return false;
+    if (!work_queue_->post([self]() mutable { self->run_one(); })) return false;
     post_pending_ = true;
 #if defined(PATCHTRAY_NATIVE_TESTS)
     ++posted_callbacks_;

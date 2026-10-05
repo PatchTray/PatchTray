@@ -1,11 +1,7 @@
 use crate::bridge::ffi;
 use crate::state::EngineState;
 use std::pin::Pin;
-use std::sync::mpsc;
-use std::time::Duration;
 use tauri::Manager;
-
-const MAIN_THREAD_DESTRUCTION_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn stop_event_pump(state: &EngineState) -> Result<bool, String> {
     // Take under the mutex, then release it before joining. The pump may be
@@ -48,15 +44,13 @@ fn destroy_engine_on_current_thread(state: &EngineState) -> Result<bool, String>
         std::mem::replace(&mut *guard, cxx::UniquePtr::null())
     };
     let had_engine = !engine.is_null();
-    // This local must be dropped on the caller's thread. For updater teardown,
-    // the caller is the Tauri/JUCE main thread closure below.
+    // C++ joins its own JUCE thread after destroying every native owner there.
     drop(engine);
     Ok(had_engine)
 }
 
 /// Deterministic updater teardown. This must only be called from a background
-/// worker because it dispatches engine destruction to, and waits on, the main
-/// Tauri/JUCE thread.
+/// worker because it waits for the dedicated JUCE thread to finish teardown.
 pub fn shutdown_for_update(app: &tauri::AppHandle) -> Result<(), String> {
     let state = app
         .try_state::<EngineState>()
@@ -72,36 +66,9 @@ pub fn shutdown_for_update(app: &tauri::AppHandle) -> Result<(), String> {
         return Err("audio engine was unavailable during update teardown".into());
     }
 
-    // No C++ pointer crosses threads: the closure reacquires managed state,
-    // takes the UniquePtr, and destroys it entirely on the main thread.
-    let main_app = app.clone();
-    let (completed_tx, completed_rx) = mpsc::sync_channel(1);
-    app.run_on_main_thread(move || {
-        let result = main_app
-            .try_state::<EngineState>()
-            .ok_or_else(|| "engine state disappeared before destruction".to_string())
-            .and_then(|state| destroy_engine_on_current_thread(&state))
-            .and_then(|destroyed| {
-                if destroyed {
-                    Ok(())
-                } else {
-                    Err("audio engine was already destroyed".into())
-                }
-            });
-        let _ = completed_tx.send(result);
-    })
-    .map_err(|error| format!("failed to dispatch engine destruction: {error}"))?;
-
-    completed_rx
-        .recv_timeout(MAIN_THREAD_DESTRUCTION_TIMEOUT)
-        .map_err(|error| match error {
-            mpsc::RecvTimeoutError::Timeout => {
-                "timed out waiting for main-thread engine destruction".to_string()
-            }
-            mpsc::RecvTimeoutError::Disconnected => {
-                "main-thread engine destruction was interrupted".to_string()
-            }
-        })??;
+    if !destroy_engine_on_current_thread(&state)? {
+        return Err("audio engine was already destroyed".into());
+    }
     Ok(())
 }
 

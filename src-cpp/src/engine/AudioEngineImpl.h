@@ -8,10 +8,11 @@
 #include "IOMeterFIFO.h"
 #include "MidiDeviceRegistry.h"
 #include "MidiControlEngine.h"
-#include "PluginEditorChildWindow.h"
+#include "PluginEditorWindow.h"
 #include "SafetyLimits.h"
 #include "TelemetryFIFO.h"
 #include "../ParameterDiscovery.h"
+#include "MessageThreadWorkQueue.h"
 
 #include <algorithm>
 #include <atomic>
@@ -408,6 +409,9 @@ struct HostedPlugin {
     int num_inputs{};
     int num_outputs{};
     std::unique_ptr<juce::AudioPluginInstance> instance;
+    // Immutable description of this live module/class; never retained after
+    // its processor owners disappear (not a path/mtime cache).
+    std::optional<juce::PluginDescription> description;
     std::atomic<int> latency_samples{0};
     std::atomic<bool> editor_open{false};
     std::atomic<double> prepared_sample_rate{0.0};
@@ -479,11 +483,11 @@ struct EditorEntry {
     // Member order is intentional: destruction is reverse declaration order,
     // so the native window/editor is destroyed before the processor handle.
     PluginHandle plugin;
-    std::unique_ptr<PluginEditorChildWindow> window;
+    std::unique_ptr<PluginEditorWindow> window;
 
     EditorEntry() = default;
     EditorEntry(PluginHandle plugin_in,
-                std::unique_ptr<PluginEditorChildWindow> window_in) noexcept
+                std::unique_ptr<PluginEditorWindow> window_in) noexcept
         : plugin(std::move(plugin_in)), window(std::move(window_in)) {}
     EditorEntry(EditorEntry&&) noexcept = default;
     EditorEntry& operator=(EditorEntry&& other) noexcept {
@@ -901,6 +905,7 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // engine shutdown need no cross-thread job teardown.
     std::unordered_map<std::string, std::shared_ptr<ParameterDiscoveryJob>>
         param_discovery_jobs;
+    std::shared_ptr<MessageThreadWorkQueue> plugin_work_queue;
     std::shared_ptr<ParameterDiscoveryScheduler> param_discovery_scheduler;
     std::shared_ptr<ParameterMetadataWorker> param_metadata_worker;
     std::unordered_map<std::string, EditorEntry> editor_windows;
@@ -1258,7 +1263,6 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
 
     void close_editors_for_nodes(std::vector<EditorCloseRequest> requests);
 
-    void resize_editor(const juce::String& payload);
 
     void reload_plugin(const juce::String& node_id,
                        bool run_inline_for_test = false);
@@ -1273,6 +1277,7 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         const juce::String& node_id, const PluginHandle& stale_plugin,
         const std::string& request_token = {});
 
+    std::optional<juce::PluginDescription> live_plugin_description(const juce::String& path);
     PluginHandle create_plugin_instance(const juce::String& path,
                                         int num_inputs,
                                         int num_outputs,

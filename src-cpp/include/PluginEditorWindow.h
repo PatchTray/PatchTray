@@ -11,16 +11,15 @@ namespace patchtray {
 class PluginEditorWindow final : public juce::DocumentWindow {
 public:
     PluginEditorWindow(juce::AudioProcessorEditor* editor,
-                       std::size_t parent_hwnd,
+                       const juce::String& title,
                        std::function<void()> on_closed);
 
-    ~PluginEditorWindow() override;
+    ~PluginEditorWindow() override = default;
 
     void closeButtonPressed() override;
 
 private:
     std::function<void()> on_closed_;
-    std::size_t parent_hwnd_{0};
 };
 
 }  // namespace patchtray

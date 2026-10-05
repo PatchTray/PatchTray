@@ -83,7 +83,6 @@ add_library(patchtray_engine STATIC
   src/ParameterMetadataWorker.cpp
   src/PluginProbe.cpp
   src/PluginEditorWindow.cpp
-  src/PluginEditorChildWindow.cpp
 )
 
 target_include_directories(patchtray_engine PUBLIC include)

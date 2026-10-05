@@ -206,15 +206,20 @@ void AudioEngine::Impl::restore_unpublished_plugin_state(
         return;
     }
 
-    const juce::MessageManagerLock message_lock;
-    if (!message_lock.lockWasGained()) {
-        throw std::runtime_error(
-            "failed to acquire MessageManagerLock for plugin state");
-    }
-    restore();
+    throw std::runtime_error("plugin state restore requires the JUCE message thread");
 }
 
 void AudioEngine::Impl::load_plugin(const juce::String& path) {
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm != nullptr && !mm->isThisTheMessageThread()) {
+        if (!safe_call_async(mm, [alive = this->alive, this, path] {
+                if (alive->load(std::memory_order_acquire)) load_plugin(path);
+            })) {
+            push_event(Event{EVENT_ERROR, 1, "failed to post load_plugin"});
+        }
+        return;
+    }
+
     if (path.isEmpty()) {
         unload_plugin();
         return;
@@ -423,6 +428,16 @@ void AudioEngine::Impl::get_plugin_state() {
 }
 
 void AudioEngine::Impl::set_plugin_state(const std::string& base64_state) {
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm != nullptr && !mm->isThisTheMessageThread()) {
+        if (!safe_call_async(mm, [alive = this->alive, this, base64_state] {
+                if (alive->load(std::memory_order_acquire)) set_plugin_state(base64_state);
+            })) {
+            push_event(Event{EVENT_ERROR, 1, "failed to post set_plugin_state"});
+        }
+        return;
+    }
+
     PluginHandle expected;
     juce::String path;
     {
@@ -592,7 +607,6 @@ void AudioEngine::Impl::set_plugin_state(const std::string& base64_state) {
         push_event(Event{EVENT_ACK, 0, "plugin state restored"});
     };
 
-    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     if (mm != nullptr && !mm->isThisTheMessageThread()) {
         if (!safe_call_async(mm, std::move(run))) {
             reject("Failed to post plugin state restore to the message thread");

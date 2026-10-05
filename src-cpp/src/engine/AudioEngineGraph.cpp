@@ -455,6 +455,142 @@ std::vector<std::string> midi_route_signature(const GraphSnapshot& graph,
     return signature;
 }
 
+// Shared by the graph continuation and the synchronous compatibility callers.
+// Each step contains at most one vendor call; ownership survives a yield or an
+// exception without publishing a partly configured processor.
+class PluginCreation final {
+public:
+    PluginCreation(juce::AudioPluginFormatManager& formats, std::mutex& factory_mutex,
+                   const juce::String& path,
+                   int inputs, int outputs, double sample_rate, int block_size,
+                   std::optional<juce::PluginDescription> description)
+        : formats_(formats), factory_mutex_(factory_mutex),
+          sample_rate_(sample_rate), block_size_(block_size),
+          hosted_(std::make_shared<HostedPlugin>()) {
+        hosted_->path = path;
+        hosted_->num_inputs = inputs;
+        hosted_->num_outputs = outputs;
+        if (description) {
+            descriptions_.add(new juce::PluginDescription(std::move(*description)));
+        }
+    }
+
+    const char* stage_name() const noexcept {
+        switch (step_) {
+            case Step::describe: return "describe_plugin";
+            case Step::create: return "create_plugin";
+            case Step::accepts_midi: return "plugin_accepts_midi";
+            case Step::produces_midi: return "plugin_produces_midi";
+            case Step::midi_effect: return "plugin_midi_effect";
+            case Step::mpe: return "plugin_mpe";
+            case Step::configure: return "configure_plugin";
+            case Step::prepare: return "prepare_plugin";
+            case Step::activate: return "activate_plugin";
+            case Step::finished: return "plugin_created";
+        }
+        return "unknown";
+    }
+
+    bool run_step() {
+#if !defined(NDEBUG)
+        const auto started = std::chrono::steady_clock::now();
+        const auto* stage = stage_name();
+#endif
+        // Never retain the factory mutex across a continuation boundary.
+        std::lock_guard<std::mutex> factory_lock(factory_mutex_);
+        switch (step_) {
+            case Step::describe: {
+                if (!descriptions_.isEmpty()) {
+                    step_ = Step::create;
+                    break;
+                }
+                const auto formats = formats_.getFormats();
+                if (format_index_ < formats.size()) {
+                    if (auto* format = formats[format_index_++]) {
+                        format->findAllTypesForFile(descriptions_, hosted_->path);
+                    }
+                }
+                if (format_index_ >= formats.size()) {
+                    if (descriptions_.isEmpty()) {
+                        error = "No VST3 plugin found at path";
+                        step_ = Step::finished;
+                    } else {
+                        step_ = Step::create;
+                    }
+                }
+                break;
+            }
+            case Step::create:
+                hosted_->instance = formats_.createPluginInstance(
+                    *descriptions_[0], sample_rate_, block_size_, error);
+                if (hosted_->instance) hosted_->description = *descriptions_[0];
+                step_ = hosted_->instance ? Step::accepts_midi : Step::finished;
+                break;
+            case Step::accepts_midi:
+                hosted_->accepts_midi = hosted_->instance->acceptsMidi();
+                step_ = Step::produces_midi;
+                break;
+            case Step::produces_midi:
+                hosted_->produces_midi = hosted_->instance->producesMidi();
+                step_ = Step::midi_effect;
+                break;
+            case Step::midi_effect:
+                hosted_->is_midi_effect = hosted_->instance->isMidiEffect();
+                step_ = Step::mpe;
+                break;
+            case Step::mpe:
+                hosted_->supports_mpe = hosted_->instance->supportsMPE();
+                step_ = Step::configure;
+                break;
+            case Step::configure:
+                hosted_->instance->setPlayConfigDetails(
+                    std::max(1, hosted_->num_inputs),
+                    std::max(1, hosted_->num_outputs), sample_rate_, block_size_);
+                step_ = Step::prepare;
+                break;
+            case Step::prepare:
+                hosted_->instance->prepareToPlay(sample_rate_, block_size_);
+                hosted_->prepared_sample_rate.store(sample_rate_, std::memory_order_release);
+                hosted_->prepared_block_size.store(block_size_, std::memory_order_release);
+                step_ = Step::activate;
+                break;
+            case Step::activate:
+                hosted_->instance->suspendProcessing(false);
+                step_ = Step::finished;
+                break;
+            case Step::finished:
+                return true;
+        }
+#if !defined(NDEBUG)
+        dbg_logf("plugin-create timing path=%s stage=%s duration_ms=%.3f",
+                 hosted_->path.toRawUTF8(), stage,
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - started).count());
+#endif
+        return step_ == Step::finished;
+    }
+
+    PluginHandle take_result() {
+        return hosted_->instance ? std::move(hosted_) : PluginHandle{};
+    }
+
+    juce::String error;
+
+private:
+    enum class Step {
+        describe, create, accepts_midi, produces_midi, midi_effect, mpe,
+        configure, prepare, activate, finished,
+    };
+    juce::AudioPluginFormatManager& formats_;
+    std::mutex& factory_mutex_;
+    double sample_rate_;
+    int block_size_;
+    PluginHandle hosted_;
+    juce::OwnedArray<juce::PluginDescription> descriptions_;
+    int format_index_{};
+    Step step_{Step::describe};
+};
+
 }  // namespace
 
 class GraphBuildJob final : public std::enable_shared_from_this<GraphBuildJob> {
@@ -562,6 +698,9 @@ private:
     }
 
     void report_progress(Stage stage) {
+        const auto* name = stage == Stage::create_plugin
+            ? (current_creation_ ? current_creation_->stage_name() : "describe_plugin")
+            : stage_name(stage);
         std::uint64_t sequence = 0;
         if (transaction_) {
             transaction_->progress_stage.store(static_cast<std::uint32_t>(stage),
@@ -580,26 +719,19 @@ private:
                 "apply progress: request=" + std::to_string(request_id) +
                     " generation=" +
                     std::to_string(expected_session_generation_) + " stage=" +
-                    stage_name(stage)});
+                    name});
         }
 #if PATCHTRAY_NATIVE_TESTS
         if (engine_->graph_build_stage_for_test) {
-            engine_->graph_build_stage_for_test(request_id, stage_name(stage));
+            engine_->graph_build_stage_for_test(request_id, name);
         }
 #endif
     }
 
     void post_next() {
-        auto* message_manager =
-            juce::MessageManager::getInstanceWithoutCreating();
-        if (message_manager == nullptr) {
-            finish_failure(apply_result_code::kGraphApplyFailed,
-                           "MessageManager is unavailable for graph construction");
-            return;
-        }
         auto self = shared_from_this();
-        if (!safe_call_async(message_manager,
-                             [self = std::move(self)] { self->run_next(); })) {
+        if (!engine_->plugin_work_queue->post(
+                [self = std::move(self)] { self->run_next(); })) {
             finish_failure(apply_result_code::kGraphApplyFailed,
                            "failed to schedule graph construction continuation");
         }
@@ -879,20 +1011,36 @@ private:
 
     void create_current_plugin() {
         const auto& node = validated_nodes_.at(current_validated_index_).node;
-        const double sample_rate = engine_->audio_callback.sample_rate() > 0.0
-            ? engine_->audio_callback.sample_rate() : 48000.0;
-        const int block_size = engine_->audio_callback.buffer_size() > 0
-            ? engine_->audio_callback.buffer_size() : 512;
-        juce::String error;
-        current_handle_ = engine_->create_plugin_instance(
-            node.path, node.num_inputs, node.num_outputs, sample_rate,
-            block_size, error, [this] { checkpoint(); });
-        checkpoint();
+        if (!current_creation_) {
+            const double sample_rate = engine_->audio_callback.sample_rate() > 0.0
+                ? engine_->audio_callback.sample_rate() : 48000.0;
+            const int block_size = engine_->audio_callback.buffer_size() > 0
+                ? engine_->audio_callback.buffer_size() : 512;
+            auto description = engine_->live_plugin_description(node.path);
+            if (!description) {
+                for (const auto& [_, entry] : prepared_plugins_) {
+                    if (entry.plugin && entry.plugin->path == node.path && entry.plugin->description) {
+                        description = entry.plugin->description;
+                        break;
+                    }
+                }
+            }
+            current_creation_ = std::make_unique<PluginCreation>(
+                engine_->plugin_format_manager, engine_->plugin_factory_mutex,
+                node.path, node.num_inputs, node.num_outputs,
+                sample_rate, block_size, std::move(description));
+        }
+        if (!checked_vendor_call([&] { return current_creation_->run_step(); })) {
+            post_next();
+            return;
+        }
+        current_handle_ = current_creation_->take_result();
         if (!current_handle_) {
             throw std::runtime_error(
                 "plugin node failed: " + current_key_ + " - " +
-                error.toStdString());
+                current_creation_->error.toStdString());
         }
+        current_creation_.reset();
         // Match the synchronous lifecycle: a newly created default-state
         // instance is already prepared and active. Only restored state (or a
         // reused instance being re-enabled, selected above) requires reset.
@@ -1126,6 +1274,7 @@ private:
     };
     std::string current_key_;
     PluginHandle current_handle_;
+    std::unique_ptr<PluginCreation> current_creation_;
     bool current_state_restored_{};
     bool current_reset_required_{};
     bool current_reset_done_{};
@@ -1137,6 +1286,23 @@ private:
     std::optional<GraphApplyOutcome> postpublication_outcome_;
 };
 
+std::optional<juce::PluginDescription> AudioEngine::Impl::live_plugin_description(
+    const juce::String& path) {
+    // Re-probing a loaded VST3 creates and destroys temporary components, which
+    // can invalidate vendor callbacks belonging to the still-live processor.
+    // Reuse only metadata tied to a currently owned instance of that module.
+    std::lock_guard<std::mutex> lock(plugin_mutex);
+    if (active_plugin && active_plugin->path == path && active_plugin->description) {
+        return active_plugin->description;
+    }
+    for (const auto& [_, entry] : plugin_cache) {
+        if (entry.plugin && entry.plugin->path == path && entry.plugin->description) {
+            return entry.plugin->description;
+        }
+    }
+    return std::nullopt;
+}
+
 PluginHandle AudioEngine::Impl::create_plugin_instance(const juce::String& path,
                                                         int num_inputs,
                                                         int num_outputs,
@@ -1144,93 +1310,21 @@ PluginHandle AudioEngine::Impl::create_plugin_instance(const juce::String& path,
                                                         int block_size,
                                                         juce::String& error,
                                                         const std::function<void()>& checkpoint) {
-    const auto checked_vendor_call = [&checkpoint](auto&& call) -> decltype(auto) {
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr || !mm->isThisTheMessageThread()) {
+        throw std::runtime_error("plugin creation requires the JUCE message thread");
+    }
+    PluginCreation creation(plugin_format_manager, plugin_factory_mutex,
+                            path, num_inputs, num_outputs, sample_rate, block_size,
+                            live_plugin_description(path));
+    bool complete = false;
+    while (!complete) {
         if (checkpoint) checkpoint();
-        if constexpr (std::is_void_v<std::invoke_result_t<decltype(call)>>) {
-            std::forward<decltype(call)>(call)();
-            if (checkpoint) checkpoint();
-        } else {
-            auto result = std::forward<decltype(call)>(call)();
-            if (checkpoint) checkpoint();
-            return result;
-        }
-    };
-#if !defined(NDEBUG)
-    const auto total_started = std::chrono::steady_clock::now();
-    const auto description_started = total_started;
-#endif
-    std::lock_guard<std::mutex> factory_lock(plugin_factory_mutex);
-    juce::OwnedArray<juce::PluginDescription> descriptions;
-    for (auto* format : plugin_format_manager.getFormats()) {
-        if (format != nullptr) {
-            checked_vendor_call(
-                [&] { format->findAllTypesForFile(descriptions, path); });
-        }
+        complete = creation.run_step();
+        if (checkpoint) checkpoint();
     }
-#if !defined(NDEBUG)
-    const auto description_finished = std::chrono::steady_clock::now();
-#endif
-    if (descriptions.isEmpty()) {
-        error = "No VST3 plugin found at path";
-        return {};
-    }
-
-    // Establish the no-throw cleanup owner before any operation that can
-    // prepare or activate the processor.  If configuration throws, the
-    // HostedPlugin destructor still performs the single suspend/release path.
-    auto hosted = std::make_shared<HostedPlugin>();
-    hosted->path = path;
-    hosted->num_inputs = num_inputs;
-    hosted->num_outputs = num_outputs;
-    dbg_logf("create_plugin_instance: thread=%s path=%s", dbg_thread_tag(),
-             path.toStdString().c_str());
-#if !defined(NDEBUG)
-    const auto create_started = std::chrono::steady_clock::now();
-#endif
-    hosted->instance = checked_vendor_call([&] {
-        return plugin_format_manager.createPluginInstance(
-            *descriptions[0], sample_rate, block_size, error);
-    });
-#if !defined(NDEBUG)
-    const auto create_finished = std::chrono::steady_clock::now();
-#endif
-    if (!hosted->instance) {
-        return {};
-    }
-
-    hosted->accepts_midi = checked_vendor_call(
-        [&] { return hosted->instance->acceptsMidi(); });
-    hosted->produces_midi = checked_vendor_call(
-        [&] { return hosted->instance->producesMidi(); });
-    hosted->is_midi_effect = checked_vendor_call(
-        [&] { return hosted->instance->isMidiEffect(); });
-    hosted->supports_mpe = checked_vendor_call(
-        [&] { return hosted->instance->supportsMPE(); });
-
-    checked_vendor_call([&] {
-        hosted->instance->setPlayConfigDetails(
-            std::max(1, num_inputs), std::max(1, num_outputs), sample_rate,
-            block_size);
-    });
-    checked_vendor_call(
-        [&] { hosted->instance->prepareToPlay(sample_rate, block_size); });
-    hosted->prepared_sample_rate.store(sample_rate, std::memory_order_release);
-    hosted->prepared_block_size.store(block_size, std::memory_order_release);
-    checked_vendor_call([&] { hosted->instance->suspendProcessing(false); });
-#if !defined(NDEBUG)
-    const auto total_finished = std::chrono::steady_clock::now();
-    const auto elapsed_ms = [](auto begin, auto end) {
-        return std::chrono::duration<double, std::milli>(end - begin).count();
-    };
-    dbg_logf(
-        "plugin-load timing path=%s description_ms=%.3f create_ms=%.3f configure_ms=%.3f total_ms=%.3f",
-        path.toStdString().c_str(),
-        elapsed_ms(description_started, description_finished),
-        elapsed_ms(create_started, create_finished),
-        elapsed_ms(create_finished, total_finished),
-        elapsed_ms(total_started, total_finished));
-#endif
-    return hosted;
+    error = creation.error;
+    return creation.take_result();
 }
 
 void AudioEngine::Impl::set_graph(

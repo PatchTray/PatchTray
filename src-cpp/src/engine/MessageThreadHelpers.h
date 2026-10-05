@@ -16,12 +16,8 @@
 namespace patchtray::engine_detail {
 
 // --- Exception-safe callAsync wrapper --------------------------------------
-// Every callAsync lambda executes on the JUCE message thread, which IS the
-// Tauri main thread (Thread 0). A C++ exception unwinding from a lambda
-// propagates: callAsync -> JUCE MessageManager::deliverMessage -> Windows
-// DispatchMessage -> Tauri Rust event loop -> "Rust cannot catch foreign
-// exceptions" -> abort (0xc0000409). The bridge.cpp FFI try/catch guards do
-// NOT cover this path. This helper ensures no callAsync throw reaches Rust.
+// Every callAsync lambda executes on the dedicated JUCE message thread.
+// Keep vendor C++ exceptions inside the native dispatch boundary.
 //
 // For fire-and-forget posts: safe_call_async(mm, callable).
 // For blocking posts (with done-event + completed flag): the caller still

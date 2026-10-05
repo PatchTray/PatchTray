@@ -109,7 +109,7 @@ std::string apply_payload(const std::string& display_name,
 // --- Test harness -------------------------------------------------------------
 
 struct Harness {
-    patchtray::AudioEngine engine;
+    patchtray::AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     patchtray::AudioEngine::Impl& impl = *engine.impl_;
     // Recorded open attempts, in call order (display names).
     std::vector<std::string> open_order;
