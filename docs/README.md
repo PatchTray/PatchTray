@@ -8,6 +8,10 @@ document or automated test.
 
 ## Audio and routing
 
+- [`independent-device-routing-spec.md`](independent-device-routing-spec.md) —
+  proposed independent device/backend routing (including ASIO to Windows Audio)
+  with simultaneous headphone monitoring, nominal-rate conversion, drift correction,
+  persistence/IPC contracts, and release verification; no custom driver required.
 - [`direct-mixer-mode-spec.md`](direct-mixer-mode-spec.md) — proposed target
   architecture for preserving the current low-latency Direct Mode while adding
   a canonical multi-device Mixer Mode, PatchTray virtual audio endpoints, and
