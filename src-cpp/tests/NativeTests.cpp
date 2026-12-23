@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -130,6 +131,11 @@ static_assert(limits::kReplaceableEventSlots == 448);
 static_assert(limits::kParameterPollBudget == 64);
 
 class TestFailure final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class TestSkipped final : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
@@ -317,6 +323,11 @@ public:
                 process_gate_cv_.wait(lock, [this] { return process_gate_released_; });
             }
         }
+        if (buffer.getNumSamples() == 0) ++empty_blocks;
+        if (throw_in_process.load()) throw std::runtime_error("process fault");
+        if (const int change = queued_change.exchange(-1); change >= 0) {
+            state = {static_cast<std::uint8_t>(change)};
+        }
         if (process_gain != 1.0f) buffer.applyGain(process_gain);
         for (int index = 0; index < output_midi_events; ++index) {
             midi.addEvent(
@@ -405,6 +416,10 @@ public:
     std::atomic<int> release_calls{0};
     std::atomic<int> reset_calls{0};
     std::atomic<int> process_calls{0};
+    std::atomic<int> empty_blocks{0};
+    std::atomic<bool> throw_in_process{false};
+    // As in a VST3, a parameter change reaches `state` only by processing.
+    std::atomic<int> queued_change{-1};
     std::atomic<int> playhead_observations{0};
     std::atomic<bool> playhead_is_playing{false};
     std::atomic<std::int64_t> playhead_samples{-1};
@@ -735,14 +750,29 @@ public:
         Steinberg::Vst::ParamID id, Steinberg::Vst::ParamValue value,
         Steinberg::Vst::String128 text) override {
         ++parameter_string_calls;
+        if (text_for) {
+            const auto own = text_for(id, value);
+            if (!own) return Steinberg::kResultFalse;
+            fill128(text, *own);
+            return Steinberg::kResultOk;
+        }
         fill128(text, "opt:" + juce::String(static_cast<juce::int64>(id)) +
                           ":" + juce::String(value, 6));
         return Steinberg::kResultOk;
     }
+    Steinberg::Vst::ParamValue PLUGIN_API normalizedParamToPlain(
+        Steinberg::Vst::ParamID id, Steinberg::Vst::ParamValue value) override {
+        ++parameter_number_calls;
+        return number_for ? number_for(id, value) : value;
+    }
 
+    // Replace the text and plain numbers above. No text means a refusal.
+    std::function<std::optional<juce::String>(std::uint32_t, double)> text_for;
+    std::function<double(std::uint32_t, double)> number_for;
     std::atomic<int> parameter_info_calls{0};
     std::atomic<int> parameter_count_calls{0};
     std::atomic<int> parameter_string_calls{0};
+    std::atomic<int> parameter_number_calls{0};
 
 private:
     static void fill128(Steinberg::Vst::TChar* out, const juce::String& value) {
@@ -777,6 +807,8 @@ void test_01_transactional_graph_failure() {
     auto* const original_graph = impl.active_graph.get();
     const auto original_generation = impl.active_graph->generation;
     const auto original_count = handle.use_count();
+    // A live edit: the candidate must reach publication holding this instance.
+    impl.preserve_existing_plugin_instances_for_apply = true;
     impl.set_graph(plugin_graph("missing://reusable", false), kUnlimitedPlugins);
 
     PT_REQUIRE(impl.active_graph.get() == original_graph);
@@ -2575,6 +2607,8 @@ void test_18_compiled_device_bindings_reach_plugin_and_output() {
           {"source":"input","source_channel":1,"target":"gain","target_channel":1},
           {"source":"gain","source_channel":0,"target":"output","target_channel":0},
           {"source":"gain","source_channel":1,"target":"output","target_channel":1}]})";
+    // Toggling bypass edits the running document, so its instance is kept.
+    impl.preserve_existing_plugin_instances_for_apply = true;
     impl.set_graph(bypassed_graph_json, kUnlimitedPlugins);
     PT_REQUIRE(format_raw->created.size() == 1);
     PT_REQUIRE(routed_plugin->reset_calls.load() == 0);
@@ -4171,9 +4205,10 @@ void test_32_hydration_budget_and_manual_request() {
     // Discrete options were enumerated for the hydrated descriptor only.
     PT_REQUIRE(catalog[0].discreteOptions.size() == 3);
     PT_REQUIRE(catalog[1].discreteOptions.isEmpty());
-    PT_REQUIRE(catalog[0].currentValuePlain.isNotEmpty());
-    PT_REQUIRE(catalog[0].plainMinimum.getDoubleValue() == 0.0);
-    PT_REQUIRE(catalog[0].plainMaximum.getDoubleValue() == 1.0);
+    // Its text is the plug-in's own, not a number.
+    PT_REQUIRE(catalog[0].currentValuePlain == "opt:10:0.500000");
+    PT_REQUIRE(catalog[0].plainMinimum == "opt:10:0.000000");
+    PT_REQUIRE(catalog[0].plainMaximum == "opt:10:1.000000");
     PT_REQUIRE(catalog[1].currentValuePlain.isEmpty());
 
     // Part 4: the largest accepted discrete domain enumerates exactly the
@@ -4233,6 +4268,239 @@ void test_32_hydration_budget_and_manual_request() {
                static_cast<int>(limits::kPluginParameters));
     PT_REQUIRE(excessive_count.parameter_info_calls.load() ==
                static_cast<int>(limits::kPluginParameters));
+}
+
+// What the engine sets up for parameter detail, without an engine: slices on
+// the message loop, then the metadata worker's JSON.
+struct DetailPipeline {
+    juce::ScopedJuceInitialiser_GUI juce;
+    std::shared_ptr<patchtray::MessageThreadWorkQueue> queue =
+        std::make_shared<patchtray::MessageThreadWorkQueue>();
+    std::shared_ptr<patchtray::ParameterDiscoveryScheduler> scheduler =
+        std::make_shared<patchtray::ParameterDiscoveryScheduler>(queue);
+    std::shared_ptr<patchtray::ParameterMetadataWorker> worker =
+        std::make_shared<patchtray::ParameterMetadataWorker>();
+
+    struct Result {
+        juce::Array<ParamDescriptor> descriptors;
+        juce::var metadata;
+    };
+
+    Result run(const PluginHandle& plugin, std::vector<std::uint32_t> ids) {
+        using Job = patchtray::ParameterDiscoveryJob;
+        Result result;
+        bool finished = false;
+        std::string error;
+        const auto job = std::make_shared<Job>(
+            "p", plugin, plugin->instance.get(), Job::Mode::HydrateCached,
+            std::move(ids),
+            patchtray::discoverParameterCatalog(plugin->instance.get()),
+            Job::Callbacks{
+                [] { return true; },
+                [&](Job* self, const juce::Array<ParamDescriptor>& descriptors,
+                    const std::vector<std::uint32_t>&, bool) {
+                    result.descriptors = descriptors;
+                    result.metadata = juce::JSON::parse(juce::String::fromUTF8(
+                        self->metadata_delta_json().c_str()));
+                    return Job::CommitResult{};
+                },
+                [&](Job*) { finished = true; },
+                [&](Job*, const std::string& reason) {
+                    error = reason;
+                    finished = true;
+                }},
+            scheduler, worker, patchtray::ParameterCatalogIdentity{"p", 1, 1});
+        job->start();
+        PT_REQUIRE(pump_messages_until([&] { return finished; }));
+        PT_REQUIRE_DETAIL(error.empty(), error);
+        return result;
+    }
+};
+
+PluginHandle make_vst3_handle(FakeVST3Client& client, TestPlugin*& raw) {
+    auto instance = std::make_unique<TestPlugin>(&client);
+    raw = instance.get();
+    auto plugin = std::make_shared<HostedPlugin>();
+    plugin->path = "test://parameter-text";
+    plugin->instance = std::move(instance);
+    return plugin;
+}
+
+void test_parameter_text_is_the_plugins_own_with_numbers_standing_in() {
+    using namespace patchtray::vst3_param_flags;
+    using patchtray::TaperType;
+    const auto infinity = std::numeric_limits<double>::infinity();
+    const auto minus_infinity = juce::String::fromUTF8("-\xe2\x88\x9e dB");
+
+    FakeCatalogController controller;
+    const auto add = [&](std::uint32_t id, const char* title, const char* units) {
+        controller.add_parameter({id, kCanAutomate, 0, 1, title, title, units});
+    };
+    add(1, "Low cut", "Hz");  // a word at the bottom, otherwise bare numbers
+    add(2, "Output", "dB");   // text with its own unit
+    add(3, "Speed", "");      // words at both ends of a logarithmic range
+    add(4, "Curve", "");      // the same range from a plug-in without text
+    add(5, "Blend", "");      // text that is empty, on a linear range
+    add(6, "Rate", "Hz");     // no text, and no taper probe to reuse
+    add(7, "Hold", "ms");     // neither text nor a finite number
+    std::array<int, 8> asked{};
+    controller.text_for = [&](std::uint32_t id,
+                              double value) -> std::optional<juce::String> {
+        ++asked.at(id);
+        switch (id) {
+            case 1:
+                return value <= 0.0
+                    ? juce::String("Off")
+                    : juce::String(juce::roundToInt(20.0 + 200.0 * value));
+            case 2:
+                return value <= 0.0
+                    ? minus_infinity
+                    : juce::String(value * 66.0 - 60.0, 1) + " dB";
+            case 3:
+                return value <= 0.0   ? juce::String("Slow")
+                       : value >= 1.0 ? juce::String("Fast")
+                                      : juce::String(value * 100.0, 1);
+            case 5: return juce::String();
+            default: return std::nullopt;
+        }
+    };
+    controller.number_for = [&](std::uint32_t id, double value) {
+        switch (id) {
+            case 1: return value <= 0.0 ? 0.0 : 20.0 + 200.0 * value;
+            case 3:
+            case 4: return 1000.0 * value * value;
+            case 5: return 10.0 * value;
+            case 6: return 20.0 + 80.0 * value;
+            case 7: return infinity;
+            default: return value;
+        }
+    };
+    FakeComponent component(controller);
+    FakeVST3Client client(component);
+    TestPlugin* raw = nullptr;
+    const auto plugin = make_vst3_handle(client, raw);
+    for (std::uint32_t id = 1; id <= 7; ++id) {
+        raw->add_test_parameter(id, id == 1 ? 0.0f : 0.5f);
+    }
+    const std::vector<std::uint32_t> ids{1, 2, 3, 4, 5, 6, 7};
+
+    const auto verify = [&](const juce::Array<ParamDescriptor>& all,
+                            const std::string& path) {
+        PT_REQUIRE_DETAIL(all.size() == 7, path);
+        const auto reads = [&](std::uint32_t id, const juce::String& minimum,
+                               const juce::String& current,
+                               const juce::String& maximum) {
+            const auto& d = all.getReference(static_cast<int>(id) - 1);
+            PT_REQUIRE_DETAIL(
+                d.isHydrated && d.plainMinimum == minimum &&
+                    d.currentValuePlain == current && d.plainMaximum == maximum,
+                path + " " + d.title.toStdString() + ": " +
+                    d.plainMinimum.toStdString() + " / " +
+                    d.currentValuePlain.toStdString() + " / " +
+                    d.plainMaximum.toStdString());
+        };
+        const auto number = [](double value) { return juce::String(value); };
+        reads(1, "Off", "Off", "220");
+        reads(2, minus_infinity, "-27.0 dB", "6.0 dB");
+        reads(3, "Slow", "50.0", "Fast");
+        reads(4, number(0.0), number(250.0), number(1000.0));
+        reads(5, number(0.0), number(5.0), number(10.0));
+        reads(6, number(20.0), number(60.0), number(100.0));
+        reads(7, {}, {}, {});
+
+        // Words at the ends do not disturb the numeric taper probe.
+        PT_REQUIRE_DETAIL(all[2].taper == TaperType::Log, path);
+        PT_REQUIRE_DETAIL(all[3].taper == TaperType::Log, path);
+        PT_REQUIRE_DETAIL(all[4].taper == TaperType::Linear, path);
+
+        // Text costs no number, the probe's numbers are not fetched again, and
+        // a refusal is final: one probe call and one per value.
+        PT_REQUIRE_DETAIL(controller.parameter_number_calls.load() ==
+                              3 + 4 + 4 + 3 + 3,
+                          path);
+        for (const int id : {4, 5, 6, 7}) {
+            PT_REQUIRE_DETAIL(asked[static_cast<std::size_t>(id)] == 1 + 3, path);
+        }
+        controller.parameter_number_calls = 0;
+        asked = {};
+    };
+
+    auto synchronous = patchtray::discoverParameterCatalog(raw);
+    PT_REQUIRE(controller.parameter_string_calls.load() == 0);
+    PT_REQUIRE(patchtray::hydrateParameterDescriptors(raw, synchronous, ids) == ids);
+    verify(synchronous, "synchronous");
+
+    DetailPipeline pipeline;
+    verify(pipeline.run(plugin, ids).descriptors, "sliced");
+}
+
+void test_first_metadata_after_a_restore_reads_off() {
+    using namespace patchtray::vst3_param_flags;
+    FakeCatalogController controller;
+    controller.add_parameter(
+        {1, kCanAutomate, 0, 1, "Low cut", "Low cut", "Hz"});
+    controller.text_for = [](std::uint32_t, double value) {
+        return std::optional<juce::String>(
+            value <= 0.0 ? juce::String("Off")
+                         : juce::String(juce::roundToInt(20.0 + 200.0 * value)));
+    };
+    controller.number_for = [](std::uint32_t, double value) {
+        return value <= 0.0 ? 0.0 : 20.0 + 200.0 * value;
+    };
+    FakeComponent component(controller);
+    FakeVST3Client client(component);
+    TestPlugin* raw = nullptr;
+    const auto plugin = make_vst3_handle(client, raw);
+    auto* const low_cut = raw->add_test_parameter(1, 0.3f);
+    raw->on_set_state = [&](TestPlugin&) { low_cut->setValue(0.0f); };
+    const std::uint8_t saved{1};
+    raw->setStateInformation(&saved, 1);
+
+    // Nothing changes after the restore, so no live value will correct this.
+    DetailPipeline pipeline;
+    const auto metadata = pipeline.run(plugin, {1}).metadata;
+    const auto* const patches = metadata["patches"].getArray();
+    PT_REQUIRE(patches != nullptr && patches->size() == 1);
+    const auto& patch = patches->getReference(0);
+    PT_REQUIRE(static_cast<double>(patch["valueSeed"]["normalized"]) == 0.0);
+    PT_REQUIRE(patch["valueSeed"]["plain"].toString() == "Off");
+    PT_REQUIRE(patch["plainMinimum"].toString() == "Off");
+    PT_REQUIRE(patch["plainMaximum"].toString() == "220");
+}
+
+void test_slow_parameter_text_and_its_stand_in_take_separate_turns() {
+    using namespace patchtray::vst3_param_flags;
+    DetailPipeline pipeline;
+    FakeCatalogController controller;
+    controller.add_parameter({1, kCanAutomate, 0, 1, "Rate", "Rate", "Hz"});
+    // The scheduler posts once for each turn, so the count identifies it.
+    std::vector<std::uint64_t> turns;
+    const auto stall = [&] {
+        turns.push_back(pipeline.scheduler->posted_callbacks_for_test());
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(patchtray::kDiscoverySliceBudgetMs + 1));
+    };
+    controller.text_for = [&](std::uint32_t,
+                              double) -> std::optional<juce::String> {
+        stall();
+        return std::nullopt;
+    };
+    controller.number_for = [&](std::uint32_t, double value) {
+        stall();
+        return value;
+    };
+    FakeComponent component(controller);
+    FakeVST3Client client(component);
+    TestPlugin* raw = nullptr;
+    const auto plugin = make_vst3_handle(client, raw);
+    raw->add_test_parameter(1, 0.5f);
+
+    const auto descriptors = pipeline.run(plugin, {1}).descriptors;
+    PT_REQUIRE(descriptors[0].currentValuePlain == juce::String(0.5));
+    // One refused probe call, even though its slice ended there, then a refusal
+    // and a number for each of the three.
+    PT_REQUIRE(turns.size() == 1 + 3 * 2);
+    PT_REQUIRE(std::adjacent_find(turns.begin(), turns.end()) == turns.end());
 }
 
 void test_33_cached_catalog_and_hydrate_request_parser() {
@@ -6482,6 +6750,8 @@ void test_44_superseded_postpublication_cleanup_skips_reused_handles() {
     // The first apply changes the MIDI route on the reused plug-in and removes
     // the other plug-in, so both old handles are queued for post-publication
     // reset. A newer publication below keeps the first exact handle live.
+    // Both are live edits; the nested synchronous apply reads this flag.
+    impl.preserve_existing_plugin_instances_for_apply = true;
     const auto graph_with_reused_handle = [] {
         return std::string{R"({"schema_version":3,"nodes":[{"id":"midi-new","type":"midi_input","midi_binding":{"identifier":"missing-new-midi","name":"Missing New MIDI","protocol":"midi1"}},{"id":"plugin-reused","type":"plugin","path":"test://reused-midi","num_inputs":2,"num_outputs":2}],"connections":[{"kind":"midi","source":"midi-new","target":"plugin-reused"}]})"};
     };
@@ -6524,7 +6794,7 @@ void test_44_superseded_postpublication_cleanup_skips_reused_handles() {
 
     std::optional<patchtray::GraphApplyOutcome> outcome;
     impl.set_graph_async(
-        graph_with_reused_handle(), kUnlimitedPlugins, 91, false,
+        graph_with_reused_handle(), kUnlimitedPlugins, 91, true,
         transaction, [&](patchtray::GraphApplyOutcome result) {
             outcome.emplace(std::move(result));
         });
@@ -6541,10 +6811,1125 @@ void test_44_superseded_postpublication_cleanup_skips_reused_handles() {
     impl.graph_build_stage_for_test = {};
 }
 
+// Applies a graph through the continuation the application uses.
+patchtray::GraphApplyOutcome apply_graph_async(AudioEngine::Impl& impl,
+                                               const std::string& json,
+                                               bool preserve_plugin_instances) {
+    std::optional<patchtray::GraphApplyOutcome> outcome;
+    impl.set_graph_async(
+        json, kUnlimitedPlugins,
+        impl.session_generation.load(std::memory_order_acquire),
+        preserve_plugin_instances, nullptr,
+        [&](patchtray::GraphApplyOutcome result) {
+            outcome.emplace(std::move(result));
+        });
+    PT_REQUIRE(pump_messages_until([&] { return outcome.has_value(); }, 5000ms));
+    return std::move(*outcome);
+}
+
+enum class SavedState { absent, empty, blob };
+
+// The same node id and path every time; only the saved state differs.
+std::string plugin_document(SavedState state, bool bypassed = false) {
+    std::string json =
+        R"({"nodes":[{"id":"p","type":"plugin","path":"fake://document","num_inputs":2,"num_outputs":2)";
+    if (bypassed) json += R"(,"bypassed":true)";
+    if (state == SavedState::empty) json += R"(,"state":"")";
+    if (state == SavedState::blob) json += R"(,"state":"AQID")";
+    return json + R"(}],"connections":[]})";
+}
+
+void test_document_replacement_starts_fresh_and_live_edits_keep_instances() {
+    const std::vector<std::uint8_t> saved{1, 2, 3};
+    const std::vector<std::uint8_t> edited{9, 8, 7, 6};
+    const auto hosted = [](const PluginHandle& handle) -> TestPlugin& {
+        return static_cast<TestPlugin&>(*handle->instance);
+    };
+
+    // The continuation and the synchronous compiler each decide on reuse.
+    for (const bool async : {true, false}) {
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+        auto& impl = *engine.impl_;
+        auto format = std::make_unique<TestPluginFormat>();
+        auto* format_raw = format.get();
+        impl.plugin_format_manager.addFormat(std::move(format));
+        impl.session_generation.store(41, std::memory_order_release);
+
+        const auto apply = [&](const std::string& json, bool preserve) {
+            if (async) {
+                const auto outcome = apply_graph_async(impl, json, preserve);
+                PT_REQUIRE_DETAIL(outcome.succeeded, outcome.error_message);
+            } else {
+                impl.preserve_existing_plugin_instances_for_apply = preserve;
+                impl.set_graph(json, kUnlimitedPlugins);
+                PT_REQUIRE_DETAIL(impl.last_graph_apply_succeeded,
+                                  impl.last_graph_error_message);
+            }
+            PluginHandle handle = impl.plugin_cache.at("p").plugin;
+            PT_REQUIRE(impl.active_graph->plugin_handles.at(0) == handle);
+            PT_REQUIRE(impl.active_graph->nodes.at(0).plugin ==
+                       handle->instance.get());
+            return handle;
+        };
+
+        auto live = apply(plugin_document(SavedState::blob), false);
+        PT_REQUIRE(hosted(live).state == saved);
+
+        for (const auto state :
+             {SavedState::absent, SavedState::empty, SavedState::blob}) {
+            // Settings the user changed since the document was last saved.
+            hosted(live).state = edited;
+            const int restores = hosted(live).set_state_calls.load();
+            const auto created = format_raw->created.size();
+
+            // A live edit keeps them, even if it carries an older saved state.
+            PT_REQUIRE(apply(plugin_document(state), true) == live);
+            PT_REQUIRE(format_raw->created.size() == created);
+            PT_REQUIRE(hosted(live).set_state_calls.load() == restores);
+            PT_REQUIRE(hosted(live).state == edited);
+
+            // Opening a document gives its saved state or factory defaults,
+            // never the settings of the instance that happened to be running.
+            const bool has_blob = state == SavedState::blob;
+            const auto opened = apply(plugin_document(state), false);
+            PT_REQUIRE(opened != live);
+            PT_REQUIRE(format_raw->created.size() == created + 1);
+            PT_REQUIRE(hosted(opened).state ==
+                       (has_blob ? saved : std::vector<std::uint8_t>{}));
+            PT_REQUIRE(hosted(opened).set_state_calls.load() ==
+                       (has_blob ? 1 : 0));
+            PT_REQUIRE(hosted(opened).prepare_calls.load() ==
+                       (has_blob ? 2 : 1));
+            PT_REQUIRE(!hosted(opened).isSuspended());
+
+            // The outgoing instance is replaced, not rewritten.
+            PT_REQUIRE(hosted(live).set_state_calls.load() == restores);
+            PT_REQUIRE(hosted(live).state == edited);
+            live = opened;
+        }
+
+        // Bypassing is a live edit. Re-enabling clears the stale tail once.
+        hosted(live).state = edited;
+        const int resets = hosted(live).reset_calls.load();
+        PT_REQUIRE(apply(plugin_document(SavedState::absent, true), true) == live);
+        PT_REQUIRE(hosted(live).reset_calls.load() == resets);
+        PT_REQUIRE(apply(plugin_document(SavedState::absent), true) == live);
+        PT_REQUIRE(hosted(live).reset_calls.load() == resets + 1);
+        PT_REQUIRE(hosted(live).state == edited);
+    }
+}
+
+void test_failed_document_replacement_keeps_the_live_instance() {
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+    auto& impl = *engine.impl_;
+    auto format = std::make_unique<TestPluginFormat>();
+    auto* format_raw = format.get();
+    impl.plugin_format_manager.addFormat(std::move(format));
+    impl.session_generation.store(41, std::memory_order_release);
+
+    PT_REQUIRE(apply_graph_async(
+                   impl, plugin_document(SavedState::blob), false).succeeded);
+    const auto live = impl.plugin_cache.at("p").plugin;
+    auto& plugin = static_cast<TestPlugin&>(*live->instance);
+    const std::vector<std::uint8_t> edited{9, 8, 7, 6};
+    plugin.state = edited;
+    const int resets = plugin.reset_calls.load();
+    auto* const original_graph = impl.active_graph.get();
+
+    // "p" gets its fresh instance before "q" turns out to be missing.
+    const auto outcome = apply_graph_async(impl, R"({"nodes":[
+        {"id":"p","type":"plugin","path":"fake://document","num_inputs":2,"num_outputs":2},
+        {"id":"q","type":"plugin","path":"missing://document","num_inputs":2,"num_outputs":2}
+        ],"connections":[]})", false);
+    PT_REQUIRE(!outcome.succeeded);
+    PT_REQUIRE_DETAIL(outcome.error_message.find("plugin node failed: q") !=
+                          std::string::npos,
+                      outcome.error_message);
+    PT_REQUIRE(format_raw->created.size() == 2);
+
+    PT_REQUIRE(impl.active_graph.get() == original_graph);
+    PT_REQUIRE(impl.plugin_cache.size() == 1);
+    PT_REQUIRE(impl.plugin_cache.at("p").plugin == live);
+    PT_REQUIRE(plugin.state == edited);
+    PT_REQUIRE(plugin.set_state_calls.load() == 1);
+    PT_REQUIRE(plugin.reset_calls.load() == resets);
+    PT_REQUIRE(!plugin.isSuspended());
+}
+
+// The node belongs to `document`, which must outlive it.
+juce::DynamicObject& graph_node(const juce::var& document, const char* id) {
+    if (const auto* nodes = document["nodes"].getArray()) {
+        for (const auto& node : *nodes) {
+            if (node["id"].toString() == id) return *node.getDynamicObject();
+        }
+    }
+    fail("the document contains the node", __FILE__, __LINE__, id);
+}
+
+// What a preset save receives from the engine.
+std::string capture_graph(AudioEngine& engine) {
+    (void) drain_events(engine);
+    engine.impl_->get_graph();
+    for (const auto& event : drain_events(engine)) {
+        if (event.kind != patchtray::EVENT_GRAPH_STATE) continue;
+        PT_REQUIRE_DETAIL(event.code == 0, event.message);
+        return event.message;
+    }
+    fail("get_graph publishes the serialized graph", __FILE__, __LINE__);
+}
+
+// Stands in for a device thread: calls the real callback until destroyed.
+class CallbackPump final {
+public:
+    explicit CallbackPump(patchtray::AudioEngineCallback& callback)
+        : thread_([this, &callback] {
+              std::array<std::array<float, 64>, 2> input{};
+              std::array<std::array<float, 64>, 2> output{};
+              const float* inputs[] = {input[0].data(), input[1].data()};
+              float* outputs[] = {output[0].data(), output[1].data()};
+              const juce::AudioIODeviceCallbackContext context{};
+              while (running_.load(std::memory_order_acquire)) {
+                  callback.audioDeviceIOCallbackWithContext(
+                      inputs, 2, outputs, 2, 64, context);
+                  std::this_thread::sleep_for(1ms);
+              }
+          }) {}
+    ~CallbackPump() {
+        running_.store(false, std::memory_order_release);
+        thread_.join();
+    }
+    CallbackPump(const CallbackPump&) = delete;
+    CallbackPump& operator=(const CallbackPump&) = delete;
+
+private:
+    std::atomic<bool> running_{true};
+    std::thread thread_;
+};
+
+// A live session for the lifetime of the object, without a device.
+class LiveAudio final {
+public:
+    explicit LiveAudio(AudioEngine::Impl& impl) : impl_(impl) {
+        impl_.audio_callback_registered.store(true, std::memory_order_release);
+        impl_.audio_callback.set_session_ready(true);
+        pump_.emplace(impl_.audio_callback);
+    }
+    ~LiveAudio() {
+        pump_.reset();
+        impl_.audio_callback.set_session_ready(false);
+        impl_.audio_callback_registered.store(false, std::memory_order_release);
+    }
+    LiveAudio(const LiveAudio&) = delete;
+    LiveAudio& operator=(const LiveAudio&) = delete;
+
+private:
+    AudioEngine::Impl& impl_;
+    std::optional<CallbackPump> pump_;
+};
+
+void test_capture_delivers_queued_parameters_without_racing_the_callback() {
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+    auto& impl = *engine.impl_;
+    impl.plugin_format_manager.addFormat(std::make_unique<TestPluginFormat>());
+    impl.set_graph(R"({"nodes":[
+        {"id":"live","type":"plugin","path":"fake://live","num_inputs":2,"num_outputs":2},
+        {"id":"bypassed","type":"plugin","path":"fake://bypassed","num_inputs":2,"num_outputs":2,"bypassed":true},
+        {"id":"muted","type":"plugin","path":"fake://muted","num_inputs":2,"num_outputs":2,"muted":true},
+        {"id":"failed","type":"plugin","path":"fake://failed","num_inputs":2,"num_outputs":2}
+        ],"connections":[]})", kUnlimitedPlugins);
+    PT_REQUIRE_DETAIL(impl.last_graph_apply_succeeded,
+                      impl.last_graph_error_message);
+    const auto hosted = [&](const char* id) -> TestPlugin& {
+        return static_cast<TestPlugin&>(
+            *impl.plugin_cache.at(id).plugin->instance);
+    };
+    auto& live = hosted("live");
+    auto& bypassed = hosted("bypassed");
+    auto& muted = hosted("muted");
+    auto& failed = hosted("failed");
+    impl.active_graph->nodes.at(impl.active_graph->node_index.at("failed"))
+        .failed.store(true, std::memory_order_release);
+
+    const auto change_all = [&](int value) {
+        for (auto* plugin : {&live, &bypassed, &muted, &failed}) {
+            plugin->queued_change.store(value);
+        }
+    };
+    const auto saved = [](const juce::var& document, const char* id, int value) {
+        const auto byte = static_cast<std::uint8_t>(value);
+        return graph_node(document, id).getProperty("state").toString() ==
+               juce::Base64::toBase64(&byte, 1);
+    };
+    const auto capture = [&] {
+        return juce::JSON::parse(juce::String(capture_graph(engine)));
+    };
+
+    // Audio is stopped, so nothing else will ever process these plug-ins.
+    change_all(1);
+    auto document = capture();
+    PT_REQUIRE(saved(document, "live", 1));
+    PT_REQUIRE(saved(document, "bypassed", 1));
+    PT_REQUIRE(saved(document, "muted", 1));
+    // No audio was rendered, and a failed plug-in was not entered again.
+    PT_REQUIRE(live.process_calls.load() == 1 && live.empty_blocks.load() == 1);
+    PT_REQUIRE(failed.process_calls.load() == 0);
+
+    // While audio runs, the callback delivers to the live plug-in itself. Only
+    // the plug-ins it skips are processed here.
+    impl.audio_callback_registered.store(true, std::memory_order_release);
+    impl.audio_callback.set_session_ready(true);
+    {
+        const CallbackPump pump{impl.audio_callback};
+        for (int value = 2; value < 12; ++value) {
+            change_all(value);
+            document = capture();
+            PT_REQUIRE(saved(document, "live", value));
+            PT_REQUIRE(saved(document, "bypassed", value));
+            PT_REQUIRE(saved(document, "muted", value));
+        }
+        PT_REQUIRE(live.empty_blocks.load() == 1);
+        PT_REQUIRE(bypassed.process_calls.load() ==
+                   bypassed.empty_blocks.load());
+
+        // The same plug-in once the bypass control takes it off the callback.
+        impl.set_node_runtime_control(
+            R"({"node_id":"live","action":"bypass","value":true})");
+        change_all(12);
+        PT_REQUIRE(saved(capture(), "live", 12));
+        PT_REQUIRE(live.empty_blocks.load() == 2);
+        impl.set_node_runtime_control(
+            R"({"node_id":"live","action":"bypass","value":false})");
+
+        // A muted session keeps calling back but processes nothing.
+        impl.audio_callback.set_session_ready(false);
+        change_all(13);
+        PT_REQUIRE(saved(capture(), "live", 13));
+        PT_REQUIRE(live.empty_blocks.load() == 3);
+        impl.audio_callback.set_session_ready(true);
+    }
+
+    // A stalled stream may resume at any moment, so its live plug-in is left
+    // alone. Capture still succeeds with the last state that was delivered.
+    const int live_calls = live.process_calls.load();
+    change_all(14);
+    document = capture();
+    PT_REQUIRE(!saved(document, "live", 14));
+    PT_REQUIRE(live.process_calls.load() == live_calls);
+    PT_REQUIRE(saved(document, "bypassed", 14));
+
+    // A callback stuck inside the graph might have started before the bypass.
+    live.enable_process_gate();
+    const int bypassed_calls = bypassed.process_calls.load();
+    {
+        const CallbackPump pump{impl.audio_callback};
+        const bool entered = live.wait_for_process_gate();
+        bypassed.queued_change.store(15);
+        document = capture();
+        const int calls = bypassed.process_calls.load();
+        live.release_process_gate();
+        PT_REQUIRE(entered);
+        PT_REQUIRE(calls == bypassed_calls);
+    }
+    PT_REQUIRE(saved(capture(), "bypassed", 15));
+
+    impl.audio_callback.set_session_ready(false);
+    impl.audio_callback_registered.store(false, std::memory_order_release);
+}
+
+void test_reload_delivers_queued_parameters_but_never_reenters_a_faulted_plugin() {
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+    auto& impl = *engine.impl_;
+    impl.plugin_format_manager.addFormat(std::make_unique<TestPluginFormat>());
+    impl.set_graph(R"({"nodes":[
+        {"id":"live","type":"plugin","path":"fake://live","num_inputs":2,"num_outputs":2},
+        {"id":"bypassed","type":"plugin","path":"fake://bypassed","num_inputs":2,"num_outputs":2,"bypassed":true}
+        ],"connections":[]})", kUnlimitedPlugins);
+    PT_REQUIRE_DETAIL(impl.last_graph_apply_succeeded,
+                      impl.last_graph_error_message);
+    const auto index = [&](const char* id) {
+        return impl.active_graph->node_index.at(id);
+    };
+    const auto failed = [&](const char* id) -> std::atomic<bool>& {
+        return impl.active_graph->nodes.at(index(id)).failed;
+    };
+    const auto hosted = [&](const char* id) {
+        return impl.active_graph->plugin_handles.at(index(id));
+    };
+    const auto test_plugin = [](const PluginHandle& handle) -> TestPlugin& {
+        return static_cast<TestPlugin&>(*handle->instance);
+    };
+    using State = std::vector<std::uint8_t>;
+    // Reloads right after a change and returns the state that came across.
+    const auto reload = [&](const char* id, int change) -> State {
+        const auto previous = hosted(id);
+        test_plugin(previous).queued_change.store(change);
+        (void) drain_events(engine);
+        impl.reload_plugin(id, true);
+        PT_REQUIRE(contains_event(drain_events(engine), patchtray::EVENT_ACK,
+                                  std::string{"plugin reloaded: "} + id));
+        PT_REQUIRE(hosted(id) != previous);
+        PT_REQUIRE(!failed(id).load());
+        return test_plugin(hosted(id)).state;
+    };
+
+    // Stopped: only the plug-in being reloaded is processed.
+    auto original = hosted("live");
+    PT_REQUIRE(reload("live", 1) == State{1});
+    PT_REQUIRE(test_plugin(original).process_calls.load() == 1);
+    PT_REQUIRE(test_plugin(original).empty_blocks.load() == 1);
+    PT_REQUIRE(test_plugin(hosted("bypassed")).process_calls.load() == 0);
+
+    // Running: the callback delivers to the live plug-in, and only the one it
+    // skips is processed by the reload.
+    {
+        const LiveAudio audio{impl};
+        original = hosted("live");
+        PT_REQUIRE(reload("live", 2) == State{2});
+        PT_REQUIRE(test_plugin(original).empty_blocks.load() == 0);
+        original = hosted("bypassed");
+        PT_REQUIRE(reload("bypassed", 3) == State{3});
+        PT_REQUIRE(test_plugin(original).process_calls.load() == 1);
+        PT_REQUIRE(test_plugin(original).empty_blocks.load() == 1);
+    }
+
+    // A plug-in that faulted earlier recovers from its last good state.
+    original = hosted("live");
+    failed("live").store(true);
+    const int calls = test_plugin(original).process_calls.load();
+    PT_REQUIRE(reload("live", 4) == State{2});
+    PT_REQUIRE(test_plugin(original).process_calls.load() == calls);
+
+    // One that faults during a save is bypassed like any other, not retried.
+    original = hosted("bypassed");
+    test_plugin(original).throw_in_process.store(true);
+    for (int save = 0; save < 2; ++save) {
+        (void) capture_graph(engine);
+        PT_REQUIRE(failed("bypassed").load());
+        PT_REQUIRE(test_plugin(original).process_calls.load() == 1);
+    }
+    PT_REQUIRE(reload("bypassed", 5) == State{3});
+    PT_REQUIRE(test_plugin(original).process_calls.load() == 1);
+
+    // A rejected reload puts the slot back as it was: running or faulted.
+    impl.active_graph->incoming_midi_routes.at(index("live")).emplace_back();
+    for (const bool faulted : {false, true}) {
+        original = hosted("live");
+        failed("live").store(faulted);
+        (void) drain_events(engine);
+        impl.reload_plugin("live", true);
+        PT_REQUIRE(contains_event(drain_events(engine), patchtray::EVENT_ERROR,
+                                  "[MIDI-03]"));
+        PT_REQUIRE(hosted("live") == original);
+        PT_REQUIRE(failed("live").load() == faulted);
+    }
+    impl.active_graph->incoming_midi_routes.at(index("live")).clear();
+}
+
+// The standalone state export, as the event carries it.
+std::string export_plugin_state(AudioEngine& engine) {
+    (void) drain_events(engine);
+    engine.impl_->get_plugin_state();
+    for (const auto& event : drain_events(engine)) {
+        if (event.kind != patchtray::EVENT_PLUGIN_STATE) continue;
+        PT_REQUIRE_DETAIL(event.code == 0, event.message);
+        return event.message;
+    }
+    fail("get_plugin_state publishes the state", __FILE__, __LINE__);
+}
+
+void test_standalone_export_waits_for_the_callback_and_never_processes() {
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+    auto& impl = *engine.impl_;
+    TestPlugin* plugin = nullptr;
+    impl.active_plugin = make_plugin_handle("test://standalone", plugin);
+    impl.active_plugin_path = "test://standalone";
+    impl.audio_callback.set_active_plugin(plugin);
+    const auto exports = [&](int value) {
+        const auto byte = static_cast<std::uint8_t>(value);
+        return export_plugin_state(engine) ==
+               juce::Base64::toBase64(&byte, 1).toStdString();
+    };
+
+    {
+        const LiveAudio audio{impl};
+        for (int value = 1; value < 11; ++value) {
+            plugin->queued_change.store(value);
+            PT_REQUIRE(exports(value));
+        }
+    }
+    // Only the callback knows whether this plug-in has faulted, so a stopped
+    // one is exported as it is.
+    const int calls = plugin->process_calls.load();
+    plugin->queued_change.store(11);
+    PT_REQUIRE(exports(10));
+    PT_REQUIRE(plugin->process_calls.load() == calls);
+    PT_REQUIRE(plugin->empty_blocks.load() == 0);
+
+    // After a fault the callback drops the plug-in, and the export still works.
+    plugin->throw_in_process.store(true);
+    {
+        const LiveAudio audio{impl};
+        PT_REQUIRE(exports(10));
+        PT_REQUIRE(exports(10));
+    }
+    PT_REQUIRE(plugin->process_calls.load() == calls + 1);
+    impl.audio_callback.set_active_plugin(nullptr);
+}
+
+// The opt-in tests below host the real VST3 built from testing/rune-vst3. The
+// file must carry the fixture's name and strings before anything loads it, so
+// the variable cannot point the suite at an installed plug-in.
+juce::File require_gain_fixture() {
+    const auto path = juce::SystemStats::getEnvironmentVariable(
+        "PATCHTRAY_TEST_GAIN_VST3", {});
+    if (path.isEmpty()) {
+        throw TestSkipped("PATCHTRAY_TEST_GAIN_VST3 is not set; see "
+                          "testing/rune-vst3/engine-roundtrip.md");
+    }
+    const auto detail = path.toStdString();
+    PT_REQUIRE_DETAIL(juce::File::isAbsolutePath(path), detail);
+    const juce::File file{path};
+    PT_REQUIRE_DETAIL(file.getFileName() == "PatchTrayTestGain.vst3", detail);
+    PT_REQUIRE_DETAIL(file.existsAsFile(), detail);
+    PT_REQUIRE_DETAIL(file.getSize() < 4 * 1024 * 1024, detail);
+    juce::MemoryBlock image;
+    PT_REQUIRE_DETAIL(file.loadFileAsData(image), detail);
+    const std::string_view bytes{static_cast<const char*>(image.getData()),
+                                 image.getSize()};
+    PT_REQUIRE_DETAIL(bytes.find("PatchTray Test Gain") != bytes.npos, detail);
+    PT_REQUIRE_DETAIL(bytes.find("PatchTray Tests") != bytes.npos, detail);
+    return file;
+}
+
+std::string gain_document(const juce::File& fixture,
+                          const std::string& extra_fields = {}) {
+    return R"({"schema_version":3,"nodes":[
+        {"id":"input","type":"input","num_inputs":0,"num_outputs":2,
+         "device_binding":{"mode":"stereo","channels":[0,1]}},
+        {"id":"gain","type":"plugin","num_inputs":2,"num_outputs":2,"path":)" +
+           juce::JSON::toString(juce::var(fixture.getFullPathName()))
+               .toStdString() +
+           extra_fields + R"(},
+        {"id":"output","type":"output","num_inputs":2,"num_outputs":0,
+         "device_binding":{"mode":"stereo","channels":[0,1]}}],
+        "connections":[
+          {"kind":"audio","source":"input","source_channel":0,"target":"gain","target_channel":0},
+          {"kind":"audio","source":"input","source_channel":1,"target":"gain","target_channel":1},
+          {"kind":"audio","source":"gain","source_channel":0,"target":"output","target_channel":0},
+          {"kind":"audio","source":"gain","source_channel":1,"target":"output","target_channel":1}]})";
+}
+
+// Runs the real device callback over synthetic stereo input. Samples are
+// multiples of 1/256, so every gain used here is exact in float.
+bool graph_scales_by(AudioEngine::Impl& impl, float gain) {
+    constexpr int block = 256;
+    const juce::AudioIODeviceCallbackContext context{};
+    bool exact = true;
+    impl.audio_callback.set_session_ready(true);
+    for (const int samples : {block, block, 88}) {
+        std::array<std::array<float, block>, 2> input{};
+        std::array<std::array<float, block>, 2> output{};
+        for (int channel = 0; channel < 2; ++channel) {
+            for (int i = 0; i < samples; ++i) {
+                input[channel][i] =
+                    static_cast<float>((i * 37 + channel * 101) % 255 - 127) /
+                    256.0f;
+            }
+            output[channel].fill(7.0f);
+        }
+        const float* inputs[] = {input[0].data(), input[1].data()};
+        float* outputs[] = {output[0].data(), output[1].data()};
+        impl.audio_callback.audioDeviceIOCallbackWithContext(
+            inputs, 2, outputs, 2, samples, context);
+        for (int channel = 0; channel < 2; ++channel) {
+            for (int i = 0; i < samples; ++i) {
+                exact = exact &&
+                        output[channel][i] == input[channel][i] * gain;
+            }
+        }
+    }
+    impl.audio_callback.set_session_ready(false);
+    return exact;
+}
+
+// Hosts the fixture at the format of a 48 kHz, 256-sample stereo device,
+// without opening one.
+struct GainHarness {
+    const juce::File fixture = require_gain_fixture();
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+    AudioEngine::Impl& impl = *engine.impl_;
+
+    GainHarness() {
+        impl.session_generation.store(41, std::memory_order_release);
+        patchtray::DeviceIoLayout layout;
+        layout.generation = 1;
+        layout.active_input_channels = {0, 1};
+        layout.active_output_channels = {0, 1};
+        layout.input_absolute_to_callback_slot = {0, 1};
+        layout.output_absolute_to_callback_slot = {0, 1};
+        impl.current_device_layout = layout;
+        impl.audio_callback.set_device_layout(layout);
+        impl.audio_callback.sample_rate_.store(48'000.0,
+                                               std::memory_order_release);
+        impl.audio_callback.buffer_size_.store(256, std::memory_order_release);
+    }
+
+    PluginHandle apply(const std::string& document, bool preserve) {
+        const auto outcome = apply_graph_async(impl, document, preserve);
+        PT_REQUIRE_DETAIL(outcome.succeeded, outcome.error_message);
+        return impl.plugin_cache.at("gain").plugin;
+    }
+    void set_gain(const std::string& normalized) {
+        (void) drain_events(engine);
+        impl.set_param(R"({"node_id":"gain","param_id":1,"value_norm":)" +
+                       normalized + "}");
+        PT_REQUIRE(contains_event(drain_events(engine), patchtray::EVENT_ACK,
+                                  "set_param applied"));
+    }
+    void set_bypass(bool bypassed) {
+        impl.set_node_runtime_control(
+            std::string{R"({"node_id":"gain","action":"bypass","value":)"} +
+            (bypassed ? "true}" : "false}"));
+    }
+    bool scales_by(float gain) { return graph_scales_by(impl, gain); }
+};
+
+void test_fixture_vst3_audio_state_and_bypass_round_trip() {
+    GainHarness host;
+    const auto& fixture = host.fixture;
+
+    // A new document starts at the plug-in's own default, unity.
+    const auto original = host.apply(gain_document(fixture), false);
+    PT_REQUIRE(original->description.has_value());
+    PT_REQUIRE(original->description->name == "PatchTray Test Gain");
+    PT_REQUIRE(original->description->pluginFormatName == "VST3");
+    PT_REQUIRE(host.scales_by(1.0f));
+
+    host.set_gain("0.75");
+    PT_REQUIRE(host.scales_by(1.5f));
+    const auto saved = capture_graph(host.engine);
+    const auto saved_document = juce::JSON::parse(juce::String(saved));
+    const auto saved_state =
+        graph_node(saved_document, "gain").getProperty("state").toString();
+    PT_REQUIRE(saved_state.isNotEmpty());
+
+    // Move off the saved value, so only a real restore can bring it back. The
+    // same document applied as a live edit must leave the new value alone.
+    host.set_gain("0.125");
+    PT_REQUIRE(host.scales_by(0.25f));
+    PT_REQUIRE(host.apply(saved, true) == original);
+    PT_REQUIRE(host.scales_by(0.25f));
+
+    const auto restored = host.apply(saved, false);
+    PT_REQUIRE(restored != original);
+    PT_REQUIRE(host.scales_by(1.5f));
+
+    // Bypass passes the input through without losing the setting behind it.
+    graph_node(saved_document, "gain").setProperty("bypassed", true);
+    PT_REQUIRE(host.apply(patchtray::json_to_string(saved_document), true) ==
+               restored);
+    PT_REQUIRE(host.scales_by(1.0f));
+    const auto bypassed = capture_graph(host.engine);
+    const auto bypassed_document = juce::JSON::parse(juce::String(bypassed));
+    PT_REQUIRE(static_cast<bool>(
+        graph_node(bypassed_document, "gain").getProperty("bypassed")));
+    PT_REQUIRE(graph_node(bypassed_document, "gain").getProperty("state").toString() ==
+               saved_state);
+
+    // Both survive reopening, and re-enabling brings the gain back.
+    const auto reopened = host.apply(bypassed, false);
+    PT_REQUIRE(reopened != restored);
+    PT_REQUIRE(host.scales_by(1.0f));
+    PT_REQUIRE(host.apply(saved, true) == reopened);
+    PT_REQUIRE(host.scales_by(1.5f));
+
+    // The bypass control toggles the running graph without another apply.
+    host.set_bypass(true);
+    PT_REQUIRE(host.scales_by(1.0f));
+    host.set_bypass(false);
+    PT_REQUIRE(host.scales_by(1.5f));
+
+    // A document without saved state must not inherit the 1.5x still running.
+    for (const std::string state_field : {"", R"(,"state":"")"}) {
+        host.set_gain("0.75");
+        PT_REQUIRE(host.scales_by(1.5f));
+        const auto previous = host.impl.plugin_cache.at("gain").plugin;
+        PT_REQUIRE(host.apply(gain_document(fixture, state_field), false) !=
+                   previous);
+        PT_REQUIRE(host.scales_by(1.0f));
+    }
+}
+
+void test_fixture_vst3_capture_includes_changes_not_yet_processed() {
+    GainHarness host;
+    (void) host.apply(gain_document(host.fixture), false);
+    PT_REQUIRE(host.scales_by(1.0f));
+
+    // Bypassed: the callback runs, but never reaches the plug-in.
+    host.set_bypass(true);
+    host.set_gain("0.75");
+    PT_REQUIRE(host.scales_by(1.0f));
+    auto saved = capture_graph(host.engine);
+    PT_REQUIRE(host.scales_by(1.0f));
+    host.set_bypass(false);
+    PT_REQUIRE(host.scales_by(1.5f));
+
+    (void) host.apply(saved, false);
+    PT_REQUIRE(host.scales_by(1.0f));
+    host.set_bypass(false);
+    PT_REQUIRE(host.scales_by(1.5f));
+
+    // Stopped: no callback runs between the edit and the save.
+    host.set_gain("0.125");
+    saved = capture_graph(host.engine);
+    (void) host.apply(saved, false);
+    PT_REQUIRE(host.scales_by(0.25f));
+
+    // Running: each save directly follows the last turn of the knob.
+    const std::array<std::pair<const char*, float>, 4> edits{{
+        {"0.75", 1.5f}, {"0.125", 0.25f}, {"1", 2.0f}, {"0.25", 0.5f}}};
+    std::vector<std::string> documents;
+    {
+        const LiveAudio audio{host.impl};
+        for (const auto& [normalized, gain] : edits) {
+            host.set_gain(normalized);
+            documents.push_back(capture_graph(host.engine));
+        }
+    }
+    for (std::size_t i = 0; i < edits.size(); ++i) {
+        (void) host.apply(documents[i], false);
+        PT_REQUIRE_DETAIL(host.scales_by(edits[i].second), edits[i].first);
+    }
+}
+
+void test_fixture_vst3_reload_keeps_changes_not_yet_processed() {
+    GainHarness host;
+    auto current = host.apply(gain_document(host.fixture), false);
+    PT_REQUIRE(host.scales_by(1.0f));
+    const auto reload = [&] {
+        (void) drain_events(host.engine);
+        host.impl.reload_plugin("gain", true);
+        PT_REQUIRE(contains_event(drain_events(host.engine),
+                                  patchtray::EVENT_ACK, "plugin reloaded: gain"));
+        const auto replacement = host.impl.plugin_cache.at("gain").plugin;
+        PT_REQUIRE(replacement != current);
+        current = replacement;
+    };
+
+    // Bypassed, and still bypassed after the reload.
+    host.set_bypass(true);
+    host.set_gain("0.75");
+    reload();
+    PT_REQUIRE(host.scales_by(1.0f));
+    host.set_bypass(false);
+    PT_REQUIRE(host.scales_by(1.5f));
+
+    // Stopped.
+    host.set_gain("0.125");
+    reload();
+    PT_REQUIRE(host.scales_by(0.25f));
+
+    // Running: each reload directly follows the change.
+    const std::array<std::pair<const char*, float>, 3> edits{{
+        {"0.75", 1.5f}, {"1", 2.0f}, {"0.25", 0.5f}}};
+    for (const auto& [normalized, gain] : edits) {
+        {
+            const LiveAudio audio{host.impl};
+            host.set_gain(normalized);
+            reload();
+        }
+        PT_REQUIRE_DETAIL(host.scales_by(gain), normalized);
+    }
+}
+
+void test_fixture_vst3_standalone_export_includes_the_last_change() {
+    GainHarness host;
+    host.impl.load_plugin(host.fixture.getFullPathName());
+    PT_REQUIRE(contains_event(drain_events(host.engine),
+                              patchtray::EVENT_PLUGIN_STATE, "Loaded"));
+    PT_REQUIRE(host.scales_by(1.0f));
+
+    // Without a graph node, only the plug-in's own editor changes parameters.
+    const auto turn_knob = [&](float normalized) {
+        for (auto* parameter :
+             host.impl.active_plugin->instance->getParameters()) {
+            if (parameter->getName(64) != "Gain") continue;
+            parameter->setValue(normalized);
+            return;
+        }
+        fail("the fixture exposes its gain", __FILE__, __LINE__);
+    };
+    const std::array<std::pair<float, float>, 3> edits{{
+        {0.75f, 1.5f}, {0.125f, 0.25f}, {1.0f, 2.0f}}};
+    std::vector<std::string> states;
+    {
+        const LiveAudio audio{host.impl};
+        for (const auto& [normalized, gain] : edits) {
+            turn_knob(normalized);
+            states.push_back(export_plugin_state(host.engine));
+        }
+    }
+    for (std::size_t i = 0; i < edits.size(); ++i) {
+        (void) drain_events(host.engine);
+        host.impl.set_plugin_state(states[i]);
+        PT_REQUIRE(contains_event(drain_events(host.engine),
+                                  patchtray::EVENT_ACK, "plugin state restored"));
+        PT_REQUIRE(host.scales_by(edits[i].second));
+    }
+}
+
+// A graph is copied before its apply is accepted and published much later. The
+// plug-in switched in between must not come back with the copied value.
+void test_a_switch_during_a_live_edit_is_kept_by_its_graph() {
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+    auto& impl = *engine.impl_;
+    impl.plugin_format_manager.addFormat(std::make_unique<TestPluginFormat>());
+    impl.session_generation.store(41, std::memory_order_release);
+
+    const auto send = [&](const char* action, bool value) {
+        impl.set_node_runtime_control(
+            std::string{R"({"node_id":"p","action":")"} + action +
+            R"(","value":)" + (value ? "true}" : "false}"));
+    };
+    // Accepts an apply, then runs `during` just before its graph goes live.
+    const auto apply = [&](const char* path, bool muted, bool preserve,
+                           std::function<void()> during = {}) {
+        impl.session_generation.fetch_add(1, std::memory_order_acq_rel);
+        impl.before_graph_publication_for_test = std::move(during);
+        const auto outcome = apply_graph_async(
+            impl,
+            std::string{R"({"nodes":[{"id":"p","type":"plugin","path":")"} +
+                path + R"(","num_inputs":2,"num_outputs":2,"muted":)" +
+                (muted ? "true" : "false") + R"(}],"connections":[]})",
+            preserve);
+        impl.before_graph_publication_for_test = {};
+        PT_REQUIRE_DETAIL(outcome.succeeded, outcome.error_message);
+    };
+    const auto live = [&](bool bypassed, bool muted) {
+        const auto& node = impl.active_graph->nodes.at(0);
+        return node.bypassed == bypassed && node.muted == muted &&
+               node.bypass_active.load() == bypassed &&
+               node.mute_active.load() == muted &&
+               !node.bypass_pending.load() && !node.mute_pending.load();
+    };
+    constexpr auto path = "fake://document";
+    apply(path, false, false);
+    PT_REQUIRE(live(false, false));
+
+    apply(path, false, true, [&] {
+        send("mute", true);
+        send("bypass", true);
+    });
+    PT_REQUIRE(live(true, true));
+
+    // An apply accepted after the switches is newer, for example an undo.
+    apply(path, false, true);
+    PT_REQUIRE(live(false, false));
+    send("mute", true);
+    PT_REQUIRE(live(false, true));
+    apply(path, false, true);
+    PT_REQUIRE(live(false, false));
+
+    // The last of several switches counts, also when it turns one off.
+    apply(path, true, true, [&] {
+        send("mute", false);
+        send("mute", true);
+        send("mute", false);
+    });
+    PT_REQUIRE(live(false, false));
+    PT_REQUIRE(impl.runtime_switches.size() == 1);
+
+    // Another document, or another plug-in on the same node, starts as saved.
+    apply(path, false, false, [&] { send("mute", true); });
+    PT_REQUIRE(live(false, false));
+    apply("fake://other", false, true, [&] { send("mute", true); });
+    PT_REQUIRE(live(false, false));
+}
+
+void test_switch_events_name_their_origin_and_order() {
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+    auto& impl = *engine.impl_;
+    impl.plugin_format_manager.addFormat(std::make_unique<TestPluginFormat>());
+    impl.session_generation.store(41, std::memory_order_release);
+    const auto outcome =
+        apply_graph_async(impl, plugin_document(SavedState::absent), false);
+    PT_REQUIRE_DETAIL(outcome.succeeded, outcome.error_message);
+    (void) drain_events(engine);
+
+    patchtray::CompiledMidiControlBinding binding;
+    binding.node_id = "p";
+    binding.action = patchtray::MidiRuntimeAction::Mute;
+    const auto press = [&](bool value) {
+        impl.dispatch_midi_runtime_control(binding, value);
+    };
+    const auto reported = [&](bool value, const char* origin,
+                              int after_request, bool during_apply) {
+        const auto events = drain_events(engine);
+        if (events.size() != 1 ||
+            events[0].kind != patchtray::EVENT_MIDI_RUNTIME_CONTROL) {
+            return false;
+        }
+        const auto event = juce::JSON::parse(juce::String(events[0].message));
+        return event["node_id"] == "p" && event["action"] == "mute" &&
+               static_cast<bool>(event["value"]) == value &&
+               event["origin"] == origin &&
+               static_cast<int>(event["after_request"]) == after_request &&
+               event["during_apply"].isBool() &&
+               static_cast<bool>(event["during_apply"]) == during_apply;
+    };
+
+    press(true);
+    PT_REQUIRE(reported(true, "midi", 0, false));
+    impl.set_node_runtime_control(
+        R"({"node_id":"p","action":"mute","value":false,"request_id":7})");
+    PT_REQUIRE(reported(false, "ui", 7, false));
+    press(true);
+    PT_REQUIRE(reported(true, "midi", 7, false));
+
+    // A request that failed was handled too, so nothing waits for it.
+    impl.set_node_runtime_control(
+        R"({"node_id":"gone","action":"mute","value":true,"request_id":8})");
+    PT_REQUIRE(contains_event(drain_events(engine), patchtray::EVENT_ERROR,
+                              "target unavailable"));
+    press(false);
+    PT_REQUIRE(reported(false, "midi", 8, false));
+
+    // The number is optional.
+    impl.set_node_runtime_control(
+        R"({"node_id":"p","action":"mute","value":true})");
+    PT_REQUIRE(reported(true, "ui", 8, false));
+
+    auto transaction =
+        std::make_shared<AudioEngine::Impl::ApplyTransaction>();
+    transaction->request_id = 900;
+    transaction->session_generation = 42;
+    impl.register_in_flight_apply(transaction);
+    // Not the apply that is in progress for the current session.
+    press(false);
+    PT_REQUIRE(reported(false, "midi", 8, false));
+    impl.session_generation.store(42, std::memory_order_release);
+    press(true);
+    PT_REQUIRE(reported(true, "midi", 8, true));
+    impl.complete_apply_once(transaction, patchtray::ApplyResult{});
+    press(false);
+    PT_REQUIRE(reported(false, "midi", 8, false));
+}
+
+// --- Plug-in faults (EVENT_PLUGIN_FAULTS) ---------------------------------
+
+// The app matches on this number.
+static_assert(patchtray::EVENT_PLUGIN_FAULTS == 31);
+
+// Two plug-ins in series, driven block by block through the real callback.
+// The engine has no control thread here, so tick() stands in for its scan.
+struct FaultHarness {
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+    AudioEngine::Impl& impl = *engine.impl_;
+    TestPluginFormat* format{};
+
+    FaultHarness() {
+        auto owned = std::make_unique<TestPluginFormat>();
+        format = owned.get();
+        impl.plugin_format_manager.addFormat(std::move(owned));
+        impl.session_generation.store(41, std::memory_order_release);
+        patchtray::DeviceIoLayout layout;
+        layout.generation = 1;
+        layout.active_input_channels = {0, 1};
+        layout.active_output_channels = {0, 1};
+        layout.input_absolute_to_callback_slot = {0, 1};
+        layout.output_absolute_to_callback_slot = {0, 1};
+        impl.current_device_layout = layout;
+        impl.audio_callback.set_device_layout(layout);
+        impl.audio_callback.sample_rate_.store(48'000.0,
+                                               std::memory_order_release);
+        impl.audio_callback.buffer_size_.store(256, std::memory_order_release);
+        apply(false);
+        plugin("a").process_gain = 1.5f;
+        plugin("b").process_gain = 0.5f;
+        PT_REQUIRE(graph_scales_by(impl, 0.75f));
+    }
+
+    void apply(bool preserve) {
+        const auto outcome = apply_graph_async(impl, R"({"nodes":[
+            {"id":"in","type":"input","num_inputs":0,"num_outputs":2,
+             "device_binding":{"mode":"stereo","channels":[0,1]}},
+            {"id":"a","type":"plugin","path":"fake://a","num_inputs":2,"num_outputs":2},
+            {"id":"b","type":"plugin","path":"fake://b","num_inputs":2,"num_outputs":2},
+            {"id":"out","type":"output","num_inputs":2,"num_outputs":0,
+             "device_binding":{"mode":"stereo","channels":[0,1]}}],
+            "connections":[
+              {"source":"in","source_channel":0,"target":"a","target_channel":0},
+              {"source":"in","source_channel":1,"target":"a","target_channel":1},
+              {"source":"a","source_channel":0,"target":"b","target_channel":0},
+              {"source":"a","source_channel":1,"target":"b","target_channel":1},
+              {"source":"b","source_channel":0,"target":"out","target_channel":0},
+              {"source":"b","source_channel":1,"target":"out","target_channel":1}]})",
+            preserve);
+        PT_REQUIRE_DETAIL(outcome.succeeded, outcome.error_message);
+    }
+    TestPlugin& plugin(const char* id) {
+        return static_cast<TestPlugin&>(
+            *impl.plugin_cache.at(id).plugin->instance);
+    }
+    bool failed(const char* id) {
+        return impl.active_graph->nodes.at(impl.active_graph->node_index.at(id))
+            .failed.load(std::memory_order_acquire);
+    }
+    // Processes blocks until the callback has seen this plug-in throw.
+    void break_plugin(const char* id) {
+        plugin(id).throw_in_process.store(true);
+        (void) graph_scales_by(impl, 1.0f);
+        PT_REQUIRE(failed(id));
+    }
+    std::string tick() {
+        impl.publish_plugin_faults();
+        return reported(drain_events(engine));
+    }
+    // The faults in the one report among these events, as "node:serial ".
+    static std::string reported(const std::vector<Event>& events) {
+        std::string result = "no report";
+        for (const auto& event : events) {
+            if (event.kind != patchtray::EVENT_PLUGIN_FAULTS) continue;
+            PT_REQUIRE(result == "no report");
+            result.clear();
+            const auto root = juce::JSON::parse(juce::String(event.message));
+            PT_REQUIRE(root.getDynamicObject() != nullptr);
+            PT_REQUIRE(root.getDynamicObject()->getProperties().size() == 1);
+            const auto* nodes = root["nodes"].getArray();
+            PT_REQUIRE(nodes != nullptr);
+            for (const auto& node : *nodes) {
+                // Nothing else: no path, plug-in name or exception text.
+                PT_REQUIRE(node.getDynamicObject() != nullptr);
+                PT_REQUIRE(
+                    node.getDynamicObject()->getProperties().size() == 2);
+                result += node["node_id"].toString().toStdString() + ':' +
+                          node["fault"].toString().toStdString() + ' ';
+            }
+        }
+        return result;
+    }
+};
+
+void test_a_plugin_that_throws_is_reported_once_and_audio_goes_on() {
+    FaultHarness host;
+    (void) drain_events(host.engine);
+    PT_REQUIRE(host.tick() == "no report");
+
+    host.break_plugin("b");
+    // The callback only raised the flag. The control thread reports it.
+    PT_REQUIRE(host.reported(drain_events(host.engine)) == "no report");
+    PT_REQUIRE(host.tick() == "b:1 ");
+    PT_REQUIRE(!host.failed("a"));
+
+    // The other plug-in still processes, and the failed one passes its input
+    // through without being entered again.
+    const int calls = host.plugin("b").process_calls.load();
+    PT_REQUIRE(graph_scales_by(host.impl, 1.5f));
+    PT_REQUIRE(host.plugin("b").process_calls.load() == calls);
+    for (int i = 0; i < 3; ++i) PT_REQUIRE(host.tick() == "no report");
+
+    // A second one keeps the first one's number.
+    host.break_plugin("a");
+    PT_REQUIRE(host.tick() == "a:2 b:1 ");
+    PT_REQUIRE(graph_scales_by(host.impl, 1.0f));
+    PT_REQUIRE(host.tick() == "no report");
+}
+
+void test_reload_reports_recovery_and_a_repeated_fault() {
+    FaultHarness host;
+    auto& impl = host.impl;
+
+    // A healthy plug-in is kept out of the callback while it is reloaded.
+    // That is not a fault, even when a scan runs in the middle.
+    bool observed = false;
+    bool parked = false;
+    std::string during = "not scanned";
+    host.format->state_observer = [&](TestPlugin&) {
+        observed = true;
+        parked = host.failed("a");
+        during = host.tick();
+    };
+    impl.reload_plugin("a", true);
+    PT_REQUIRE(observed && parked && !host.failed("a"));
+    PT_REQUIRE(during == "no report");
+    PT_REQUIRE(host.tick() == "no report");
+
+    // A failed one stays reported until its replacement is in place.
+    host.break_plugin("b");
+    PT_REQUIRE(host.tick() == "b:1 ");
+    observed = false;
+    impl.reload_plugin("b", true);
+    PT_REQUIRE(observed && during == "no report");
+    PT_REQUIRE(host.tick() == "");
+    PT_REQUIRE(host.tick() == "no report");
+
+    // The replacement failing is news, also when no scan ran in between.
+    host.break_plugin("b");
+    PT_REQUIRE(host.tick() == "b:2 ");
+    impl.reload_plugin("b", true);
+    host.break_plugin("b");
+    PT_REQUIRE(host.tick() == "b:3 ");
+
+    // A reload that could not finish leaves a slot that is really out.
+    host.format->state_observer = [](TestPlugin&) {
+        throw std::runtime_error("state fault");
+    };
+    (void) drain_events(host.engine);
+    impl.reload_plugin("a", true);
+    impl.publish_plugin_faults();
+    const auto events = drain_events(host.engine);
+    PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, "(V34)"));
+    PT_REQUIRE(host.failed("a"));
+    PT_REQUIRE(host.reported(events) == "a:4 b:3 ");
+}
+
+void test_a_new_graph_clears_the_faults_of_the_old_one_first() {
+    FaultHarness host;
+    host.break_plugin("b");
+    PT_REQUIRE(host.tick() == "b:1 ");
+
+    // The same instance is kept, and the new graph tries it again.
+    auto& broken = host.plugin("b");
+    host.apply(true);
+    PT_REQUIRE(&host.plugin("b") == &broken && !host.failed("b"));
+    const auto events = drain_events(host.engine);
+    PT_REQUIRE(host.reported(events) == "");
+    const auto position = [&](std::uint32_t kind, const std::string& text) {
+        return std::find_if(events.begin(), events.end(), [&](const Event& event) {
+            return event.kind == kind &&
+                   event.message.find(text) != std::string::npos;
+        });
+    };
+    const auto applied =
+        position(patchtray::EVENT_ACK, "graph snapshot applied");
+    PT_REQUIRE(applied != events.end());
+    PT_REQUIRE(position(patchtray::EVENT_PLUGIN_FAULTS, "nodes") < applied);
+
+    host.break_plugin("b");
+    PT_REQUIRE(host.tick() == "b:2 ");
+
+    // A graph without faults has nothing to say about them.
+    host.apply(false);
+    (void) drain_events(host.engine);
+    host.apply(true);
+    PT_REQUIRE(host.reported(drain_events(host.engine)) == "no report");
+}
+
+void test_a_fault_report_waits_for_room_in_a_full_event_queue() {
+    FaultHarness host;
+    (void) drain_events(host.engine);
+    host.break_plugin("b");
+    while (host.impl.push_event(Event{patchtray::EVENT_ACK, 0, "filler"})) {
+    }
+    PT_REQUIRE(host.tick() == "no report");
+    PT_REQUIRE(host.tick() == "b:1 ");
+    PT_REQUIRE(host.tick() == "no report");
+}
+
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 51> tests{{
+    const std::array<NamedTest, 69> tests{{
         {"01 graph-build failure preserves old graph and reusable owners",
          test_01_transactional_graph_failure},
         {"02 graph and standalone state restoration use fresh unpublished instances",
@@ -6647,6 +8032,42 @@ int patchtray_run_native_tests() {
          test_midi_control_transform_edges_and_learn_lifecycle},
         {"47 MIDI control pickup and opaque ParamID dispatch use live node values",
          test_midi_control_parameter_pickup_uses_live_closed_editor_value},
+        {"48 opening a document starts fresh while live edits keep instances",
+         test_document_replacement_starts_fresh_and_live_edits_keep_instances},
+        {"49 a document that fails to open leaves the live instance untouched",
+         test_failed_document_replacement_keeps_the_live_instance},
+        {"50 fixture VST3 audio, state, and bypass round-trip through the graph (opt-in)",
+         test_fixture_vst3_audio_state_and_bypass_round_trip},
+        {"51 capture delivers queued parameter changes without racing the callback",
+         test_capture_delivers_queued_parameters_without_racing_the_callback},
+        {"52 fixture VST3 capture includes changes not yet processed (opt-in)",
+         test_fixture_vst3_capture_includes_changes_not_yet_processed},
+        {"53 reload delivers queued parameter changes but never re-enters a faulted plug-in",
+         test_reload_delivers_queued_parameters_but_never_reenters_a_faulted_plugin},
+        {"54 standalone export waits for the callback and never processes",
+         test_standalone_export_waits_for_the_callback_and_never_processes},
+        {"55 fixture VST3 reload keeps changes not yet processed (opt-in)",
+         test_fixture_vst3_reload_keeps_changes_not_yet_processed},
+        {"56 fixture VST3 standalone export includes the last change (opt-in)",
+         test_fixture_vst3_standalone_export_includes_the_last_change},
+        {"57 parameter text is the plug-in's own, with bounded numeric stand-ins",
+         test_parameter_text_is_the_plugins_own_with_numbers_standing_in},
+        {"58 the first metadata after a restore reads Off",
+         test_first_metadata_after_a_restore_reads_off},
+        {"59 slow parameter text and its stand-in take separate turns",
+         test_slow_parameter_text_and_its_stand_in_take_separate_turns},
+        {"60 a bypass or mute switch during a live edit is kept by its graph",
+         test_a_switch_during_a_live_edit_is_kept_by_its_graph},
+        {"61 bypass and mute events name their origin and order",
+         test_switch_events_name_their_origin_and_order},
+        {"plugin faults: a plug-in that throws is reported once and audio goes on",
+         test_a_plugin_that_throws_is_reported_once_and_audio_goes_on},
+        {"plugin faults: reload reports recovery and a repeated fault",
+         test_reload_reports_recovery_and_a_repeated_fault},
+        {"plugin faults: a new graph clears the faults of the old one first",
+         test_a_new_graph_clears_the_faults_of_the_old_one_first},
+        {"plugin faults: a report waits for room in a full event queue",
+         test_a_fault_report_waits_for_room_in_a_full_event_queue},
     }};
 
     int passed = 0;
@@ -6658,6 +8079,10 @@ int patchtray_run_native_tests() {
             test.function();
             ++passed;
             std::cout << "[       OK ] " << test.name << '\n';
+        } catch (const TestSkipped& reason) {
+            ++skipped;
+            std::cout << "[  SKIPPED ] " << test.name << "\n  "
+                      << reason.what() << '\n';
         } catch (const TestFailure& error) {
             ++failed;
             std::cout << "[  FAILED  ] " << test.name << "\n  "

@@ -201,7 +201,7 @@ impl PluginProbeState {
             return Ok(());
         }
         let this = self.clone();
-        tauri::async_runtime::spawn_blocking(move || this.preflight_sync(specs))
+        crate::runtime::spawn_blocking(move || this.preflight_sync(specs))
             .await
             .map_err(|error| format!("plugin probe task failed: {error}"))?
     }
@@ -417,7 +417,7 @@ impl PluginProbeState {
             persist_runtime(&self.shared, &runtime)?;
         }
         let mut records = runtime.quarantine.values().cloned().collect::<Vec<_>>();
-        records.sort_by(|left, right| left.path.to_lowercase().cmp(&right.path.to_lowercase()));
+        records.sort_by_cached_key(|record| record.path.to_lowercase());
         Ok(records)
     }
 
@@ -532,15 +532,11 @@ pub fn required_graph_probes(
             .ok_or_else(|| format!("plugin node {id} is missing its path"))?;
         let inputs = node.get("num_inputs").and_then(Value::as_i64).unwrap_or(2) as i32;
         let outputs = node.get("num_outputs").and_then(Value::as_i64).unwrap_or(2) as i32;
-        let has_state = node
-            .get("state")
-            .and_then(Value::as_str)
-            .is_some_and(|state| !state.is_empty());
         let reusable = previous.get(id).is_some_and(|old| {
             old.get("path").and_then(Value::as_str) == Some(path)
                 && old.get("num_inputs").and_then(Value::as_i64).unwrap_or(2) as i32 == inputs
                 && old.get("num_outputs").and_then(Value::as_i64).unwrap_or(2) as i32 == outputs
-                && (!has_state || preserve_plugin_instances)
+                && preserve_plugin_instances
         });
         if !reusable {
             specs.push(PluginProbeSpec {
@@ -766,6 +762,13 @@ fn run_probe_process(spec: &PluginProbeSpec, timeout: Duration) -> Result<(), Pr
     let go_path = temp.path().join("go");
     let progress_path = temp.path().join("progress.log");
     let executable = std::env::current_exe().map_err(internal_probe_failure)?;
+    // Cargo's unit test runner replaces main(), so a re-exec would parse
+    // the private probe arguments as test filters. Use the matching app
+    // built by the session test. No executable override in application builds.
+    #[cfg(test)]
+    let executable = std::env::var_os("PATCHTRAY_TEST_PROBE_EXE")
+        .map(PathBuf::from)
+        .unwrap_or(executable);
     let mut command = Command::new(executable);
     command
         .arg(CHILD_ARG)
@@ -1477,6 +1480,7 @@ mod tests {
                 buffer_size_samples: Some(256),
                 auto_reconnect: true,
                 last_layout_fingerprint: None,
+                latency_profile: None,
             },
             capability_revision: None,
             graph,
@@ -1512,12 +1516,18 @@ mod tests {
             1
         );
 
-        // Native serializeGraph emits an empty state string even when there
-        // is no explicit restore. It must not force needless reconstruction.
+        // A document loaded without a state blob still requests a fresh
+        // instance. Live edits of that document can reuse it afterwards.
         let empty_state = request(serde_json::json!({"nodes":[
             {"id":"p","type":"plugin","path":"C:/x/Test.vst3","num_inputs":2,"num_outputs":2,"state":""}
         ],"connections":[]}));
-        assert!(required_graph_probes(&empty_state, Some(&old), false, None)
+        assert_eq!(
+            required_graph_probes(&empty_state, Some(&old), false, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(required_graph_probes(&empty_state, Some(&old), true, None)
             .unwrap()
             .is_empty());
     }

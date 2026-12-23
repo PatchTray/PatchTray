@@ -367,7 +367,9 @@ const char* unavailable_reason_for(PairKind kind) {
     return nullptr;
 }
 
-#if defined(_WIN32)
+#if PATCHTRAY_SESSION_FIXTURE
+// tests/SessionFixtureDevice.cpp defines scan_active_endpoints().
+#elif defined(_WIN32)
 
 namespace {
 

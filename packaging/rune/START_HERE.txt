@@ -1,0 +1,59 @@
+PatchTray for Windows x64 | Rune preview
+========================================
+
+Before you start
+----------------
+Quit any older copy from the system tray. For the portable version, extract
+the whole ZIP to a folder and open PatchTray.exe there. Leave the DLLs in
+that folder. Setup installs a copy for your Windows user.
+
+Both versions use the same settings and presets as earlier releases.
+To keep a copy of your old patches, back up the presets folder under
+%APPDATA%\io.patchtray.desktop before saving changes. The first save over
+older settings keeps settings.pre-rune.json beside settings.json.
+
+Hear your first route
+---------------------
+1. Use headphones and lower their volume. A live microphone near speakers
+   can feed back. You can choose Edit offline to explore without sound.
+2. Open Devices and choose Windows Audio. Check the suggested input and
+   output or select a microphone and headphones yourself. They can be
+   separate devices. You do not need VoiceMeeter, a plug-in or an account.
+3. Choose Start audio, check the route, then Start at low gain. Speak into
+   the microphone and check the meters. Raise the output gain gradually.
+   Use Stop to end the stream. Closing the window can leave audio running.
+4. Try PatchTray Voice at the top of the plug-in library. Select it to
+   insert it into the route. Compare with bypass and adjust Mix to taste.
+   The effect stays off until added. It needs no separate installation.
+5. Press Ctrl+S to save a preset. Choose the question mark for the quick
+   guide and shortcuts.
+
+Free includes one saved preset, one input node, one output node and up to
+four effects. PatchTray Voice counts as one. Extra output uses no effect
+slot or additional output node.
+
+Use the processed sound in a call
+---------------------------------
+If you already have a virtual cable, choose its playback end as PatchTray's
+output. In the calling app choose the cable's recording end as the mic.
+For VB-CABLE these are CABLE Input here and CABLE Output in the other app.
+On Windows Audio, use Extra output (the headphones icon) to hear a copy
+on a different device. If you use an ASIO interface as your main route,
+select the virtual cable in Extra output instead. The copy has its own
+level and mute. Raise its level gradually. Avoid opening the same ASIO
+interface twice. Restart the copy manually after a main device change.
+
+PatchTray does not create a virtual microphone, install audio drivers or
+change your Windows default devices.
+
+Keyboard and troubleshooting
+----------------------------
+F6 and Shift+F6 move between panes. Tab reaches controls. Enter or Space
+selects. Escape cancels a cable or dismisses a dialog. The Routing panel
+lets you patch without dragging. Adjust interface size in Preferences.
+
+For dropouts, try a larger buffer or a wired headset. If a device goes
+away, stop audio, reconnect the device and rescan under Devices. For an
+effect problem, bypass it or remove it from the patch. For help, open
+Preferences and choose About & diagnostics to copy a technical report.
+To exit completely, use Quit in Preferences or the system tray.

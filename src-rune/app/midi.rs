@@ -1,0 +1,404 @@
+//! Actions behind the MIDI panel and the mapping dialog.
+//!
+//! `mapping` decides what is valid and what needs a confirmation. This file
+//! sends its commands to the engine and commits its changes to the patch.
+
+use super::*;
+use crate::{
+    midi_control,
+    parameters::{Param, Phase, Widget},
+};
+use mapping::{Command, Reaction};
+
+const EVENT_MIDI_INPUTS: u32 = 19;
+const EVENT_PARAM_METADATA: u32 = 24;
+const EVENT_CONTROL_ACTIVITY: u32 = 29;
+
+// Opening the panel and the dialog.
+impl State {
+    /// Shows the MIDI panel in the sidebar.
+    pub fn mapping_panel(&mut self) {
+        self.sync_midi();
+        self.panel(Panel::Midi);
+    }
+
+    /// Starts learning by asking what to control. The selected plug-in's
+    /// controls are offered first.
+    pub fn learn_control(&mut self) {
+        self.sync_midi();
+        self.midi.confirm = None;
+        self.midi.learn.view = mapping::View {
+            node: self.editor.current().map(|node| node.id.clone()),
+            ..Default::default()
+        };
+        if let Some(command) = self.midi.learn.choose_target() {
+            self.send_learn(command);
+        }
+        self.open(Dialog::Learn);
+    }
+
+    /// Starts learning a control for `target`, and opens the dialog.
+    pub fn learn_target(&mut self, target: mapping::Target) {
+        self.sync_midi();
+        self.midi.confirm = None;
+        let node = target.node_id().to_owned();
+        let midi = &mut self.midi;
+        match midi.learn.start(target, &self.editor.graph, &midi.params) {
+            Ok(command) => {
+                midi.learn.view = mapping::View {
+                    node: Some(node),
+                    ..Default::default()
+                };
+                self.send_learn(command);
+                self.open(Dialog::Learn);
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// Opens the settings of a mapping.
+    pub fn edit_mapping(&mut self, key: mapping::Key) {
+        self.cancel_learn();
+        self.sync_midi();
+        self.midi.confirm = None;
+        let rows = self.mapping_rows();
+        let binding = mapping::position(&self.editor.graph, &key)
+            .and_then(|index| rows.into_iter().nth(index)?.binding);
+        if let Some(mapping::Target::Param { node, id }) = binding.map(|binding| binding.target) {
+            // The plug-in's own text for the ends of the range.
+            self.params.warm(&node, &[id]);
+        }
+        self.midi.learn.view = mapping::View {
+            editing: Some(key),
+            ..Default::default()
+        };
+        self.open(Dialog::Learn);
+    }
+
+    pub fn mapping_rows(&self) -> Vec<mapping::Row> {
+        let midi = &self.midi;
+        mapping::rows(
+            &self.editor.graph,
+            &midi.params,
+            &midi.inputs,
+            &midi.monitor,
+        )
+    }
+}
+
+// Learning.
+impl State {
+    /// Stops learning. The settings of a mapping stay open. Safe to call at
+    /// any time, for example whenever the window loses focus.
+    pub fn cancel_learn(&mut self) {
+        if !self.midi.learn.is_active() {
+            return;
+        }
+        if let Some(command) = self.midi.learn.cancel() {
+            self.send_learn(command);
+        }
+        self.learn_ended();
+    }
+
+    fn learn_ended(&mut self) {
+        self.notice(self.midi.learn.announcement().to_owned());
+        self.decline_mapping();
+    }
+
+    /// Closes the dialog once it has nothing left to show.
+    fn close_if_done(&mut self) {
+        let midi = &self.midi;
+        let idle = !midi.learn.is_active() && midi.learn.view.editing.is_none();
+        if idle && midi.confirm.is_none() && self.dialog == Dialog::Learn {
+            self.dialog = Dialog::None;
+        }
+    }
+
+    /// Discards the control that was found, or recovers from a failure.
+    pub fn retry_learn(&mut self) {
+        self.midi.confirm = None;
+        if let Some(command) = self.midi.learn.retry() {
+            self.send_learn(command);
+        }
+    }
+
+    /// Listens for a new control for a mapping and keeps its settings.
+    pub fn relearn_mapping(&mut self, key: &mapping::Key) {
+        let midi = &mut self.midi;
+        match midi.learn.relearn(&self.editor.graph, &midi.params, key) {
+            Ok(command) => self.send_learn(command),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// Maps the control that was found, after asking about conflicts.
+    pub fn accept_learned(&mut self) {
+        let midi = &mut self.midi;
+        // A refusal is shown by the dialog as `learn.error()`.
+        if let Ok(change) = midi.learn.accept(&self.editor.graph, &midi.params) {
+            self.propose_mapping(change);
+        }
+    }
+
+    pub fn toggle_learn_source(&mut self, identifier: &str) {
+        let midi = &mut self.midi;
+        midi.learn
+            .toggle_source(&self.editor.graph, &midi.inputs, identifier);
+    }
+
+    pub fn learn_from_selected(&mut self) {
+        let midi = &mut self.midi;
+        match midi.learn.start_selected(&self.editor.graph, &midi.inputs) {
+            Some(command) => self.send_learn(command),
+            None => self.fail("Choose at least one MIDI device."),
+        }
+    }
+
+    fn send_learn(&mut self, command: Command) {
+        let result = match (&self.host, &command) {
+            (None, _) => Err("The audio engine is unavailable in this view.".into()),
+            (Some(host), Command::Start { sources }) => {
+                midi_control::start_midi_learn(sources.clone(), &host.state)
+            }
+            (Some(host), Command::Retry { token }) => {
+                midi_control::retry_midi_learn(*token, &host.state)
+            }
+            (Some(host), Command::Cancel { token }) => {
+                midi_control::cancel_midi_learn(*token, &host.state)
+            }
+        };
+        if let Err(error) = result {
+            self.midi.learn.command_failed(&command, &error);
+        }
+    }
+}
+
+// Changing mappings.
+impl State {
+    pub fn change_mapping(&mut self, key: &mapping::Key, edit: mapping::Edit) {
+        let change = mapping::edit(&self.editor.graph, &self.midi.params, key, edit);
+        if let Some(change) = self.report(change) {
+            self.propose_mapping(change);
+        }
+    }
+
+    pub fn remove_mapping(&mut self, key: &mapping::Key) {
+        let change = mapping::remove(&self.editor.graph, &self.midi.params, key);
+        if let Some(change) = self.report(change) {
+            self.propose_mapping(change);
+        }
+    }
+
+    pub fn clear_mappings(&mut self) {
+        self.cancel_learn();
+        self.midi.learn.view = Default::default();
+        self.propose_mapping(mapping::clear(&self.editor.graph));
+    }
+
+    /// Commits a change, or shows its question in the dialog first.
+    pub fn propose_mapping(&mut self, change: mapping::Change) {
+        if change.question().is_none() {
+            return self.commit_mapping(change);
+        }
+        self.midi.confirm = Some(change);
+        self.open(Dialog::Learn);
+    }
+
+    /// Answers the open question with yes.
+    pub fn confirm_mapping(&mut self) {
+        if let Some(change) = self.midi.confirm.take() {
+            self.commit_mapping(change);
+            self.close_if_done();
+        }
+    }
+
+    /// Answers the open question with no.
+    pub fn decline_mapping(&mut self) {
+        self.midi.confirm = None;
+        self.close_if_done();
+    }
+
+    /// Publishes a change to the engine and commits it to the patch, without
+    /// asking its question. Undoable.
+    pub fn commit_mapping(&mut self, change: mapping::Change) {
+        self.midi.confirm = None;
+        if !self.midi.learn.allows(&change) {
+            return self.fail("MIDI learn ended before the mapping was saved. Try again.");
+        }
+        let mut next = self.editor.graph.clone();
+        let applied = change
+            .apply(&mut next)
+            .and_then(|()| self.send_mappings(&next));
+        if let Err(error) = applied {
+            self.midi.learn.apply_failed(&change, &error);
+            return self.fail(error);
+        }
+        // Mappings are already live, so the route need not be applied again.
+        self.editor.commit(next, false);
+        self.keep_live_mappings();
+
+        let was_learning = self.midi.learn.is_active();
+        if let Some(command) = self.midi.learn.applied(&change) {
+            self.send_learn(command);
+        }
+        let learned = was_learning && !self.midi.learn.is_active();
+        let graph = &self.editor.graph;
+        let view = &mut self.midi.learn.view;
+        view.retargeting = false;
+        view.editing = if learned {
+            // Show the settings of the new mapping.
+            change.focus().and_then(|id| mapping::key(graph, id))
+        } else {
+            let editing = view.editing.take();
+            editing.filter(|key| mapping::position(graph, key).is_some())
+        };
+        self.notice(change.announcement());
+        self.close_if_done();
+    }
+
+    /// Sends the patch's mappings to the engine. Call this after undo, redo or
+    /// anything else that replaces them without applying the route.
+    pub fn publish_mappings(&mut self) {
+        match self.send_mappings(&self.editor.graph) {
+            Ok(()) => self.keep_live_mappings(),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn send_mappings(&self, graph: &Graph) -> Result<(), String> {
+        let Some(host) = &self.host else {
+            return Ok(());
+        };
+        let document = graph.to_json();
+        let bindings = midi_control::bindings_from_graph(&document);
+        midi_control::set_midi_control_bindings(bindings, document, &host.state).map(drop)
+    }
+
+    /// The live patch follows, so restoring it does not bring back mappings
+    /// the engine no longer runs.
+    fn keep_live_mappings(&mut self) {
+        if let Some(live) = &mut self.session.committed {
+            mapping::copy(&self.editor.graph, live);
+        }
+    }
+}
+
+// Engine events.
+impl State {
+    /// Feeds one engine event. Returns whether anything visible changed. Call
+    /// it after `self.params.ingest`, whose catalogs it reads.
+    pub fn on_midi(&mut self, kind: u32, message: &str) -> bool {
+        let mut changed = self.sync_catalogs();
+        match kind {
+            EVENT_MIDI_INPUTS => {
+                if let Ok(catalog) = serde_json::from_str::<state::MidiInputCatalogCache>(message) {
+                    changed |= self.midi.inputs != catalog.inputs;
+                    self.midi.inputs = catalog.inputs;
+                }
+            }
+            EVENT_PARAM_METADATA => changed |= self.refresh_catalog(message),
+            _ => {}
+        }
+        if self.midi.monitor.event(kind, message, Instant::now()) {
+            if kind == EVENT_CONTROL_ACTIVITY {
+                self.refresh_pickup(message);
+            }
+            changed = true;
+        }
+        match self.midi.learn.event(kind, message) {
+            Reaction::Ignored => return changed,
+            Reaction::Changed => {}
+            Reaction::Ended => self.learn_ended(),
+            Reaction::Send(command) => self.send_learn(command),
+        }
+        true
+    }
+
+    /// Catches up with whatever arrived before the panel was opened.
+    fn sync_midi(&mut self) {
+        self.sync_catalogs();
+        if let Some(host) = &self.host {
+            if let Ok(catalog) = host.state.midi_input_catalog.read() {
+                self.midi.inputs.clone_from(&catalog.inputs);
+            }
+        }
+    }
+
+    /// Keeps `midi.params` to the plug-ins whose catalog is complete.
+    fn sync_catalogs(&mut self) -> bool {
+        let (params, known) = (&self.params, &mut self.midi.params);
+        let is_ready = |id: &str| params.phase(id) == Phase::Ready;
+        let count = known.len();
+        known.retain(|id, _| is_ready(id));
+        let mut changed = known.len() != count;
+        for node in &self.editor.graph.nodes {
+            if node.kind == Kind::Plugin && is_ready(&node.id) && !known.contains_key(&node.id) {
+                known.insert(node.id.clone(), catalog(params.for_node(&node.id)));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Reads a plug-in's range texts once they arrive.
+    fn refresh_catalog(&mut self, message: &str) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Metadata {
+            node_id: String,
+        }
+        let Ok(Metadata { node_id }) = serde_json::from_str(message) else {
+            return false;
+        };
+        let Some(known) = self.midi.params.get_mut(&node_id) else {
+            return false;
+        };
+        *known = catalog(self.params.for_node(&node_id));
+        true
+    }
+
+    /// A pickup hint names the parameter's current value.
+    fn refresh_pickup(&mut self, message: &str) {
+        #[derive(serde::Deserialize)]
+        struct Activity {
+            binding_id: String,
+        }
+        let Ok(Activity { binding_id }) = serde_json::from_str(message) else {
+            return;
+        };
+        let target = mapping::target_of(&self.editor.graph, &binding_id);
+        let Some(mapping::Target::Param { node, id }) = target else {
+            return;
+        };
+        let known = self.midi.params.get_mut(&node);
+        let known = known.and_then(|params| params.iter_mut().find(|param| param.id == id));
+        if let (Some(known), Some(param)) = (known, self.params.param(&node, id)) {
+            known.current_value_plain = param.text().unwrap_or_default();
+        }
+    }
+}
+
+fn catalog(params: &[Param]) -> Vec<mapping::Param> {
+    let text = |text: &String| (!text.is_empty()).then(|| text.clone());
+    let params = params.iter().map(|param| mapping::Param {
+        id: param.id,
+        title: param.name.clone(),
+        step_count: param.steps.try_into().unwrap_or(i32::MAX),
+        flags: param.flags,
+        widget_type: match param.widget {
+            Widget::Knob => "Knob",
+            Widget::Toggle => "Toggle",
+            Widget::Segmented => "Segmented",
+            Widget::Dropdown => "Dropdown",
+            Widget::Meter => "Meter",
+            Widget::Hidden => "Hidden",
+            Widget::Bypass => "Bypass",
+            Widget::Preset => "Preset",
+        }
+        .into(),
+        is_curated: param.curated,
+        current_value_plain: param.text().unwrap_or_default(),
+        plain_minimum: text(&param.min_display),
+        plain_maximum: text(&param.max_display),
+    });
+    params.collect()
+}

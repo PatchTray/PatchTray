@@ -780,15 +780,14 @@ pub fn publish_validated_if_current(
     )
 }
 
-#[tauri::command]
 pub fn set_midi_control_bindings(
     bindings: Value,
     graph: Value,
-    state: tauri::State<'_, EngineState>,
+    state: &EngineState,
 ) -> Result<BindingApplyResult, String> {
-    let generation = reserve_publication(&state)?;
+    let generation = reserve_publication(state)?;
     let validated = validate_and_compile(&bindings, &graph);
-    publish_validated_if_current(&state, generation, &validated)?;
+    publish_validated_if_current(state, generation, &validated)?;
     Ok(validated.result)
 }
 
@@ -823,10 +822,9 @@ fn validate_selected_sources(
     Ok(())
 }
 
-#[tauri::command]
 pub fn start_midi_learn(
     source_identifiers: Option<Vec<String>>,
-    state: tauri::State<'_, EngineState>,
+    state: &EngineState,
 ) -> Result<(), String> {
     if let Some(ref identifiers) = source_identifiers {
         let catalog = state
@@ -840,7 +838,7 @@ pub fn start_midi_learn(
         None => serde_json::json!({}),
     };
     state::enqueue_engine_command(
-        &state,
+        state,
         cmd_kind::START_MIDI_LEARN,
         serde_json::to_string(&payload).map_err(|error| error.to_string())?,
     )
@@ -866,23 +864,37 @@ fn send_learn_token_command(state: &EngineState, kind: u32, token: u64) -> Resul
     )
 }
 
-#[tauri::command]
-pub fn cancel_midi_learn(token: u64, state: tauri::State<'_, EngineState>) -> Result<(), String> {
-    send_learn_token_command(&state, cmd_kind::CANCEL_MIDI_LEARN, token)
+pub fn cancel_midi_learn(token: u64, state: &EngineState) -> Result<(), String> {
+    send_learn_token_command(state, cmd_kind::CANCEL_MIDI_LEARN, token)
 }
 
-#[tauri::command]
-pub fn retry_midi_learn(token: u64, state: tauri::State<'_, EngineState>) -> Result<(), String> {
-    send_learn_token_command(&state, cmd_kind::RETRY_MIDI_LEARN, token)
+pub fn retry_midi_learn(token: u64, state: &EngineState) -> Result<(), String> {
+    send_learn_token_command(state, cmd_kind::RETRY_MIDI_LEARN, token)
 }
 
-#[tauri::command]
 pub fn set_node_runtime_control(
     node_id: String,
     action: String,
     value: bool,
-    state: tauri::State<'_, EngineState>,
+    state: &EngineState,
 ) -> Result<(), String> {
+    request_node_runtime_control(node_id, action, value, state).map(drop)
+}
+
+/// Request numbers start at 1, so an engine that has handled none reports 0.
+static NEXT_RUNTIME_CONTROL_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+/// Switches bypass or mute like [`set_node_runtime_control`] and returns the
+/// number of the request. Every switch the engine reports names the last
+/// request it had handled (`after_request`), which tells the caller whether a
+/// report is older or newer than this one. The numbers only order requests
+/// made from one thread.
+pub fn request_node_runtime_control(
+    node_id: String,
+    action: String,
+    value: bool,
+    state: &EngineState,
+) -> Result<u64, String> {
     if node_id.is_empty()
         || node_id.len() > MAX_NODE_ID_BYTES
         || node_id.chars().any(char::is_control)
@@ -892,11 +904,19 @@ pub fn set_node_runtime_control(
     if !matches!(action.as_str(), "bypass" | "mute") {
         return Err("action must be bypass or mute".into());
     }
+    let request = NEXT_RUNTIME_CONTROL_REQUEST.fetch_add(1, Ordering::Relaxed);
     state::enqueue_engine_command(
-        &state,
+        state,
         cmd_kind::SET_NODE_RUNTIME_CONTROL,
-        serde_json::json!({ "node_id": node_id, "action": action, "value": value }).to_string(),
+        serde_json::json!({
+            "node_id": node_id,
+            "action": action,
+            "value": value,
+            "request_id": request,
+        })
+        .to_string(),
     )
+    .map(|()| request)
 }
 
 #[cfg(test)]

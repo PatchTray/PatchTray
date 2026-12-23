@@ -1,0 +1,880 @@
+//! The only mocked component here is the OS audio device. Run through
+//! testing/rune-checks/verify.ps1 -Check Session, which supplies the VST3.
+use super::*;
+use crate::{
+    app::Status,
+    audio_config::DeviceBinding,
+    engine::{Host, Profile},
+    graph::{Graph, Kind},
+    levels::Direction,
+    parameters::{Detail, Phase},
+    storage,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc},
+    time::{Duration, Instant},
+};
+
+struct TestApp {
+    ui: Runtime<State>,
+    signal: mpsc::Receiver<()>,
+}
+
+impl TestApp {
+    fn until(&mut self, step: &str, ready: impl Fn(&State) -> bool) {
+        self.until_or(step, ready, |_| String::new());
+    }
+    /// Like `until`. `explain` completes the message of a wait that failed.
+    fn until_or(
+        &mut self,
+        step: &str,
+        ready: impl Fn(&State) -> bool,
+        explain: impl Fn(&State) -> String,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(18);
+        loop {
+            self.ui.frame(0.016);
+            let s = &self.ui.state;
+            if !s.error && ready(s) {
+                return;
+            }
+            assert!(
+                !s.error && Instant::now() < deadline,
+                "{step}: {:?}, {:?}, {:?}, {}, input {:?}, output {:?}{}",
+                s.session.status,
+                s.dialog,
+                s.picker.error,
+                s.message,
+                s.levels.master(Direction::Input),
+                s.levels.master(Direction::Output),
+                explain(s)
+            );
+            let _ = self.signal.recv_timeout(Duration::from_millis(15));
+        }
+    }
+    fn click(&mut self, key: &str) {
+        self.until(key, |_| true);
+        press(&mut self.ui, key);
+    }
+    fn choose_output(&mut self, name: &str) {
+        self.until("device list", |s| !s.picker.scanning && !s.picker.probing);
+        let outputs = self.ui.state.picker.outputs();
+        let ix = outputs
+            .iter()
+            .position(|d| {
+                d.output_endpoint_name
+                    .as_ref()
+                    .is_some_and(|id| id.starts_with(name))
+            })
+            .expect("fixture output missing");
+        self.click(&format!("output-{ix}"));
+        self.until("device capabilities", |s| s.picker.config().is_some());
+    }
+    fn play_copy(&mut self, muted: bool) {
+        // The sink records each 16-block interval. Allow time for two
+        // asynchronous queues and a gain ramp, then several steady blocks.
+        let start = Instant::now();
+        self.until("monitor and main active", |s| {
+            s.running()
+                && s.headphones.running()
+                && s.headphones.muted == muted
+                && start.elapsed() >= Duration::from_millis(830)
+        });
+    }
+    fn ratio(&mut self, label: &str, expected: f32) {
+        const TOLERANCE: f32 = 0.015;
+        fn measured(s: &State) -> Option<f32> {
+            let input = s.levels.master(Direction::Input)?;
+            let output = s.levels.master(Direction::Output)?;
+            (input.peak > 0.001).then_some(output.peak / input.peak)
+        }
+        self.until_or(
+            label,
+            |s| {
+                s.running()
+                    && !s.busy()
+                    && measured(s).is_some_and(|ratio| (ratio - expected).abs() < TOLERANCE)
+            },
+            |s| {
+                let ratio = measured(s).map_or("none".to_owned(), |ratio| format!("{ratio:.4}"));
+                format!(
+                    "; output/input ratio {ratio}, expected {expected:.4} within {TOLERANCE}, \
+                     running {}, busy {}, master gains {} and {} dB{}",
+                    s.running(),
+                    s.busy(),
+                    s.session.input_gain,
+                    s.session.output_gain,
+                    effects(s)
+                )
+            },
+        );
+    }
+    fn master_unity(&mut self) {
+        self.ui.update(|s, _| {
+            s.gain(true, -s.session.input_gain);
+            s.gain(false, -s.session.output_gain);
+        });
+    }
+    fn parameter(&mut self, node: &str, parameter: &'static str, value: f64) {
+        let id = node.to_owned();
+        self.until(parameter, |s| {
+            s.params.for_node(&id).iter().any(|p| p.name == parameter)
+        });
+        self.ui.update(move |s, _| {
+            let key = s
+                .params
+                .for_node(&id)
+                .iter()
+                .find(|p| p.name == parameter)
+                .unwrap()
+                .id;
+            s.adjust(&id, key, value);
+            let displayed = s.params.param(&id, key).unwrap();
+            assert!(!displayed.read_only(), "{parameter} unexpectedly read-only");
+            assert!(
+                (displayed.value - value).abs() < 0.0001,
+                "could not set {parameter} to {value}, got {} (busy {}, changing {})",
+                displayed.value,
+                s.busy(),
+                s.session.changed
+            );
+        });
+    }
+    /// Asks the native engine, not the document, which file a live plug-in came
+    /// from.
+    fn loaded_from(&self, node: &str, path: &str) -> bool {
+        self.captured(node, path).is_some()
+    }
+    /// The state the live plug-in returns now. The engine gives it only for the
+    /// node ID and path it loaded.
+    fn captured(&self, node: &str, path: &str) -> Option<String> {
+        let s = &self.ui.state;
+        let mut graph = s.editor.graph.clone();
+        let plugin = graph.node_mut(node).unwrap();
+        plugin.path = path.to_owned();
+        plugin.set_metadata("state", None);
+        crate::engine::capture(&s.host.as_ref().unwrap().state, &mut graph).unwrap();
+        let state = graph.node(node).unwrap().metadata("state")?;
+        Some(state.as_str().unwrap().to_owned())
+    }
+    /// Changes the live plug-in without going through the app, which hears of
+    /// it only if the engine reports this parameter.
+    fn change_in_engine(&self, node: &str, parameter: u32, value: f64) {
+        use crate::state::{cmd_kind, enqueue_engine_command};
+        let change = serde_json::json!({
+            "node_id": node, "param_id": parameter, "value_norm": value
+        });
+        let engine = &self.ui.state.host.as_ref().unwrap().state;
+        enqueue_engine_command(engine, cmd_kind::SET_PARAM, change.to_string()).unwrap();
+    }
+    /// Waits for late engine reports, which come 30 times a second.
+    fn settle(&mut self, step: &str) {
+        let start = Instant::now();
+        self.until(step, |s| {
+            !s.busy()
+                && !s.files.pending
+                && !s.files.saving
+                && start.elapsed() >= Duration::from_millis(250)
+        });
+    }
+    /// Asks for a new patch, as the New button does. The document must still
+    /// look saved, and the answer has to come from its plug-ins.
+    fn leave(&mut self, step: &str) {
+        self.settle(step);
+        self.ui.update(|s, _| {
+            assert!(!s.editor.dirty, "{step}: already marked as edited");
+            s.request_document(None);
+            assert!(s.session.capturing, "{step}: the plug-ins were not read");
+        });
+        self.until(step, |s| !s.busy());
+    }
+    /// Opens a preset whose channels need a review, and sets Voice's own bypass
+    /// while that dialog is open. The app is not told, so confirming has to find
+    /// the edit and offer to save it. `heard` proves that the engine took it.
+    /// Returns the state that was found.
+    fn edit_behind_review(
+        &mut self,
+        preset: &str,
+        node: &str,
+        (bypass, value): (u32, f64),
+        heard: f32,
+    ) -> String {
+        let source = self.ui.state.files.current.clone();
+        self.ui
+            .update(|s, _| s.request_document(Some(preset.into())));
+        self.until("review the channels", |s| {
+            s.dialog == Dialog::MatchChannels && !s.busy()
+        });
+        // Take the input that is not preselected: channels that were worked out
+        // again later would not pass for the reviewed ones.
+        let input = |s: &State| {
+            let plan = s.session.start.as_ref().unwrap().plan.as_ref();
+            plan.unwrap().rows()[0].selected
+        };
+        assert_eq!(input(&self.ui.state), Some(0));
+        self.click("channel-0-1");
+        assert_eq!(input(&self.ui.state), Some(1));
+
+        self.change_in_engine(node, bypass, value);
+        self.ratio("edit behind the review", heard);
+        self.settle("edit behind the review");
+        let s = &self.ui.state;
+        assert!(s.dialog == Dialog::MatchChannels && !s.editor.dirty);
+        self.click("channels-apply");
+        self.until("check before replacing", |s| !s.busy());
+        let s = &self.ui.state;
+        assert_eq!(s.dialog, Dialog::Discard);
+        assert!(s.running() && s.editor.dirty && s.files.current == source);
+        state_of(&s.editor.graph, node)
+    }
+    /// Saves the current frame for visual review, drawn by Rune's CPU painter
+    /// without a window or GPU. Waits until the plug-in has described every
+    /// control on its card, and fails if one of them is not on screen.
+    fn picture(&mut self, node: &str, size: (f32, f32), file: &Path) {
+        use rune::render::{
+            cpu_boot::{CpuPainter, Scene, Target},
+            write_png,
+        };
+        fn card(s: &State, node: &str) -> Vec<(usize, u32)> {
+            let view = crate::pages::View::new(s.editor.graph.node(node).unwrap(), &s.params);
+            let slots = view.grid().iter().enumerate();
+            slots
+                .filter_map(|(slot, id)| Some((slot, (*id)?)))
+                .collect()
+        }
+        self.until("controls on the card", |s| {
+            let shown = card(s, node);
+            !s.busy()
+                && !shown.is_empty()
+                && shown.iter().all(|&(_, id)| {
+                    s.params
+                        .param(node, id)
+                        .is_some_and(|p| p.detail == Detail::Ready && p.text().is_some())
+                })
+                && s.params
+                    .for_node(node)
+                    .iter()
+                    .all(|p| p.detail != Detail::Loading)
+        });
+        self.ui.settle_all();
+        self.ui.frame(0.016);
+        for (slot, id) in card(&self.ui.state, node) {
+            let knob = format!("knob-{node}-{slot}-{id}");
+            assert!(self.ui.find(&knob).is_some(), "{knob} is not on screen");
+        }
+
+        let (w, h) = (size.0 as u32, size.1 as u32);
+        let rt = &mut self.ui;
+        let mut painter = CpuPainter::new(2);
+        painter.fill_masks(&mut rt.text.atlas);
+        let scene = Scene::new(
+            &rt.instances,
+            &rt.text.atlas,
+            &rt.images,
+            (w, h),
+            rt.clear_color(),
+        )
+        .fade_stops(rt.fade_stops())
+        .spatial_nodes(rt.spatial_nodes());
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        painter
+            .paint(&scene, &mut Target::new(&mut pixels, w, h))
+            .expect("the CPU painter cannot draw this frame");
+        // The painter writes BGRA, a PNG holds RGBA.
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        write_png(file, w, h, &pixels).unwrap();
+    }
+}
+
+fn state_of(graph: &Graph, node: &str) -> String {
+    let state = graph.node(node).unwrap().metadata("state");
+    state.unwrap().as_str().unwrap().to_owned()
+}
+
+/// Each plug-in's switches and the values of the controls on its card, for a
+/// failure message.
+fn effects(s: &State) -> String {
+    s.editor
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == Kind::Plugin)
+        .map(|n| {
+            let controls: Vec<String> = crate::pages::visible(n, &s.params)
+                .into_iter()
+                .filter_map(|id| s.params.param(&n.id, id))
+                .map(|p| format!("{} {:.4}", p.name, p.value))
+                .collect();
+            format!(
+                "; {} (bypassed {}, muted {}): {}",
+                n.name,
+                n.bypassed,
+                n.muted,
+                controls.join(", ")
+            )
+        })
+        .collect()
+}
+
+/// Leaves a preset as it looks after a portable update went into a new folder:
+/// the path of the included effect no longer exists, and only its marker still
+/// identifies it. Returns that path. Refuses a file outside the test's profile.
+fn lose_install(preset: &Path, profile: &Path, node: &str) -> String {
+    let real = |path: &Path| path.canonicalize().unwrap();
+    assert!(
+        real(preset).starts_with(real(profile)),
+        "{} is not in the test profile",
+        preset.display()
+    );
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(preset).unwrap()).unwrap();
+    let nodes = doc["nodes"].as_array_mut().unwrap();
+    let effect = nodes.iter_mut().find(|n| n["id"] == node).unwrap();
+    assert_eq!(effect["patchtray_effect"], "voice-v1");
+    let current = PathBuf::from(effect["path"].as_str().unwrap());
+    let old = profile
+        .join("previous install")
+        .join(current.file_name().unwrap());
+    assert!(current.is_file() && !old.exists());
+    let old = old.to_str().unwrap().to_owned();
+    effect["path"] = old.as_str().into();
+    std::fs::write(preset, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+    old
+}
+
+#[test]
+#[ignore = "requires the in-memory audio backend and the local TestGain VST3"]
+fn native_signal_roundtrip() {
+    let path = PathBuf::from(
+        std::env::var_os("PATCHTRAY_TEST_GAIN_VST3").expect("run verify.ps1 -Check Session"),
+    );
+    assert!(path.is_absolute() && path.is_file());
+    assert_eq!(path.file_name().unwrap(), "PatchTrayTestGain.vst3");
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = Profile::isolated(tmp.path());
+    let settings_path = profile.settings_path();
+    let (notify, signal) = mpsc::sync_channel(1);
+    let host = Host::open(
+        profile,
+        Arc::new(move || {
+            let _ = notify.try_send(());
+        }),
+    )
+    .unwrap();
+    let presets = host.state.presets_dir.clone();
+    let size = (1450., 860.);
+    let app = App::new(AppSpec {
+        poll: Some(State::poll),
+        on_key: Some(State::key_down),
+        ..AppSpec::new(
+            "PatchTray audio integration",
+            size,
+            State::default,
+            crate::ui::view,
+        )
+    });
+    let handle = app.handle();
+    let ui = app
+        .init(move || {
+            let mut s = State {
+                host: Some(host),
+                handle: Some(handle),
+                ready: true,
+                ..State::default()
+            };
+            s.picker.scanning = true;
+            s.files.plugins.push(Plugin {
+                name: "PatchTray Test Gain".into(),
+                vendor: None,
+                path: path.to_str().unwrap().to_owned(),
+            });
+            s.sync_graph();
+            s.open(Dialog::Devices);
+            s
+        })
+        .headless_runtime(size, Env::new(true, 1.));
+    let mut rig = TestApp { ui, signal };
+    rig.until("test catalog", |s| !s.picker.scanning);
+    assert_eq!(rig.ui.state.picker.inputs().len(), 1);
+    rig.click("input-0");
+    rig.choose_output("Fixture Speakers");
+    rig.click("choose-start");
+    assert_eq!(rig.ui.state.dialog, Dialog::Start);
+    assert!(!rig.ui.state.running());
+    rig.click("start-monitor");
+    rig.until("first callback", |s| {
+        s.running() && !s.busy() && s.levels.stats().is_some()
+    });
+    assert_eq!(rig.ui.state.session.rate, 48_000);
+    assert_eq!(rig.ui.state.session.buffer, 256);
+    assert!(rig.ui.state.session.output_gain < 0.);
+    rig.master_unity();
+    rig.ratio("direct pass-through", 1.);
+
+    rig.click("plugin-0");
+    let id = effect_id(&rig.ui);
+    rig.until("insert effect", |s| {
+        s.running() && !s.busy() && !s.session.changed
+    });
+    rig.parameter(&id, "Gain", 0.25);
+    rig.ratio("plug-in gain 0.5", 0.5);
+    let key = format!("bypass-{id}");
+    rig.click(&key);
+    rig.ratio("bypass", 1.);
+    rig.click(&key);
+    rig.ratio("restore gain after bypass", 0.5);
+    rig.ui.update(|s, _| s.gain(false, -6.));
+    rig.ratio("combined gain", 0.5 * 10f32.powf(-6. / 20.));
+    rig.master_unity();
+
+    const NAME: &str = "In-memory rehearsal";
+    rig.click("save");
+    assert_eq!(rig.ui.state.dialog, Dialog::Save);
+    rig.ui
+        .update(|s, _| s.files.name = rune::TextEdit::new(NAME));
+    rig.click("submit-name");
+    rig.until("capture and save", |s| {
+        !s.files.pending && !s.editor.dirty && s.files.current.as_deref() == Some(NAME)
+    });
+    let doc = Graph::from_json(&storage::load(&presets, NAME).unwrap()).unwrap();
+    assert!(doc
+        .node(&id)
+        .unwrap()
+        .metadata("state")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty()));
+
+    // Change the live instance to prove that the saved value really comes
+    // from the file. Replacing the patch also tears down the previous graph.
+    rig.parameter(&id, "Gain", 0.75);
+    rig.ratio("gain before replacement", 1.5);
+    rig.ui.update(|s, _| s.replace_document(None));
+    rig.until("empty document", |s| {
+        !s.busy() && s.files.current.is_none() && s.editor.graph.node(&id).is_none()
+    });
+    rig.ratio("no effects", 1.);
+    rig.ui.update(|s, _| s.load_preset(NAME.into()));
+    rig.until("load saved document", |s| {
+        !s.files.pending && !s.busy() && s.files.current.as_deref() == Some(NAME)
+    });
+    rig.ratio("restored plug-in state", 0.5);
+    rig.click("run");
+    rig.until("stop", |s| s.session.status == Status::Stopped && !s.busy());
+    assert!(!rig.ui.state.running());
+    rig.click("run");
+    rig.ratio("restart saved route", 0.5);
+    rig.click("run");
+    rig.until("stop after restart", |s| {
+        s.session.status == Status::Stopped && !s.busy() && !s.files.saving
+    });
+
+    // Reuse the saved plug-in while crossing separate device clocks. The
+    // cable is the primary destination. Its end cannot be opened as one
+    // duplex device with the mic, even though the sample rates are equal.
+    rig.click("devices");
+    rig.choose_output("Fixture Cable");
+    rig.click("choose-start");
+    if rig.ui.state.dialog == Dialog::MatchChannels {
+        rig.click("channels-apply");
+    }
+    assert_eq!(rig.ui.state.dialog, Dialog::Start);
+    rig.click("start-monitor");
+    rig.until("independent route", |s| s.running() && !s.busy());
+    assert!(rig.ui.state.session.output_gain < 0.);
+    rig.master_unity();
+    rig.ratio("saved plug-in to cable", 0.5);
+    rig.click("headphones");
+    assert_eq!(rig.ui.state.headphone_choices().len(), 1);
+    rig.click("phones-0");
+    rig.click("phones-toggle");
+    rig.play_copy(false);
+    assert_eq!(rig.ui.state.headphones.gain, -24.);
+    rig.click("phones-mute");
+    rig.play_copy(true);
+    rig.ratio("monitor mute must not mute the cable", 0.5);
+    rig.click("phones-mute");
+    focus(&mut rig.ui, "phones-level");
+    for _ in 0..4 {
+        stroke(&mut rig.ui, Key::PageUp, false);
+    }
+    assert_eq!(rig.ui.state.headphones.gain, -12.);
+    rig.play_copy(false);
+    rig.click("phones-toggle");
+    rig.until("stop monitor", |s| {
+        !s.headphones.active() && !s.headphones.pending()
+    });
+    rig.click("phones-close");
+    rig.ratio("stopping the copy must not stop the cable", 0.5);
+    rig.click("run");
+    rig.until("stop cable", |s| {
+        s.session.status == Status::Stopped && !s.busy() && !s.files.saving
+    });
+    check_sinks();
+    // Validate the actual bytes written by the native app, including the
+    // state of a hosted plug-in. Never use a real profile as a test input.
+    if let Some(out) = std::env::var_os("PATCHTRAY_TEST_DOCUMENTS") {
+        let out = PathBuf::from(out);
+        std::fs::copy(settings_path, out.join("settings.json")).unwrap();
+        std::fs::copy(
+            crate::presets::preset_path(&presets, NAME),
+            out.join("preset.json"),
+        )
+        .unwrap();
+    }
+
+    // A clean installation already has an effect. Discover it from the
+    // package, add it using the actual library button and exercise the
+    // parameters through the same path as the card.
+    rig.ui.update(|s, _| {
+        s.replace_document(None);
+        crate::library::voice::include(&mut s.files.plugins);
+        s.files.index = Default::default();
+    });
+    rig.until("new document for Voice", |s| {
+        s.files.current.is_none() && !s.busy()
+    });
+    assert_eq!(rig.ui.state.files.plugins[0].name, "PatchTray Voice");
+    let companion = rig.ui.state.files.plugins[0].path.clone();
+    rig.click("plugin-0");
+    let id = effect_id(&rig.ui);
+    rig.click("run");
+    rig.until("load PatchTray Voice", |s| {
+        s.running()
+            && !s.busy()
+            && ["Low cut", "Gate", "Compress", "Presence", "Mix", "Output"]
+                .iter()
+                .all(|name| s.params.for_node(&id).iter().any(|p| p.name == *name))
+    });
+    rig.master_unity();
+    if let Some(out) = std::env::var_os("PATCHTRAY_TEST_DOCUMENTS") {
+        // The factory settings, before the checks below change them.
+        rig.picture(&id, size, &PathBuf::from(out).join("voice.png"));
+    }
+    // With a dry mix the output trim is independent of filter history.
+    rig.parameter(&id, "Mix", 0.);
+    rig.parameter(&id, "Output", 0.6); // -6 dB on a -24 to +6 dB scale
+    let gain = 10f32.powf(-6. / 20.);
+    rig.ratio("Voice output trim", gain);
+    let key = format!("bypass-{id}");
+    rig.click(&key);
+    rig.ratio("Voice bypass", 1.);
+    rig.click(&key);
+    rig.ratio("Voice resumes", gain);
+
+    rig.ui.update(|s, _| s.save_as(NAME.into(), true));
+    rig.until("save Voice", |s| {
+        !s.files.pending && !s.editor.dirty && s.files.current.as_deref() == Some(NAME)
+    });
+    let saved = Graph::from_json(&storage::load(&presets, NAME).unwrap()).unwrap();
+    let voice = saved.node(&id).unwrap();
+    assert_eq!(voice.metadata("patchtray_effect").unwrap(), "voice-v1");
+    assert!(voice
+        .metadata("state")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty()));
+    rig.parameter(&id, "Output", 0.8);
+    rig.ratio("Voice unity", 1.);
+    rig.ui.update(|s, _| s.replace_document(None));
+    rig.until("unload Voice", |s| {
+        !s.busy() && s.files.current.is_none() && s.editor.graph.node(&id).is_none()
+    });
+    rig.ui.update(|s, _| s.load_preset(NAME.into()));
+    rig.until("restore Voice", |s| {
+        !s.files.pending && !s.busy() && s.files.current.as_deref() == Some(NAME)
+    });
+    rig.ratio("Voice restored settings", gain);
+
+    // The same preset after the app has moved. Unity without the effect first,
+    // so that an old meter reading cannot pass for the restored trim.
+    let saved_path = || {
+        let saved = Graph::from_json(&storage::load(&presets, NAME).unwrap()).unwrap();
+        saved.node(&id).unwrap().path.clone()
+    };
+    rig.ui.update(|s, _| s.replace_document(None));
+    rig.until("unload Voice before the move", |s| {
+        !s.busy() && s.files.current.is_none() && s.editor.graph.node(&id).is_none()
+    });
+    rig.ratio("no Voice", 1.);
+    let preset = crate::presets::preset_path(&presets, NAME);
+    let old = lose_install(&preset, tmp.path(), &id);
+    assert_eq!(saved_path(), old);
+    rig.ui.update(|s, _| s.load_preset(NAME.into()));
+    rig.until("load Voice from its new folder", |s| {
+        !s.files.pending && !s.busy() && s.files.current.as_deref() == Some(NAME)
+    });
+    let s = &rig.ui.state;
+    for graph in [Some(&s.editor.graph), s.session.committed.as_ref()] {
+        assert_eq!(graph.unwrap().node(&id).unwrap().path, companion);
+    }
+    assert!(rig.loaded_from(&id, &companion));
+    assert!(!rig.loaded_from(&id, &old));
+    rig.ratio("moved Voice keeps its settings", gain);
+    // Loading must not rewrite the file. The next save records the new folder.
+    assert_eq!(saved_path(), old);
+    rig.ui.update(|s, _| s.save_as(NAME.into(), true));
+    rig.until("save moved Voice", |s| {
+        !s.files.pending && !s.editor.dirty && s.files.current.as_deref() == Some(NAME)
+    });
+    assert_eq!(saved_path(), companion);
+    rig.click("run");
+    rig.until("final shutdown", |s| {
+        s.session.status == Status::Stopped && !s.busy() && !s.files.saving
+    });
+    if let Some(out) = std::env::var_os("PATCHTRAY_TEST_DOCUMENTS") {
+        std::fs::copy(
+            crate::presets::preset_path(&presets, NAME),
+            PathBuf::from(out).join("voice.json"),
+        )
+        .unwrap();
+    }
+
+    // Leaving a stopped document reads its plug-ins again. Nothing changed
+    // since the last save, so there is nothing to ask.
+    let file = std::fs::read(&preset).unwrap();
+    let stored = || {
+        let saved = Graph::from_json(&storage::load(&presets, NAME).unwrap()).unwrap();
+        state_of(&saved, &id)
+    };
+    let clean = stored();
+    rig.leave("leave saved Voice");
+    let s = &rig.ui.state;
+    assert_eq!(s.dialog, Dialog::None);
+    assert!(s.files.current.is_none() && s.editor.graph.node(&id).is_none());
+    assert_eq!(std::fs::read(&preset).unwrap(), file);
+
+    // The preserved file restores the same plug-in.
+    rig.ui.update(|s, _| s.load_preset(NAME.into()));
+    rig.until("reopen Voice", |s| {
+        !s.files.pending && !s.busy() && s.files.current.as_deref() == Some(NAME)
+    });
+    rig.click("run");
+    rig.until("restart Voice", |s| {
+        s.running() && !s.busy() && s.params.phase(&id) == Phase::Ready
+    });
+    rig.click("run");
+    rig.until("stop reopened Voice", |s| {
+        s.session.status == Status::Stopped && !s.busy()
+    });
+    assert_eq!(rig.captured(&id, &companion), Some(clean.clone()));
+
+    // Now change something the engine does not report. Voice's own bypass
+    // switch stands in for a sample or model chosen in a vendor's window: it is
+    // part of the saved state, but without an open window the engine follows
+    // only curated controls and those on the card.
+    let params = rig.ui.state.params.for_node(&id);
+    let bypass = params.iter().find(|p| p.name == "Bypass").unwrap();
+    assert!(!bypass.curated && bypass.value == 0.);
+    let bypass = bypass.id;
+    rig.change_in_engine(&id, bypass, 1.);
+    rig.leave("leave edited Voice");
+    let s = &rig.ui.state;
+    assert_eq!(s.dialog, Dialog::Discard);
+    assert_eq!(s.files.current.as_deref(), Some(NAME));
+    assert!(s.editor.dirty);
+    let edited = state_of(&s.editor.graph, &id);
+    assert_ne!(edited, clean);
+    assert_eq!(state_of(s.editor.saved(), &id), clean);
+    assert_eq!(rig.captured(&id, &companion).as_ref(), Some(&edited));
+    assert_eq!(std::fs::read(&preset).unwrap(), file);
+
+    // "Save first" keeps the edit that was found, then leaves.
+    rig.click("save-changes");
+    rig.until("save the found edit and leave", |s| {
+        !s.files.pending && !s.busy() && s.files.current.is_none()
+    });
+    let s = &rig.ui.state;
+    assert_eq!(s.dialog, Dialog::None);
+    assert!(s.editor.graph.node(&id).is_none());
+    assert_eq!(stored(), edited);
+
+    // The same kind of edit while another patch waits for its channels: the
+    // test gain, from an interface where it used channels 3 and up.
+    let mut incoming = doc.clone();
+    for binding in incoming.nodes.iter_mut().filter_map(|n| n.binding.as_mut()) {
+        binding.channels.iter_mut().for_each(|c| *c += 2);
+    }
+    let incoming = incoming.to_json();
+    rig.ui.update(|s, _| s.load_preset(NAME.into()));
+    rig.until("reopen edited Voice", |s| {
+        !s.files.pending && !s.busy() && s.files.current.as_deref() == Some(NAME)
+    });
+    rig.click("run");
+    rig.until("run edited Voice", |s| {
+        s.running() && !s.busy() && s.params.phase(&id) == Phase::Ready
+    });
+    rig.master_unity();
+    rig.ratio("Voice bypassed by its saved state", 1.);
+
+    // Save first. The free edition has one preset, so here the other patch
+    // replaced the open one on disk, as a synced folder would. The save takes
+    // that file only once this is agreed. What continues then is the saved
+    // Voice, not the old review.
+    storage::save(&presets, NAME, &incoming, true).unwrap();
+    let file = std::fs::read(&preset).unwrap();
+    let found = rig.edit_behind_review(NAME, &id, (bypass, 0.), gain);
+    assert_eq!(found, clean);
+    assert_eq!(std::fs::read(&preset).unwrap(), file);
+    let before = rig.ui.state.editor.revision;
+    rig.click("save-changes");
+    rig.until("ask before replacing the synced file", |s| {
+        s.dialog == Dialog::Overwrite && !s.files.pending && !s.busy()
+    });
+    let s = &rig.ui.state;
+    let held = s.files.held_save.as_ref().unwrap();
+    assert_eq!(held.conflict, storage::Conflict::Changed);
+    assert!(s.running() && s.editor.dirty && s.editor.revision == before);
+    assert_eq!(s.files.current.as_deref(), Some(NAME));
+    assert_eq!(std::fs::read(&preset).unwrap(), file);
+    rig.click("overwrite");
+    rig.until("save Voice and continue", |s| {
+        s.editor.revision > before && !s.files.pending && !s.busy()
+    });
+    let s = &rig.ui.state;
+    assert_eq!(s.dialog, Dialog::None);
+    assert!(s.running() && !s.editor.dirty);
+    assert_eq!(s.files.current.as_deref(), Some(NAME));
+    assert_eq!(state_of(&s.editor.graph, &id), found);
+    assert_eq!(stored(), found);
+    assert_eq!(rig.captured(&id, &companion).as_ref(), Some(&found));
+    rig.ratio("saved Voice continues", gain);
+
+    // The same happens to a plain save. Cancel keeps both versions: the file
+    // as it is, and the patch as an unsaved one.
+    storage::save(&presets, NAME, &incoming, true).unwrap();
+    assert!(!rig.ui.state.editor.dirty);
+    for answer in ["cancel", "overwrite"] {
+        rig.click("save");
+        rig.until("ask again before replacing the file", |s| {
+            s.dialog == Dialog::Overwrite && !s.files.pending && !s.busy()
+        });
+        assert_eq!(std::fs::read(&preset).unwrap(), file);
+        rig.click(answer);
+        rig.until(answer, |s| {
+            s.dialog == Dialog::None && !s.files.pending && !s.busy()
+        });
+        let s = &rig.ui.state;
+        let cancelled = answer == "cancel";
+        assert_eq!(s.editor.dirty, cancelled);
+        assert_eq!(std::fs::read(&preset).unwrap() == file, cancelled);
+        assert!(s.running() && s.files.current.as_deref() == Some(NAME));
+    }
+    assert_eq!(stored(), found);
+
+    // Discard, with a different preset as the destination. The free edition
+    // opens the only preset in its folder, but could not save Voice next to it.
+    const OTHER: &str = "Studio interface";
+    storage::delete(&presets, NAME).unwrap();
+    storage::save(&presets, OTHER, &incoming, false).unwrap();
+    let other = crate::presets::preset_path(&presets, OTHER);
+    let file = std::fs::read(&other).unwrap();
+    let found = rig.edit_behind_review(OTHER, &id, (bypass, 1.), 1.);
+    assert_eq!(found, edited);
+    let before = rig.ui.state.editor.revision;
+    rig.click("discard");
+    rig.until("open the reviewed patch", |s| {
+        s.editor.revision > before && s.running() && !s.busy()
+    });
+    let s = &rig.ui.state;
+    assert_eq!(s.dialog, Dialog::None);
+    assert_eq!(s.files.current.as_deref(), Some(OTHER));
+    assert!(s.editor.graph.node(&id).is_none());
+    for graph in [Some(&s.editor.graph), s.session.committed.as_ref()] {
+        let nodes = &graph.unwrap().nodes;
+        let binding = |kind: Kind| {
+            let node = nodes.iter().find(|n| n.kind == kind);
+            node.unwrap().binding.clone()
+        };
+        assert_eq!(binding(Kind::Input), Some(DeviceBinding::mono(1)));
+        assert_eq!(binding(Kind::Output), Some(DeviceBinding::stereo([0, 1])));
+    }
+    // The new channels are an edit. The file changes only when it is saved.
+    assert!(s.editor.dirty);
+    assert_eq!(std::fs::read(&other).unwrap(), file);
+    rig.ratio("reviewed patch with its own gain", 0.5);
+    rig.click("run");
+    rig.until("last shutdown", |s| {
+        s.session.status == Status::Stopped && !s.busy() && !s.files.saving
+    });
+}
+
+fn check_sinks() {
+    #[derive(serde::Deserialize)]
+    struct Block {
+        run: u64,
+        sink: String,
+        unix_ms: u64,
+        peak_l: f64,
+        peak_r: f64,
+    }
+    let trace = std::fs::read_to_string(
+        std::env::var_os("PATCHTRAY_TEST_SINK_TRACE").expect("run verify.ps1 -Check Session"),
+    )
+    .unwrap();
+    let blocks: Vec<Block> = trace
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let peaks = |name: &str| -> Vec<[f64; 2]> {
+        let run = blocks
+            .iter()
+            .filter(|b| b.sink == name)
+            .map(|b| b.run)
+            .max()
+            .expect("output never opened");
+        blocks
+            .iter()
+            .filter(|b| b.run == run)
+            .map(|b| [b.peak_l, b.peak_r])
+            .collect()
+    };
+    let cable = peaks("cable");
+    let monitor = peaks("speakers");
+    let near = |p: &[f64; 2], target: f64| {
+        p.iter()
+            .all(|v| (v - target).abs() < (target * 0.025).max(0.00001))
+    };
+    // Compare samples delivered to both devices, independently of UI meters.
+    // Avoid assumptions about the exact block in which a command arrived.
+    let matches = |p: &[[f64; 2]], target| p.iter().filter(|v| near(v, target)).count();
+    let expected = 0.25 * 0.5;
+    assert!(matches(&cable, expected) >= 12, "cable: {cable:?}");
+    // Require normal cable samples *during* the muted monitor interval.
+    // First/last blocks can be silent during start and stop ramps.
+    let monitor_run = blocks
+        .iter()
+        .filter(|b| b.sink == "speakers")
+        .map(|b| b.run)
+        .max()
+        .unwrap();
+    let simultaneous = blocks
+        .iter()
+        .filter(|b| {
+            b.run == monitor_run
+                && near(&[b.peak_l, b.peak_r], 0.)
+                && blocks.iter().any(|m| {
+                    m.sink == "cable"
+                        && b.unix_ms.abs_diff(m.unix_ms) <= 65
+                        && near(&[m.peak_l, m.peak_r], expected)
+                })
+        })
+        .count();
+    assert!(
+        simultaneous >= 3,
+        "no independent mute interval: {monitor:?}, cable: {cable:?}"
+    );
+    let mut rest = monitor.as_slice();
+    for level in [
+        expected * 10f64.powf(-24. / 20.),
+        0.,
+        expected * 10f64.powf(-12. / 20.),
+    ] {
+        let pos = rest
+            .windows(3)
+            .position(|w| matches(w, level) == w.len())
+            .unwrap_or_else(|| panic!("no stereo monitor interval at {level}: {monitor:?}"));
+        rest = &rest[pos + 3..];
+    }
+}

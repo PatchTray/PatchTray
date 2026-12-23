@@ -52,6 +52,7 @@ pub mod cmd_kind {
     pub const CANCEL_MIDI_LEARN: u32 = 25;
     pub const RETRY_MIDI_LEARN: u32 = 26;
     pub const SET_NODE_RUNTIME_CONTROL: u32 = 27;
+    pub const SET_HEADPHONE_MONITOR: u32 = 28;
 }
 
 /// Runtime mirror of the EVENT_DEVICE_CATALOG (kind 16) payload (spec §5.1).
@@ -705,6 +706,7 @@ pub async fn apply_authorized_session(
     capabilities: Option<&DeviceCapabilities>,
     preserve_plugin_instances: bool,
     reserve_midi_publication: bool,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Option<u64>, String> {
     // Preset-only host-control state is never authorized or serialized as an
     // audio graph. The separately validated table is published only after
@@ -737,6 +739,12 @@ pub async fn apply_authorized_session(
             .apply_intent_gate
             .lock()
             .map_err(|error| error.to_string())?;
+        // Stop can arrive before this worker ever starts. Check under the
+        // same lock as intent replacement and native cancellation so the
+        // stopped session can never reserve a newer ticket afterwards.
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Audio start cancelled.".into());
+        }
         state
             .latest_apply_intent
             .store(request_id, Ordering::Release);
@@ -846,7 +854,7 @@ async fn wait_for_apply_result(
 ) -> Result<Option<u64>, String> {
     // No engine, pending-map, settings, or session_request lock is held across
     // this wait. A generous watchdog bounds genuinely stuck transactions.
-    let (received, receiver) = tauri::async_runtime::spawn_blocking(move || {
+    let (received, receiver) = crate::runtime::spawn_blocking(move || {
         let received = receiver.recv_timeout(APPLY_RESULT_TIMEOUT);
         (received, receiver)
     })
@@ -1268,6 +1276,7 @@ mod tests {
                 buffer_size_samples: Some(256),
                 auto_reconnect: true,
                 last_layout_fingerprint: None,
+                latency_profile: None,
             },
             capability_revision: Some(7),
             graph: serde_json::json!({"nodes": [], "connections": []}),
@@ -1323,6 +1332,7 @@ mod tests {
                 buffer_size_samples: Some(256),
                 auto_reconnect: true,
                 last_layout_fingerprint: None,
+                latency_profile: None,
             },
             capability_revision: None,
             graph: serde_json::json!({
@@ -1754,6 +1764,28 @@ mod tests {
     }
 
     #[test]
+    fn stop_before_the_apply_worker_starts_cannot_rearm_audio() {
+        let state = detached_state();
+        let license = AppLicenseState {
+            state: RwLock::new(None),
+            license_path: PathBuf::new(),
+        };
+        let stopped = AtomicBool::new(true);
+        let result = crate::runtime::block_on(apply_authorized_session(
+            &state,
+            &license,
+            sample_request("B"),
+            None,
+            true,
+            false,
+            Some(&stopped),
+        ));
+        assert_eq!(result.unwrap_err(), "Audio start cancelled.");
+        assert_eq!(state.latest_apply_intent.load(Ordering::Acquire), 0);
+        assert!(state.pending_applies.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn enqueue_rejection_removes_the_pending_entry() {
         let state = detached_state();
         let license = AppLicenseState {
@@ -1762,13 +1794,14 @@ mod tests {
         };
         // The detached state has no engine, so enqueue fails after the waiter
         // was registered — the registration must be rolled back.
-        let error = tauri::async_runtime::block_on(apply_authorized_session(
+        let error = crate::runtime::block_on(apply_authorized_session(
             &state,
             &license,
             sample_request("B"),
             None,
             true,
             false,
+            None,
         ))
         .expect_err("engine not initialized");
         assert!(error.contains("engine not initialized"));
@@ -1785,8 +1818,8 @@ mod tests {
         let state = Arc::new(detached_state());
         let receiver = register_pending(&state, 4, sample_request("B"));
         let waiter = std::thread::spawn(move || {
-            tauri::async_runtime::block_on(async move {
-                tauri::async_runtime::spawn_blocking(move || receiver.recv()).await
+            crate::runtime::block_on(async move {
+                crate::runtime::spawn_blocking(move || receiver.recv()).await
             })
         });
         // Let the waiter reach the blocking recv, then take every lock the

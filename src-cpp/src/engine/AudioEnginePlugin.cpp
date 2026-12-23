@@ -2,6 +2,7 @@
 #include "Diagnostics.h"
 #include "MessageThreadHelpers.h"
 #include "JsonUtils.h"
+#include "QueuedParameters.h"
 
 #include <algorithm>
 #include <atomic>
@@ -383,6 +384,22 @@ void AudioEngine::Impl::get_plugin_state() {
             return;
         }
         try {
+            // Let the callback deliver the last parameter changes. Only it knows
+            // whether this plug-in has faulted, so it is never processed here,
+            // and changes made while audio is stopped are not in the export.
+            bool rendered = false;
+            {
+                std::lock_guard<std::mutex> lock(plugin_mutex);
+                rendered = active_plugin == plugin && !active_graph &&
+                    audio_callback_registered.load(std::memory_order_acquire) &&
+                    audio_callback.session_ready();
+            }
+            if (rendered) {
+                (void) engine_detail::wait_for_next_callback(
+                    audio_callback, std::chrono::steady_clock::now() +
+                                        engine_detail::kParameterDeliveryTimeout);
+            }
+
             juce::MemoryBlock state;
             plugin->instance->getStateInformation(state);
             if (state.getSize() > safety_limits::kPluginStateBytes) {
@@ -649,7 +666,15 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
         int outputs = 0;
         std::size_t node_index = 0;
         bool has_midi_routes = false;
+        bool previously_failed = false;
         juce::String lookup_error;
+        struct Unpark {
+            Impl& impl;
+            ~Unpark() {
+                std::lock_guard<std::mutex> lock(impl.plugin_mutex);
+                impl.parked_plugin_node.clear();
+            }
+        } unpark{*this};
         {
             std::lock_guard<std::mutex> lock(plugin_mutex);
             if (!active_graph) {
@@ -668,7 +693,16 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
                     has_midi_routes =
                         node_index < active_graph->incoming_midi_routes.size() &&
                         !active_graph->incoming_midi_routes[node_index].empty();
-                    active_graph->nodes[node_index].failed.store(true, std::memory_order_release);
+                    // Before the slot is marked below, its own flags still say
+                    // whether the callback renders it and whether it has faulted.
+                    auto& node = active_graph->nodes[node_index];
+                    engine_detail::deliver_queued_parameters(
+                        audio_callback,
+                        audio_callback_registered.load(std::memory_order_acquire),
+                        {&node, 1});
+                    previously_failed =
+                        node.failed.exchange(true, std::memory_order_acq_rel);
+                    if (!previously_failed) parked_plugin_node = node_id;
                 }
             }
         }
@@ -739,7 +773,7 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
                 if (active_graph && node_index < active_graph->nodes.size() &&
                     active_graph->plugin_handles[node_index] == expected) {
                     active_graph->nodes[node_index].failed.store(
-                        false, std::memory_order_release);
+                        previously_failed, std::memory_order_release);
                 }
             }
             push_event(Event{

@@ -424,6 +424,36 @@ std::string split_catalog_id(const std::string& backend_wire_name,
     return sha256_prefixed(preimage);
 }
 
+namespace {
+constexpr char kIndependentRoutePrefix[] = "independent-route-v1:";
+}  // namespace
+
+std::string independent_route_container_id(
+    const std::string& input_endpoint_id,
+    const std::string& output_endpoint_id) {
+    std::string preimage;
+    push_preimage_field(preimage, "patchtray-independent-route-v1");
+    push_preimage_field(preimage, input_endpoint_id);
+    push_preimage_field(preimage, output_endpoint_id);
+    return kIndependentRoutePrefix + sha256_prefixed(preimage);
+}
+
+EndpointRoute classify_endpoint_route(DeviceBackend backend,
+                                      const std::string& input_endpoint_id,
+                                      const std::string& output_endpoint_id,
+                                      const std::string& container_id) {
+    if (container_id.rfind(kIndependentRoutePrefix, 0) != 0) {
+        return EndpointRoute::paired;
+    }
+    if (backend != DeviceBackend::wasapi_shared || input_endpoint_id.empty() ||
+        output_endpoint_id.empty() ||
+        container_id != independent_route_container_id(input_endpoint_id,
+                                                       output_endpoint_id)) {
+        return EndpointRoute::invalid;
+    }
+    return EndpointRoute::independent;
+}
+
 std::string device_layout_fingerprint(
     const std::vector<std::string>& input_channel_names,
     const std::vector<std::string>& output_channel_names) {

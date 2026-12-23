@@ -944,15 +944,20 @@ void MidiControlEngine::process(MidiDeviceRegistry& registry,
                         enqueue(true);
                     } else if (binding.behavior == MidiControlBehavior::OffOnly) {
                         enqueue(false);
+                    } else if (binding.target_type ==
+                               MidiControlTargetType::NodeAction) {
+                        // The application switches the same node, so every
+                        // tick starts from the state it is in. Further presses
+                        // in this tick follow on from the one queued here.
+                        target.boolean_value = !target.boolean_value;
+                        enqueue(target.boolean_value);
                     } else {
+                        // A parameter's value is read back later, so between
+                        // ticks it may not show the last press yet.
                         if (!state.toggle_initialized) {
                             state.toggle_value =
-                                binding.target_type ==
-                                        MidiControlTargetType::NodeAction
-                                    ? target.boolean_value
-                                    : target.normalized_value >=
-                                          (binding.minimum + binding.maximum) /
-                                              2.0;
+                                target.normalized_value >=
+                                (binding.minimum + binding.maximum) / 2.0;
                             state.toggle_initialized = true;
                         }
                         state.toggle_value = !state.toggle_value;

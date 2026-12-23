@@ -1,5 +1,7 @@
 # PatchTray Documentation
 
+Start with [PatchTray for Windows in Rune](rune.md) for the native preview, supported routes, build steps, settings migration and rollback.
+
 This directory contains durable product contracts, implementation plans that
 still describe live systems, and release/security work that still has open
 follow-ups. Temporary session handoffs, superseded designs, and raw regression

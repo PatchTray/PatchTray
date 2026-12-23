@@ -5,12 +5,14 @@
 #include "AudioEngineCadenceProbe.h"
 #include "AudioEngineSplitDuplex.h"
 #include "GraphTypes.h"
+#include "HeadphoneMonitor.h"
 #include "IOMeterFIFO.h"
 #include "MidiDeviceRegistry.h"
 #include "MidiControlEngine.h"
 #include "PluginEditorWindow.h"
 #include "SafetyLimits.h"
 #include "TelemetryFIFO.h"
+#include "WindowsEndpointIdentity.h"
 #include "../ParameterDiscovery.h"
 #include "MessageThreadWorkQueue.h"
 
@@ -39,6 +41,22 @@
 namespace patchtray {
 
 class GraphBuildJob;
+
+// Repeats `tick` on the JUCE message thread until stop(). Message thread only.
+class MessageTimer final : private juce::Timer {
+public:
+    explicit MessageTimer(std::function<void()> tick)
+        : tick_(std::move(tick)) {}
+    ~MessageTimer() override { stopTimer(); }
+    void start(int interval_ms) { startTimer(interval_ms); }
+    void stop() { stopTimer(); }
+    bool running() const noexcept { return isTimerRunning(); }
+
+private:
+    void timerCallback() override { tick_(); }
+
+    std::function<void()> tick_;
+};
 
 inline constexpr std::array<int, 5> kReconnectBackoffMs{
     1000, 2000, 5000, 10000, 30000};
@@ -526,7 +544,8 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // ASIO: identity is the exact driver name in display_name; all endpoint/
     // container fields stay empty.
     // Split backends (WASAPI flavors/DirectSound): identity is the endpoint ID
-    // pair + shared container ID. capture_device_token/render_device_token are
+    // pair + shared container ID, or a derived route ID for an independently
+    // selected pair (classify_endpoint_route). capture/render_device_token are
     // the CURRENT JUCE directional creation tokens resolved from a fresh scan
     // immediately before open (spec section 3.2: open revalidates identity).
     //
@@ -544,13 +563,23 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         juce::String capture_device_token;
         juce::String render_device_token;
         // Requested format; 0 selects the backend default policy (spec 3.5).
+        // A non-zero value is strict: opening at anything else is a failure.
         double sample_rate = 0.0;
         int buffer_size = 0;
+        // Automatic recovery only: the rate and buffer size the user selected.
+        // Recovery opens a split device at them when it can and otherwise
+        // accepts the default. An ASIO driver is never asked for them. In
+        // active_device_identity, non-zero means the session is running without
+        // that selection; see settle_preferred_format().
+        double preferred_sample_rate = 0.0;
+        int preferred_buffer_size = 0;
         // Capability revision the request was authorized against (V27); 0
         // means "not asserted" (legacy path).
         std::uint64_t capability_revision = 0;
         std::vector<int> input_channels;
         std::vector<int> output_channels;
+        // Independent routes only; paired and ASIO sessions keep the default.
+        BridgeLatencyProfile latency_profile = BridgeLatencyProfile::balanced;
         bool auto_reconnect = false;
         // True only for automatic exact-identity reconnect attempts. A driver
         // that is not ready yet is expected during recovery — VoiceMeeter's
@@ -597,7 +626,13 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         juce::String render_token;
         int capture_channels{2};
         int render_channels{2};
+        bool independent{false};
     };
+
+    // Counts one piece of work that owns the device, until the last copy of the
+    // token is gone. Tying it to a lifetime means that an exception, a dropped
+    // message, or a stale lambda cannot leave recovery paused forever.
+    using DeviceWorkToken = std::shared_ptr<void>;
 
     // Exactly-once completion guard for one accepted apply transaction
     // (WIN-11, spec A6). Shared between the control-thread registration, the
@@ -619,14 +654,56 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         // movement; stage is an internal diagnostic ordinal.
         std::atomic<std::uint64_t> progress_sequence{0};
         std::atomic<std::uint32_t> progress_stage{0};
+        // Held from acceptance until complete_apply_once.
+        DeviceWorkToken device_work;
     };
 
     struct ApplySessionSnapshot {
         DeviceOpenParams old_identity;
-        DeviceIoLayout old_layout;
         bool old_was_open{};
         double old_rate{};
         int old_block{};
+        // Sampled before the apply touches the device; see open_stream_lost()
+        // and unconfirmed_resume_allowed().
+        bool old_stream_lost{};
+        bool old_may_resume{};
+    };
+
+    // What the host says an ASIO request is for. A driver has one format for all
+    // of its clients, and it may have left the selected one by itself.
+    enum class ApplyScope {
+        // Not said. A session that was reopened at another format is opened
+        // again at the selected one; one whose driver reset itself is kept.
+        unspecified,
+        // An edit of the patch. Never asks the driver for another format, and is
+        // refused when the driver or its channels are not the applied ones.
+        graph,
+        // The user applied the device. The selected format is asked for whenever
+        // the driver is running at another one.
+        device,
+    };
+
+    // Everything one apply carries from its device open to its graph build.
+    struct ApplyWork {
+        std::shared_ptr<ApplyTransaction> transaction;
+        std::shared_ptr<ApplySessionSnapshot> snapshot;
+        DeviceOpenParams params;
+        std::string graph_json;
+        std::uint32_t max_plugin_nodes{};
+        bool preserve_plugin_instances{};
+        std::uint64_t generation{};
+        ApplyScope scope{ApplyScope::unspecified};
+    };
+
+    // An independent route whose two devices have started, but whose input has
+    // not delivered audio yet. Two devices can both start while one never
+    // delivers, so the open is not a success until it has.
+    struct PendingInputCheck {
+        std::uint64_t generation{};
+        std::chrono::steady_clock::time_point deadline;
+        std::shared_ptr<ApplyTransaction> transaction;  // null for recovery
+        DeviceOpenParams params;
+        std::function<void(DeviceOpenOutcome)> resume;
     };
 
     struct PendingExclusiveCadenceApply {
@@ -783,13 +860,28 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     std::mutex audio_callback_mutex;
     std::atomic<bool> audio_callback_registered{false};
     std::atomic<bool> device_switch_in_progress{false};
+    // Raised only on the control thread, before the work is posted, and dropped
+    // by the message thread when it is finished. publish_telemetry runs on the
+    // control thread too, so work it does not see cannot start during its tick.
+    // An apply counts until complete_apply_once, across every graph-build step;
+    // a recovery open counts until its session is finalized or given up.
+    std::atomic<int> applies_in_flight{0};
+    std::atomic<int> recovery_opens_in_flight{0};
     std::atomic<bool> device_list_changed{false};
     // Latest-wins coalescing for asynchronous capability probes. Rapid picker
     // remounts or catalog refreshes must never queue multiple driver instances.
     std::atomic<std::uint64_t> probe_request_generation{0};
     std::vector<juce::AudioIODeviceType*> observed_device_types;
+    // Guards what the message thread shares with publish_telemetry beyond
+    // atomics: every reconnect_* field, voicemeeter_resume_callback_baseline,
+    // and writes to current_device_layout. Always the innermost lock: it is
+    // taken after session_generation_mutex and never held across a driver call,
+    // an event, or a post. No audio callback takes it.
+    std::mutex reconnect_mutex;
     // Immutable callback-slot compilation authority for the currently open
-    // session. Updated only while session_ready is false.
+    // session. Updated only while session_ready is false, and only by the
+    // message thread through set_current_device_layout(), so that thread may
+    // read it without the lock.
     DeviceIoLayout current_device_layout;
     bool device_manager_initialised{false};
     // Last format for which the graph was fully prepared and unmuted. The
@@ -804,14 +896,24 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // (WASAPI flavors/DirectSound) own one full-duplex JUCE device inside
     // split_session that drives audio_callback directly, ASIO-style, so the
     // device_manager stays ASIO-only.
+    // Message thread only.
     DeviceOpenParams active_device_identity;
+    // The channels that the last applied ASIO request was made for, see
+    // open_asio_layout(). Graph edits and reconnects leave it alone. Message
+    // thread only.
+    std::string accepted_asio_layout;
     DeviceOpenParams reconnect_device_identity;
+    // Control thread only: this tick's copy of reconnect_device_identity. A
+    // member so that its strings keep their storage between ticks.
+    DeviceOpenParams telemetry_identity;
     bool reconnect_armed{};
     std::size_t reconnect_backoff_index{};
     std::chrono::steady_clock::time_point reconnect_at{};
     std::chrono::steady_clock::time_point reconnect_stable_since{};
     std::chrono::steady_clock::time_point reconnect_resume_finalize_at{};
     std::uint64_t reconnect_callback_start_generation{};
+    // AudioEngineCallback::live_count() when a loss was last reported.
+    std::uint64_t reconnect_reported_live_count{};
     // V17: optional VoiceMeeter Remote observability pushed from the Rust
     // worker. `Option.sr == 0`, a failed login, or a failed parameter read all
     // mean the VoiceMeeter engine is stopped/restarting. The Insert ASIO driver
@@ -838,11 +940,42 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // driver-initiated stop can.
     bool reconnect_cause_voicemeeter{};
     // Endpoint-pair session ownership (message thread only). Null unless the
-    // active session is a same-container WASAPI/DirectSound pair. This is not a
+    // active session is a WASAPI/DirectSound endpoint pair. This is not a
     // second logical session — it is the endpoint-pair backend's device handle
     // for the one active session: one full-duplex JUCE device that drives
-    // audio_callback directly (ASIO-style). There is no PatchTray bridge FIFO.
-    std::unique_ptr<SplitDuplexSession> split_session;
+    // audio_callback directly (ASIO-style). Only an explicitly selected
+    // independent route puts a bridge between the two endpoints. The control
+    // thread reads it only through split_session.sample().
+    SplitSessionSlot split_session;
+    // Message thread only. The open succeeded but "Running" has not been
+    // published, because the input has not delivered audio yet.
+    bool split_open_state_pending{};
+    std::unique_ptr<PendingInputCheck> pending_input_check;
+    MessageTimer input_check_timer{
+        [this] { service_input_check(std::chrono::steady_clock::now()); }};
+
+    // --- Optional headphone copy of the main output (HeadphoneMonitor.h) ------
+    // Raised on the control thread by every command 28; the newest one wins.
+    std::atomic<std::uint64_t> headphone_request_generation{0};
+    // Raising it silences the running monitor at once and for good, without
+    // waiting for the message thread to close it.
+    std::atomic<std::uint64_t> headphone_stop_epoch{0};
+    // Always an innermost lock. No audio thread takes it.
+    std::mutex headphone_state_mutex;
+    HeadphoneMonitorState headphone_state;
+    // Control thread only: the last event sent.
+    HeadphoneMonitorState headphone_state_sent;
+    std::chrono::steady_clock::time_point headphone_state_sent_at{};
+    // Message thread only, from here on. Declared after audio_callback, so that
+    // no monitor outlives it.
+    std::unique_ptr<HeadphoneMonitor> headphone_monitor;
+    HeadphoneMonitorRequest headphone_request;
+    // What headphone_monitor was opened for. Valid only together with it.
+    HeadphoneMainStream headphone_main;
+    // Closed, but possibly still in use by a suspended main callback.
+    std::vector<std::unique_ptr<HeadphoneMonitor>> retired_headphone_monitors;
+    MessageTimer headphone_timer{
+        [this] { service_headphone_monitor(HeadphoneMonitor::now_us()); }};
 
     // --- Legacy WASAPI-exclusive cadence qualification compatibility ----------
     // Production capability/apply/startup paths bypass this state under the
@@ -882,6 +1015,9 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // it never gates session health, initiates recovery, or changes settings.
     ExclusiveCadenceHealthState exclusive_cadence_health;
     ExclusiveInstabilityWarningState exclusive_instability_warning;
+    // Repeated input interruptions on an independent route (control thread
+    // only). Advisory, under the same policy as the exclusive warning above.
+    RouteInstabilityMonitor route_instability;
 
     // --- General device catalog state ---------------------------------------
     // Process-local monotonic catalog revision (spec section 3.2): bumped by
@@ -930,6 +1066,37 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     };
     std::vector<PendingEditorClose> pending_editor_closes;
     std::unique_ptr<GraphSnapshot> active_graph;
+    // The plug-ins last sent as EVENT_PLUGIN_FAULTS, each with the instance
+    // that failed, so a reloaded plug-in that fails again is a new fault. The
+    // pointer is only ever compared. Guarded by plugin_mutex.
+    struct ReportedPluginFault {
+        juce::String node_id;
+        const juce::AudioPluginInstance* instance{};
+        std::uint64_t serial{};
+    };
+    std::vector<ReportedPluginFault> reported_plugin_faults;
+    std::uint64_t last_plugin_fault_serial{};
+    // reload_plugin() raises NodeState::failed to keep the callback out of a
+    // healthy slot while it replaces the plug-in there. That slot has not
+    // failed. Guarded by plugin_mutex.
+    juce::String parked_plugin_node;
+    // The latest live bypass and mute switch of each node. An apply works from
+    // a graph copied before it was accepted, so a switch made while that graph
+    // is being built is written into it when it is published. Guarded by
+    // plugin_mutex. Accepting an apply allocates a new session generation on
+    // the control thread, which is also where every switch is made, so an
+    // equal generation means the switch is newer than that apply.
+    struct RuntimeSwitch {
+        std::string node_id;
+        juce::String path;
+        MidiRuntimeAction action{MidiRuntimeAction::Bypass};
+        bool value{};
+        std::uint64_t session_generation{};
+    };
+    std::vector<RuntimeSwitch> runtime_switches;
+    // The highest request_id of any SET_NODE_RUNTIME_CONTROL handled so far,
+    // including rejected ones. Control thread only.
+    std::uint64_t runtime_control_request{0};
     std::vector<RetiredGraph> retired_graphs;
     // Message-thread owner for the current graph-build continuation. Queued
     // callbacks retain the same job until their turn is delivered.
@@ -1015,6 +1182,17 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         const std::shared_ptr<ApplyTransaction>& transaction,
         ApplyResult result) noexcept;
 
+    // Message thread. Completes a transaction whose native work threw, and
+    // closes the session it left half replaced. Does nothing without one.
+    void complete_apply_after_exception(
+        const std::shared_ptr<ApplyTransaction>& transaction,
+        const char* what) noexcept;
+
+    // Completes a transaction that a newer generation replaced. It must not
+    // touch the session: the newer one owns the final state.
+    void complete_apply_superseded(
+        const std::shared_ptr<ApplyTransaction>& transaction);
+
     // Completes a still-pending transaction by request ID. Used by exception
     // boundaries that do not hold the shared_ptr directly (control-loop catch).
     // No-op when the request already completed or was never registered.
@@ -1042,6 +1220,28 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // active session or a failed rollback leaves nothing the watchdog may
     // retry.
     void clear_reconnect_target() noexcept;
+
+    // --- Ownership of the device between threads ----------------------------
+    DeviceWorkToken begin_device_work(std::atomic<int>& counter);
+    bool apply_in_flight() const noexcept {
+        return applies_in_flight.load(std::memory_order_acquire) > 0;
+    }
+    // A recovery open is running, or its session is not finalized yet.
+    bool device_switch_busy() const noexcept {
+        return device_switch_in_progress.load(std::memory_order_acquire) ||
+               recovery_opens_in_flight.load(std::memory_order_acquire) > 0;
+    }
+
+    // For the device of device_manager. After a driver reset that failed to open
+    // the driver again, JUCE's ASIO device is closed but still says that it
+    // plays. Without a device, stopped_called() tells whether one was closed.
+    static bool manager_device_playing(juce::AudioIODevice* device) {
+        return device == nullptr || (device->isOpen() && device->isPlaying());
+    }
+    // Message thread. Unmutes only when no newer apply, open, or close has been
+    // accepted and the stream the graph was prepared for is still running.
+    bool make_session_live_if_current(std::uint64_t expected_generation,
+                                      std::uint64_t start_generation);
 
     void drain_retired_graphs(bool force = false);
 
@@ -1120,14 +1320,52 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         std::uint32_t max_plugin_nodes,
         bool preserve_plugin_instances,
         std::uint64_t generation,
-        std::shared_ptr<ApplySessionSnapshot> snapshot = {});
+        std::shared_ptr<ApplySessionSnapshot> snapshot = {},
+        ApplyScope scope = ApplyScope::unspecified);
+
+    // Prepares a graph edit of an ASIO session. Afterwards neither `params` nor
+    // the session to go back to asks the driver for a format it does not run at.
+    // Returns why the edit cannot be applied, or nothing.
+    std::string keep_format_for_graph_edit(ApplySessionSnapshot& snapshot,
+                                           DeviceOpenParams& params);
+
+    // A fingerprint of the open ASIO driver's channels. Empty without a driver
+    // that can be read.
+    std::string open_asio_layout();
+    // Why a graph edit cannot use the open driver's channels, or nothing.
+    std::string asio_layout_problem(const std::string& driver_name);
+
+    // Second half of an apply that had to open a device.
+    void continue_apply_after_open(ApplyWork work, DeviceOpenOutcome opened);
+    void start_apply_graph(ApplyWork work, bool layout_unchanged);
+
+    // Reopens the session that a failed apply replaced and describes the result
+    // in `result`. With nothing to restore, leaves no device open.
+    void restore_previous_session(const ApplyTransaction& transaction,
+                                  const ApplySessionSnapshot& snapshot,
+                                  ApplyResult& result);
+
+    // Unmutes a session that was only muted, never closed. Returns false when
+    // its stream has stopped, or was interrupted without automatic reconnect;
+    // the reconnect watchdog then reports or recovers it.
+    bool resume_open_session(std::uint64_t expected_generation);
+
+    // Both on the message thread, for an apply that holds the watchdog off.
+    // Whether the open device has to be opened again before it can play. A route
+    // still waiting for its first input is new, not lost.
+    bool open_stream_lost();
+    // Whether the open session may play again although its apply was cancelled or
+    // has failed. Without automatic reconnect only the very stream that was live
+    // may: anything else would start audio that the user did not confirm.
+    bool unconfirmed_resume_allowed();
 
     void finish_audio_session_graph_apply(
         std::shared_ptr<ApplyTransaction> transaction,
         std::shared_ptr<ApplySessionSnapshot> snapshot,
         DeviceOpenParams params, std::uint64_t generation,
         bool layout_unchanged, bool runtime_format_changed,
-        double new_rate, int new_block, GraphApplyOutcome outcome);
+        double new_rate, int new_block, std::string asio_layout,
+        GraphApplyOutcome outcome);
 
     void begin_exclusive_cadence_apply_qualification(
         std::shared_ptr<ApplyTransaction> transaction,
@@ -1151,6 +1389,7 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         std::string error_message, bool publish_device_state = true);
 
     void rebuild_current_device_layout();
+    void set_current_device_layout(DeviceIoLayout next);
 
     void reprepare_graph_in_place(double sample_rate, int block_size);
 
@@ -1167,11 +1406,33 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // Recovery preserves the exact backend/device identity and absolute channel
     // bindings, but deliberately does not force the stale configured format:
     // an external driver rate/block change is the event being recovered from.
+    // An explicitly selected rate and buffer size are carried along as
+    // preferences, which only split backends ask the device for. An ASIO driver
+    // owns both for every client (VoiceMeeter's Insert follows the VoiceMeeter
+    // engine), so ASIO keeps adopting the live format and only notices when that
+    // is the selected one.
     static DeviceOpenParams recovery_open_params(
         DeviceOpenParams params) noexcept;
 
+    // Records what a recovery open did with the preferred rate and buffer size,
+    // each on its own. A value the device runs at becomes the strict configured
+    // value again, so re-applying the same settings does not reopen the device.
+    // Otherwise the preference stays for the next attempt, and re-applying the
+    // settings does reopen. Returns false when a preference was not used.
+    static bool settle_preferred_format(DeviceOpenParams& params,
+                                        double actual_rate,
+                                        int actual_block) noexcept;
+
+    // The opposite: a selected value that the device does not run at becomes a
+    // preference, so that opening with `params` does not ask for it. Zeros stand
+    // for a device that is not running.
+    static void hold_selected_format(DeviceOpenParams& params,
+                                     double actual_rate,
+                                     int actual_block) noexcept;
+
     // Fire-and-forget reconnect path: bumps the session generation and marshals
     // the exact saved identity to the message thread with stale-lambda suppression.
+    // Does nothing while an apply owns the device.
     void post_device_open(DeviceOpenParams params);
 
     void finalize_reconnect_open_on_message_thread(
@@ -1191,6 +1452,7 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // than inheriting the previous attempt's longer delay. A device-list change
     // may request one immediate exact-identity retry when no session is open;
     // failure resumes the normal backoff rather than polling continuously.
+    // The caller holds reconnect_mutex.
     bool update_reconnect_schedule(
         bool session_healthy,
         std::chrono::steady_clock::time_point now,
@@ -1199,9 +1461,12 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // WIN-11: returns a structured DeviceOpenOutcome — the authoritative
     // evidence that the requested open succeeded (audio_callback_registered
     // alone cannot distinguish a newly opened candidate from an old or
-    // restored callback). `request_id` (0 for non-apply callers) is included
-    // in diagnostic logs only; the open functions never publish the terminal
-    // ApplyResult — the outer session transaction owns completion ordering.
+    // restored callback). `request_id` (0 for recovery and other non-apply
+    // callers) is included in diagnostic logs; the open functions never publish
+    // the terminal ApplyResult — the outer session transaction owns completion
+    // ordering. preferred_sample_rate and preferred_buffer_size are used only
+    // when it is 0: a rollback must restore the format the graph is still
+    // prepared for.
     DeviceOpenOutcome open_device_on_message_thread(
         const DeviceOpenParams& params, std::uint64_t request_id = 0);
 
@@ -1214,8 +1479,69 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     DeviceOpenOutcome open_split_on_message_thread(
         DeviceOpenParams params, std::uint64_t request_id = 0);
 
+    DeviceOpenOutcome report_split_open_failure(
+        const DeviceOpenParams& params, std::uint64_t request_id,
+        const char* code, const juce::String& message, bool recoverable = false);
+
+    // Publishes "Running" for the open split session, once per open.
+    void publish_split_open_state();
+
+    // --- Proof that an independent input delivers audio ---------------------
+    // Calls `resume` with the final outcome of an open: at once when there is
+    // nothing to wait for, otherwise from a message-thread timer, so that a
+    // silent device never blocks that thread. The session stays muted meanwhile.
+    // `transaction` is null for recovery opens.
+    void resume_after_input_check(
+        DeviceOpenOutcome opened, const DeviceOpenParams& params,
+        std::uint64_t generation,
+        const std::shared_ptr<ApplyTransaction>& transaction,
+        std::function<void(DeviceOpenOutcome)> resume);
+    // One timer tick. Ends the check when audio has arrived, the deadline has
+    // passed, or its apply was cancelled or its generation replaced.
+    void service_input_check(std::chrono::steady_clock::time_point now);
+    void finish_input_check(DeviceOpenOutcome outcome);
+
     ResolvedSplitOpenTarget resolve_split_open_target(
         const DeviceOpenParams& params);
+
+    // --- Headphone monitor (AudioEngineHeadphones.cpp) ------------------------
+    // Control thread. Parses and posts one command 28.
+    void set_headphone_monitor(const std::string& payload);
+    // Any thread.
+    void silence_headphone_monitor() noexcept;
+    // Control thread, once per tick. Sends event 30 when it is due.
+    void publish_headphone_monitor(std::chrono::steady_clock::time_point now);
+    // The rest runs on the message thread.
+    void apply_headphone_request(const HeadphoneMonitorRequest& request,
+                                 const std::string& problem,
+                                 std::uint64_t generation, std::uint64_t epoch);
+    void open_headphone_monitor(const HeadphoneMonitorRequest& request,
+                                std::uint64_t epoch,
+                                HeadphoneMonitorState& state);
+    // Both read the open main stream that a request names, and return why it is
+    // not usable or an empty string.
+    std::string read_windows_headphone_main(
+        const HeadphoneMonitorRequest& request, HeadphoneMainStream& stream);
+    std::string read_asio_headphone_main(const std::string& driver_name,
+                                         HeadphoneMainStream& stream);
+    // Why a new monitor cannot start on this ASIO stream, or an empty string.
+    std::string asio_headphone_start_problem(const std::string& driver_name,
+                                             const HeadphoneMainStream& stream);
+    // False once the ASIO driver no longer runs the stream that was opened. True
+    // for a Windows route, whose tap reports every stop.
+    bool headphone_main_unchanged(const HeadphoneMonitorRequest& request,
+                                  const HeadphoneMainStream& stream);
+    void describe_running_headphones(HeadphoneMonitorState& state);
+    // Silences, detaches, and closes. Does nothing without a monitor.
+    void close_headphone_monitor();
+    // The same, and records why. Must run before the main device is replaced.
+    void end_headphone_monitor(const char* status, std::string message);
+    void service_headphone_monitor(std::uint64_t now);
+
+    // Finds one active Windows Audio (shared) output by its exact endpoint ID in
+    // a fresh scan. Fills in outcome, device_type, and render_token.
+    ResolvedSplitOpenTarget resolve_shared_render_endpoint(
+        const std::string& endpoint_id);
 
     // WIN-12 hardware-regression fix: the single source of truth for routing a
     // bounced automatic reconnect attempt. A recoverable failure during
@@ -1339,9 +1665,24 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
 
     void set_node_runtime_control(const std::string& payload);
 
+    // Whether the application asked for a switch or a MIDI control made it.
+    enum class RuntimeControlOrigin { Application, Midi };
     void apply_node_runtime_control(const std::string& node_id,
                                     MidiRuntimeAction action, bool value,
-                                    bool emit_event);
+                                    RuntimeControlOrigin origin);
+    // Sends event 28. Besides the switch it says who made it (`origin`), the
+    // last application request handled by then (`after_request`), and whether
+    // an apply accepted before the switch is still in progress
+    // (`during_apply`). Control thread only.
+    void emit_node_runtime_control(const std::string& node_id,
+                                   MidiRuntimeAction action, bool value,
+                                   RuntimeControlOrigin origin);
+    // Require plugin_mutex.
+    void remember_runtime_switch_locked(const std::string& node_id,
+                                        const juce::String& path,
+                                        MidiRuntimeAction action, bool value);
+    void keep_runtime_switches_locked(
+        GraphSnapshot& graph, std::uint64_t expected_session_generation) const;
     void service_runtime_control_resets();
 
     MidiControlTargetState resolve_midi_control_target(
@@ -1361,6 +1702,11 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
 
     void publish_telemetry();
 
+    // Sends EVENT_PLUGIN_FAULTS when the set of failed plug-ins has changed.
+    // The audio callback only raises NodeState::failed; this reads it from the
+    // control tick. Takes plugin_mutex.
+    void publish_plugin_faults() noexcept;
+
     void re_evaluate_latency();
 
 #if PATCHTRAY_NATIVE_TESTS
@@ -1374,6 +1720,10 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // hook's outcome, exactly as the production open applies them.
     std::function<DeviceOpenOutcome(const DeviceOpenParams&, std::uint64_t)>
         test_open_hook;
+    // Replaces the Windows scan and the JUCE device type that
+    // resolve_shared_render_endpoint() uses. Matching stays the real code.
+    std::function<EndpointScanResult(juce::AudioIODeviceType*&)>
+        test_render_scan_hook;
     // Runs after candidate construction but immediately before the
     // generation/publication guard. This deterministically models a newer
     // control-thread apply arriving at the final commit boundary.

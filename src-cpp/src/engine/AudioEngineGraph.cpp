@@ -2,6 +2,7 @@
 #include "Diagnostics.h"
 #include "JsonUtils.h"
 #include "MessageThreadHelpers.h"
+#include "QueuedParameters.h"
 
 #include <algorithm>
 #include <chrono>
@@ -639,6 +640,11 @@ public:
         }
     }
 
+    // A live edit of the open document, rather than another document.
+    bool preserves_plugin_instances() const noexcept {
+        return preserve_plugin_instances_;
+    }
+
     void mark_published(std::uint64_t graph_generation) noexcept {
         published_graph_generation_ = graph_generation;
         if (transaction_) {
@@ -826,7 +832,10 @@ private:
         current_reset_done_ = false;
         restore_step_ = RestoreStep::suspend;
 
-        if (!validated.has_state || preserve_plugin_instances_) {
+        // An explicit document load starts from the saved state or the
+        // plug-in's factory defaults. A missing blob cannot authorize reuse
+        // of an unrelated live instance carrying the same node id.
+        if (preserve_plugin_instances_) {
             std::lock_guard<std::mutex> lock(engine_->plugin_mutex);
             const auto existing = engine_->plugin_cache.find(current_key_);
             if (existing != engine_->plugin_cache.end() &&
@@ -1520,8 +1529,10 @@ void AudioEngine::Impl::set_graph_internal(
                     throw std::runtime_error("plugin state must be a base64 string");
                 }
                 node.state = state_value.toString();
-                // Preserve compatibility with existing presets: an empty state
-                // string means no explicit state and therefore permits reuse.
+                // Existing presets may hold an empty state string. Like an
+                // absent one, it means the document has no saved state: a new
+                // instance starts at the plug-in's defaults, and only a live
+                // edit may keep the running instance.
                 validated.has_state = node.state.isNotEmpty();
                 if (validated.has_state && node.kind != NodeKind::Plugin) {
                     throw std::runtime_error("only plugin nodes may contain state");
@@ -1890,8 +1901,7 @@ void AudioEngine::Impl::set_graph_internal(
                     handle = prepared->second.plugin;
                     lifecycle_prepared = true;
                 }
-                if (!handle && (!validated.has_state ||
-                    preserve_existing_plugin_instances_for_apply)) {
+                if (!handle && preserve_existing_plugin_instances_for_apply) {
                     std::lock_guard<std::mutex> lock(plugin_mutex);
                     const auto existing = plugin_cache.find(key);
                     if (existing != plugin_cache.end() && existing->second.plugin &&
@@ -2219,6 +2229,13 @@ void AudioEngine::Impl::set_graph_internal(
             // mutex it uses for its final exact-handle check.  No stale poll
             // can update a reused handle between publication and invalidation.
             param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
+            // Switches made since this apply was accepted are missing from its
+            // graph. Another document always opens as it was saved.
+            if (expected_session_generation && continuation_job != nullptr &&
+                continuation_job->preserves_plugin_instances()) {
+                keep_runtime_switches_locked(*candidate,
+                                             *expected_session_generation);
+            }
             active_graph = std::move(candidate);
             plugin_cache.swap(candidate_cache);
             refresh_all_closed_editor_parameter_indices_locked();
@@ -2319,6 +2336,9 @@ void AudioEngine::Impl::set_graph_internal(
             // maintenance pass retries the current latency snapshot.
             latency_dirty.store(true, std::memory_order_release);
         }
+        // Faults of the graph just replaced end here, before the app is told
+        // that the new one is live.
+        publish_plugin_faults();
         push_event(Event{EVENT_ACK, 0, "graph snapshot applied"});
         midi_registry.set_required_sources(candidate_midi_requests);
         publish_midi_catalog_and_states();
@@ -2430,6 +2450,10 @@ void AudioEngine::Impl::get_graph() {
         std::size_t total_state_bytes = 0;
 
         if (active_graph) {
+            engine_detail::deliver_queued_parameters(
+                audio_callback,
+                audio_callback_registered.load(std::memory_order_acquire),
+                active_graph->nodes);
             for (std::size_t i = 0; i < active_graph->nodes.size(); ++i) {
                 const auto& node = active_graph->nodes[i];
                 auto node_value = make_object();

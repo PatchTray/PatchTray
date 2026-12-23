@@ -4,7 +4,9 @@
 // open/apply flow for one logical device — one ASIO driver with one callback,
 // or one same-container WASAPI/DirectSound endpoint pair that identifies two
 // endpoints but owns ONE full-duplex JUCE device and ONE engine callback
-// inside a SplitDuplexSession.
+// inside a SplitDuplexSession. An explicitly selected INDEPENDENT pair (WASAPI
+// shared, different containers) uses the same session and transaction path; see
+// classify_endpoint_route().
 //
 // THREADING: enumerate/probe/apply arrive on the control thread. COM scans
 // (IMMDeviceEnumerator, DirectSound enumeration, JUCE scanForDevices) run
@@ -53,6 +55,11 @@ using engine_detail::dbg_log;
 using engine_detail::dbg_logf;
 using engine_detail::safe_call_async;
 
+// Defined in src/juce/WasapiEndpointIds.inl, inside our copy of JUCE's audio
+// module.
+bool juce_wasapi_endpoint_ids(const juce::AudioIODeviceType& type,
+                              bool want_input, juce::StringArray& ids);
+
 // --- Externally linkable helpers --------------------------------------------
 // These live outside the anonymous namespace (same TU, no new files) so
 // tests/DeviceCatalogTests.cpp can exercise the pure correlation logic
@@ -60,84 +67,30 @@ using engine_detail::safe_call_async;
 
 namespace engine_device {
 
-// Replicates juce::StringArray::appendNumbersToDuplicates(false, false):
-// first occurrence unchanged; k-th occurrence (k >= 2) gets " (k)".
-juce::StringArray number_duplicates_like_juce(const juce::StringArray& names) {
-    juce::StringArray out;
-    out.ensureStorageAllocated(names.size());
-    std::unordered_map<std::string, int> seen;
-    for (const auto& name : names) {
-        int& count = seen[name.toStdString()];
-        ++count;
-        out.add(count == 1 ? name
-                           : name + " (" + juce::String(count) + ")");
-    }
-    return out;
-}
-
-// WASAPI endpoint-ID -> current JUCE creation token correlation.
-// JUCE's WASAPI type exposes only (deduplicated) friendly names; identity is
-// the IMMDevice endpoint ID. Both JUCE and WindowsEndpointIdentity enumerate
-// the same OS collections, so the mapping is recovered by replicating JUCE's
-// exact scan pipeline (juce_WASAPI_windows.cpp:1942-2017):
-//   raw EnumAudioEndpoints order per direction
-//   -> the direction's DEFAULT endpoint moved to the front
-//   -> appendNumbersToDuplicates(false, false).
-// Every candidate default position (and "no default") is tried; the mapping
-// is accepted only when all matching candidates agree, so duplicate names
-// can never silently mis-bind an endpoint.
+// Endpoint ID -> the name that makes JUCE's WASAPI type open that endpoint.
 //
-// raw_names: friendly names of one direction in encounter order.
-// juce_names: type->getDeviceNames() for that direction.
-// mapping_out (on true): mapping_out[juce_index] = raw_index.
-bool correlate_juce_wasapi_order(const juce::StringArray& raw_names,
-                                 const juce::StringArray& juce_names,
-                                 std::vector<int>& mapping_out) {
-    const int n = raw_names.size();
-    if (n != juce_names.size()) {
-        return false;  // device set raced between the two scans
-    }
-    if (n == 0) {
-        mapping_out.clear();
-        return true;  // trivially empty mapping
-    }
-
-    std::vector<int> accepted;
-    bool have_accepted = false;
-
-    // Candidate defaults: -1 = "no default endpoint", otherwise raw index d
-    // moved to the front.
-    for (int d = -1; d < n; ++d) {
-        juce::StringArray reordered;
-        reordered.ensureStorageAllocated(n);
-        std::vector<int> candidate(static_cast<std::size_t>(n));
-        int out_index = 0;
-        if (d >= 0) {
-            reordered.add(raw_names[d]);
-            candidate[0] = d;
-            out_index = 1;
+// `names` is getDeviceNames() of one direction and `ids` the endpoint ID behind
+// each name, both from the table that createDevice() uses. The names alone are
+// not enough: JUCE moves the default (eMultimedia) endpoint to the front and
+// then numbers repeated names, so two identical outputs give the same two names
+// in either order.
+//
+// createDevice() opens the first device with a matching name. A device whose
+// name already appears earlier in the list could not be reached and is left out.
+// Our copy of JUCE avoids such names (src/juce/WasapiDeviceNumbers.inl).
+std::unordered_map<std::string, juce::String> wasapi_creation_tokens(
+    const juce::StringArray& names, const juce::StringArray& ids) {
+    std::unordered_map<std::string, juce::String> tokens;
+    if (names.size() != ids.size()) return tokens;
+    for (int i = 0; i < names.size(); ++i) {
+        // An empty name means "no device" to createDevice().
+        if (ids[i].isEmpty() || names[i].isEmpty() ||
+            names.indexOf(names[i]) != i) {
+            continue;
         }
-        for (int i = 0; i < n; ++i) {
-            if (i == d) {
-                continue;
-            }
-            reordered.add(raw_names[i]);
-            candidate[static_cast<std::size_t>(out_index++)] = i;
-        }
-        if (number_duplicates_like_juce(reordered) == juce_names) {
-            if (!have_accepted) {
-                accepted = std::move(candidate);
-                have_accepted = true;
-            } else if (accepted != candidate) {
-                return false;  // ambiguous: never guess (identity is IDs)
-            }
-        }
+        tokens.emplace(ids[i].toStdString(), names[i]);
     }
-    if (!have_accepted) {
-        return false;  // lists differ beyond a default-first reorder
-    }
-    mapping_out = std::move(accepted);
-    return true;
+    return tokens;
 }
 
 // One DirectSound device from the replicated enumeration (see
@@ -163,6 +116,58 @@ const DirectSoundDevice* find_direct_sound_device(
     return nullptr;
 }
 
+// One duplex descriptor for every capture/render combination that is not
+// already a same-container pair. Endpoints without a resolved JUCE token are
+// left out because they could not be opened by exact identity.
+std::vector<DeviceDescriptor> independent_route_descriptors(
+    const std::vector<EndpointIdentity>& endpoints,
+    const std::vector<EndpointPair>& pairs,
+    const std::unordered_map<std::string, juce::String>& capture_tokens,
+    const std::unordered_map<std::string, juce::String>& render_tokens) {
+    const auto already_paired = [&pairs](const EndpointIdentity& capture,
+                                         const EndpointIdentity& render) {
+        return std::any_of(
+            pairs.begin(), pairs.end(), [&](const EndpointPair& pair) {
+                return pair.kind == PairKind::duplex &&
+                       pair.capture.endpoint_id == capture.endpoint_id &&
+                       pair.render.endpoint_id == render.endpoint_id;
+            });
+    };
+    constexpr auto backend = DeviceBackend::wasapi_shared;
+    std::vector<DeviceDescriptor> descriptors;
+    for (const auto& capture : endpoints) {
+        if (capture.direction != EndpointDirection::capture) continue;
+        const auto capture_token = capture_tokens.find(capture.endpoint_id);
+        if (capture_token == capture_tokens.end()) continue;
+        for (const auto& render : endpoints) {
+            if (render.direction != EndpointDirection::render) continue;
+            const auto render_token = render_tokens.find(render.endpoint_id);
+            if (render_token == render_tokens.end() ||
+                already_paired(capture, render)) {
+                continue;
+            }
+            DeviceDescriptor descriptor;
+            descriptor.backend = backend;
+            descriptor.juce_type_name = device_backend_juce_type_name(backend);
+            descriptor.display_name =
+                capture.friendly_name + " + " + render.friendly_name;
+            descriptor.input_endpoint_id = capture.endpoint_id;
+            descriptor.output_endpoint_id = render.endpoint_id;
+            descriptor.container_id = independent_route_container_id(
+                capture.endpoint_id, render.endpoint_id);
+            descriptor.input_endpoint_name = capture_token->second.toStdString();
+            descriptor.output_endpoint_name = render_token->second.toStdString();
+            descriptor.duplex = true;
+            descriptor.catalog_id = split_catalog_id(
+                device_backend_wire_name(backend), descriptor.juce_type_name,
+                descriptor.input_endpoint_id, descriptor.output_endpoint_id,
+                descriptor.container_id);
+            descriptors.push_back(std::move(descriptor));
+        }
+    }
+    return descriptors;
+}
+
 }  // namespace engine_device
 
 namespace {
@@ -173,6 +178,34 @@ constexpr auto kAsioTypeName = "ASIO";
 // (device vanished / driver fault / in use). The frontend owns reconnect
 // timing; native only reports the hint. -1 (JSON null) means "no retry".
 constexpr int kRecoverableErrorRetryMs = 1000;
+
+// How long an independent route may take to deliver its first input after both
+// devices have started. Priming normally takes well under 100 ms, and JUCE
+// abandons a capture stream that stays silent for one second.
+constexpr std::chrono::milliseconds kInputStreamTimeout{1500};
+constexpr int kInputCheckIntervalMs = 10;
+
+std::string rate_text(double sample_rate) {
+    const auto rounded = static_cast<long long>(std::llround(sample_rate));
+    return std::abs(sample_rate - static_cast<double>(rounded)) < 0.05
+               ? std::to_string(rounded)
+               : juce::String(sample_rate, 1).toStdString();
+}
+
+// The part of the user's selection that a recovered session does not run at,
+// such as "44100 Hz" or "44100 Hz / 256 samples". Empty when nothing is missing.
+std::string missing_selection(double selected_rate, int selected_block,
+                              double rate, int block) {
+    std::string missing;
+    if (selected_rate > 0.0 && std::abs(selected_rate - rate) > 0.5) {
+        missing = rate_text(selected_rate) + " Hz";
+    }
+    if (selected_block > 0 && selected_block != block) {
+        if (!missing.empty()) missing += " / ";
+        missing += std::to_string(selected_block) + " samples";
+    }
+    return missing;
+}
 
 // --- SEH guard for device_manager.initialise() -----------------------------
 // 0xc0000005 (STATUS_ACCESS_VIOLATION) is a structured exception, NOT a C++
@@ -196,6 +229,14 @@ static bool call_initialise_impl(juce::AudioDeviceManager* dm,
                                  int max_outputs,
                                  const juce::AudioDeviceManager::AudioDeviceSetup* setup,
                                  std::string& init_error_out) {
+    // The device manager must never choose a device. Without these two calls,
+    // selecting the ASIO type loads the default driver, and JUCE remembers that
+    // one as the user's choice: when the open driver disappears, it opens the
+    // remembered one, any other ASIO driver, or the default Windows devices in
+    // its place. With zero channels and no remembered choice it has nothing to
+    // open here, and later only the exact name from `setup`.
+    dm->initialiseWithDefaultDevices(0, 0);
+    dm->setCurrentAudioDeviceType(kAsioTypeName, false);
     const juce::String err = dm->initialise(max_inputs, max_outputs, nullptr, false,
                                             juce::String(), setup);
     init_error_out = err.toStdString();
@@ -360,40 +401,61 @@ static bool seh_inspect_probe_device(juce::AudioIODevice* device,
     }
 }
 
-// --- WASAPI token resolution (uses engine_device::correlate_juce_wasapi_order) ---
+// --- WASAPI token resolution (uses engine_device::wasapi_creation_tokens) -----
+
+#if PATCHTRAY_NATIVE_TESTS || PATCHTRAY_SESSION_FIXTURE
+// TEST ONLY. The in-memory device types have names but no endpoint IDs. A name
+// stands for an endpoint only if it occurs once on both sides.
+juce::StringArray endpoint_ids_by_name(
+    const juce::StringArray& names, bool want_input,
+    const std::vector<EndpointIdentity>& endpoints) {
+    juce::StringArray ids;
+    for (const auto& name : names) {
+        juce::StringArray matches;
+        for (const auto& endpoint : endpoints) {
+            if ((endpoint.direction == EndpointDirection::capture) ==
+                    want_input &&
+                name == juce::String::fromUTF8(endpoint.friendly_name.c_str())) {
+                matches.add(endpoint.endpoint_id);
+            }
+        }
+        const bool unique = matches.size() == 1 &&
+                            std::count(names.begin(), names.end(), name) == 1;
+        ids.add(unique ? matches[0] : juce::String());
+    }
+    return ids;
+}
+#endif
 
 // Resolves endpoint_id -> current JUCE creation token for one WASAPI backend
-// and direction. `endpoints` is the whole helper scan (both directions).
+// and direction, from the type's latest scan. An endpoint without a token is
+// never opened: the catalog leaves it out and an apply or reconnect fails.
+// `endpoints` is the whole helper scan (both directions).
 std::unordered_map<std::string, juce::String> resolve_wasapi_tokens(
     juce::AudioIODeviceType* type,
     bool want_input,
     const std::vector<EndpointIdentity>& endpoints) {
-    std::unordered_map<std::string, juce::String> tokens;
-    juce::StringArray raw_names;
-    std::vector<const EndpointIdentity*> direction;
+    const auto names = type->getDeviceNames(want_input);
+    juce::StringArray ids;
+    if (!juce_wasapi_endpoint_ids(*type, want_input, ids)) {
+#if PATCHTRAY_NATIVE_TESTS || PATCHTRAY_SESSION_FIXTURE
+        ids = endpoint_ids_by_name(names, want_input, endpoints);
+#endif
+    }
+    auto tokens = engine_device::wasapi_creation_tokens(names, ids);
     for (const auto& endpoint : endpoints) {
-        const bool is_capture = endpoint.direction == EndpointDirection::capture;
-        if (is_capture == want_input) {
-            direction.push_back(&endpoint);
-            raw_names.add(juce::String::fromUTF8(
-                endpoint.friendly_name.data(),
-                static_cast<int>(endpoint.friendly_name.size())));
+        if ((endpoint.direction == EndpointDirection::capture) != want_input ||
+            tokens.contains(endpoint.endpoint_id)) {
+            continue;
         }
-    }
-    const auto juce_names = type->getDeviceNames(want_input);
-    std::vector<int> mapping;
-    if (!engine_device::correlate_juce_wasapi_order(raw_names, juce_names,
-                                                    mapping)) {
-        dbg_logf("resolve_wasapi_tokens: name-order correlation failed "
-                 "(type=%s input=%d raw=%d); split rows for this backend "
-                 "are skipped this scan",
-                 type->getTypeName().toStdString().c_str(), want_input ? 1 : 0,
-                 static_cast<int>(direction.size()));
-        return tokens;
-    }
-    for (std::size_t juce_index = 0; juce_index < mapping.size(); ++juce_index) {
-        tokens.emplace(direction[mapping[juce_index]]->endpoint_id,
-                       juce_names[static_cast<int>(juce_index)]);
+        // Not in JUCE's list (it changed between the scans, or the endpoint
+        // could not be read), or hidden there by an equal name.
+        dbg_logf("resolve_wasapi_tokens: %s endpoint \"%s\" left out "
+                 "(type=%s listed=%d)",
+                 endpoint_direction_name(endpoint.direction),
+                 endpoint.friendly_name.c_str(),
+                 type->getTypeName().toRawUTF8(),
+                 ids.contains(juce::String(endpoint.endpoint_id)) ? 1 : 0);
     }
     return tokens;
 }
@@ -808,6 +870,9 @@ void AudioEngine::Impl::enumerate_devices_on_message_thread(
             }
         };
 
+    // Appended after every other row so existing consumers keep their order.
+    std::vector<DeviceDescriptor> independent_routes;
+
     // WASAPI flavors share the same endpoints; each flavor owns its own JUCE
     // type scan (and, in principle, its own dedup numbering).
     for (const DeviceBackend backend : {DeviceBackend::wasapi_shared,
@@ -823,6 +888,10 @@ void AudioEngine::Impl::enumerate_devices_on_message_thread(
         const auto render_tokens =
             resolve_wasapi_tokens(type, false, scan.endpoints);
         emit_backend_rows(backend, capture_tokens, render_tokens);
+        if (backend == DeviceBackend::wasapi_shared) {
+            independent_routes = engine_device::independent_route_descriptors(
+                scan.endpoints, pairs, capture_tokens, render_tokens);
+        }
     }
 
     // DirectSound: same container gate; endpoint correlation via
@@ -862,8 +931,12 @@ void AudioEngine::Impl::enumerate_devices_on_message_thread(
                           render_tokens);
     }
 
-    dbg_logf("enumerate_devices: revision=%llu descriptors=%zu",
-             static_cast<unsigned long long>(revision), descriptors.size());
+    dbg_logf("enumerate_devices: revision=%llu descriptors=%zu independent=%zu",
+             static_cast<unsigned long long>(revision), descriptors.size(),
+             independent_routes.size());
+    descriptors.insert(descriptors.end(),
+                       std::make_move_iterator(independent_routes.begin()),
+                       std::make_move_iterator(independent_routes.end()));
     push_event(Event{EVENT_DEVICE_CATALOG, 0,
                      device_catalog_json(revision, descriptors)});
 }
@@ -1013,6 +1086,14 @@ void AudioEngine::Impl::probe_device_on_message_thread(
 
     // --- Split descriptor probe: resolve current tokens from a FRESH scan,
     // then instantiate only the requested endpoint(s). -----------------------
+    const auto route = classify_endpoint_route(
+        descriptor.backend, descriptor.input_endpoint_id,
+        descriptor.output_endpoint_id, descriptor.container_id);
+    if (route == EndpointRoute::invalid) {
+        fail(device_error_code::kInvalidRequest);
+        return;
+    }
+    const bool independent = route == EndpointRoute::independent;
     type->scanForDevices();
     const EndpointScanResult scan = scan_active_endpoints();
     if (!scan.ok) {
@@ -1043,8 +1124,10 @@ void AudioEngine::Impl::probe_device_on_message_thread(
         return;
     }
     // Container gate (V4): a duplex probe requires equal non-empty
-    // container IDs, matching the descriptor's recorded container.
-    if (capture_endpoint != nullptr && render_endpoint != nullptr) {
+    // container IDs, matching the descriptor's recorded container. An
+    // independent route is bound to its exact endpoint pair instead.
+    if (!independent && capture_endpoint != nullptr &&
+        render_endpoint != nullptr) {
         const std::string in_container =
             normalize_guid_string(capture_endpoint->container_id);
         const std::string out_container =
@@ -1108,9 +1191,23 @@ void AudioEngine::Impl::probe_device_on_message_thread(
     // single combined createDevice — no manual intersection/union (JUCE resolves
     // the combined format and enforces exclusive buffer equality at open time).
     // A directional-only row still probes its single direction.
+    // An independent route probes each direction on its own: rates and buffers
+    // describe the output, which clocks the graph, and channels come from both.
     DeviceProbe probe;
     bool probe_ok = false;
-    if (duplex) {
+    if (independent) {
+        DeviceProbe capture_probe;
+        probe_ok = seh_probe_device(type, &render_token, &no_device, &probe) &&
+                   probe.success &&
+                   seh_probe_device(type, &no_device, &capture_token,
+                                    &capture_probe) &&
+                   capture_probe.success;
+        probe.input_names = std::move(capture_probe.input_names);
+        std::erase_if(probe.sample_rates, [](double rate) {
+            return rate < bridge_limits::kMinimumRate ||
+                   rate > bridge_limits::kMaximumRate;
+        });
+    } else if (duplex) {
         probe_ok = seh_probe_device(type, &render_token, &capture_token,
                                     &probe) &&
                    probe.success;
@@ -1437,6 +1534,35 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
             return;
         }
     }
+    const auto route = classify_endpoint_route(
+        params.backend, params.input_endpoint_id, params.output_endpoint_id,
+        params.container_id);
+    if (route == EndpointRoute::invalid) {
+        fail(device_error_code::kInvalidRequest,
+             "apply_audio_session: the independent route ID does not match "
+             "its endpoints");
+        return;
+    }
+
+    // Optional extra buffering for independent routes (null = balanced).
+    const auto profile_value = device->getProperty("latency_profile");
+    if (!profile_value.isVoid()) {
+        const auto profile = profile_value.toString();
+        if (profile == "safe") {
+            params.latency_profile = BridgeLatencyProfile::safe;
+        } else if (profile != "balanced") {
+            fail(device_error_code::kInvalidRequest,
+                 "apply_audio_session: unknown latency_profile");
+            return;
+        }
+        if (params.latency_profile != BridgeLatencyProfile::balanced &&
+            route != EndpointRoute::independent) {
+            fail(device_error_code::kInvalidRequest,
+                 "apply_audio_session: latency_profile applies only to "
+                 "independent routes");
+            return;
+        }
+    }
 
     // Requested format (null = backend default policy, section 3.5).
     const auto rate_value = device->getProperty("sample_rate_hz");
@@ -1465,7 +1591,9 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
     // revision. Zero (JSON null) means "not asserted" and is accepted; the
     // open itself still revalidates identity against a fresh scan (3.2).
     const auto revision_value = root->getProperty("capability_revision");
-    if (revision_value.isInt() || revision_value.isInt64()) {
+    const bool revision_asserted =
+        revision_value.isInt() || revision_value.isInt64();
+    if (revision_asserted) {
         params.capability_revision = static_cast<std::uint64_t>(
             static_cast<juce::int64>(revision_value));
         const std::uint64_t current_revision =
@@ -1485,6 +1613,23 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
         fail(device_error_code::kInvalidRequest,
              "apply_audio_session: missing \"graph\" object");
         return;
+    }
+    // Set by src-core/controls.rs, which also removes any that came with the
+    // request. The earlier shell passes graphs on unchecked, but it asserts a
+    // revision with each of them, and then the marker does not count.
+    const auto scope_name = graph->getProperty("apply_scope").toString();
+    graph->removeProperty("apply_scope");
+    auto scope = ApplyScope::unspecified;
+    if (params.backend == DeviceBackend::asio && !revision_asserted) {
+        if (scope_name == "graph") {
+            scope = ApplyScope::graph;
+        } else if (scope_name == "device") {
+            scope = ApplyScope::device;
+        } else if (scope_name.isNotEmpty()) {
+            fail(device_error_code::kInvalidRequest,
+                 "apply_audio_session: unknown apply_scope");
+            return;
+        }
     }
     auto* nodes = graph->getProperty("nodes").getArray();
     if (nodes == nullptr) {
@@ -1572,21 +1717,30 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
     // success, restores at successful rollback, and clears when no session
     // remains — see apply_audio_session_on_message_thread.
 
+    // From here until complete_apply_once, the reconnect watchdog leaves the
+    // session alone. The mute shares the lock with the new generation: work of
+    // an older generation unmutes under the same lock, so it either comes first
+    // and is muted here, or sees that it has been replaced.
+    transaction->device_work = begin_device_work(applies_in_flight);
     std::uint64_t generation = 0;
+    std::uint64_t live_stream = 0;
+    bool was_live = false;
     {
         std::lock_guard<std::mutex> generation_lock(session_generation_mutex);
         generation =
             session_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+        live_stream = audio_callback.start_generation();
+        was_live = audio_callback.session_ready();
+        audio_callback.set_session_ready(false);
     }
     transaction->session_generation = generation;
-    audio_callback.set_session_ready(false);
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     if (mm != nullptr && !mm->isThisTheMessageThread()) {
         const bool posted = safe_call_async(mm, [alive = this->alive, this,
                              transaction, params = std::move(params),
                              graph_json = std::move(graph_json), max_plugin_nodes,
-                             preserve_plugin_instances,
-                             generation]() mutable {
+                             preserve_plugin_instances, generation,
+                             scope]() mutable {
             // WIN-11 (spec A7.8): the transaction must complete even when the
             // message-thread work throws. safe_call_async's outer catch only
             // logs; without this boundary the Rust waiter would be orphaned.
@@ -1598,57 +1752,44 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
                     // shutdown) owns final state: this request must not restore
                     // or clear reconnect/session state, and its waiter must not
                     // hang.
-                    ApplyResult result;
-                    result.status = ApplyResultStatus::superseded;
-                    result.active_session_available =
-                        audio_callback_registered.load(std::memory_order_acquire);
-                    result.error_code = apply_result_code::kApplySuperseded;
-                    result.error_message =
-                        "a newer apply transaction owns the final session state";
-                    complete_apply_once(transaction, std::move(result));
+                    complete_apply_superseded(transaction);
                     return;
                 }
                 apply_audio_session_on_message_thread(
-                    std::move(transaction), std::move(params),
-                    std::move(graph_json), max_plugin_nodes,
-                    preserve_plugin_instances, generation);
+                    transaction, std::move(params), std::move(graph_json),
+                    max_plugin_nodes, preserve_plugin_instances, generation,
+                    {}, scope);
             } catch (const std::exception& e) {
-                dbg_logf("apply_audio_session lambda threw: %s", e.what());
-                ApplyResult result;
-                result.status = ApplyResultStatus::failed;
-                result.active_session_available =
-                    audio_callback_registered.load(std::memory_order_acquire);
-                result.error_code = apply_result_code::kNativeApplyException;
-                result.error_message =
-                    std::string("native apply exception: ") + e.what();
-                complete_apply_once(transaction, std::move(result));
+                complete_apply_after_exception(transaction, e.what());
             } catch (...) {
-                dbg_log("apply_audio_session lambda threw unknown exception");
-                ApplyResult result;
-                result.status = ApplyResultStatus::failed;
-                result.active_session_available =
-                    audio_callback_registered.load(std::memory_order_acquire);
-                result.error_code = apply_result_code::kNativeApplyException;
-                result.error_message = "native apply exception: unknown";
-                complete_apply_once(transaction, std::move(result));
+                complete_apply_after_exception(transaction, "unknown");
             }
         });
         if (!posted) {
             // WIN-11 (spec A7.2): the old session was never torn down (that
-            // happens inside the lambda), so restore session_ready when it is
-            // still open and complete failed exactly once; fail() stamps
+            // happens inside the lambda), so unmute it if it was live and
+            // complete failed exactly once; fail() stamps
             // active_session_available from the still-registered state.
-            if (audio_callback_registered.load(std::memory_order_acquire)) {
-                audio_callback.set_session_ready(true);
-            }
+            if (was_live) make_session_live_if_current(generation, live_stream);
             fail(device_error_code::kInvalidRequest,
                  "apply_audio_session: failed to post transaction to the message thread");
         }
     } else {
         apply_audio_session_on_message_thread(
             std::move(transaction), std::move(params), std::move(graph_json),
-            max_plugin_nodes, preserve_plugin_instances, generation);
+            max_plugin_nodes, preserve_plugin_instances, generation, {}, scope);
     }
+}
+
+std::string AudioEngine::Impl::open_asio_layout() {
+    auto* device =
+        split_session ? nullptr : device_manager.getCurrentAudioDevice();
+    DeviceProbe probe;
+    if (device == nullptr || !seh_inspect_probe_device(device, &probe) ||
+        !probe.success) {
+        return {};
+    }
+    return device_layout_fingerprint(probe.input_names, probe.output_names);
 }
 
 // --- Exact-identity reconnect ------------------------------------------------
@@ -1675,12 +1816,6 @@ void AudioEngine::Impl::remember_operational_format(
 
 void AudioEngine::Impl::emit_format_change_notice(
     double sample_rate, int block_size, std::uint64_t generation) {
-    const auto rounded_rate = static_cast<long long>(std::llround(sample_rate));
-    const std::string rate_text =
-        std::abs(sample_rate - static_cast<double>(rounded_rate)) < 0.05
-            ? std::to_string(rounded_rate)
-            : juce::String(sample_rate, 1).toStdString();
-
     DeviceSessionState state;
     state.status = "Running";
     state.driver_name = active_device_identity.display_name;
@@ -1704,8 +1839,23 @@ void AudioEngine::Impl::emit_format_change_notice(
     state.error_code = device_error_code::kRuntimeFormatChanged;
     state.error_message =
         "Audio format changed. PatchTray muted audio while plugins "
-        "reconfigure at " + rate_text + " Hz / " +
+        "reconfigure at " + rate_text(sample_rate) + " Hz / " +
         std::to_string(block_size) + " samples.";
+    // Recovery could not use the format the user selected. Say so, because the
+    // settings still show it. An ASIO driver was not asked for it, so nothing is
+    // known about whether it is available.
+    const auto missing =
+        device_backend_is_split(active_device_identity.backend)
+            ? missing_selection(active_device_identity.preferred_sample_rate,
+                                active_device_identity.preferred_buffer_size,
+                                sample_rate, block_size)
+            : std::string();
+    if (!missing.empty()) {
+        state.error_message +=
+            " The selected " + missing +
+            " was not available when the device reconnected. Apply the audio "
+            "settings again to retry it.";
+    }
     state.session_generation = generation;
     push_event(Event{EVENT_DEVICE_STATE, 0, device_state_json_ex(state)});
 }
@@ -1717,8 +1867,8 @@ void AudioEngine::Impl::finalize_callback_resume_on_message_thread(
             expected_generation ||
         audio_callback.start_generation() !=
             expected_callback_start_generation ||
-        device_switch_in_progress.load(std::memory_order_acquire) ||
-        audio_callback.session_ready() ||
+        // An open that is still in progress finalizes its own session.
+        device_switch_busy() || audio_callback.session_ready() ||
         !audio_callback_registered.load(std::memory_order_acquire) ||
         audio_callback.stopped_called()) {
         return;
@@ -1730,7 +1880,7 @@ void AudioEngine::Impl::finalize_callback_resume_on_message_thread(
     // device must not be read as "playing". Query the split transport directly.
     const auto transport_playing = [&]() -> bool {
         return split_session != nullptr ? split_session->is_playing()
-                                        : (device == nullptr || device->isPlaying());
+                                        : manager_device_playing(device);
     };
     if (!transport_playing()) return;
 
@@ -1745,18 +1895,21 @@ void AudioEngine::Impl::finalize_callback_resume_on_message_thread(
     rebuild_current_device_layout();
     reprepare_graph_in_place(rate, block);
 
-    // Recheck after plugin preparation. A second driver stop or a user-driven
-    // session transaction must keep the graph muted and let normal reconnect
-    // recovery handle the newest lifecycle.
-    if (session_generation.load(std::memory_order_acquire) !=
-            expected_generation ||
-        audio_callback.stopped_called() ||
-        !transport_playing()) {
+    // Recheck after plugin preparation. A second driver stop or restart, or a
+    // user-driven session transaction, must keep the graph muted and let normal
+    // reconnect recovery handle the newest lifecycle.
+    if (!transport_playing() ||
+        !make_session_live_if_current(expected_generation,
+                                      expected_callback_start_generation)) {
         dbg_log("finalize_callback_resume: lifecycle changed during reprepare; keeping session muted");
         return;
     }
+    // An ASIO driver that recovered at another format may have gone back to the
+    // selected one by itself.
+    if (!split_session) {
+        settle_preferred_format(active_device_identity, rate, block);
+    }
     remember_operational_format(rate, block);
-    audio_callback.set_session_ready(true);
 
     DeviceSessionState state;
     state.status = "Running";
@@ -1816,6 +1969,8 @@ void AudioEngine::Impl::post_callback_resume_finalize() {
 
 void AudioEngine::Impl::finalize_reconnect_open_on_message_thread(
     std::uint64_t expected_generation) {
+    // Read first: a restart during the work below changes it.
+    const auto start_generation = audio_callback.start_generation();
     if (session_generation.load(std::memory_order_acquire) !=
             expected_generation ||
         !audio_callback_registered.load(std::memory_order_acquire) ||
@@ -1841,18 +1996,14 @@ void AudioEngine::Impl::finalize_reconnect_open_on_message_thread(
     // null device_manager device (which would otherwise read as "playing").
     const bool transport_playing = split_session != nullptr
         ? split_session->is_playing()
-        : (device == nullptr || device->isPlaying());
-    if (session_generation.load(std::memory_order_acquire) !=
-            expected_generation ||
-        !audio_callback_registered.load(std::memory_order_acquire) ||
-        audio_callback.stopped_called() ||
-        !transport_playing) {
+        : manager_device_playing(device);
+    if (!transport_playing ||
+        !make_session_live_if_current(expected_generation, start_generation)) {
         dbg_log("finalize_reconnect_open: lifecycle changed during reprepare; keeping session muted");
         return;
     }
 
     remember_operational_format(rate, block);
-    audio_callback.set_session_ready(true);
     if (format_changed) {
         emit_format_change_notice(rate, block, expected_generation);
     }
@@ -1868,11 +2019,47 @@ AudioEngine::Impl::recovery_open_params(DeviceOpenParams params) noexcept {
     // can open successfully at its new format only to be rejected and closed
     // forever. Keep identity/bindings/auto-reconnect intact while selecting
     // the driver's current format, which V26 validates and prepares in place.
+    // The selected rate and buffer size survive as preferences that can never
+    // fail the open. A split endpoint accepts a format per client and is asked
+    // for them. An ASIO driver is not, because that would change its settings
+    // for every client; settle_preferred_format() only compares.
+    if (params.sample_rate > 0.0) {
+        params.preferred_sample_rate = params.sample_rate;
+    }
+    if (params.buffer_size > 0) {
+        params.preferred_buffer_size = params.buffer_size;
+    }
     params.sample_rate = 0.0;
     params.buffer_size = 0;
     params.capability_revision = 0;
     params.reconnect_attempt = true;
     return params;
+}
+
+bool AudioEngine::Impl::settle_preferred_format(DeviceOpenParams& params,
+                                                double actual_rate,
+                                                int actual_block) noexcept {
+    if (params.preferred_sample_rate > 0.0 &&
+        actual_rate == params.preferred_sample_rate) {
+        params.sample_rate = std::exchange(params.preferred_sample_rate, 0.0);
+    }
+    if (params.preferred_buffer_size > 0 &&
+        actual_block == params.preferred_buffer_size) {
+        params.buffer_size = std::exchange(params.preferred_buffer_size, 0);
+    }
+    return params.preferred_sample_rate <= 0.0 &&
+           params.preferred_buffer_size <= 0;
+}
+
+void AudioEngine::Impl::hold_selected_format(DeviceOpenParams& params,
+                                             double actual_rate,
+                                             int actual_block) noexcept {
+    if (params.sample_rate > 0.0 && params.sample_rate != actual_rate) {
+        params.preferred_sample_rate = std::exchange(params.sample_rate, 0.0);
+    }
+    if (params.buffer_size > 0 && params.buffer_size != actual_block) {
+        params.preferred_buffer_size = std::exchange(params.buffer_size, 0);
+    }
 }
 
 void AudioEngine::Impl::post_device_open(DeviceOpenParams params) {
@@ -1899,35 +2086,46 @@ void AudioEngine::Impl::post_device_open(DeviceOpenParams params) {
     std::uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> generation_lock(session_generation_mutex);
+        if (apply_in_flight()) {
+            dbg_log("post_device_open: an apply owns the device, not reopening");
+            return;
+        }
         gen = session_generation.fetch_add(1, std::memory_order_release) + 1;
     }
 
+    // The token travels with the open until its session is finalized or given
+    // up, so telemetry never judges or reopens a half-finished one.
+    const auto reopen = [this, params = std::move(params), gen,
+                         work = begin_device_work(recovery_opens_in_flight)] {
+        resume_after_input_check(
+            open_device_on_message_thread(params), params, gen, nullptr,
+            [this, gen, work](DeviceOpenOutcome) {
+                finalize_reconnect_open_on_message_thread(gen);
+            });
+    };
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     if (mm != nullptr && !mm->isThisTheMessageThread()) {
         dbg_logf("post_device_open: marshalling to MSG thread via callAsync "
                  "(non-blocking, fire-and-forget) gen=%llu",
                  static_cast<unsigned long long>(gen));
-        safe_call_async(
-            mm, [alive = this->alive, this, params = std::move(params), gen] {
-                if (!alive->load(std::memory_order_acquire)) return;
-                const std::uint64_t current =
-                    session_generation.load(std::memory_order_acquire);
-                if (current != gen) {
-                    dbg_logf("post_device_open: stale open lambda "
-                             "(gen=%llu current=%llu), no-op",
-                             static_cast<unsigned long long>(gen),
-                             static_cast<unsigned long long>(current));
-                    return;
-                }
-                dbg_log("post_device_open: callAsync lambda EXECUTING on MSG thread");
-                open_device_on_message_thread(params);
-                finalize_reconnect_open_on_message_thread(gen);
-                dbg_log("post_device_open: callAsync lambda DONE");
-            });
+        safe_call_async(mm, [alive = this->alive, this, reopen, gen] {
+            if (!alive->load(std::memory_order_acquire)) return;
+            const std::uint64_t current =
+                session_generation.load(std::memory_order_acquire);
+            if (current != gen) {
+                dbg_logf("post_device_open: stale open lambda "
+                         "(gen=%llu current=%llu), no-op",
+                         static_cast<unsigned long long>(gen),
+                         static_cast<unsigned long long>(current));
+                return;
+            }
+            dbg_log("post_device_open: callAsync lambda EXECUTING on MSG thread");
+            reopen();
+            dbg_log("post_device_open: callAsync lambda DONE");
+        });
     } else {
         dbg_log("post_device_open: executing directly (already on MSG thread or no MM)");
-        open_device_on_message_thread(params);
-        finalize_reconnect_open_on_message_thread(gen);
+        reopen();
     }
     dbg_log("post_device_open: EXIT");
 }
@@ -1958,6 +2156,19 @@ AudioEngine::Impl::emit_reconnect_diagnostic(const DeviceOpenParams& params,
 AudioEngine::Impl::DeviceOpenOutcome
 AudioEngine::Impl::open_device_on_message_thread(
     const DeviceOpenParams& params, std::uint64_t request_id) {
+    // The headphone copy belongs to the session that this open replaces.
+    if (params.reconnect_attempt) {
+        end_headphone_monitor(headphone_status::kDisconnected,
+                              "the main audio route was interrupted");
+    } else {
+        end_headphone_monitor(headphone_status::kStopped,
+                              "the main audio route was changed");
+    }
+    if (device_backend_is_split(params.backend)) {
+        // Opened by exact endpoint ID, and never by the device manager. The open
+        // below closes an ASIO device before it does anything else.
+        audio_callback.set_required_device({}, {});
+    }
 #if PATCHTRAY_NATIVE_TESTS
     // Hardware-free transaction tests (WIN-11 spec A10): the hook replaces the
     // real JUCE device type scan / COM endpoint scan / driver open, while the
@@ -2039,7 +2250,6 @@ AudioEngine::Impl::open_device_on_message_thread(
     // callback before the ASIO path registers it with device_manager.
     if (split_session) {
         dbg_log("open_device_on_message_thread: closing split session before ASIO open");
-        split_session->close();
         split_session.reset();
         audio_callback_registered.store(false, std::memory_order_release);
         drain_retired_graphs(true);
@@ -2081,11 +2291,12 @@ AudioEngine::Impl::open_device_on_message_thread(
     if (!names.contains(requested_name)) {
         dbg_logf("open_device_on_message_thread: device \"%s\" not found in scan",
                  requested_name.toStdString().c_str());
+        // The callback is detached, so a device that is still open serves
+        // nobody. A rollback opens its own again.
+        seh_close_audio_device(&device_manager);
         return emit_error(device_error_code::kDeviceNotFound,
                           "audio device was not found", true);
     }
-
-    device_manager.setCurrentAudioDeviceType(kAsioTypeName, true);
 
     int max_inputs = 2;
     int max_outputs = 2;
@@ -2263,6 +2474,17 @@ AudioEngine::Impl::open_device_on_message_thread(
     // now running — just register the callback.
 
     auto* device_before = device_manager.getCurrentAudioDevice();
+    if (device_before == nullptr ||
+        device_before->getTypeName() != kAsioTypeName ||
+        device_before->getName() != requested_name) {
+        dbg_log("open_device_on_message_thread: JUCE did not open the requested device");
+        close_device_on_message_thread(false);
+        return emit_error(device_error_code::kDeviceNotFound,
+                          "the selected audio device did not open", true);
+    }
+    // Checked above for this open. The callback checks every later start,
+    // including one that JUCE makes on its own.
+    audio_callback.set_required_device(kAsioTypeName, requested_name);
     dbg_logf("open_device_on_message_thread: device_before addAudioCallback=%p isPlaying=%d",
              static_cast<void*>(device_before),
              (device_before != nullptr && device_before->isPlaying()) ? 1 : 0);
@@ -2321,6 +2543,11 @@ AudioEngine::Impl::open_device_on_message_thread(
         return emit_error(device_error_code::kFormatNotAccepted,
                           "device did not accept the requested sample rate or "
                           "buffer size");
+    }
+    // The driver came back at the format the user selected: the next edit asks
+    // for exactly that and must not open the driver again.
+    if (device != nullptr) {
+        settle_preferred_format(active_device_identity, sr, bs);
     }
 
     // Diagnostic: log the actual active channel counts and whether the
@@ -2381,6 +2608,16 @@ AudioEngine::Impl::resolve_split_open_target(const DeviceOpenParams& params) {
             "audio backend type is unavailable", false);
         return resolved;
     }
+    const auto route = classify_endpoint_route(
+        params.backend, params.input_endpoint_id, params.output_endpoint_id,
+        params.container_id);
+    if (route == EndpointRoute::invalid) {
+        resolved.outcome = DeviceOpenOutcome::failure(
+            device_error_code::kInvalidRequest,
+            "the independent route ID does not match its endpoints", false);
+        return resolved;
+    }
+    resolved.independent = route == EndpointRoute::independent;
 
     const EndpointScanResult scan = scan_active_endpoints();
     if (!scan.ok) {
@@ -2400,18 +2637,25 @@ AudioEngine::Impl::resolve_split_open_target(const DeviceOpenParams& params) {
         }
     }
     if (capture_endpoint == nullptr || render_endpoint == nullptr) {
+        // Independent devices come and go separately, so name the missing one.
+        const char* message = "audio endpoints are no longer present";
+        if (resolved.independent && capture_endpoint != nullptr) {
+            message = "the selected output device is not connected";
+        } else if (resolved.independent && render_endpoint != nullptr) {
+            message = "the selected input device is not connected";
+        }
         resolved.outcome = DeviceOpenOutcome::failure(
-            device_error_code::kDeviceNotFound,
-            "audio endpoints are no longer present", true);
+            device_error_code::kDeviceNotFound, message, true);
         return resolved;
     }
     const std::string in_container =
         normalize_guid_string(capture_endpoint->container_id);
     const std::string out_container =
         normalize_guid_string(render_endpoint->container_id);
-    if (in_container.empty() || in_container != out_container ||
-        (!params.container_id.empty() &&
-         in_container != normalize_guid_string(params.container_id))) {
+    if (!resolved.independent &&
+        (in_container.empty() || in_container != out_container ||
+         (!params.container_id.empty() &&
+          in_container != normalize_guid_string(params.container_id)))) {
         resolved.outcome = DeviceOpenOutcome::failure(
             device_error_code::kEndpointMappingChanged,
             "audio endpoints are no longer one same-container pair", false);
@@ -2489,6 +2733,52 @@ AudioEngine::Impl::resolve_split_open_target(const DeviceOpenParams& params) {
     return resolved;
 }
 
+AudioEngine::Impl::ResolvedSplitOpenTarget
+AudioEngine::Impl::resolve_shared_render_endpoint(
+    const std::string& endpoint_id) {
+    ResolvedSplitOpenTarget resolved;
+    const auto fail = [&resolved](const char* code, const char* message,
+                                  bool recoverable) {
+        resolved.outcome = DeviceOpenOutcome::failure(code, message, recoverable);
+        return resolved;
+    };
+    juce::AudioIODeviceType* type = nullptr;
+    EndpointScanResult scan;
+#if PATCHTRAY_NATIVE_TESTS
+    if (test_render_scan_hook) {
+        scan = test_render_scan_hook(type);
+    } else
+#endif
+    {
+        type = device_type_for_backend(DeviceBackend::wasapi_shared);
+        scan = scan_active_endpoints();
+    }
+    if (type == nullptr || !scan.ok) {
+        return fail(device_error_code::kDeviceNotFound,
+                    "Windows audio devices could not be listed", false);
+    }
+    const bool present = std::any_of(
+        scan.endpoints.begin(), scan.endpoints.end(), [&](const auto& endpoint) {
+            return endpoint.direction == EndpointDirection::render &&
+                   endpoint.endpoint_id == endpoint_id;
+        });
+    if (!present) {
+        return fail(device_error_code::kDeviceNotFound,
+                    "the headphone device is not connected", true);
+    }
+    type->scanForDevices();
+    const auto tokens = resolve_wasapi_tokens(type, false, scan.endpoints);
+    const auto found = tokens.find(endpoint_id);
+    if (found == tokens.end() || found->second.isEmpty()) {
+        return fail(device_error_code::kEndpointMappingChanged,
+                    "Windows audio devices changed; try again", false);
+    }
+    resolved.device_type = type;
+    resolved.render_token = found->second;
+    resolved.outcome = DeviceOpenOutcome::ok();
+    return resolved;
+}
+
 AudioEngine::Impl::DeviceOpenOutcome
 AudioEngine::Impl::open_split_on_message_thread(DeviceOpenParams params,
                                                 std::uint64_t request_id) {
@@ -2517,42 +2807,10 @@ AudioEngine::Impl::open_split_on_message_thread(DeviceOpenParams params,
     // the EVENT_DEVICE_STATE publication remains for UI/diagnostics.
     const auto emit_error = [&](const char* code, const juce::String& message,
                                 bool recoverable = false) -> DeviceOpenOutcome {
-        // Mirror the ASIO contract (open_device_on_message_thread): a bounced
-        // automatic reconnect attempt is diagnostic EVENT_STATUS only, never a
-        // fresh EVENT_DEVICE_STATE. Without this guard a long endpoint scan that
-        // overshoots its reconnect deadline makes a second retry immediately
-        // due, publishing a duplicate "audio endpoints are no longer present"
-        // device-state error (WIN-12 automatic-reconnect regression).
-        // Manual apply/open errors and nonrecoverable errors fall through and
-        // still publish their authoritative device-state event below.
-        if (const auto diagnostic =
-                emit_reconnect_diagnostic(params, code, message, recoverable)) {
-            return *diagnostic;
-        }
-        DeviceSessionState state;
-        state.status = recoverable ? "Disconnected" : "Error";
-        state.driver_name = params.display_name;
-        state.backend = params.backend;
-        state.juce_type_name = params.juce_type_name;
-        state.display_name = params.display_name;
-        state.input_endpoint_id = params.input_endpoint_id;
-        state.output_endpoint_id = params.output_endpoint_id;
-        state.container_id = params.container_id;
-        state.error_code = code;
-        state.error_message = message.toStdString();
-        state.retry_delay_ms = recoverable ? kRecoverableErrorRetryMs : -1;
-        state.session_generation =
-            session_generation.load(std::memory_order_acquire);
-        // Mirror every split-open failure into the native debug log; the
-        // device-state event alone leaves these exits invisible post-hoc.
-        dbg_logf("open_split_on_message_thread: emit_error request_id=%llu "
-                 "code=%s recoverable=%d msg=\"%s\"",
-                 static_cast<unsigned long long>(request_id),
-                 code, recoverable ? 1 : 0, message.toStdString().c_str());
-        push_event(Event{EVENT_DEVICE_STATE, 1, device_state_json_ex(state)});
-        return DeviceOpenOutcome::failure(code, message.toStdString(),
-                                          recoverable);
+        return report_split_open_failure(params, request_id, code, message,
+                                         recoverable);
     };
+    split_open_state_pending = false;
 
     // --- Teardown of the current session (either backend kind) -------------
     {
@@ -2560,7 +2818,6 @@ AudioEngine::Impl::open_split_on_message_thread(DeviceOpenParams params,
         if (audio_callback_registered.load(std::memory_order_acquire)) {
             if (split_session) {
                 dbg_log("open_split_on_message_thread: closing live split session");
-                split_session->close();
                 split_session.reset();
             } else {
                 dbg_log("open_split_on_message_thread: removing ASIO callback before backend switch");
@@ -2595,12 +2852,23 @@ AudioEngine::Impl::open_split_on_message_thread(DeviceOpenParams params,
     open_params.capture_channels = resolved.capture_channels;
     open_params.render_channels = resolved.render_channels;
     open_params.sample_rate = params.sample_rate;
+    const bool recovering = request_id == 0;
+    open_params.preferred_sample_rate =
+        recovering ? params.preferred_sample_rate : 0.0;
+    open_params.preferred_buffer_size =
+        recovering ? params.preferred_buffer_size : 0;
     open_params.buffer_size = params.buffer_size;
+    open_params.independent = resolved.independent;
+    open_params.latency_profile = params.latency_profile;
 
     auto session = std::make_unique<SplitDuplexSession>(audio_callback);
     if (!session->open(open_params)) {
-        return emit_error(device_error_code::kDeviceOpenFailed,
-                          session->last_error(), true);
+        // Retrying cannot fix two formats that do not fit together.
+        const bool rejected = session->route_format_rejected();
+        return emit_error(rejected
+                              ? device_error_code::kIndependentRouteUnsupported
+                              : device_error_code::kDeviceOpenFailed,
+                          session->last_error(), !rejected);
     }
 
     // Validate the ACTUAL negotiated format. The one full-duplex device owns
@@ -2639,13 +2907,82 @@ AudioEngine::Impl::open_split_on_message_thread(DeviceOpenParams params,
         return emit_error(device_error_code::kDeviceOpenFailed,
                           session->last_error(), true);
     }
+    if (!settle_preferred_format(params, actual_rate, actual_block) &&
+        recovering) {
+        const auto missing = missing_selection(params.preferred_sample_rate,
+                                               params.preferred_buffer_size,
+                                               actual_rate, actual_block);
+        dbg_logf("open_split_on_message_thread: selected %s not used, "
+                 "running at %.1f / %d",
+                 missing.c_str(), actual_rate, actual_block);
+        push_event(Event{EVENT_STATUS, 0,
+                         "selected format " + missing +
+                             " is not available on \"" + params.display_name +
+                             "\" after reconnecting; running at " +
+                             rate_text(actual_rate) + " Hz / " +
+                             std::to_string(actual_block) +
+                             " samples. The next reconnect tries it again"});
+    }
 
     split_session = std::move(session);
     audio_callback_registered.store(true, std::memory_order_release);
     params.capture_device_token = resolved.capture_token;
     params.render_device_token = resolved.render_token;
     active_device_identity = std::move(params);
+    split_open_state_pending = true;
+    // An independent route is not proven to run until its input has delivered
+    // audio; resume_after_input_check() publishes that one.
+    if (!split_session->awaiting_input()) publish_split_open_state();
+    dbg_log("open_split_on_message_thread: EXIT ok");
+    return DeviceOpenOutcome::ok();
+}
 
+AudioEngine::Impl::DeviceOpenOutcome
+AudioEngine::Impl::report_split_open_failure(const DeviceOpenParams& params,
+                                             std::uint64_t request_id,
+                                             const char* code,
+                                             const juce::String& message,
+                                             bool recoverable) {
+    // Mirror the ASIO contract (open_device_on_message_thread): a bounced
+    // automatic reconnect attempt is diagnostic EVENT_STATUS only, never a
+    // fresh EVENT_DEVICE_STATE. Without this guard a long endpoint scan that
+    // overshoots its reconnect deadline makes a second retry immediately
+    // due, publishing a duplicate "audio endpoints are no longer present"
+    // device-state error (WIN-12 automatic-reconnect regression).
+    // Manual apply/open errors and nonrecoverable errors fall through and
+    // still publish their authoritative device-state event below.
+    if (const auto diagnostic =
+            emit_reconnect_diagnostic(params, code, message, recoverable)) {
+        return *diagnostic;
+    }
+    DeviceSessionState state;
+    state.status = recoverable ? "Disconnected" : "Error";
+    state.driver_name = params.display_name;
+    state.backend = params.backend;
+    state.juce_type_name = params.juce_type_name;
+    state.display_name = params.display_name;
+    state.input_endpoint_id = params.input_endpoint_id;
+    state.output_endpoint_id = params.output_endpoint_id;
+    state.container_id = params.container_id;
+    state.error_code = code;
+    state.error_message = message.toStdString();
+    state.retry_delay_ms = recoverable ? kRecoverableErrorRetryMs : -1;
+    state.session_generation =
+        session_generation.load(std::memory_order_acquire);
+    // Mirror every split-open failure into the native debug log; the
+    // device-state event alone leaves these exits invisible post-hoc.
+    dbg_logf("report_split_open_failure: request_id=%llu code=%s "
+             "recoverable=%d msg=\"%s\"",
+             static_cast<unsigned long long>(request_id), code,
+             recoverable ? 1 : 0, message.toStdString().c_str());
+    push_event(Event{EVENT_DEVICE_STATE, 1, device_state_json_ex(state)});
+    return DeviceOpenOutcome::failure(code, message.toStdString(), recoverable);
+}
+
+void AudioEngine::Impl::publish_split_open_state() {
+    if (!std::exchange(split_open_state_pending, false) || !split_session) {
+        return;
+    }
     DeviceSessionState state;
     state.status = "Running";
     state.driver_name = active_device_identity.display_name;
@@ -2658,10 +2995,15 @@ AudioEngine::Impl::open_split_on_message_thread(DeviceOpenParams params,
     state.display_name = active_device_identity.display_name;
     state.input_endpoint_id = active_device_identity.input_endpoint_id;
     state.output_endpoint_id = active_device_identity.output_endpoint_id;
+    // A route ID is not a GUID; publish it exactly as the catalog did.
     state.container_id =
-        normalize_guid_string(active_device_identity.container_id);
-    state.input_endpoint_name = resolved.capture_token.toStdString();
-    state.output_endpoint_name = resolved.render_token.toStdString();
+        split_session->is_independent()
+            ? active_device_identity.container_id
+            : normalize_guid_string(active_device_identity.container_id);
+    state.input_endpoint_name =
+        active_device_identity.capture_device_token.toStdString();
+    state.output_endpoint_name =
+        active_device_identity.render_device_token.toStdString();
     state.session_generation =
         session_generation.load(std::memory_order_acquire);
     // Publish the session's ACTUAL negotiated masks, not the requested prefix.
@@ -2676,8 +3018,78 @@ AudioEngine::Impl::open_split_on_message_thread(DeviceOpenParams params,
                          " | backend: " +
                          device_backend_wire_name(
                              active_device_identity.backend)});
-    dbg_log("open_split_on_message_thread: EXIT ok");
-    return DeviceOpenOutcome::ok();
+}
+
+// --- Proof that an independent input delivers audio --------------------------
+
+void AudioEngine::Impl::resume_after_input_check(
+    DeviceOpenOutcome opened, const DeviceOpenParams& params,
+    std::uint64_t generation,
+    const std::shared_ptr<ApplyTransaction>& transaction,
+    std::function<void(DeviceOpenOutcome)> resume) {
+    // An older check belongs to a session that this open has already replaced.
+    // Its resume function sees the newer generation and only completes.
+    if (pending_input_check) finish_input_check(DeviceOpenOutcome::ok());
+
+    if (!opened.success || !split_session || !split_session->awaiting_input()) {
+        // Audio may have arrived since the open returned.
+        if (opened.success) publish_split_open_state();
+        resume(std::move(opened));
+        return;
+    }
+    auto check = std::make_unique<PendingInputCheck>();
+    check->generation = generation;
+    check->deadline = std::chrono::steady_clock::now() + kInputStreamTimeout;
+    check->transaction = transaction;
+    check->params = params;
+    check->resume = std::move(resume);
+    pending_input_check = std::move(check);
+    input_check_timer.start(kInputCheckIntervalMs);
+}
+
+void AudioEngine::Impl::service_input_check(
+    std::chrono::steady_clock::time_point now) {
+    if (!pending_input_check) {
+        input_check_timer.stop();
+        return;
+    }
+    const auto& check = *pending_input_check;
+    const bool cancelled =
+        check.transaction &&
+        (check.transaction->completed.load(std::memory_order_acquire) ||
+         check.transaction->cancel_requested.load(std::memory_order_acquire));
+    if (cancelled || session_generation.load(std::memory_order_acquire) !=
+                         check.generation) {
+        // The resume function makes the same two checks and does not go live.
+        finish_input_check(DeviceOpenOutcome::ok());
+        return;
+    }
+    if (split_session && !split_session->awaiting_input()) {
+        publish_split_open_state();
+        finish_input_check(DeviceOpenOutcome::ok());
+        return;
+    }
+    if (split_session && now < check.deadline) return;
+
+    close_device_on_message_thread(false);
+    finish_input_check(report_split_open_failure(
+        check.params, check.transaction ? check.transaction->request_id : 0,
+        device_error_code::kInputStreamStalled,
+        "the input device started but delivered no audio", true));
+}
+
+void AudioEngine::Impl::finish_input_check(DeviceOpenOutcome outcome) {
+    // Detached first, so that nothing the resume function does can find it.
+    const auto check = std::move(pending_input_check);
+    input_check_timer.stop();
+    if (!check) return;
+    try {
+        check->resume(std::move(outcome));
+    } catch (const std::exception& e) {
+        complete_apply_after_exception(check->transaction, e.what());
+    } catch (...) {
+        complete_apply_after_exception(check->transaction, "unknown");
+    }
 }
 
 // --- WIN-11 reconnect-target transaction rules (spec A9) ---------------------
@@ -2689,7 +3101,9 @@ AudioEngine::Impl::open_split_on_message_thread(DeviceOpenParams params,
 
 void AudioEngine::Impl::commit_reconnect_target(
     const DeviceOpenParams& active_identity) noexcept {
-    reconnect_device_identity = active_identity;
+    DeviceOpenParams next = active_identity;
+    const std::lock_guard<std::mutex> lock(reconnect_mutex);
+    std::swap(reconnect_device_identity, next);
     // A freshly committed/restored session is healthy: reset the scheduler to
     // an unarmed baseline so a later interruption starts recovery from the
     // shortest backoff instead of inheriting stale arming state.
@@ -2703,15 +3117,37 @@ void AudioEngine::Impl::commit_reconnect_target(
     voicemeeter_resume_callback_baseline = 0;
 }
 
+AudioEngine::Impl::DeviceWorkToken AudioEngine::Impl::begin_device_work(
+    std::atomic<int>& counter) {
+    counter.fetch_add(1, std::memory_order_acq_rel);
+    // If this allocation fails, the constructor runs the deleter itself.
+    return DeviceWorkToken(
+        static_cast<void*>(&counter), [alive = this->alive](void* held) {
+            // A message can outlive the engine, and with it the counter.
+            if (!alive->load(std::memory_order_acquire)) return;
+            static_cast<std::atomic<int>*>(held)->fetch_sub(
+                1, std::memory_order_acq_rel);
+        });
+}
+
+bool AudioEngine::Impl::make_session_live_if_current(
+    std::uint64_t expected_generation, std::uint64_t start_generation) {
+    // New generations are accepted, and muted, under this lock.
+    const std::lock_guard<std::mutex> lock(session_generation_mutex);
+    return session_generation.load(std::memory_order_acquire) ==
+               expected_generation &&
+           audio_callback_registered.load(std::memory_order_acquire) &&
+           audio_callback.make_session_live(start_generation);
+}
+
 void AudioEngine::Impl::clear_reconnect_target() noexcept {
-    // Default DeviceOpenParams: backend unknown, auto_reconnect false — the
-    // watchdog's `reconnect_device_identity.auto_reconnect && logical_open`
-    // gate can never arm on a cleared target.
+    // Default DeviceOpenParams: backend unknown, auto_reconnect false. The
+    // watchdog treats that as no session, so it never reports or recovers one
+    // that was closed on purpose.
     commit_reconnect_target(DeviceOpenParams{});
 }
 
 void AudioEngine::Impl::close_device(bool emit_state) {
-    clear_reconnect_target();
     // Marshal to the JUCE message thread if possible. During shutdown
     // (called from control_loop exit), the message manager may already be
     // gone — in that case execute directly to avoid a dangling-reference crash.
@@ -2727,12 +3163,17 @@ void AudioEngine::Impl::close_device(bool emit_state) {
              audio_callback_registered.load(std::memory_order_acquire) ? 1 : 0);
 
     // Bump the session generation; the captured value is what the lambda
-    // compares against to detect staleness.
+    // compares against to detect staleness. Under the same lock, mute at once
+    // instead of when the message thread gets to the close, and drop the
+    // reconnect target so that an apply finishing right now cannot restore it.
     std::uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> generation_lock(session_generation_mutex);
         gen = session_generation.fetch_add(1, std::memory_order_release) + 1;
+        audio_callback.set_session_ready(false);
+        clear_reconnect_target();
     }
+    silence_headphone_monitor();
 
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     if (mm != nullptr && !mm->isThisTheMessageThread()) {
@@ -2762,16 +3203,18 @@ void AudioEngine::Impl::close_device(bool emit_state) {
 
 void AudioEngine::Impl::close_device_on_message_thread(bool emit_state) {
     audio_callback.set_session_ready(false);
+    end_headphone_monitor(headphone_status::kStopped,
+                          "the main audio route was stopped");
+    split_open_state_pending = false;
     dbg_logf("close_device_on_message_thread: ENTER cb_registered=%d split=%d",
              audio_callback_registered.load(std::memory_order_acquire) ? 1 : 0,
              split_session != nullptr ? 1 : 0);
 
     // Split session close: the session owns one full-duplex device driving
-    // audio_callback directly; close() stops and closes that single device
-    // synchronously, so no callback can still reference any retired graph
-    // generation after it returns.
+    // audio_callback; reset() hides it from telemetry, then stops and closes
+    // that single device synchronously, so no callback can still reference any
+    // retired graph generation after it returns.
     if (split_session) {
-        split_session->close();
         split_session.reset();
         audio_callback_registered.store(false, std::memory_order_release);
         drain_retired_graphs(true);

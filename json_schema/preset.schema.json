@@ -328,6 +328,10 @@
           "type": "string",
           "description": "Filesystem path to the VST3 bundle for plugin nodes. Empty for I/O nodes."
         },
+        "patchtray_effect": {
+          "type": "string",
+          "description": "Optional identity for a VST3 included with PatchTray. The Rune host resolves voice-v1 relative to its application folder. Other paths stay unchanged."
+        },
         "state": {
           "type": "string",
           "description": "Base64-encoded VST3 processor/controller state blob (engine capture). Empty when unavailable."

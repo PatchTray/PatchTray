@@ -1,0 +1,91 @@
+# Rune checks on Windows
+
+`verify.ps1` builds and tests the Rune edition of PatchTray. The
+[Rune Windows checks](../../.github/workflows/rune-windows.yml) workflow runs the same script.
+
+## Run it
+
+Use Windows x64, PowerShell 7.4 or later for the JSON Schema checks, Git, Rust, CMake, Ninja and the MSVC x64 tools.
+
+```powershell
+# Everything, with an installed Visual Studio
+./testing/rune-checks/verify.ps1
+
+# With your own script that puts the tools on PATH
+./testing/rune-checks/verify.ps1 -DevEnv <env script>
+
+# Some of the checks
+./testing/rune-checks/verify.ps1 -Check Rust, Native
+
+# Check the tools and versions and print the commands, without building
+./testing/rune-checks/verify.ps1 -DryRun
+```
+
+| Check | What it does |
+| --- | --- |
+| `Rust` | Runs `cargo test --locked --features inspection`. |
+| `Session` | Drives the Rune device picker and graph with a simulated signal. Checks a real VST3, bypass, gain, save, reload and restart, then separate cable and monitor signals and the saved JSON documents. |
+| `Release` | Runs `cargo build --release --locked`, then loads the [test VST3](../rune-vst3/README.md) through the plug-in probe in that `PatchTray.exe`. Uses `-RequireVoice`, so it also fails unless the `PatchTray Voice.vst3` next to the program matches the SHA-256 recorded in it and passes the probe at 44.1, 48 and 96 kHz. |
+| `Native` | Builds and runs three CTest tests: the audio engine, the [PatchTray Voice](../../src-voice/README.md) signal processing, and the Voice plug-in, both compiled into its test and as the built `.vst3`. Fails if the engine tests did not load the test VST3, because CTest reports skipped cases as passed. |
+
+The script stops at the first failure and exits with a code other than 0.
+
+## Where things go
+
+- **Cargo build:** the usual target folder, including one set with `CARGO_TARGET_DIR`.
+- **Everything else:** `rune-checks` in that target folder, or `-WorkDir`. Later runs reuse it.
+- **JUCE:** `PATCHTRAY_JUCE_DIR` if it is set. Otherwise the tag pinned in `src-cpp/CMakeLists.txt`
+  is cloned into the work folder. Any other JUCE version is refused.
+
+The Rust and engine tests get their own `APPDATA` and `LOCALAPPDATA`, and so does the probe. The app
+never opens normally.
+
+### In-memory audio session
+
+The `session-fixture` feature builds a test-only engine with WASAPI, ASIO, DirectSound and MIDI devices disabled. It registers a simulated microphone, speakers and a playback endpoint on a separate clock. The fixture uses the production catalog, probe, graph, meter, device bridge and plug-in code. A 750 Hz tone at 0.25 peak is processed through an isolated preflight then a live instance of the [gain plug-in](../rune-vst3/README.md). The test checks left and right peaks at the cable and monitor while muting and adjusting the copy.
+
+The test host runs as a Rust test binary. Its probe child runs as the corresponding `debug/PatchTray.exe`. Both must load the plug-in. That debug build deliberately refuses normal startup. Rebuild with `cargo build --locked --features inspection` before using the desktop tests. The release executable is unaffected.
+
+The session also inserts the included PatchTray Voice through the library, checks its six controls, measures a −6 dB trim and bypass, and verifies that the stored gain survives a reloaded preset. It then changes the effect's path in the saved preset to a folder that does not exist, as if the app had moved. Voice must load from its current folder with the same settings, loading must not change the file, and the next save must record the current path.
+
+The session changes a plug-in setting without notifying the editor, both after Stop and during channel review. It checks that the user gets a save offer and that the saved file contains the change. It also replaces the preset file from outside the editor and checks Cancel and Replace. The Free profile allows one saved preset, so loading a different preset with the reviewed channels is a separate test path.
+
+The script checks the generated `session-documents/settings.json`, `preset.json`, `voice.json` and schema examples against the checked-in JSON schemas. The separate sink trace contains only measurements from simulated audio.
+
+`session-documents/voice.png` shows the editor with the Voice controls at their defaults while the simulated signal plays, so its meters do not show real audio. Rune draws it on the CPU, without a window. The test fails if a control on the card is missing, but nothing compares the picture: look at it yourself.
+
+## Packaging checks
+
+`verify.ps1` does not run these. Neither one installs or starts PatchTray, or uses the network.
+
+```powershell
+# Test package.ps1 with stand-in programs. Needs no build and no NSIS
+./packaging/rune/test-package.ps1
+
+# Optional: compare the files in a finished zip and installer. Needs 7z.exe
+./testing/rune-package/verify.ps1
+```
+
+See [packaging/rune](../../packaging/rune/README.md) and
+[testing/rune-package](../rune-package/README.md).
+
+## In GitHub Actions
+
+The workflow runs on pull requests and pushes to `main` that change the files listed in it, or by
+hand once it is on `main`. It has read-only access, uses no secrets, and uploads and caches nothing.
+Do not make it a required check as it is: GitHub leaves a required check pending when the path filter
+skips the workflow.
+
+The job for `Release` and `Native` runs `test-package.ps1` first. No job makes real packages, so none
+runs the package comparison.
+
+When you change the Rust version, change it in the workflow. When you change the JUCE version, change
+it in `src-cpp/CMakeLists.txt` and `testing/rune-vst3/CMakeLists.txt`.
+
+## Not covered
+
+- Real audio devices, vendor plug-ins and the app's windows. Run [the separate native window test](../rune-window/README.md) to check the desktop and Windows UI Automation on an isolated desktop.
+- The `plugin-probe-diagnostic` feature. `Release` tests the probe child in the shipping build, not
+  the parent process that times and contains it.
+- Installing, updating and uninstalling: follow the
+  [Windows Sandbox steps](../../packaging/rune/README.md#test).

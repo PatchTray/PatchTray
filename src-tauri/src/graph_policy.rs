@@ -101,7 +101,9 @@ fn validate_midi_binding(node: &Value) -> Result<(), String> {
         if binding
             .get(field)
             .and_then(Value::as_str)
-            .map_or(true, |value| value.trim().is_empty())
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
         {
             return Err(midi_route_error(format!(
                 "midi_binding.{field} must not be empty"

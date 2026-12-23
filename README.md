@@ -1,16 +1,45 @@
 # PatchTray
 
-PatchTray is a visual VST3 host for live audio. It lives in the system tray and provides a node-based routing interface for VST3 processing through compatible ASIO, Windows Audio, and DirectSound devices. VoiceMeeter Patch Inserts provide an expanded multichannel workflow but are not required.
+PatchTray is a Windows x64 VST3 host for live audio. Route a microphone or interface through a chain of effects, watch levels, and change the patch while it plays. The desktop app uses [Rune by Anomaly](https://github.com/anomalyco/rune), Rust and JUCE. It runs without a browser, an account or VoiceMeeter.
 
-## Tech Stack
+![Rune editor showing a microphone connected through a compressor to a stereo output](docs/images/rune-editor.png)
 
-* **Frontend**: React 19, TypeScript, Tailwind CSS, `@xyflow/react` (React Flow v12)
-* **Backend**: Rust, Tauri v2
-* **Audio Engine**: C++20, JUCE 8 (compiled as a headless static library)
-* **FFI Bridge**: `cxx` (safe Rust <-> C++ interop)
+## First sound
 
-## Architecture
+1. **Quit any earlier PatchTray from the system tray.** Closing its window may leave audio running. Extract the entire portable ZIP and launch `PatchTray.exe`, or run the per-user installer.
+2. Connect headphones and turn their volume down. In **Devices**, choose **Windows Audio**. Check the suggested Windows input and output or choose your own. A microphone and a headset can be on different devices.
+3. Choose **Start audio** and confirm **Start at low gain**. Speak into the mic, check the meters and raise output gain gradually. A microphone near speakers can feed back. **Edit offline** lets you patch without starting a stream.
+4. Select **PatchTray Voice** in the plug-in library to try the included effect, or choose a different VST3. Select a cable first to affect just that branch. Use **Ctrl+S** to save. Open **?** for the guide and keyboard commands.
 
-* **Frontend Web UI**: Renders the nodal editor and dashboard. Invokes Tauri IPC commands to configure routing and settings, and receives real-time engine telemetry.
-* **Rust Application Core**: Manages app initialization, system tray lifecycle, local preset storage, and machine-bound licensing. PatchTray Pro keys activate exclusively through the PatchTray License Service and use locally verified Ed25519 leases; no legacy provider migration is required because no earlier licenses were issued.
-* **C++ Audio Engine**: Owns ASIO and same-container Windows capture/render sessions (WASAPI or DirectSound) and executes the visual routing graph as an immutable topological snapshot on the high-priority real-time thread. It hosts VST3 plugins and spawns their native editors as owned Win32 windows parented to the main Tauri window.
+## Choose a route
+
+| Goal | Main route | Extra output |
+| --- | --- | --- |
+| Hear a USB mic | Windows Audio → headphones | Off |
+| Use the processed mic in a call | Windows Audio → playback end of a virtual cable | Headphones |
+| Monitor on an ASIO interface and send to a call | ASIO input and output on one driver | Windows playback end of a virtual cable |
+| Use VoiceMeeter Insert | Select the Insert ASIO driver, then check the strip warnings | Use VoiceMeeter's monitor controls |
+
+In the calling app select the **recording** end of the cable. For VB-CABLE, select **CABLE Input** in PatchTray and **CABLE Output** in the other app. Supply your own cable if you need one. PatchTray never installs a driver or changes Windows defaults. The extra output copies the processed main output and has its own level and mute. Start it manually at low volume.
+
+## Editing and accessibility
+
+- Use the **Routing** list to connect ports without dragging. **F6** and **Shift+F6** switch panes. **Tab** moves through controls. **Shift+F10** opens the focused item's menu.
+- Use arrows for a one-step adjustment, or drag a knob. Set interface size, stronger contrast, keyboard shortcuts and graphics acceleration in **Preferences**.
+- Save a preset and confirm its devices once to enable optional automatic startup. Extra output stays off on launch. Choose **Quit** from the tray or Preferences to exit fully.
+
+## Build and verify
+
+From an x64 MSVC developer shell with the Windows SDK, Rust MSVC, CMake, Ninja and Git installed, run the following in the repository root.
+
+```powershell
+$env:CMAKE_GENERATOR = 'Ninja'
+cargo build --release --locked
+```
+
+The result is `target\release\PatchTray.exe` unless `CARGO_TARGET_DIR` is set. Use the default feature set for distribution. The earlier React/Tauri shell remains available for compatibility checks and rollback.
+
+- [Native setup, routing limits, migration and rollback](docs/rune.md)
+- [Automated Windows and audio tests](testing/rune-checks/README.md) and [desktop accessibility checks](testing/rune-window/README.md)
+- [Portable ZIP and installer](packaging/rune/README.md) and [dependency notices](packaging/rune/notices/README.md)
+- [Audio engine and product specifications](docs/README.md)

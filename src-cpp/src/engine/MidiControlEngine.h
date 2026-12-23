@@ -74,6 +74,7 @@ private:
         bool has_current{};
         double current{};
         bool edge_armed{true};
+        // Toggled parameters only.
         bool toggle_initialized{};
         bool toggle_value{};
     };

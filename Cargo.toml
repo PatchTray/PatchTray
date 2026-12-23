@@ -1,0 +1,62 @@
+[package]
+name = "patchtray"
+version = "0.6.0-alpha.1"
+edition = "2021"
+authors = ["CyR1en"]
+description = "A native, visual VST3 host for live audio"
+publish = false
+build = "src-rune/build.rs"
+
+[[bin]]
+name = "PatchTray"
+path = "src-rune/main.rs"
+
+[features]
+default = []
+# Keep Rune's scene driver and inspection tools out of the shipping binary.
+inspection = ["rune/devtools", "rune/tooling", "windows/Win32_UI_Accessibility"]
+plugin-probe-diagnostic = []
+# Only for the isolated Rust to JUCE integration test. Never ship this build.
+session-fixture = ["inspection"]
+
+[build-dependencies]
+cmake = "0.1"
+cxx-build = "1"
+sha2 = "0.10"
+tempfile = "3"
+winresource = "0.1"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "29a30bbc0d92a74d8f47f4c1c8ae38da925c35fe", default-features = false, features = [
+  "desktop-shell", "a11y-tree", "accessibility", "cpu-boot", "text-full", "embedded-fonts",
+  "text-edit", "icons", "svg", "png", "ico", "json", "virtual-list", "partial-damage",
+  "retained-paint", "wgsl-compiler", "tt-hinting", "autohint"
+] }
+base64 = "0.22"
+cxx = "1"
+ed25519-dalek = "2.1"
+libloading = "0.8"
+machine-uid = "0.5"
+minisign-verify = "0.2.5"
+semver = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "multipart", "blocking"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+windows = { version = "0.58", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography",
+  "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Memory",
+  "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm",
+  "Win32_Media_Audio", "Win32_System_Com", "Win32_UI_HiDpi",
+  "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_Graphics_Gdi"
+] }
+winreg = "0.55"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"
