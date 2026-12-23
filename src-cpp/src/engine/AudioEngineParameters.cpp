@@ -213,6 +213,7 @@ struct SelectedParameter {
     int processor_index{};
     std::uint32_t id{};
     bool meter{};
+    bool midi_mapped{};
     double previous{};
 };
 
@@ -228,6 +229,12 @@ struct ChangedParameter {
     bool meter{};
     std::uint32_t id{};
     juce::String plain;
+};
+
+struct ReadParameter {
+    int index{};
+    std::uint32_t id{};
+    double value{};
 };
 
 struct PollFlagReset {
@@ -830,7 +837,11 @@ void AudioEngine::Impl::get_plugin_params(const std::string& payload) {
                         if (std::isfinite(candidate)) live_value = candidate;
                     }
                 }
-                target.currentValueNormalized = live_value;
+                // `live_value` may be some slices old. A MIDI control must not
+                // start from it, so its parameters are left to the polling.
+                if (!plugin->midi_parameters.contains(id)) {
+                    target.currentValueNormalized = live_value;
+                }
                 if (static_cast<std::size_t>(target_index) <
                     plugin->last_param_values.size()) {
                     plugin->last_param_values[
@@ -1071,7 +1082,7 @@ void AudioEngine::Impl::set_param(const std::string& payload) {
 
     const auto key = node_value.toString().toStdString();
     const auto param_id = static_cast<std::uint32_t>(id_number);
-    dispatch_param_value(key, param_id, value, true);
+    dispatch_param_value(key, param_id, value);
 }
 
 void AudioEngine::Impl::refresh_parameter_processor_indices_locked(
@@ -1131,13 +1142,28 @@ void AudioEngine::Impl::refresh_parameter_processor_indices_locked(
     }
 }
 
-void AudioEngine::Impl::dispatch_param_value(const std::string& key,
-                                             std::uint32_t param_id,
-                                             double value,
-                                             bool emit_ack) {
+void AudioEngine::Impl::note_param_value_locked(HostedPlugin& plugin,
+                                                ParamDescriptor& descriptor,
+                                                double value) {
+    if (!std::isfinite(value)) return;
+    const auto tracker = plugin.midi_parameters.find(descriptor.id);
+    if (tracker != plugin.midi_parameters.end()) {
+        tracker->second.observe(descriptor.currentValueNormalized, value,
+                                descriptor.stepCount > 0,
+                                MidiParameterTracker::Clock::now());
+    }
+    descriptor.currentValueNormalized = value;
+}
+
+void AudioEngine::Impl::dispatch_param_value(
+    const std::string& key, std::uint32_t param_id, double value,
+    std::optional<MidiParameterWrite> midi) {
+    const bool emit_ack = !midi;
     PluginHandle plugin;
     {
         std::lock_guard<std::mutex> lock(plugin_mutex);
+        // Worked out just before another document's graph went live.
+        if (midi && midi_control.bindings_retired()) return;
         const auto entry = plugin_cache.find(key);
         if (entry != plugin_cache.end()) plugin = entry->second.plugin;
     }
@@ -1158,14 +1184,34 @@ void AudioEngine::Impl::dispatch_param_value(const std::string& key,
         return;
     }
 
+    // Counted here and not when it is carried out: the control thread sees the
+    // writes of the application and of MIDI controls in the order they go to
+    // the plug-in. `plugin` keeps the tracker alive, and the map only grows.
+    MidiParameterTracker* tracker = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(plugin_mutex);
+        const auto entry = plugin->midi_parameters.find(param_id);
+        if (entry != plugin->midi_parameters.end()) {
+            tracker = &entry->second;
+            tracker->write_posted(value, midi.has_value());
+            if (midi) midi->revision = tracker->requested_revision;
+        }
+    }
+
     auto apply = [alive = this->alive, this, key, plugin, param_id, value,
-                  emit_ack] {
+                  midi, emit_ack, tracker] {
         if (!alive->load(std::memory_order_acquire)) return;
         bool applied = false;
         int parameter_index = -1;
         int descriptor_index = -1;
         {
             std::lock_guard<std::mutex> lock(plugin_mutex);
+            struct WriteFinished {
+                MidiParameterTracker* tracker;
+                ~WriteFinished() {
+                    if (tracker != nullptr) tracker->write_finished();
+                }
+            } finished{tracker};
             const auto current = plugin_cache.find(key);
             if (current == plugin_cache.end() || current->second.plugin != plugin ||
                 !plugin->instance) {
@@ -1235,20 +1281,51 @@ void AudioEngine::Impl::dispatch_param_value(const std::string& key,
                 parameter_index = static_cast<int>(param_id);
             }
             if (parameter_index >= 0) {
-                parameters[parameter_index]->setValue(static_cast<float>(value));
+                auto& parameter = *parameters[parameter_index];
+                auto* descriptor =
+                    descriptor_index >= 0
+                        ? &plugin->param_descriptors.getReference(
+                              descriptor_index)
+                        : nullptr;
+                auto target_value = value;
+                double before = 0.0;
+                if (midi && tracker != nullptr && descriptor != nullptr) {
+                    // The plug-in may have moved the parameter after it was
+                    // last polled. Then the control worked from a value that
+                    // is gone.
+                    note_param_value_locked(
+                        *plugin, *descriptor,
+                        static_cast<double>(parameter.getValue()));
+                    before = descriptor->currentValueNormalized;
+                    if (tracker->revision != midi->revision) {
+                        const auto rebased = midi->rebased(value, before);
+                        if (!rebased) return;
+                        target_value = *rebased;
+                    }
+                }
+                parameter.setValue(static_cast<float>(target_value));
                 applied = true;
+                if (descriptor != nullptr) {
+                    const auto read_back =
+                        static_cast<double>(parameter.getValue());
+                    if (tracker != nullptr && midi) {
+                        tracker->control_wrote(
+                            before, target_value, read_back,
+                            MidiParameterTracker::Clock::now());
+                        tracker->descriptor_index = descriptor_index;
+                    } else if (tracker != nullptr) {
+                        tracker->application_wrote();
+                    }
+                    if (std::isfinite(read_back)) {
+                        descriptor->currentValueNormalized = read_back;
+                    }
+                }
             }
             if (!emit_ack && applied && parameter_index >= 0 &&
                 parameter_index < parameters.size() &&
                 parameters[parameter_index] != nullptr) {
                 const auto applied_value =
                     static_cast<double>(parameters[parameter_index]->getValue());
-                if (descriptor_index >= 0 &&
-                    descriptor_index < plugin->param_descriptors.size()) {
-                    plugin->param_descriptors
-                        .getReference(descriptor_index)
-                        .currentValueNormalized = applied_value;
-                }
                 const ChangedParameter change{
                     descriptor_index, applied_value, false, param_id,
                     parameters[parameter_index]->getText(
@@ -1280,6 +1357,10 @@ void AudioEngine::Impl::dispatch_param_value(const std::string& key,
         apply();
     } else {
         if (!safe_call_async(message_manager, std::move(apply))) {
+            if (tracker != nullptr) {
+                std::lock_guard<std::mutex> lock(plugin_mutex);
+                tracker->write_finished();
+            }
             if (emit_ack) {
                 push_event(Event{
                     EVENT_ERROR, 1,
@@ -1366,6 +1447,48 @@ void AudioEngine::Impl::poll_plugin_parameters() {
         }
         param_poll_plugin_cursor = (start + 1) % plugins.size();
 
+        const auto select = [](PollEntry& entry, int index, bool meter) {
+            const auto& plugin = *entry.plugin;
+            const auto& descriptor =
+                plugin.param_descriptors.getReference(index);
+            const auto previous =
+                static_cast<std::size_t>(index) < plugin.last_param_values.size()
+                    ? plugin.last_param_values[static_cast<std::size_t>(index)]
+                    : descriptor.currentValueNormalized;
+            const auto cached_processor_index = descriptor.processorIndex;
+            const int processor_index =
+                cached_processor_index !=
+                        std::numeric_limits<std::uint16_t>::max()
+                    ? static_cast<int>(cached_processor_index)
+                    : index;
+            entry.selected.push_back(SelectedParameter{
+                index, processor_index, descriptor.id, meter,
+                plugin.midi_parameters.contains(descriptor.id), previous});
+        };
+
+        // What a MIDI control has just written comes first, every time: how
+        // soon another value shows tells the plug-in's rounding from a change
+        // by the user. This is on top of the budget, but only for a moment
+        // after each write and for no more parameters than there are controls.
+        const auto awaits_answer = [](const HostedPlugin& plugin, int index) {
+            const auto tracker = plugin.midi_parameters.find(
+                plugin.param_descriptors.getReference(index).id);
+            return tracker != plugin.midi_parameters.end() &&
+                   tracker->second.echo_expected &&
+                   tracker->second.descriptor_index == index;
+        };
+        for (auto& entry : entries) {
+            for (const auto& [id, tracker] : entry.plugin->midi_parameters) {
+                const int index = tracker.descriptor_index;
+                if (tracker.echo_expected && index >= 0 &&
+                    index < entry.plugin->param_descriptors.size() &&
+                    entry.plugin->param_descriptors.getReference(index).id ==
+                        id) {
+                    select(entry, index, false);
+                }
+            }
+        }
+
         std::size_t budget = safety_limits::kParameterPollBudget;
         auto select_group = [&](bool meters) {
             std::vector<std::size_t> taken(entries.size(), 0);
@@ -1400,24 +1523,10 @@ void AudioEngine::Impl::poll_plugin_parameters() {
                     }
                     ++taken[i];
                     if (index < 0 || index >= plugin->param_descriptors.size()) continue;
-                    const auto& descriptor =
-                        plugin->param_descriptors.getReference(index);
-                    const auto previous =
-                        static_cast<std::size_t>(index) < plugin->last_param_values.size()
-                            ? plugin->last_param_values[static_cast<std::size_t>(index)]
-                            : descriptor.currentValueNormalized;
-                    const auto cached_processor_index =
-                        descriptor.processorIndex;
-                    const int processor_index =
-                        cached_processor_index !=
-                                std::numeric_limits<std::uint16_t>::max()
-                            ? static_cast<int>(cached_processor_index)
-                            : index;
-                    entries[i].selected.push_back(SelectedParameter{
-                        index, processor_index, descriptor.id, meters,
-                        previous});
-                    --budget;
                     progressed = true;
+                    if (awaits_answer(*plugin, index)) continue;  // is selected
+                    select(entries[i], index, meters);
+                    --budget;
                 }
             }
         };
@@ -1466,6 +1575,7 @@ void AudioEngine::Impl::poll_plugin_parameters() {
 
             std::vector<ChangedParameter> changed;
             changed.reserve(entry.selected.size());
+            std::vector<ReadParameter> midi_mapped;
             auto& parameters = entry.plugin->instance->getParameters();
             for (const auto& selected : entry.selected) {
                 if (selected.processor_index < 0 ||
@@ -1475,9 +1585,16 @@ void AudioEngine::Impl::poll_plugin_parameters() {
                 auto* parameter = parameters[selected.processor_index];
                 if (parameter == nullptr) continue;
                 const double current = static_cast<double>(parameter->getValue());
-                if (!std::isfinite(current) ||
-                    (std::isfinite(selected.previous) &&
-                     std::abs(current - selected.previous) <= 1.0e-6)) {
+                if (!std::isfinite(current)) continue;
+                if (selected.midi_mapped) {
+                    // Also without a change: that is how the wait for an
+                    // answer to a MIDI control's write ends. And `previous`
+                    // is the last value reported, not the last one read.
+                    midi_mapped.push_back(ReadParameter{
+                        selected.descriptor_index, selected.id, current});
+                }
+                if (std::isfinite(selected.previous) &&
+                    std::abs(current - selected.previous) <= 1.0e-6) {
                     continue;
                 }
                 changed.push_back(ChangedParameter{
@@ -1485,7 +1602,7 @@ void AudioEngine::Impl::poll_plugin_parameters() {
                     selected.id,
                     parameter->getText(static_cast<float>(current), 1024)});
             }
-            if (changed.empty()) continue;
+            if (changed.empty() && midi_mapped.empty()) continue;
 
             std::vector<ChangedParameter> meter_changes;
             meter_changes.reserve(changed.size());
@@ -1503,12 +1620,30 @@ void AudioEngine::Impl::poll_plugin_parameters() {
                 continue;
             }
 
+            for (const auto& read : midi_mapped) {
+                if (read.index < 0 ||
+                    read.index >= entry.plugin->param_descriptors.size()) {
+                    continue;
+                }
+                auto& descriptor =
+                    entry.plugin->param_descriptors.getReference(read.index);
+                if (descriptor.id == read.id) {
+                    note_param_value_locked(*entry.plugin, descriptor,
+                                            read.value);
+                }
+            }
+            // A control may have been mapped after this poll was posted, so
+            // these count as well. A value noted above is not a change again.
             for (const auto& change : changed) {
-                if (change.index >= 0 &&
-                    change.index < entry.plugin->param_descriptors.size()) {
-                    entry.plugin->param_descriptors
-                        .getReference(change.index)
-                        .currentValueNormalized = change.value;
+                if (change.index < 0 ||
+                    change.index >= entry.plugin->param_descriptors.size()) {
+                    continue;
+                }
+                auto& descriptor =
+                    entry.plugin->param_descriptors.getReference(change.index);
+                if (descriptor.id == change.id) {
+                    note_param_value_locked(*entry.plugin, descriptor,
+                                            change.value);
                 }
             }
 

@@ -24,7 +24,7 @@ Use Windows x64, PowerShell 7.4 or later for the JSON Schema checks, Git, Rust, 
 | Check | What it does |
 | --- | --- |
 | `Rust` | Runs `cargo test --locked --features inspection`. |
-| `Session` | Drives the Rune device picker and graph with a simulated signal. Checks a real VST3, bypass, gain, save, reload and restart, then separate cable and monitor signals and the saved JSON documents. |
+| `Session` | Drives the Rune device picker and graph with a simulated signal. Checks a real VST3, bypass, gain, save, reload and restart, then separate cable and monitor signals and the saved JSON documents. Three more tests check that removing a muted effect stays silent, that Discard keeps an edit made after it, and that stopping during a preset change never saves old plug-in settings without a warning. |
 | `Release` | Runs `cargo build --release --locked`, then loads the [test VST3](../rune-vst3/README.md) through the plug-in probe in that `PatchTray.exe`. Uses `-RequireVoice`, so it also fails unless the `PatchTray Voice.vst3` next to the program matches the SHA-256 recorded in it and passes the probe at 44.1, 48 and 96 kHz. |
 | `Native` | Builds and runs three CTest tests: the audio engine, the [PatchTray Voice](../../src-voice/README.md) signal processing, and the Voice plug-in, both compiled into its test and as the built `.vst3`. Fails if the engine tests did not load the test VST3, because CTest reports skipped cases as passed. |
 
@@ -42,7 +42,14 @@ never opens normally.
 
 ### In-memory audio session
 
-The `session-fixture` feature builds a test-only engine with WASAPI, ASIO, DirectSound and MIDI devices disabled. It registers a simulated microphone, speakers and a playback endpoint on a separate clock. The fixture uses the production catalog, probe, graph, meter, device bridge and plug-in code. A 750 Hz tone at 0.25 peak is processed through an isolated preflight then a live instance of the [gain plug-in](../rune-vst3/README.md). The test checks left and right peaks at the cable and monitor while muting and adjusting the copy.
+The `session-fixture` feature builds a test-only engine with WASAPI, ASIO, DirectSound and MIDI devices disabled. It registers a simulated microphone, speakers and a playback endpoint on a separate clock. The fixture uses the production catalog, probe, graph, meter, device bridge and plug-in code. A 750 Hz tone at 0.25 peak is processed through an isolated preflight then a live instance of the [gain plug-in](../rune-vst3/README.md). `native_signal_roundtrip` checks left and right peaks at the cable and monitor while muting and adjusting the copy.
+
+`Session` runs four tests from [session.rs](../../src-rune/scenes/tests/session.rs), each in its own process with its own app profile, `session-trace-<test>.log` and `session-documents/sinks-<test>.json`:
+
+- `native_signal_roundtrip`: everything described below, and all the other files in `session-documents`.
+- `review_mute_then_remove`: removes a muted effect, then undoes that. Every sample at the speakers must stay silent. Removing the effect once it is unmuted must reconnect the cables around it.
+- `review_disk_discard_race`: turns a plug-in control after Discard, while the preset is being read. PatchTray must ask again, and Cancel must keep the new setting. Discarding it as well must restore the unchanged file.
+- `cancelled_swap_never_saves_old_settings`: stops audio while a preset replaces a patch that has an unsaved plug-in edit. If the engine has not been told of the preset, Save must write the edit, and the file must play it after a restart. If the engine has loaded the preset, Save may ask instead. The file must not change then.
 
 The test host runs as a Rust test binary. Its probe child runs as the corresponding `debug/PatchTray.exe`. Both must load the plug-in. That debug build deliberately refuses normal startup. Rebuild with `cargo build --locked --features inspection` before using the desktop tests. The release executable is unaffected.
 
@@ -50,7 +57,7 @@ The session also inserts the included PatchTray Voice through the library, check
 
 The session changes a plug-in setting without notifying the editor, both after Stop and during channel review. It checks that the user gets a save offer and that the saved file contains the change. It also replaces the preset file from outside the editor and checks Cancel and Replace. The Free profile allows one saved preset, so loading a different preset with the reviewed channels is a separate test path.
 
-The script checks the generated `session-documents/settings.json`, `preset.json`, `voice.json` and schema examples against the checked-in JSON schemas. The separate sink trace contains only measurements from simulated audio.
+The script checks the generated `session-documents/settings.json`, `preset.json`, `voice.json` and schema examples against the checked-in JSON schemas. `settings.json` is a copy of the settings file that Rune wrote, whatever its name in the profile. The sink traces contain only measurements from simulated audio.
 
 `session-documents/voice.png` shows the editor with the Voice controls at their defaults while the simulated signal plays, so its meters do not show real audio. Rune draws it on the CPU, without a window. The test fails if a control on the card is missing, but nothing compares the picture: look at it yourself.
 

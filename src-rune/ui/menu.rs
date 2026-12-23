@@ -30,8 +30,8 @@ pub(super) fn background(el: El, s: &State) -> El {
                 Some("input") => Command::Input,
                 Some("output") => Command::Output,
                 Some("midi") => {
-                    s.inspector = false;
-                    Command::Midi
+                    s.switch_panel(tx, |s| s.command(Command::Midi));
+                    return;
                 }
                 Some("fit") => Command::Fit,
                 Some("arrange") => Command::AutoLayout,
@@ -75,7 +75,7 @@ pub(super) fn node(el: El, s: &State, n: &Node) -> El {
         menu = menu
             .item(PopupItem::new("rename", "Rename…"))
             .item(PopupItem::new("remove", "Remove").enabled(can_remove));
-        tx.popup_menu(menu, at, move |s: &mut State, pick, _| {
+        tx.popup_menu(menu, at, move |s: &mut State, pick, tx| {
             let Some(pick) = pick else {
                 return;
             };
@@ -84,6 +84,8 @@ pub(super) fn node(el: El, s: &State, n: &Node) -> El {
             }
             s.editor.clear_selection();
             s.select(&id, false);
+            // Ask first, so that a command can still move focus elsewhere.
+            s.focus_selected(tx);
             let command = match pick {
                 "editor" => Command::Editor,
                 "pages" => Command::ConfigureParameters,
@@ -120,8 +122,11 @@ pub(super) fn cable(el: El, link: &Connection) -> El {
         let menu = PopupMenu::new()
             .item(PopupItem::new("map", edit))
             .item(PopupItem::new("remove", "Disconnect cable"));
-        tx.popup_menu(menu, at, move |s: &mut State, pick, _| match pick {
-            Some("map") => s.select_wire(&a, &b),
+        tx.popup_menu(menu, at, move |s: &mut State, pick, tx| match pick {
+            Some("map") => {
+                s.select_wire(&a, &b);
+                s.focus_selected(tx);
+            }
             Some("remove") => s.unpatch(&a, &b),
             _ => {}
         });

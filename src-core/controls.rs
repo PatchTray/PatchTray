@@ -241,36 +241,40 @@ pub fn probe_device(descriptor: DeviceDescriptor, state: &EngineState) -> Result
     state::enqueue_engine_command(state, cmd_kind::PROBE_DEVICE, payload)
 }
 
-/// What an ASIO request is for. A driver has one format for all of its
-/// clients, and it may have left the saved one by itself.
+/// What a request is for. The open device may have left the saved format by
+/// itself: an ASIO driver has one for all of its clients, and a Windows route
+/// can come back from a reconnect at another one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // The Tauri shell does not say.
 pub enum ApplyScope {
-    /// An edit of the live patch. The driver keeps its format, and the engine
-    /// refuses the edit if the driver or its channels have changed.
+    /// An edit of the live patch. The stream keeps its format, and the engine
+    /// refuses the edit if it was made for another device than the open one.
     Graph,
-    /// The user applied the device, so the driver is asked for the saved format.
+    /// The user applied the device, so it is asked for the saved format.
     Device,
 }
 
 /// The engine reads and removes this key, see `AudioEngine::Impl::ApplyScope`.
 const APPLY_SCOPE: &str = "apply_scope";
+const GRAPH_SCOPE: &str = "graph";
 
 /// Tells the engine what a request is for and returns what it was told. A
-/// marker that came with the graph is always dropped. Windows routes have no
-/// use for one, and neither has a request with an asserted revision: it chooses
-/// a device, which is then opened as requested.
+/// marker that came with the graph is always dropped. A request with an
+/// asserted revision has no use for one: it chooses a device, which is then
+/// opened as requested. Windows routes are asked for the saved format unless
+/// the request is an edit, so only an edit is marked there.
 fn mark_scope(
     request: &mut ApplyAudioSessionRequest,
     scope: Option<ApplyScope>,
 ) -> Option<ApplyScope> {
     let graph = request.graph.as_object_mut()?;
     graph.remove(APPLY_SCOPE);
-    let scope = scope.filter(|_| {
-        request.device.backend == DeviceBackend::Asio && request.capability_revision.is_none()
+    let scope = scope.filter(|scope| {
+        request.capability_revision.is_none()
+            && (*scope == ApplyScope::Graph || request.device.backend == DeviceBackend::Asio)
     })?;
     let name = match scope {
-        ApplyScope::Graph => "graph",
+        ApplyScope::Graph => GRAPH_SCOPE,
         ApplyScope::Device => "device",
     };
     graph.insert(APPLY_SCOPE.into(), name.into());
@@ -323,9 +327,11 @@ pub async fn apply_scoped_session(
     let bindings = midi_control::bindings_from_graph(&request.graph);
     let validated_bindings = midi_control::validate_and_compile(&bindings, &request.graph);
     midi_control::strip_for_audio_session(&mut request.graph);
-    // Such an edit asks the driver for no format, so the saved one does not
-    // have to be on offer now.
+    // Such an edit does not ask a playing device for a format, so the saved one
+    // does not have to be on offer now. The engine compares an ASIO driver and
+    // its channels itself. A Windows route still has to pass the other checks.
     let keeps_format = mark_scope(&mut request, scope) == Some(ApplyScope::Graph);
+    let engine_checks = keeps_format && request.device.backend == DeviceBackend::Asio;
     let live = state
         .session_request
         .read()
@@ -340,7 +346,7 @@ pub async fn apply_scoped_session(
             .map_err(|e| e.to_string())?;
         let normalized = validate_session_request(
             &catalog,
-            capabilities.as_ref().filter(|_| !keeps_format),
+            capabilities.as_ref().filter(|_| !engine_checks),
             &request,
             live.as_ref(),
         )?;
@@ -531,6 +537,9 @@ fn descriptor_is_exact(descriptor: &DeviceDescriptor, device: &AudioDeviceConfig
 /// its endpoints, an edit keeps the stream open as it was started. Opening a
 /// device always needs the container of the current row, so that a stale
 /// config is reviewed against a fresh probe first.
+///
+/// An edit of that same stream, as marked by [`mark_scope`], does not need its
+/// format to be on offer (V20). Recovery may have had to choose another one.
 pub(crate) fn validate_session_request(
     catalog: &DeviceCatalogCache,
     capabilities: Option<&DeviceCapabilities>,
@@ -572,19 +581,21 @@ pub(crate) fn validate_session_request(
     }
 
     // V27: Windows grouped these endpoints differently since they were chosen.
-    // Only the stream that is already open may go on, and only while a newer
-    // probe still reports the channels it was opened with.
-    if !descriptor_is_exact(resolved, &device) {
-        let retained = live.is_some_and(|open| same_stream(open, &device));
-        let moved = caps.is_some_and(|caps| {
-            device
-                .last_layout_fingerprint
-                .as_ref()
-                .is_some_and(|layout| *layout != caps.layout_fingerprint)
-        });
-        if !retained || moved {
-            return Err(structured_error(audio_config::codes::V27, messages::V27));
-        }
+    // Only the stream that is already open may go on. It, and any edit of an
+    // open stream, may do so only while a newer probe still reports the channels
+    // it was opened with.
+    let retained = live.is_some_and(|open| same_stream(open, &device));
+    let edits_open_stream =
+        retained && request.graph.get(APPLY_SCOPE).and_then(|v| v.as_str()) == Some(GRAPH_SCOPE);
+    let regrouped = !descriptor_is_exact(resolved, &device);
+    let moved = caps.is_some_and(|caps| {
+        device
+            .last_layout_fingerprint
+            .as_ref()
+            .is_some_and(|layout| *layout != caps.layout_fingerprint)
+    });
+    if (regrouped && !retained) || ((regrouped || edits_open_stream) && moved) {
+        return Err(structured_error(audio_config::codes::V27, messages::V27));
     }
 
     // V5 (channel bounds) + V20 (rate/buffer acceptance), from the cached
@@ -601,14 +612,14 @@ pub(crate) fn validate_session_request(
             return Err(structured_error(audio_config::codes::V5, messages::V5));
         }
         // A regrouped row lists the formats for its own kind of stream. The
-        // open one has already negotiated its format.
-        let retained = caps.catalog_id != catalog_id;
-        let rate_ok = retained
+        // open one has already negotiated its format, and an edit keeps it.
+        let negotiated = edits_open_stream || caps.catalog_id != catalog_id;
+        let rate_ok = negotiated
             || device
                 .sample_rate_hz
                 .iter()
                 .all(|rate| caps.sample_rates_hz.contains(rate));
-        let buffer_ok = retained
+        let buffer_ok = negotiated
             || device
                 .buffer_size_samples
                 .iter()
@@ -1295,7 +1306,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_this_host_says_what_an_asio_request_is_for() {
+    fn only_this_host_says_what_a_request_is_for() {
         let request = |descriptor: &DeviceDescriptor, revision| ApplyAudioSessionRequest {
             device: config_from(descriptor),
             capability_revision: revision,
@@ -1303,25 +1314,211 @@ pub(crate) mod tests {
             graph: serde_json::json!({ "nodes": [], "apply_scope": "device" }),
         };
         let asio = asio_descriptor(TEST_DRIVER);
-        for (scope, name) in [(ApplyScope::Graph, "graph"), (ApplyScope::Device, "device")] {
-            let mut marked = request(&asio, None);
+        let windows = WINDOWS_BACKENDS.map(split_descriptor);
+        let mut marks = vec![
+            (&asio, ApplyScope::Graph, "graph"),
+            (&asio, ApplyScope::Device, "device"),
+        ];
+        marks.extend(windows.iter().map(|row| (row, ApplyScope::Graph, "graph")));
+        for (descriptor, scope, name) in marks {
+            let mut marked = request(descriptor, None);
             assert_eq!(mark_scope(&mut marked, Some(scope)), Some(scope));
             assert_eq!(
                 marked.graph,
                 serde_json::json!({ "nodes": [], "apply_scope": name })
             );
         }
-        let windows = split_descriptor(DeviceBackend::WasapiShared);
-        for (descriptor, revision, scope) in [
-            (&asio, None, None),
-            (&asio, Some(1), Some(ApplyScope::Graph)),
-            (&asio, Some(1), Some(ApplyScope::Device)),
-            (&windows, None, Some(ApplyScope::Graph)),
-            (&windows, None, Some(ApplyScope::Device)),
-        ] {
+        let mut plain = vec![(&asio, None, None)];
+        for descriptor in windows.iter().chain([&asio]) {
+            plain.push((descriptor, Some(1), Some(ApplyScope::Graph)));
+            plain.push((descriptor, Some(1), Some(ApplyScope::Device)));
+        }
+        for descriptor in &windows {
+            plain.push((descriptor, None, None));
+            // Such a route is asked for the saved format as it always was.
+            plain.push((descriptor, None, Some(ApplyScope::Device)));
+        }
+        for (descriptor, revision, scope) in plain {
             let mut plain = request(descriptor, revision);
             assert_eq!(mark_scope(&mut plain, scope), None);
             assert_eq!(plain.graph, serde_json::json!({ "nodes": [] }));
+        }
+    }
+
+    const WINDOWS_BACKENDS: [DeviceBackend; 4] = [
+        DeviceBackend::WasapiShared,
+        DeviceBackend::WasapiLowLatency,
+        DeviceBackend::WasapiExclusive,
+        DeviceBackend::DirectSound,
+    ];
+
+    /// The route is open and was saved at 48 kHz / 256. It came back from a
+    /// reconnect at the only format that it offers now.
+    fn recovered(row: &DeviceDescriptor) -> (AudioDeviceConfig, DeviceCapabilities) {
+        let mut caps = capabilities_for(row, 7);
+        caps.sample_rates_hz = vec![96_000];
+        caps.buffer_sizes_samples = vec![480];
+        let mut open = config_from(row);
+        open.last_layout_fingerprint = Some(caps.layout_fingerprint.clone());
+        (open, caps)
+    }
+
+    /// Validates the request as [`apply_scoped_session`] does for a Windows route.
+    fn validate_as(
+        scope: Option<ApplyScope>,
+        rows: &[DeviceDescriptor],
+        caps: &DeviceCapabilities,
+        device: &AudioDeviceConfig,
+        revision: Option<u64>,
+        live: Option<&AudioDeviceConfig>,
+    ) -> Result<AudioDeviceConfig, String> {
+        let mut request = ApplyAudioSessionRequest {
+            device: device.clone(),
+            capability_revision: revision,
+            graph: serde_json::json!({ "nodes": [] }),
+        };
+        mark_scope(&mut request, scope);
+        validate_session_request(&catalog_with(rows.to_vec()), Some(caps), &request, live)
+            .map_err(|error| error_parts(&error).0)
+    }
+
+    #[test]
+    fn an_edit_of_a_recovered_windows_route_does_not_need_the_saved_format() {
+        let [_, independent] = both_groupings();
+        let mut rows = WINDOWS_BACKENDS.map(split_descriptor).to_vec();
+        rows.push(independent);
+        for row in &rows {
+            let rows = std::slice::from_ref(row);
+            let (open, caps) = recovered(row);
+            let edit = Some(ApplyScope::Graph);
+            // The saved format goes on to the engine, which compares it with
+            // the selection of the open session.
+            assert_eq!(
+                validate_as(edit, rows, &caps, &open, None, Some(&open)).as_ref(),
+                Ok(&open)
+            );
+            let mut one_time = open.clone();
+            one_time.auto_reconnect = false;
+            assert!(validate_as(edit, rows, &caps, &one_time, None, Some(&open)).is_ok());
+
+            // Everything that may open the device is still checked.
+            for (scope, revision) in [
+                (None, None),
+                (Some(ApplyScope::Device), None),
+                (edit, Some(7)),
+                (Some(ApplyScope::Device), Some(7)),
+            ] {
+                let result = validate_as(scope, rows, &caps, &open, revision, Some(&open));
+                assert_eq!(result.unwrap_err(), "V20", "{scope:?} {revision:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_windows_edit_is_still_refused_for_another_route_or_layout() {
+        let [paired, _] = both_groupings();
+        let rows = [paired.clone()];
+        let (open, caps) = recovered(&paired);
+        let refused = |rows: &[DeviceDescriptor],
+                       caps: &DeviceCapabilities,
+                       device: &AudioDeviceConfig,
+                       live: Option<&AudioDeviceConfig>| {
+            validate_as(Some(ApplyScope::Graph), rows, caps, device, None, live).unwrap_err()
+        };
+
+        // Without the open stream to keep, this is an ordinary request.
+        assert_eq!(refused(&rows, &caps, &open, None), "V20");
+        for change in 0..4 {
+            let mut other = open.clone();
+            match change {
+                0 => other.sample_rate_hz = Some(44_100),
+                1 => other.buffer_size_samples = Some(128),
+                2 => other.display_name = "Renamed".to_string(),
+                _ => other.latency_profile = Some(audio_config::LatencyProfile::Safe),
+            }
+            assert_eq!(refused(&rows, &caps, &open, Some(&other)), "V20");
+        }
+
+        // The channel numbers in the patch may mean something else now.
+        let mut moved = caps.clone();
+        moved.layout_fingerprint = "sha256:moved".to_string();
+        assert_eq!(refused(&rows, &moved, &open, Some(&open)), "V27");
+        let mut silent = caps.clone();
+        silent.output_channel_names.clear();
+        assert_eq!(refused(&rows, &silent, &open, Some(&open)), "V5");
+
+        // The endpoints are gone, or no longer work in both directions.
+        assert_eq!(refused(&[], &caps, &open, Some(&open)), "V28");
+        let mut directional = paired;
+        directional.duplex = false;
+        assert_eq!(refused(&[directional], &caps, &open, Some(&open)), "V3");
+    }
+
+    #[test]
+    fn a_recovered_windows_route_takes_edits_up_to_the_engine() {
+        let row = split_descriptor(DeviceBackend::WasapiShared);
+        let (open, caps) = recovered(&row);
+        let request = ApplyAudioSessionRequest {
+            device: open,
+            capability_revision: None,
+            graph: serde_json::json!({
+                "nodes": [
+                    { "id": "in", "type": "input", "num_inputs": 0, "num_outputs": 2,
+                      "device_binding": { "mode": "stereo", "channels": [0, 1] } },
+                    { "id": "out", "type": "output", "num_inputs": 2, "num_outputs": 0,
+                      "device_binding": { "mode": "stereo", "channels": [0, 1] } },
+                ],
+                "connections": [],
+            }),
+        };
+        let state = detached_state();
+        *state.device_catalog.write().unwrap() = catalog_with(vec![row]);
+        *state.device_capabilities.write().unwrap() = Some(caps);
+        *state.session_request.write().unwrap() = Some(std::sync::Arc::new(request.clone()));
+        let license = AppLicenseState {
+            state: Default::default(),
+            license_path: Default::default(),
+        };
+        let apply = |scope| {
+            crate::runtime::block_on(apply_scoped_session(
+                request.clone(),
+                Some(scope),
+                &state,
+                &license,
+                true,
+                None,
+            ))
+            .unwrap_err()
+        };
+        // This state has no engine, so its queue is as far as a request can get.
+        assert!(apply(ApplyScope::Graph).contains("engine not initialized"));
+        assert_eq!(error_parts(&apply(ApplyScope::Device)).0, "V20");
+    }
+
+    fn detached_state() -> EngineState {
+        EngineState {
+            engine: std::sync::Mutex::new(cxx::UniquePtr::null()),
+            plugin_probe: plugin_probe::PluginProbeState::allow_all_for_tests(),
+            presets_dir: Default::default(),
+            pending_graph_request: Default::default(),
+            event_pump: Default::default(),
+            open_editors: Default::default(),
+            lifecycle: std::sync::Arc::new(state::ApplicationLifecycle::new(false)),
+            device_catalog: Default::default(),
+            midi_input_catalog: Default::default(),
+            active_midi_learn_token: Default::default(),
+            latest_midi_learn_token: Default::default(),
+            completed_midi_learn_token: Default::default(),
+            midi_binding_publish_gate: Default::default(),
+            latest_midi_binding_generation: Default::default(),
+            device_capabilities: Default::default(),
+            voicemeeter_observation: Default::default(),
+            session_request: Default::default(),
+            next_command_id: std::sync::atomic::AtomicU64::new(1),
+            latest_apply_intent: Default::default(),
+            apply_intent_gate: Default::default(),
+            next_capture_token: std::sync::atomic::AtomicU64::new(1),
+            pending_applies: Default::default(),
         }
     }
 

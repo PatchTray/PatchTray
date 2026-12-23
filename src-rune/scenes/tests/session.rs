@@ -7,21 +7,39 @@ use crate::{
     engine::{Host, Profile},
     graph::{Graph, Kind},
     levels::Direction,
-    parameters::{Detail, Phase},
+    parameters::{Detail, Param, Phase},
     storage,
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
-    time::{Duration, Instant},
+    sync::{mpsc, Arc, Mutex, MutexGuard},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tempfile::TempDir;
 
+const SIZE: (f32, f32) = (1450., 860.);
+/// The one preset that the Free profile can save.
+const NAME: &str = "In-memory rehearsal";
+/// How long a step may take.
+const LIMIT: Duration = Duration::from_secs(18);
+
+/// One session at a time: the JUCE message thread and the sink trace belong to
+/// the whole process.
+static SESSION: Mutex<()> = Mutex::new(());
+
+/// Drops its fields in this order: the engine stops before its profile is
+/// deleted, and only then may the next session start.
 struct TestApp {
     ui: Runtime<State>,
     signal: mpsc::Receiver<()>,
+    profile: TempDir,
+    _turn: MutexGuard<'static, ()>,
 }
 
 impl TestApp {
+    fn host(&self) -> &Host {
+        self.ui.state.host.as_ref().unwrap()
+    }
     fn until(&mut self, step: &str, ready: impl Fn(&State) -> bool) {
         self.until_or(step, ready, |_| String::new());
     }
@@ -32,7 +50,7 @@ impl TestApp {
         ready: impl Fn(&State) -> bool,
         explain: impl Fn(&State) -> String,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(18);
+        let deadline = Instant::now() + LIMIT;
         loop {
             self.ui.frame(0.016);
             let s = &self.ui.state;
@@ -56,6 +74,95 @@ impl TestApp {
     fn click(&mut self, key: &str) {
         self.until(key, |_| true);
         press(&mut self.ui, key);
+    }
+    /// Ends the audio session with the Run button, and waits for its last save.
+    fn stop(&mut self, step: &str) {
+        self.click("run");
+        self.stopped(step);
+    }
+    fn stopped(&mut self, step: &str) {
+        self.until(step, |s| {
+            s.session.status == Status::Stopped && !s.busy() && !s.files.saving
+        });
+    }
+    /// Chooses Discard to reopen the saved preset, but stops audio before that
+    /// has replaced the patch. With `loaded`, the engine runs the preset by then
+    /// and only the app has not heard. Otherwise the engine is never told of it.
+    /// Returns the document and plug-in revision that Discard was for.
+    fn cancel_swap(&mut self, loaded: bool) -> Option<(u64, u64)> {
+        self.settle("before the swap");
+        let engine = self.host().state.clone();
+        let live = engine.session_request.read().unwrap().clone().unwrap();
+        // The worker reads this before it turns to the engine. Stop does not
+        // need it, so the order is certain.
+        let mut hold = Some(engine.voicemeeter_observation.write().unwrap());
+        self.ui.update(|s, _| s.request_document(Some(NAME.into())));
+        assert_eq!(self.ui.state.dialog, Dialog::Discard);
+        self.click("discard");
+        let discarded = self.ui.state.files.discarded;
+        self.until("submit the swap", |s| s.session.pending);
+        if loaded {
+            hold = None;
+            let swapped = || {
+                let request = engine.session_request.read().unwrap();
+                request.as_ref().is_some_and(|now| !Arc::ptr_eq(now, &live))
+            };
+            // The app hears of it with the next frame, so draw none before Stop.
+            let deadline = Instant::now() + LIMIT;
+            while !swapped() {
+                assert!(Instant::now() < deadline, "the swap did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // What the Run button does. A click would draw a frame first.
+        self.ui.update(|s, _| s.toggle_audio());
+        drop(hold);
+        self.stopped("cancel the swap");
+        let s = &self.ui.state;
+        assert_eq!(s.files.current.as_deref(), Some(NAME));
+        assert!(
+            s.editor.dirty,
+            "the patch was replaced, or its edit forgotten"
+        );
+        discarded
+    }
+    /// Clicks Save and waits for the result, which can also be a question.
+    fn save(&mut self) {
+        self.click("save");
+        let deadline = Instant::now() + LIMIT;
+        while self.ui.state.files.pending || self.ui.state.busy() {
+            assert!(Instant::now() < deadline, "save: {}", self.ui.state.message);
+            let _ = self.signal.recv_timeout(Duration::from_millis(15));
+            self.ui.frame(0.016);
+        }
+    }
+    /// The settings that the saved preset has for a plug-in.
+    fn stored(&self, node: &str) -> String {
+        let saved = storage::load(&self.host().state.presets_dir, NAME).unwrap();
+        state_of(&Graph::from_json(&saved).unwrap(), node)
+    }
+    /// Checks that Save took `edit`, then opens the file again and plays it.
+    fn replay_saved(&mut self, node: &str, edit: &str, ratio: f32) {
+        let s = &self.ui.state;
+        assert_eq!(s.dialog, Dialog::None, "{}", s.message);
+        assert!(!s.error && !s.editor.dirty, "{}", s.message);
+        let stored = self.stored(node);
+        assert_eq!(stored, edit, "saved without a warning, but not the edit");
+        let path = s.editor.graph.node(node).unwrap().path.clone();
+        let before = s.editor.revision;
+        self.ui.update(|s, _| s.load_preset(NAME.into()));
+        self.until("reopen the saved edit", |s| {
+            s.editor.revision > before && !s.files.pending && !s.busy()
+        });
+        self.click("run");
+        self.until("restart the saved edit", |s| {
+            s.running() && !s.busy() && !s.params.for_node(node).is_empty()
+        });
+        self.master_unity();
+        // The meters still show the last session until the engine reports again.
+        self.settle("restart the saved edit");
+        self.ratio("saved edit after a restart", ratio);
+        assert_eq!(self.captured(node, &path).as_deref(), Some(edit));
     }
     fn choose_output(&mut self, name: &str) {
         self.until("device list", |s| !s.picker.scanning && !s.picker.probing);
@@ -84,20 +191,16 @@ impl TestApp {
     }
     fn ratio(&mut self, label: &str, expected: f32) {
         const TOLERANCE: f32 = 0.015;
-        fn measured(s: &State) -> Option<f32> {
-            let input = s.levels.master(Direction::Input)?;
-            let output = s.levels.master(Direction::Output)?;
-            (input.peak > 0.001).then_some(output.peak / input.peak)
-        }
         self.until_or(
             label,
             |s| {
                 s.running()
                     && !s.busy()
-                    && measured(s).is_some_and(|ratio| (ratio - expected).abs() < TOLERANCE)
+                    && output_ratio(s).is_some_and(|ratio| (ratio - expected).abs() < TOLERANCE)
             },
             |s| {
-                let ratio = measured(s).map_or("none".to_owned(), |ratio| format!("{ratio:.4}"));
+                let ratio =
+                    output_ratio(s).map_or("none".to_owned(), |ratio| format!("{ratio:.4}"));
                 format!(
                     "; output/input ratio {ratio}, expected {expected:.4} within {TOLERANCE}, \
                      running {}, busy {}, master gains {} and {} dB{}",
@@ -118,17 +221,9 @@ impl TestApp {
     }
     fn parameter(&mut self, node: &str, parameter: &'static str, value: f64) {
         let id = node.to_owned();
-        self.until(parameter, |s| {
-            s.params.for_node(&id).iter().any(|p| p.name == parameter)
-        });
+        self.until(parameter, |s| control(s, &id, parameter).is_some());
         self.ui.update(move |s, _| {
-            let key = s
-                .params
-                .for_node(&id)
-                .iter()
-                .find(|p| p.name == parameter)
-                .unwrap()
-                .id;
+            let key = control(s, &id, parameter).unwrap().id;
             s.adjust(&id, key, value);
             let displayed = s.params.param(&id, key).unwrap();
             assert!(!displayed.read_only(), "{parameter} unexpectedly read-only");
@@ -289,6 +384,17 @@ impl TestApp {
     }
 }
 
+/// The metered output peak as a fraction of the input peak.
+fn output_ratio(s: &State) -> Option<f32> {
+    let input = s.levels.master(Direction::Input)?;
+    let output = s.levels.master(Direction::Output)?;
+    (input.peak > 0.001).then_some(output.peak / input.peak)
+}
+
+fn control<'a>(s: &'a State, node: &str, name: &str) -> Option<&'a Param> {
+    s.params.for_node(node).iter().find(|p| p.name == name)
+}
+
 fn state_of(graph: &Graph, node: &str) -> String {
     let state = graph.node(node).unwrap().metadata("state");
     state.unwrap().as_str().unwrap().to_owned()
@@ -345,33 +451,30 @@ fn lose_install(preset: &Path, profile: &Path, node: &str) -> String {
     old
 }
 
-#[test]
-#[ignore = "requires the in-memory audio backend and the local TestGain VST3"]
-fn native_signal_roundtrip() {
+/// Opens the app on a profile of its own, plays the microphone through the
+/// fixture speakers and inserts the test gain at half level. Returns its ID.
+fn start_session() -> (TestApp, String) {
+    let turn = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let path = PathBuf::from(
         std::env::var_os("PATCHTRAY_TEST_GAIN_VST3").expect("run verify.ps1 -Check Session"),
     );
     assert!(path.is_absolute() && path.is_file());
     assert_eq!(path.file_name().unwrap(), "PatchTrayTestGain.vst3");
-    let tmp = tempfile::tempdir().unwrap();
-    let profile = Profile::isolated(tmp.path());
-    let settings_path = profile.settings_path();
+    let profile = tempfile::tempdir().unwrap();
     let (notify, signal) = mpsc::sync_channel(1);
     let host = Host::open(
-        profile,
+        Profile::isolated(profile.path()),
         Arc::new(move || {
             let _ = notify.try_send(());
         }),
     )
     .unwrap();
-    let presets = host.state.presets_dir.clone();
-    let size = (1450., 860.);
     let app = App::new(AppSpec {
         poll: Some(State::poll),
         on_key: Some(State::key_down),
         ..AppSpec::new(
             "PatchTray audio integration",
-            size,
+            SIZE,
             State::default,
             crate::ui::view,
         )
@@ -395,8 +498,13 @@ fn native_signal_roundtrip() {
             s.open(Dialog::Devices);
             s
         })
-        .headless_runtime(size, Env::new(true, 1.));
-    let mut rig = TestApp { ui, signal };
+        .headless_runtime(SIZE, Env::new(true, 1.));
+    let mut rig = TestApp {
+        ui,
+        signal,
+        profile,
+        _turn: turn,
+    };
     rig.until("test catalog", |s| !s.picker.scanning);
     assert_eq!(rig.ui.state.picker.inputs().len(), 1);
     rig.click("input-0");
@@ -421,6 +529,12 @@ fn native_signal_roundtrip() {
     });
     rig.parameter(&id, "Gain", 0.25);
     rig.ratio("plug-in gain 0.5", 0.5);
+    (rig, id)
+}
+
+/// Checks bypass and the master level, saves the patch as `NAME` with the gain
+/// at 0.25, then turns the live gain to 0.75. Returns the saved document.
+fn save_rehearsal(rig: &mut TestApp, id: &str) -> Graph {
     let key = format!("bypass-{id}");
     rig.click(&key);
     rig.ratio("bypass", 1.);
@@ -430,7 +544,6 @@ fn native_signal_roundtrip() {
     rig.ratio("combined gain", 0.5 * 10f32.powf(-6. / 20.));
     rig.master_unity();
 
-    const NAME: &str = "In-memory rehearsal";
     rig.click("save");
     assert_eq!(rig.ui.state.dialog, Dialog::Save);
     rig.ui
@@ -439,9 +552,10 @@ fn native_signal_roundtrip() {
     rig.until("capture and save", |s| {
         !s.files.pending && !s.editor.dirty && s.files.current.as_deref() == Some(NAME)
     });
-    let doc = Graph::from_json(&storage::load(&presets, NAME).unwrap()).unwrap();
+    let saved = storage::load(&rig.host().state.presets_dir, NAME).unwrap();
+    let doc = Graph::from_json(&saved).unwrap();
     assert!(doc
-        .node(&id)
+        .node(id)
         .unwrap()
         .metadata("state")
         .and_then(serde_json::Value::as_str)
@@ -449,8 +563,18 @@ fn native_signal_roundtrip() {
 
     // Change the live instance to prove that the saved value really comes
     // from the file. Replacing the patch also tears down the previous graph.
-    rig.parameter(&id, "Gain", 0.75);
+    rig.parameter(id, "Gain", 0.75);
     rig.ratio("gain before replacement", 1.5);
+    doc
+}
+
+#[test]
+#[ignore = "requires the in-memory audio backend and the local TestGain VST3"]
+fn native_signal_roundtrip() {
+    let (mut rig, id) = start_session();
+    let settings_path = rig.host().profile.settings_path();
+    let presets = rig.host().state.presets_dir.clone();
+    let doc = save_rehearsal(&mut rig, &id);
     rig.ui.update(|s, _| s.replace_document(None));
     rig.until("empty document", |s| {
         !s.busy() && s.files.current.is_none() && s.editor.graph.node(&id).is_none()
@@ -466,10 +590,7 @@ fn native_signal_roundtrip() {
     assert!(!rig.ui.state.running());
     rig.click("run");
     rig.ratio("restart saved route", 0.5);
-    rig.click("run");
-    rig.until("stop after restart", |s| {
-        s.session.status == Status::Stopped && !s.busy() && !s.files.saving
-    });
+    rig.stop("stop after restart");
 
     // Reuse the saved plug-in while crossing separate device clocks. The
     // cable is the primary destination. Its end cannot be opened as one
@@ -508,10 +629,7 @@ fn native_signal_roundtrip() {
     });
     rig.click("phones-close");
     rig.ratio("stopping the copy must not stop the cable", 0.5);
-    rig.click("run");
-    rig.until("stop cable", |s| {
-        s.session.status == Status::Stopped && !s.busy() && !s.files.saving
-    });
+    rig.stop("stop cable");
     check_sinks();
     // Validate the actual bytes written by the native app, including the
     // state of a hosted plug-in. Never use a real profile as a test input.
@@ -551,7 +669,7 @@ fn native_signal_roundtrip() {
     rig.master_unity();
     if let Some(out) = std::env::var_os("PATCHTRAY_TEST_DOCUMENTS") {
         // The factory settings, before the checks below change them.
-        rig.picture(&id, size, &PathBuf::from(out).join("voice.png"));
+        rig.picture(&id, SIZE, &PathBuf::from(out).join("voice.png"));
     }
     // With a dry mix the output trim is independent of filter history.
     rig.parameter(&id, "Mix", 0.);
@@ -599,7 +717,7 @@ fn native_signal_roundtrip() {
     });
     rig.ratio("no Voice", 1.);
     let preset = crate::presets::preset_path(&presets, NAME);
-    let old = lose_install(&preset, tmp.path(), &id);
+    let old = lose_install(&preset, rig.profile.path(), &id);
     assert_eq!(saved_path(), old);
     rig.ui.update(|s, _| s.load_preset(NAME.into()));
     rig.until("load Voice from its new folder", |s| {
@@ -619,10 +737,7 @@ fn native_signal_roundtrip() {
         !s.files.pending && !s.editor.dirty && s.files.current.as_deref() == Some(NAME)
     });
     assert_eq!(saved_path(), companion);
-    rig.click("run");
-    rig.until("final shutdown", |s| {
-        s.session.status == Status::Stopped && !s.busy() && !s.files.saving
-    });
+    rig.stop("final shutdown");
     if let Some(out) = std::env::var_os("PATCHTRAY_TEST_DOCUMENTS") {
         std::fs::copy(
             crate::presets::preset_path(&presets, NAME),
@@ -794,29 +909,39 @@ fn native_signal_roundtrip() {
     assert!(s.editor.dirty);
     assert_eq!(std::fs::read(&other).unwrap(), file);
     rig.ratio("reviewed patch with its own gain", 0.5);
-    rig.click("run");
-    rig.until("last shutdown", |s| {
-        s.session.status == Status::Stopped && !s.busy() && !s.files.saving
-    });
+    rig.stop("last shutdown");
 }
 
-fn check_sinks() {
-    #[derive(serde::Deserialize)]
-    struct Block {
-        run: u64,
-        sink: String,
-        unix_ms: u64,
-        peak_l: f64,
-        peak_r: f64,
-    }
+/// The loudest sample that an output device received in about 85 ms.
+#[derive(Debug, serde::Deserialize)]
+struct Block {
+    run: u64,
+    sink: String,
+    unix_ms: u64,
+    peak_l: f64,
+    peak_r: f64,
+}
+
+/// What the output devices received. Each adds its part when it stops.
+fn sink_trace() -> Vec<Block> {
     let trace = std::fs::read_to_string(
         std::env::var_os("PATCHTRAY_TEST_SINK_TRACE").expect("run verify.ps1 -Check Session"),
     )
     .unwrap();
-    let blocks: Vec<Block> = trace
+    trace
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+        .collect()
+}
+
+/// Now, on the clock of the sink trace.
+fn unix_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    now.as_millis() as u64
+}
+
+fn check_sinks() {
+    let blocks = sink_trace();
     let peaks = |name: &str| -> Vec<[f64; 2]> {
         let run = blocks
             .iter()
@@ -877,4 +1002,223 @@ fn check_sinks() {
             .unwrap_or_else(|| panic!("no stereo monitor interval at {level}: {monitor:?}"));
         rest = &rest[pos + 3..];
     }
+}
+
+#[test]
+#[ignore = "requires the in-memory audio backend and the local TestGain VST3"]
+fn review_disk_discard_race() {
+    let (mut rig, id) = start_session();
+    save_rehearsal(&mut rig, &id);
+    let preset = crate::presets::preset_path(&rig.host().state.presets_dir, NAME);
+    let file = std::fs::read(&preset).unwrap();
+
+    // Choose Discard, then turn the gain while the preset is being read. The
+    // result of that read waits for the next frame, so the order is certain.
+    rig.settle("before discard");
+    rig.ui.update(|s, _| {
+        s.request_document(Some(NAME.into()));
+        assert_eq!(s.dialog, Dialog::Discard);
+        let name = s.after_discard.take();
+        s.replace_document(name);
+        assert!(s.files.pending);
+        let before = (s.editor.revision, s.editor.plugin_revision);
+        let knob = control(s, &id, "Gain").unwrap().id;
+        s.adjust(&id, knob, 0.85);
+        let after = (s.editor.revision, s.editor.plugin_revision);
+        assert_eq!(before.0, after.0);
+        assert!(before.1 < after.1);
+    });
+    rig.until("preset read completed", |s| !s.files.pending && !s.busy());
+    rig.settle("after replacement");
+    assert_eq!(
+        (rig.ui.state.dialog, rig.ui.state.editor.dirty),
+        (Dialog::Discard, true),
+        "must not silently discard a new parameter edit"
+    );
+
+    // The new edit is on screen, in the audio and still unsaved, both behind
+    // the question and after Cancel.
+    let gain = |s: &State, value: f64| {
+        control(s, &id, "Gain").is_some_and(|p| (p.value - value).abs() < 0.0001)
+    };
+    let kept = |rig: &mut TestApp, step: &str| {
+        rig.ratio(step, 1.7);
+        let s = &rig.ui.state;
+        assert!(gain(s, 0.85) && s.editor.dirty, "{step}");
+        assert_eq!(s.files.current.as_deref(), Some(NAME));
+        assert_eq!(std::fs::read(&preset).unwrap(), file);
+    };
+    kept(&mut rig, "new edit behind the question");
+    rig.click("cancel");
+    rig.settle("cancel the replacement");
+    assert_eq!(rig.ui.state.dialog, Dialog::None);
+    kept(&mut rig, "new edit after Cancel");
+
+    // The earlier Discard no longer counts, so leaving asks again. This time
+    // nothing changes afterwards, and the saved settings return.
+    rig.ui.update(|s, _| s.request_document(Some(NAME.into())));
+    assert_eq!(rig.ui.state.dialog, Dialog::Discard);
+    rig.click("discard");
+    rig.until("discard the new edit", |s| {
+        !s.files.pending && !s.busy() && !s.editor.dirty && gain(s, 0.25)
+    });
+    assert_eq!(rig.ui.state.dialog, Dialog::None);
+    rig.ratio("audio now matches saved level", 0.5);
+    assert_eq!(std::fs::read(&preset).unwrap(), file);
+    rig.stop("end session");
+}
+
+/// Stop can come while the next patch loads. The unsaved edit must then reach
+/// the file, or PatchTray must say that it cannot and leave the file alone.
+#[test]
+#[ignore = "requires the in-memory audio backend and the local TestGain VST3"]
+fn cancelled_swap_never_saves_old_settings() {
+    let (mut rig, id) = start_session();
+    save_rehearsal(&mut rig, &id);
+    let preset = crate::presets::preset_path(&rig.host().state.presets_dir, NAME);
+
+    // The engine was not told of the swap, so its plug-in still has the edit.
+    let path = rig.ui.state.editor.graph.node(&id).unwrap().path.clone();
+    let edit = rig.captured(&id, &path).unwrap();
+    assert_ne!(rig.stored(&id), edit);
+    rig.cancel_swap(false);
+    rig.save();
+    rig.replay_saved(&id, &edit, 1.5);
+
+    // From here on it has loaded the preset: the same plug-in under the same ID,
+    // but with the settings in the file. Those must not pass for the edit.
+    // Returns the revisions that were discarded. Audio is stopped after it.
+    let save_after_swap = |rig: &mut TestApp, id: &str, edit: &str, ratio: f32| {
+        assert_ne!(rig.stored(id), edit);
+        let file = std::fs::read(&preset).unwrap();
+        let discarded = rig.cancel_swap(true);
+        rig.save();
+        if rig.ui.state.dialog == Dialog::PartialSave {
+            let unsaved = |rig: &TestApp| {
+                assert!(rig.ui.state.editor.dirty);
+                assert_eq!(std::fs::read(&preset).unwrap(), file);
+            };
+            assert!(rig.ui.state.error, "no reason was given");
+            unsaved(rig);
+            press(&mut rig.ui, "cancel");
+            rig.settle("cancel the save");
+            assert_eq!(rig.ui.state.dialog, Dialog::None);
+            unsaved(rig);
+        } else {
+            // Also right, if the edit was read before the swap.
+            rig.replay_saved(id, edit, ratio);
+            rig.stop("stop the saved edit");
+        }
+        discarded
+    };
+    rig.parameter(&id, "Gain", 0.25);
+    rig.ratio("edit before the second swap", 0.5);
+    let edit = rig.captured(&id, &path).unwrap();
+    save_after_swap(&mut rig, &id, &edit, 0.5);
+
+    // The same with an edit that the app is not told of, as when a sample is
+    // chosen in a vendor's window. Voice's own bypass switch stands in for it
+    // here too: the engine reports it only while the plug-in's window is open.
+    rig.ui.update(|s, _| {
+        s.replace_document(None);
+        crate::library::voice::include(&mut s.files.plugins);
+        s.files.index = Default::default();
+    });
+    rig.until("new patch for Voice", |s| {
+        s.files.current.is_none() && !s.busy()
+    });
+    assert_eq!(rig.ui.state.files.plugins[0].name, "PatchTray Voice");
+    rig.click("plugin-0");
+    let id = effect_id(&rig.ui);
+    rig.click("run");
+    rig.until("load Voice", |s| {
+        s.running() && !s.busy() && s.params.phase(&id) == Phase::Ready
+    });
+    rig.master_unity();
+    rig.parameter(&id, "Mix", 0.);
+    rig.parameter(&id, "Output", 0.6); // -6 dB on a -24 to +6 dB scale
+    let trim = 10f32.powf(-6. / 20.);
+    rig.ratio("Voice output trim", trim);
+    rig.ui.update(|s, _| s.save_as(NAME.into(), true));
+    rig.until("save Voice", |s| {
+        !s.files.pending && !s.editor.dirty && s.files.current.as_deref() == Some(NAME)
+    });
+    rig.stop("stop saved Voice");
+    // Opened from the file, it has no other edit that would have to be read.
+    let clean = rig.stored(&id);
+    rig.replay_saved(&id, &clean, trim);
+
+    // Only this makes the patch unsaved, so nothing asks the plug-in.
+    rig.ui.update(|s, _| {
+        assert!(!s.editor.dirty);
+        s.select(&id, false);
+        s.rename_node();
+        s.files.name = rune::TextEdit::new("Lead vocal");
+        s.finish_rename();
+        assert!(s.editor.dirty && s.dialog == Dialog::None);
+    });
+    let s = &rig.ui.state;
+    let known = (s.editor.revision, s.editor.plugin_revision);
+    let bypass = control(s, &id, "Bypass").unwrap();
+    assert!(!bypass.curated && bypass.value == 0.);
+    let bypass = bypass.id;
+    rig.change_in_engine(&id, bypass, 1.);
+    rig.ratio("edit that is not reported", 1.);
+    let path = rig.ui.state.editor.graph.node(&id).unwrap().path.clone();
+    let edit = rig.captured(&id, &path).unwrap();
+    let discarded = save_after_swap(&mut rig, &id, &edit, 1.);
+    // Had the app heard of it, this would only repeat the case above.
+    assert_eq!(discarded, Some(known), "the app was told of the edit");
+}
+
+#[test]
+#[ignore = "requires the in-memory audio backend and the local TestGain VST3"]
+fn review_mute_then_remove() {
+    let (mut rig, id) = start_session();
+    rig.click("mute");
+    rig.ratio("muted", 0.);
+    assert!(rig.ui.state.editor.graph.node(&id).unwrap().muted);
+    rig.settle("before removal");
+    let from = unix_ms();
+    rig.click("remove");
+    rig.until("effect removed", |s| {
+        s.editor.graph.node(&id).is_none() && !s.busy()
+    });
+    rig.settle("after removal");
+    let after = output_ratio(&rig.ui.state).expect("the microphone is no longer measured");
+    assert!(
+        after < 0.015,
+        "removing the muted effect put dry audio on the output"
+    );
+
+    // Undo brings the effect back, still muted.
+    rig.click("undo");
+    rig.until("effect restored", |s| {
+        s.editor.graph.node(&id).is_some() && !s.busy()
+    });
+    rig.ui.update(|s, _| s.select(&id, false));
+    rig.settle("after undo");
+    assert!(rig.ui.state.editor.graph.node(&id).unwrap().muted);
+    rig.ratio("muted after undo", 0.);
+    let to = unix_ms();
+
+    // Without the mute, removal joins the cables around the effect. It also
+    // shows that the output was silent above, not stalled.
+    rig.click("mute");
+    rig.ratio("unmuted", 0.5);
+    rig.click("remove");
+    rig.until("unmuted effect removed", |s| {
+        s.editor.graph.node(&id).is_none() && !s.busy()
+    });
+    rig.ratio("direct signal", 1.);
+    assert!(rig.ui.state.editor.has_path());
+    rig.stop("stop test");
+
+    // The meters can miss a short burst. The speakers got every sample.
+    let mut heard = sink_trace();
+    heard.retain(|b| b.sink == "speakers" && (from..=to).contains(&b.unix_ms));
+    assert!(
+        heard.len() >= 3 && heard.iter().all(|b| b.peak_l.max(b.peak_r) < 0.00001),
+        "the muted signal reached the speakers: {heard:?}"
+    );
 }

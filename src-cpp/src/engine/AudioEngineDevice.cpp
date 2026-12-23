@@ -1620,10 +1620,10 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
     const auto scope_name = graph->getProperty("apply_scope").toString();
     graph->removeProperty("apply_scope");
     auto scope = ApplyScope::unspecified;
-    if (params.backend == DeviceBackend::asio && !revision_asserted) {
-        if (scope_name == "graph") {
-            scope = ApplyScope::graph;
-        } else if (scope_name == "device") {
+    if (!revision_asserted && scope_name == "graph") {
+        scope = ApplyScope::graph;
+    } else if (params.backend == DeviceBackend::asio && !revision_asserted) {
+        if (scope_name == "device") {
             scope = ApplyScope::device;
         } else if (scope_name.isNotEmpty()) {
             fail(device_error_code::kInvalidRequest,

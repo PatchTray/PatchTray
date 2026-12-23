@@ -117,6 +117,16 @@ impl State {
                 self.restore_picker();
                 self.adapt_starter();
             }
+            Dialog::Discard => {
+                self.dismiss();
+                self.forget_replacement();
+            }
+            Dialog::Save | Dialog::Overwrite | Dialog::PartialSave => {
+                self.dismiss();
+                // It may have been chosen to save first. An earlier Discard is
+                // for a preset that can still be loading.
+                self.files.staged = None;
+            }
             _ => self.dismiss(),
         }
     }
@@ -269,6 +279,8 @@ impl State {
         }
     }
     fn confirm_route(&mut self, consent: bool) {
+        // An edit that was reported just now has to count below.
+        self.drain_engine_events();
         let Some(request) = self.session.start.clone() else {
             return;
         };
@@ -363,6 +375,17 @@ impl State {
                 self.dismiss();
                 self.session.switch_after_stop = Some(request);
             }
+            return;
+        }
+        if request.incoming.is_some() && self.must_read_first() {
+            self.dismiss();
+            self.close_windows_first(move |s, edited| {
+                if edited {
+                    s.offer_route(request, consent, None);
+                } else {
+                    s.finish_route(request, consent);
+                }
+            });
             return;
         }
         let StartRequest {
@@ -599,6 +622,17 @@ impl State {
             self.fail("Connect an input to an output before starting audio.");
             return;
         }
+        let removed = if preserve {
+            self.session.removals(&graph)
+        } else {
+            Some(vec![])
+        };
+        let Some(removed) = removed else {
+            self.fail(
+                "Audio was not started, because too many removed effects may still be loaded. Save this patch, then restart PatchTray.",
+            );
+            return;
+        };
         let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
             self.fail("The native audio engine is unavailable in this view.");
             return;
@@ -622,7 +656,10 @@ impl State {
         if !same_live && previous {
             self.stop_headphones();
         }
-        self.session.pending_state = None;
+        // A warning that has not been shown yet still holds for this stream.
+        if !same_live {
+            self.session.pending_state = None;
+        }
         self.session.replacing = !matches!(commit, Commit::Current);
         if let Some(sh) = &self.shell {
             sh.set_audio_running(true);
@@ -648,18 +685,20 @@ impl State {
             let request = ApplyAudioSessionRequest {
                 device: device.clone(),
                 capability_revision: (!same_live).then_some(caps.capability_revision),
-                graph: graph.to_json(),
+                graph: engine_graph(&graph, removed),
             };
             let result = match library::voice::check(&graph) {
-                Ok(()) => controls::apply_scoped_session(
-                    request,
-                    Some(scope),
-                    &state,
-                    &license,
-                    preserve,
-                    Some(&cancelled),
-                )
-                .await,
+                Ok(()) => {
+                    controls::apply_scoped_session(
+                        request,
+                        Some(scope),
+                        &state,
+                        &license,
+                        preserve,
+                        Some(&cancelled),
+                    )
+                    .await
+                }
                 Err(message) => Err(message),
             };
             let retained = state.session_request.read().is_ok_and(|r| r.is_some());
@@ -670,6 +709,7 @@ impl State {
                 s.session.pending = false;
                 s.session.replacing = false;
                 if ticket != s.session.generation {
+                    s.session.park_interrupted(graph, result.is_ok());
                     s.apply_interrupted(&commit);
                     return;
                 }
@@ -678,7 +718,8 @@ impl State {
                     Ok(()) => {
                         s.session.failed_plugin = None;
                         s.session.restore_level = None;
-                        let remapped = matches!(commit, Commit::Channels | Commit::MappedDocument(..));
+                        let remapped =
+                            matches!(commit, Commit::Channels | Commit::MappedDocument(..));
                         let mut graph = graph;
                         if matches!(commit, Commit::Current | Commit::Channels) {
                             s.settle_switches(&mut graph);
@@ -693,10 +734,12 @@ impl State {
                             Commit::Channels => s.adopt_channels(&graph),
                             Commit::Current => {}
                         }
+                        let outdated = s.settings_loaded(preserve);
                         s.session.hosted = true;
                         s.session.running = true;
                         s.session.status = Status::Live;
                         s.session.committed = Some(graph);
+                        s.session.parked.clear();
                         let level_ok = levels_after_switch.is_none_or(|v| s.apply_levels(v));
                         let first = s.remember_route(&device);
                         s.session.startup_format = false;
@@ -719,26 +762,37 @@ impl State {
                         if let Some(shell) = &s.shell {
                             shell.set_audio_running(true);
                         }
-                        if level_ok {
-                            s.notice(if remapped {
-                                "Audio is running with the new channels. Save the preset to keep the change."
-                            } else { "Audio is running." });
+                        if level_ok && !s.explains_late_mute() {
+                            s.notice(running_notice(remapped, outdated));
                         }
                         // After the notice, which would hide what these report.
                         s.recheck_headphones();
                         s.keep_new_mappings();
-                        if let Some(latest) = latest.as_ref().filter(|v| v["status"] != "Stopped") {
+                        let mut latest = latest.filter(|v| v["status"] != "Stopped");
+                        if let (ApplyScope::Device, Some(report), Some(device)) =
+                            (scope, &mut latest, &s.session.device)
+                        {
+                            accept_format(report, device);
+                        }
+                        if let Some(latest) = &latest {
                             s.device_state(latest);
                         }
                         if s.session.changed && s.running() {
                             s.update_live();
+                            // Its result would replace a warning shown just now.
+                            if s.session.pending {
+                                s.repeat_advisory(latest);
+                            }
                         }
                     }
                     Err(e) => {
+                        // While the live patch is still known, and even if its
+                        // session is gone: the next start takes the board.
+                        let late = s.hold_late_mute(&e);
                         s.undo_start_gain();
                         if !retained {
                             s.session.device = None;
-                            s.session.committed = None;
+                            s.session.end_live();
                             s.insert_warnings.clear();
                             s.primary_ended();
                         }
@@ -762,12 +816,29 @@ impl State {
                                 s.session.running || s.session.status == Status::Lost,
                             );
                         }
+                        // Only an edit of the live patch. A route that was being
+                        // changed has to be reviewed again.
+                        let edit = scope == ApplyScope::Graph && matches!(commit, Commit::Current);
+                        if let Some(late) = late
+                            .as_ref()
+                            .filter(|_| edit && s.running() && s.session.changed)
+                        {
+                            s.retry_late_mute(late);
+                            s.repeat_advisory(latest);
+                            return;
+                        }
                         let explanation = if s.session.running {
                             " The previous route is still live."
                         } else {
                             ""
                         };
-                        let error = graph::error_message(&e);
+                        let error = match late {
+                            Some(late) => {
+                                s.told_late_mute(&late);
+                                late.refusal(previous)
+                            }
+                            None => graph::error_message(&e),
+                        };
                         let offender = serde_json::from_str::<Value>(&e).ok().and_then(|data| {
                             graph
                                 .node(data["node_id"].as_str()?)
@@ -781,7 +852,9 @@ impl State {
                             s.fail(format!("{error}{explanation}"));
                         }
                         s.refresh_blocked();
-                        if let Commit::Document(Some(name)) | Commit::MappedDocument(name, _) = commit {
+                        if let Commit::Document(Some(name)) | Commit::MappedDocument(name, _) =
+                            commit
+                        {
                             s.files.failed_load = Some(name);
                             s.open(Dialog::OpenOffline);
                         } else if changing_device && s.dialog == Dialog::None {
@@ -789,6 +862,8 @@ impl State {
                             s.open(Dialog::Devices);
                             s.picker.error = Some(error);
                         }
+                        // The failure comes first, on screen and in importance.
+                        s.repeat_advisory(latest);
                         if let Some(sh) = &s.shell {
                             if !previous && sh.is_backgrounded() {
                                 sh.show();
@@ -1090,9 +1165,22 @@ impl State {
     /// Stop came before the apply was done. The engine may already have
     /// swapped in the plug-ins of the next document. New channels keep the
     /// ones that are loaded, with settings that only they have.
+    ///
+    /// Both documents can use the same plug-ins under the same IDs, so what the
+    /// engine returns from now on proves nothing. The board keeps the settings
+    /// that were read last, and `unread` tells a save if there were newer ones.
     fn apply_interrupted(&mut self, commit: &Commit) {
         if matches!(commit, Commit::Document(_) | Commit::MappedDocument(..)) {
             self.session.hosted = false;
+            self.session.parked.clear();
+        }
+        // Edits were held for this apply even after the stop was confirmed.
+        // No route is left to take them, so they must not prevent saving.
+        // Without that confirmation, one may still be open.
+        if self.session.status == Status::Stopped {
+            self.session.changed = false;
+            self.session.deferred_edit = false;
+            self.session.pending_state = None;
         }
     }
 
@@ -1113,6 +1201,15 @@ impl State {
                 self.session.changed = true;
             }
         }
+        // Matching channels neither adds nor removes cables. One that the board
+        // no longer has was disconnected by a mute, and the engine still has it.
+        let cables = graph.connections.len();
+        let board = &self.editor.graph.connections;
+        graph.connections.retain(|c| {
+            let mut board = board.iter();
+            board.any(|b| b.midi == c.midi && b.source == c.source && b.target == c.target)
+        });
+        self.session.changed |= graph.connections.len() != cables;
         self.editor.commit(graph, true);
         self.sync_graph();
     }
@@ -1126,6 +1223,315 @@ impl State {
         if live.is_some_and(|live| live.metadata(field) != self.editor.graph.metadata(field)) {
             self.publish_mappings();
         }
+    }
+}
+
+/// The warning in a report about a route that goes on playing. The engine has
+/// already done what it can, so this neither stops audio nor holds up an edit.
+fn advisory(report: &Value) -> Option<String> {
+    if report["status"] != "Running" {
+        return None;
+    }
+    let (fallback, action) = match report["error_code"].as_str()? {
+        "V26" => ("The audio format has changed.", ""),
+        // The engine does not say where. The message bar has a button for
+        // messages that mention devices.
+        "V34" => (
+            "The audio stream is unstable. Try a larger buffer.",
+            " Open devices to change it.",
+        ),
+        "independent_route_unstable" => ("The input stream is unstable. Try a larger buffer.", ""),
+        _ => return None,
+    };
+    let text = report["error_message"].as_str();
+    let text = text.filter(|s| !s.trim().is_empty()).unwrap_or(fallback);
+    Some(format!("{text}{action}"))
+}
+
+/// The engine also reports a changed format after the user has applied another
+/// one. That is no news, unless the stream runs at something else than `device`
+/// asks for. Where that leaves it to the driver, any format is right.
+fn accept_format(report: &mut Value, device: &AudioDeviceConfig) {
+    let rate = report["sample_rate"].as_f64().map(f64::round);
+    let buffer = report["buffer_size"].as_u64();
+    let right_rate = |chosen: u32| rate == Some(f64::from(chosen));
+    let right_buffer = |chosen: u32| buffer == Some(u64::from(chosen));
+    if report["error_code"] == "V26"
+        && device.sample_rate_hz.is_none_or(right_rate)
+        && device.buffer_size_samples.is_none_or(right_buffer)
+    {
+        report["error_code"] = Value::Null;
+        report["error_message"] = Value::Null;
+    }
+}
+
+/// `outdated` says that plug-ins had newer settings than those now loaded.
+fn running_notice(remapped: bool, outdated: bool) -> String {
+    let mut text = String::from(if remapped {
+        "Audio is running with the new channels. Save the preset to keep the change."
+    } else {
+        "Audio is running."
+    });
+    if outdated {
+        text.push_str(
+            " The plug-ins use their last known settings, because newer changes could not be read.",
+        );
+    }
+    text
+}
+
+/// Whether two reports are about the same devices at the same format.
+fn same_format(a: &Value, b: &Value) -> bool {
+    let rate = |v: &Value| v["sample_rate"].as_f64().map(f64::round);
+    let fields = [
+        "buffer_size",
+        "backend",
+        "display_name",
+        "input_endpoint_id",
+        "output_endpoint_id",
+    ];
+    rate(a) == rate(b) && fields.iter().all(|field| a[field] == b[field])
+}
+
+// The engine sends each of these warnings once, often just before a message
+// that would replace it. `pending_state` keeps it until it has been shown.
+impl State {
+    /// `report`, with a warning that has not been shown yet if it still holds.
+    pub(super) fn with_advisory(&self, report: &Value) -> Value {
+        let mut report = report.clone();
+        if report["status"] == "Running" && advisory(&report).is_none() {
+            let waiting = self.session.pending_state.as_ref();
+            let waiting = waiting.filter(|old| advisory(old).is_some());
+            if let Some(old) = waiting.filter(|old| same_format(old, &report)) {
+                for field in ["error_code", "error_message"] {
+                    report[field] = old[field].clone();
+                }
+            }
+        }
+        report
+    }
+
+    /// Takes the warning from a report of the live route.
+    pub(super) fn advise(&mut self, report: &Value) {
+        let before = self.session.pending_state.as_ref().and_then(advisory);
+        let report = self.with_advisory(report);
+        let text = advisory(&report);
+        self.session.pending_state = text.is_some().then_some(report);
+        self.show_warning();
+        // Like a fault, it is spoken at once if the user has to make room.
+        let waits = self.session.pending_state.is_some()
+            && !self.session.pending
+            && !self.settling()
+            && text != before;
+        if let Some(text) = text.filter(|_| waits) {
+            self.say(text, LiveRegion::Assertive);
+        }
+    }
+
+    /// Shows what has waited until nothing else needs the screen.
+    pub(super) fn show_advisory(&mut self) -> bool {
+        self.show_lost_route() || self.show_warning()
+    }
+
+    /// Shows a waiting warning when nothing else needs the screen: an apply or
+    /// a check, whose result comes first, an open dialog, or a problem not yet
+    /// dismissed, which can offer a button of its own.
+    fn show_warning(&mut self) -> bool {
+        if self.session.pending || !self.running() {
+            return false;
+        }
+        let Some(text) = self.session.pending_state.as_ref().and_then(advisory) else {
+            return false;
+        };
+        // An effect that dropped out can be reloaded. That is more urgent.
+        let changed = self.show_faults();
+        if !(self.error && self.message == text) {
+            if self.error || self.dialog != Dialog::None || self.settling() {
+                return changed;
+            }
+            self.fail(text);
+        }
+        self.session.pending_state = None;
+        true
+    }
+
+    /// Shows the warning in `report` again after what has just replaced it.
+    fn repeat_advisory(&mut self, report: Option<Value>) {
+        let report = report.filter(|report| advisory(report).is_some());
+        if self.running() && report.is_some() {
+            self.session.pending_state = report;
+        }
+    }
+
+    /// Whether a check of the open device or a held edit is still going on.
+    /// Both continue by themselves and then have something to say.
+    fn settling(&self) -> bool {
+        let checking = self.picker.probing || self.picker.scanning;
+        let resuming = self.session.capturing || self.files.pending || self.rescan_at.is_some();
+        (checking && self.awaits_check()) || (resuming && self.session.deferred_edit)
+    }
+}
+
+/// Lists the plug-ins that a request removes, except those that were known to be
+/// muted. The engine refuses it if one of them is muted by the time it would
+/// replace the graph it has, which it keeps after a stop. Never in a document.
+const REMOVED_UNMUTED: &str = "removed_unmuted";
+/// The engine's code for that refusal. The plug-in's ID follows.
+const REMOVED_PLUGIN_MUTED: &str = "removed_plugin_muted:";
+const LATE_MUTE: &str = "was muted while it was being removed. Its route is now disconnected.";
+
+fn removed_unmuted(live: Option<&Graph>, next: &Graph) -> Vec<String> {
+    live.into_iter()
+        .flat_map(|graph| &graph.nodes)
+        .filter(|n| n.kind == Kind::Plugin && !n.muted && next.node(&n.id).is_none())
+        .map(|n| n.id.clone())
+        .collect()
+}
+
+impl Session {
+    /// [`REMOVED_UNMUTED`] for a request that keeps the loaded plug-ins. It has
+    /// to cover every patch they can be from. The engine ignores IDs that it
+    /// does not have.
+    ///
+    /// `None` if that is more than the engine accepts. A shorter list would let
+    /// a mute through. Interrupted starts can leave several possible graphs,
+    /// so we refuse to start until the user reloads the patch or restarts.
+    fn removals(&self, next: &Graph) -> Option<Vec<String>> {
+        let limit = crate::graph_policy::NATIVE_GRAPH_NODE_LIMIT as usize;
+        let mut removed: Vec<String> = self
+            .loaded()
+            .flat_map(|graph| removed_unmuted(Some(graph), next))
+            .collect();
+        removed.sort_unstable();
+        removed.dedup();
+        (removed.len() <= limit && self.parked.len() <= limit).then_some(removed)
+    }
+}
+
+/// `graph` as the engine gets it. A list that came with the patch is dropped.
+fn engine_graph(graph: &Graph, removed: Vec<String>) -> Value {
+    let mut request = graph.to_json();
+    if let Some(root) = request.as_object_mut() {
+        root.remove(REMOVED_UNMUTED);
+        if !removed.is_empty() {
+            root.insert(REMOVED_UNMUTED.into(), removed.into());
+        }
+    }
+    request
+}
+
+/// The plug-in that made the engine refuse an edit, see [`REMOVED_UNMUTED`].
+struct LateMute {
+    id: String,
+    name: String,
+    /// The board has lost the cable that would have bypassed the mute.
+    held: bool,
+}
+
+impl LateMute {
+    /// `playing`: audio was on already, so this was an edit and not a start.
+    fn refusal(&self, playing: bool) -> String {
+        let result = if playing {
+            "your edit was not applied"
+        } else {
+            "audio was not started"
+        };
+        let board = if self.held {
+            " Its route is now disconnected on the board."
+        } else {
+            ""
+        };
+        format!(
+            "{} was muted while it was being removed, so {result}.{board}",
+            self.name
+        )
+    }
+}
+
+impl State {
+    /// Says that a controller's mute has disconnected a route on the board. An
+    /// edit that goes on by itself comes first: its messages would replace this.
+    fn show_lost_route(&mut self) -> bool {
+        if !self.editor.has_lost_route()
+            || self.busy()
+            || self.files.pending
+            || self.settling()
+            || self.edit_resumes()
+        {
+            return false;
+        }
+        // An effect that dropped out can be reloaded. That is more urgent.
+        let changed = self.show_faults();
+        if self.error || self.dialog != Dialog::None {
+            return changed;
+        }
+        let Some(name) = self.editor.take_lost_route() else {
+            return changed;
+        };
+        self.fail(format!("“{name}” {LATE_MUTE}"));
+        true
+    }
+
+    /// Whether `continue_held_edit` is about to apply an edit.
+    fn edit_resumes(&self) -> bool {
+        let device = self.session.device.as_ref();
+        self.running()
+            && self.session.changed
+            && self.session.deferred_edit
+            && device.is_some_and(|device| {
+                let known = self.live_layout(device);
+                self.present(device) && !matches!(known, Layout::Checking | Layout::Unknown)
+            })
+    }
+
+    /// A message about the refused edit says what has become of the route too.
+    fn told_late_mute(&mut self, late: &LateMute) {
+        if late.held {
+            self.editor.told_lost_route(&late.id);
+        }
+    }
+
+    /// Keeps the route closed on the board, as it still is in the engine.
+    fn hold_late_mute(&mut self, error: &str) -> Option<LateMute> {
+        let error = serde_json::from_str::<Value>(error).ok()?;
+        let id = error["code"].as_str()?.strip_prefix(REMOVED_PLUGIN_MUTED)?;
+        let loaded = self.session.loaded().find_map(|g| g.node(id));
+        let name = loaded.map_or("The effect".into(), |n| format!("“{}”", n.name));
+        let held = self.hold_removed_mute(id);
+        Some(LateMute {
+            id: id.into(),
+            name,
+            held,
+        })
+    }
+
+    /// Submits the edit again, unless the engine would refuse it for the same
+    /// mute. So it takes another press of the user's for each further attempt.
+    fn retry_late_mute(&mut self, late: &LateMute) {
+        let live = self.session.committed.as_ref();
+        let known = !removed_unmuted(live, &self.editor.graph).contains(&late.id);
+        if known {
+            self.clear_notice();
+            self.update_live();
+        }
+        if self.session.pending {
+            if late.held {
+                self.fail(format!("{} {LATE_MUTE}", late.name));
+                self.told_late_mute(late);
+            }
+        } else if self.session.changed && !(known && self.error) {
+            self.fail(format!(
+                "{} Choose “retry route” to apply it.",
+                late.refusal(true)
+            ));
+            self.told_late_mute(late);
+        }
+    }
+
+    /// The board has changed by itself, which matters more than that audio is
+    /// running. An error stays until it is dismissed or replaced.
+    fn explains_late_mute(&self) -> bool {
+        self.error && self.message.ends_with(LATE_MUTE)
     }
 }
 

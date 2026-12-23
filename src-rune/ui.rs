@@ -18,6 +18,7 @@ mod pages;
 pub(crate) mod shortcuts;
 mod sidebar;
 mod updates;
+pub(crate) use board::FirstPress;
 
 // The design tokens are sRGB. Rune composites in linear light. A const
 // fifth root gives x^2.4 without doing any conversion in the frame loop.
@@ -337,7 +338,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.dialog != Dialog::None {
         root.child(dialogs::overlay(s, w, h))
     } else {
-        root
+        let left = if left { side + 1. } else { 0. };
+        root.children(board::second_press(s, cx, [left, title + 1. + top], width))
     }
 }
 

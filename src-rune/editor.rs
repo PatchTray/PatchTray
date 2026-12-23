@@ -1,5 +1,7 @@
 //! Document edits are transactional. View changes never enqueue audio work.
-use crate::graph::{Graph, Kind, Node, EXPANSION, MIN_KNOB_ZOOM, NODE_HEIGHT, NODE_WIDTH};
+use crate::graph::{
+    Connection, Graph, Kind, Node, EXPANSION, MIN_KNOB_ZOOM, NODE_HEIGHT, NODE_WIDTH,
+};
 use crate::mapping::Action;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -110,6 +112,10 @@ struct Change {
     audio: bool,
     /// The bypass and mute switches this step itself made.
     switched: Vec<(String, Action)>,
+    /// The plug-ins that only the undone steps had which this one replaced.
+    dropped: Vec<String>,
+    /// What `graph` lacks because of a mute. Undo and redo can bring it back.
+    held: Held,
 }
 
 pub fn switch(node: &mut Node, action: Action) -> &mut bool {
@@ -133,6 +139,122 @@ fn switched(before: &Graph, after: &Graph) -> Vec<(String, Action)> {
         }
     }
     found
+}
+
+/// The source and target of a cable.
+type Ends = (String, String);
+/// The cables that were taken out of a graph because of a mute, in that order,
+/// each with the place it had.
+type Held = Vec<(usize, Connection)>;
+
+/// What the board has lost to the mute of a plug-in that is no longer on it.
+struct LostRoute {
+    id: String,
+    name: String,
+    cables: Vec<Ends>,
+}
+
+/// Whether `before` leads from one node to another, directly or through
+/// plug-ins that `after` no longer has. With `silent`, that includes muted
+/// plug-ins and the cables that were `held` back from `before`.
+fn leads(before: &Graph, after: &Graph, held: &[Ends], silent: bool, from: &str, to: &str) -> bool {
+    let mut cables: Vec<(&str, &str)> = Vec::new();
+    for c in before.connections.iter().filter(|c| !c.midi) {
+        cables.push((c.source.as_str(), c.target.as_str()));
+    }
+    if silent {
+        for (source, target) in held {
+            cables.push((source.as_str(), target.as_str()));
+        }
+    }
+    let mut seen = vec![from];
+    let mut next = 0;
+    while let Some(&at) = seen.get(next) {
+        next += 1;
+        for &(source, target) in &cables {
+            if source != at {
+                continue;
+            }
+            if target == to {
+                return true;
+            }
+            let gone = after.node(target).is_none();
+            let passes = before.node(target).is_some_and(|n| silent || !n.muted);
+            if gone && passes && !seen.contains(&target) {
+                seen.push(target);
+            }
+        }
+    }
+    false
+}
+
+/// Takes out of `after` the cables that replace a silent route of `before` by
+/// an open one, and returns them. A route was silent if it only led through a
+/// muted plug-in that is gone, or over a cable that was `held` back itself.
+/// `kept` gets the cables themselves.
+fn hold_silent(before: &Graph, held: &[Ends], after: &mut Graph, kept: &mut Held) -> Vec<Ends> {
+    let mut found = Vec::new();
+    if held.is_empty() && !lacks_muted(before, after) {
+        return found;
+    }
+    for c in after.connections.iter().filter(|c| !c.midi) {
+        let (from, to) = (c.source.as_str(), c.target.as_str());
+        if leads(before, after, held, true, from, to)
+            && !leads(before, after, held, false, from, to)
+        {
+            found.push((c.source.clone(), c.target.clone()));
+        }
+    }
+    for (source, target) in &found {
+        let mut cables = after.connections.iter();
+        let place = cables.position(|c| !c.midi && c.source == *source && c.target == *target);
+        if let Some(place) = place {
+            kept.push((place, after.connections.remove(place)));
+        }
+    }
+    found
+}
+
+/// The steps beyond `graph`, nearest first, were made while its `held` cables
+/// were there. Holds those back too, or what replaces them, up to a step
+/// without any. A cable after that was patched by the user.
+fn hold_steps<'a>(
+    graph: &'a Graph,
+    mut held: Vec<Ends>,
+    steps: impl Iterator<Item = &'a mut Change>,
+) {
+    let mut before = graph;
+    for step in steps {
+        if held.is_empty() {
+            return;
+        }
+        held = hold_silent(before, &held, &mut step.graph, &mut step.held);
+        before = &step.graph;
+    }
+}
+
+/// Holds back in `steps`, and then on the `board`, the cables that replace a
+/// silent route of `before`, as far as they follow from there. Returns those
+/// that the board has lost, and adds them to `kept`.
+fn hold_through<'a>(
+    before: &'a Graph,
+    steps: impl Iterator<Item = &'a mut Change>,
+    board: &mut Graph,
+    kept: &mut Held,
+) -> Vec<Ends> {
+    let mut before = before;
+    let mut held = Vec::new();
+    for step in steps {
+        held = hold_silent(before, &held, &mut step.graph, &mut step.held);
+        before = &step.graph;
+    }
+    hold_silent(before, &held, board, kept)
+}
+
+/// Whether `before` has a muted plug-in that `after` lacks.
+fn lacks_muted(before: &Graph, after: &Graph) -> bool {
+    let mut nodes = before.nodes.iter();
+    nodes.any(|n| n.kind == Kind::Plugin && n.muted && after.node(&n.id).is_none())
 }
 
 /// Writes a live switch into the steps on one side of the current graph,
@@ -223,6 +345,13 @@ pub struct Editor {
     /// The number of the last request for each switch sent to the engine.
     requests: HashMap<(String, Action), u64>,
     pub late: Late,
+    /// What the current graph lacks because of a mute, as in `Change`.
+    held: Held,
+    /// The last plug-in for which `hold_removed` took out a cable, and the
+    /// revision since then.
+    held_for: Option<(String, u64)>,
+    /// Those that the user has not been told about yet.
+    lost: Vec<LostRoute>,
 }
 
 impl Default for Editor {
@@ -248,6 +377,9 @@ impl Default for Editor {
             drag: None,
             requests: HashMap::new(),
             late: Late::default(),
+            held: vec![],
+            held_for: None,
+            lost: vec![],
         }
     }
 }
@@ -412,6 +544,99 @@ impl Editor {
             .node_mut(id)
             .is_some_and(|n| std::mem::replace(switch(n, action), value) != value)
     }
+    /// A plug-in that has left the board was muted while the engine still runs
+    /// it, in `live`. Takes out the cables that have replaced it since, which
+    /// would open its route, also in history. `follow_switch` has to come
+    /// first. A cable that the user has patched by hand after that stays.
+    /// Returns whether the board has lost a cable to this mute, also if that
+    /// was in an earlier call and the board is still the same.
+    pub fn hold_removed(&mut self, id: &str, live: Option<&Graph>) -> bool {
+        let mut held = Vec::new();
+        let has = |s: &Change| s.graph.node(id).is_some();
+        let removed = self.undo.iter().rposition(has);
+        let undone = self.redo.iter().rposition(has);
+        let had = removed.map(|at| &self.undo[at].graph);
+        let had = had.or(undone.map(|at| &self.redo[at].graph)).or(live);
+        let name = had.and_then(|g| g.node(id)).map(|n| n.name.clone());
+        if let Some(at) = removed {
+            let before = self.undo[at].graph.clone();
+            let since = self.undo.range_mut(at + 1..);
+            held = hold_through(&before, since, &mut self.graph, &mut self.held);
+        }
+        if let Some(at) = undone {
+            let before = self.redo[at].graph.clone();
+            let since = self.redo[at + 1..].iter_mut();
+            let more = hold_through(&before, since, &mut self.graph, &mut self.held);
+            held.extend(more);
+        }
+        if let (None, None, Some(live)) = (removed, undone, live) {
+            // Another edit took the place of its redo, or its removal is too
+            // long ago. Other muted plug-ins there are not what this is about.
+            let mut before = live.clone();
+            for node in &mut before.nodes {
+                node.muted = node.id == id;
+            }
+            let dropped = |s: &Change| s.dropped.iter().any(|d| d == id);
+            let from = self.undo.iter().rposition(dropped);
+            let from = from.unwrap_or(self.undo.len());
+            let mut older = self.undo.range_mut(..from).rev();
+            if let Some(step) = older.next() {
+                let held = hold_silent(&before, &[], &mut step.graph, &mut step.held);
+                hold_steps(&step.graph, held, older);
+            }
+            let since = self.undo.range_mut(from..);
+            held = hold_through(&before, since, &mut self.graph, &mut self.held);
+            self.settle_held();
+        }
+        if held.is_empty() {
+            let same = |(last, revision): &(String, u64)| last == id && *revision == self.revision;
+            return self.held_for.as_ref().is_some_and(same);
+        }
+        hold_steps(&self.graph, held.clone(), self.redo.iter_mut().rev());
+        hold_steps(&self.graph, held.clone(), self.undo.iter_mut().rev());
+        self.told_lost_route(id);
+        self.lost.push(LostRoute {
+            id: id.to_owned(),
+            name: name.unwrap_or_default(),
+            cables: held,
+        });
+        if removed.is_none() && undone.is_none() {
+            self.settle_held(); // these as well
+        }
+        self.changed();
+        self.held_for = Some((id.to_owned(), self.revision));
+        true
+    }
+    pub fn has_lost_route(&self) -> bool {
+        !self.lost.is_empty()
+    }
+    /// The next plug-in whose mute has disconnected a route, by name. Each is
+    /// returned once, unless the plug-in or a cable is back on the board.
+    pub fn take_lost_route(&mut self) -> Option<String> {
+        while self.has_lost_route() {
+            let lost = self.lost.remove(0);
+            let back = self.graph.connections.iter().any(|c| {
+                let mut cables = lost.cables.iter();
+                !c.midi && cables.any(|(from, to)| c.source == *from && c.target == *to)
+            });
+            if !back && self.graph.node(&lost.id).is_none() {
+                return Some(lost.name);
+            }
+        }
+        None
+    }
+    /// Another message has said what the mute of this plug-in has done.
+    pub fn told_lost_route(&mut self, id: &str) {
+        self.lost.retain(|lost| lost.id != id);
+    }
+    /// History no longer has the plug-in whose mute has disconnected a route,
+    /// so nothing can tell when it ends. The route stays disconnected.
+    fn settle_held(&mut self) {
+        self.held.clear();
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            step.held.clear();
+        }
+    }
     fn changed(&mut self) {
         self.routed = routed_nodes(&self.graph);
         self.initial = false;
@@ -423,15 +648,30 @@ impl Editor {
         self.cursor = None;
     }
     fn checkpoint(&mut self, before: Graph, audio: bool) {
-        if self.undo.len() >= 64 {
+        let full = self.undo.len() >= 64;
+        if full {
             self.undo.pop_front();
+        }
+        let mut dropped = Vec::new();
+        for step in self.redo.drain(..) {
+            let plugins = step.graph.nodes.into_iter();
+            let plugins = plugins.filter(|n| n.kind == Kind::Plugin).map(|n| n.id);
+            for id in plugins.chain(step.dropped) {
+                if before.node(&id).is_none() && !dropped.contains(&id) {
+                    dropped.push(id);
+                }
+            }
+        }
+        if full || !dropped.is_empty() {
+            self.settle_held();
         }
         self.undo.push_back(Change {
             switched: switched(&before, &self.graph),
             graph: before,
             audio,
+            dropped,
+            held: std::mem::take(&mut self.held),
         });
-        self.redo.clear();
         self.changed();
     }
     pub fn commit(&mut self, next: Graph, audio: bool) {
@@ -450,11 +690,32 @@ impl Editor {
             return false;
         };
         let before = std::mem::replace(&mut self.graph, change.graph);
+        let held_before = std::mem::replace(&mut self.held, change.held);
         self.graph.inherit_plugin_states(&before);
+        // What a mute has disconnected here returns once no step has a muted
+        // plug-in any more that this one lacks.
+        let steps = self.undo.iter().chain(&self.redo).map(|s| &s.graph);
+        if !steps.chain([&before]).any(|g| lacks_muted(g, &self.graph)) {
+            while let Some((place, cable)) = self.held.pop() {
+                self.graph.connections.insert(place, cable);
+            }
+        }
+        // A controller mutes an effect without an edit. Undoing its insertion,
+        // or repeating its removal, must not open the route that it silences.
+        let held = hold_silent(&before, &[], &mut self.graph, &mut self.held);
+        if redo {
+            hold_steps(&self.graph, held, self.redo.iter_mut().rev());
+        } else {
+            hold_steps(&self.graph, held, self.undo.iter_mut().rev());
+        }
+        // Also a step that does not concern audio can bring a cable back.
+        let audio = change.audio || self.graph.connections != before.connections;
         let inverse = Change {
             graph: before,
             audio: change.audio,
             switched: change.switched,
+            dropped: change.dropped,
+            held: held_before,
         };
         if redo {
             self.undo.push_back(inverse);
@@ -462,7 +723,7 @@ impl Editor {
             self.redo.push(inverse);
         }
         self.changed();
-        change.audio
+        audio
     }
     pub fn touch_plugin(&mut self) {
         self.plugin_changed = true;
@@ -503,9 +764,13 @@ impl Editor {
                             .into(),
                     );
                 }
-                // Preserve the signal path when removing one serial effect.
+                // Preserve the signal path when removing one serial effect,
+                // unless it is muted. Joining the cables around a muted one
+                // would send the dry signal to the output.
                 let serial = if self.selected.len() == 1
-                    && next.node(id).is_some_and(|n| n.kind == Kind::Plugin)
+                    && next
+                        .node(id)
+                        .is_some_and(|n| n.kind == Kind::Plugin && !n.muted)
                 {
                     let inputs: Vec<_> = next
                         .connections
@@ -548,8 +813,7 @@ impl Editor {
                             .iter()
                             .any(|c| c.source == a && c.target == b)
                     {
-                        next.connect(&a, &b)?;
-                        next.set_channel_pairs(&a, &b, &pairs)?;
+                        next.connect_channels(&a, &b, &pairs)?;
                     }
                 }
             }
@@ -667,6 +931,590 @@ mod tests {
     }
     fn muted(e: &Editor, id: &str) -> bool {
         e.graph.node(id).unwrap().muted
+    }
+
+    const IN: &str = "device-input-1";
+    const OUT: &str = "device-output-1";
+
+    #[test]
+    fn removing_a_muted_effect_never_opens_the_dry_route() {
+        for bypassed in [false, true] {
+            let (mut e, id) = with_plugin();
+            edit(&mut e, &id, true, |n| {
+                n.muted = true;
+                n.bypassed = bypassed;
+            });
+            let before = e.graph.clone();
+            e.select(&id, false);
+            e.remove_selection().unwrap();
+            for _ in 0..2 {
+                assert!(e.graph.node(&id).is_none());
+                assert!(e.graph.connections.is_empty() && !e.has_path());
+                assert!(e.history(false));
+                assert_eq!(e.graph, before);
+                assert!(e.has_path() && muted(&e, &id));
+                assert!(e.history(true));
+            }
+        }
+    }
+    #[test]
+    fn removing_an_effect_that_is_not_muted_keeps_the_route() {
+        for bypassed in [false, true] {
+            let (mut e, id) = with_plugin();
+            edit(&mut e, &id, true, |n| n.bypassed = bypassed);
+            let before = e.graph.clone();
+            e.select(&id, false);
+            e.remove_selection().unwrap();
+            for _ in 0..2 {
+                assert!(e.has_path());
+                assert_eq!(e.graph.connections.len(), 1);
+                assert_eq!(
+                    e.graph.channel_pairs(&e.graph.connections[0]),
+                    [(0, 0), (0, 1)]
+                );
+                assert!(e.history(false));
+                assert_eq!(e.graph, before);
+                assert!(e.history(true));
+            }
+        }
+    }
+    #[test]
+    fn a_muted_effect_only_silences_its_own_route() {
+        // Its neighbour can go. What feeds the output is still muted.
+        let (e, first) = with_plugin();
+        let mut graph = e.graph.clone();
+        let second = graph.insert_plugin("D:/verb.vst3", "Verb", None).unwrap();
+        graph.node_mut(&first).unwrap().muted = true;
+        let mut e = Editor::default();
+        e.load(graph);
+        e.select(&second, false);
+        e.remove_selection().unwrap();
+        assert!(e.routed(&first));
+        let mut cables = e.graph.connections.iter();
+        assert!(cables.all(|c| c.source != IN || c.target != OUT));
+
+        // A dry cable that the user has patched next to it stays as it is.
+        let mut graph = e.graph.clone();
+        graph.connect(IN, OUT).unwrap();
+        e.commit(graph, true);
+        e.select(&first, false);
+        e.remove_selection().unwrap();
+        assert_eq!(e.graph.connections.len(), 1);
+        assert_eq!(e.graph.channel_pairs(&e.graph.connections[0]), [(0, 0)]);
+    }
+    #[test]
+    fn redoing_a_removal_respects_a_mute_from_a_controller() {
+        let (mut e, id) = with_plugin();
+        e.select(&id, false);
+        e.remove_selection().unwrap();
+        edit(&mut e, OUT, false, |n| n.name = "Desk".into());
+        e.select_cable(IN.into(), OUT.into());
+        e.remove_selection().unwrap();
+        let mut graph = e.graph.clone();
+        graph.connect(IN, OUT).unwrap();
+        e.commit(graph, true);
+        for _ in 0..4 {
+            e.history(false);
+        }
+        e.history(true);
+        assert!(e.has_path(), "nothing is muted yet");
+        e.history(false);
+
+        // The last step is a cable that the user patched by hand.
+        assert!(e.follow_switch(&id, Action::Mute, true));
+        for open in [false, false, false, true] {
+            e.history(true);
+            assert_eq!(e.has_path(), open);
+        }
+        assert!(!e.can_redo());
+        for _ in 0..4 {
+            e.history(false);
+        }
+        assert!(e.has_path() && muted(&e, &id));
+    }
+    #[test]
+    fn undoing_an_insert_respects_a_mute_from_a_controller() {
+        let mut e = Editor::default();
+        edit(&mut e, OUT, false, |n| n.name = "Desk".into());
+        let mut graph = e.graph.clone();
+        let id = graph.insert_plugin("D:/fx.vst3", "Gain", None).unwrap();
+        e.commit(graph, true);
+        edit(&mut e, &id, false, |n| n.x += 40.);
+        assert!(e.follow_switch(&id, Action::Mute, true));
+        let latest = e.graph.clone();
+
+        e.history(false);
+        assert!(e.has_path() && muted(&e, &id), "only the move is undone");
+        for _ in 0..2 {
+            // The insertion, and then the name that was given before it.
+            e.history(false);
+            assert!(e.graph.node(&id).is_none());
+            assert!(e.graph.connections.is_empty() && !e.has_path());
+        }
+        assert!(!e.can_undo() && e.dirty);
+
+        e.history(true);
+        assert!(!e.has_path());
+        e.history(true);
+        assert!(e.has_path() && muted(&e, &id));
+        e.history(true);
+        assert_eq!(e.graph, latest);
+        assert!(!e.can_redo());
+    }
+    #[test]
+    fn undoing_an_insert_that_is_not_muted_restores_the_patch() {
+        for switched in [false, true] {
+            let mut e = Editor::default();
+            let first = e.graph.clone();
+            edit(&mut e, OUT, false, |n| n.name = "Desk".into());
+            let named = e.graph.clone();
+            let mut graph = e.graph.clone();
+            let id = graph.insert_plugin("D:/fx.vst3", "Gain", None).unwrap();
+            e.commit(graph.clone(), true);
+            if switched {
+                e.follow_switch(&id, Action::Mute, true);
+                e.follow_switch(&id, Action::Mute, false);
+                e.follow_switch(&id, Action::Bypass, true);
+                graph = e.graph.clone();
+            }
+            for _ in 0..2 {
+                assert!(e.history(false));
+                assert_eq!(e.graph, named);
+                e.history(false);
+                assert_eq!(e.graph, first);
+                assert!(!e.dirty);
+                e.history(true);
+                assert_eq!(e.graph, named);
+                assert!(e.history(true));
+                assert_eq!(e.graph, graph);
+            }
+        }
+    }
+    #[test]
+    fn undoing_several_inserts_keeps_following_the_silent_route() {
+        for mute_second in [false, true] {
+            let mut e = Editor::default();
+            let mut graph = e.graph.clone();
+            let first = graph.insert_plugin("D:/fx.vst3", "Gain", None).unwrap();
+            e.commit(graph.clone(), true);
+            let second = graph.insert_plugin("D:/verb.vst3", "Verb", None).unwrap();
+            e.commit(graph, true);
+            let id = if mute_second { &second } else { &first };
+            assert!(e.follow_switch(id, Action::Mute, true));
+
+            // The first effect still silences its own route.
+            e.history(false);
+            assert!(e.graph.node(&second).is_none());
+            assert_eq!(e.has_path(), !mute_second);
+            // Now the dry cable from before both would be back.
+            e.history(false);
+            assert!(e.graph.node(&first).is_none());
+            assert!(e.graph.connections.is_empty() && !e.has_path());
+            e.history(true);
+            assert_eq!(e.has_path(), !mute_second);
+            e.history(true);
+            assert!(e.routed(&first) && e.routed(&second) && muted(&e, id));
+        }
+    }
+    #[test]
+    fn undoing_a_muted_insert_leaves_every_other_cable() {
+        use crate::audio_config::DeviceBinding;
+        let mut graph = Graph::starter(2, 4);
+        let other = graph.add_io(true, DeviceBinding::mono(1)).unwrap();
+        let phones = graph.add_io(false, DeviceBinding::stereo([2, 3])).unwrap();
+        graph.connect(IN, &phones).unwrap();
+        graph.connect(&other, &phones).unwrap();
+        let mut e = Editor::default();
+        e.load(graph.clone());
+        let id = graph.insert_plugin("D:/fx.vst3", "Gain", Some(IN)).unwrap();
+        e.commit(graph, true);
+        e.follow_switch(&id, Action::Mute, true);
+        e.history(false);
+        // It fed both outputs. The second input never went through it.
+        assert!(!e.routed(IN) && e.routed(&other) && e.routed(&phones));
+        assert_eq!(e.graph.connections.len(), 1);
+    }
+    #[test]
+    fn a_cable_patched_by_hand_survives_a_muted_undo() {
+        // Unplugged, patched again, and only then an effect in between.
+        let mut e = Editor::default();
+        e.select_cable(IN.into(), OUT.into());
+        e.remove_selection().unwrap();
+        let mut graph = e.graph.clone();
+        graph.connect(IN, OUT).unwrap();
+        e.commit(graph.clone(), true);
+        let id = graph.insert_plugin("D:/fx.vst3", "Gain", None).unwrap();
+        e.commit(graph, true);
+        e.follow_switch(&id, Action::Mute, true);
+        for open in [false, false, true] {
+            e.history(false);
+            assert_eq!(e.has_path(), open);
+        }
+
+        // Patched after the undo that left the route open.
+        let mut e = Editor::default();
+        let mut graph = e.graph.clone();
+        let id = graph.insert_plugin("D:/fx.vst3", "Gain", None).unwrap();
+        e.commit(graph, true);
+        e.follow_switch(&id, Action::Mute, true);
+        e.history(false);
+        let mut graph = e.graph.clone();
+        graph.connect(IN, OUT).unwrap();
+        e.commit(graph.clone(), true);
+        for _ in 0..2 {
+            assert!(e.has_path());
+            e.history(false);
+            assert!(!e.has_path());
+            e.history(true);
+            assert_eq!(e.graph, graph);
+        }
+    }
+    #[test]
+    fn a_disconnected_route_returns_with_undo_once_nothing_is_muted() {
+        use crate::audio_config::DeviceBinding;
+        let mut graph = Graph::starter(2, 4);
+        let phones = graph.add_io(false, DeviceBinding::stereo([2, 3])).unwrap();
+        graph.connect(IN, &phones).unwrap();
+        let mut e = Editor::default();
+        e.load(graph);
+        edit(&mut e, OUT, false, |n| n.name = "Desk".into());
+        let dry = e.graph.clone();
+        let mut graph = e.graph.clone();
+        let id = graph.insert_plugin("D:/fx.vst3", "Gain", Some(IN)).unwrap();
+        e.commit(graph, true);
+        let wet = e.graph.clone();
+        for _ in 0..2 {
+            e.follow_switch(&id, Action::Mute, true);
+            for _ in 0..2 {
+                assert!(e.history(false));
+                assert!(e.graph.connections.is_empty());
+                assert!(e.history(true) && e.has_path() && muted(&e, &id));
+            }
+            e.follow_switch(&id, Action::Mute, false);
+            assert_eq!(e.graph, wet);
+            assert!(e.history(false));
+            assert_eq!(e.graph, dry);
+            e.history(false);
+            assert!(!e.dirty, "the route before that is back as well");
+            e.history(true);
+            e.history(true);
+        }
+
+        // Another edit in between does not make it permanent.
+        e.follow_switch(&id, Action::Mute, true);
+        e.history(false);
+        e.history(true);
+        edit(&mut e, &id, false, |n| n.x += 40.);
+        e.history(false);
+        e.history(false);
+        assert!(!e.has_path());
+        e.history(true);
+        e.history(true);
+        e.follow_switch(&id, Action::Mute, false);
+        e.history(false);
+        e.history(false);
+        assert_eq!(e.graph, dry);
+        e.history(true);
+
+        // Its removal, repeated while it was muted.
+        e.select(&id, false);
+        let mut graph = e.graph.clone();
+        graph.disconnect(&id, &phones);
+        e.commit(graph, true);
+        e.select(&id, false);
+        e.remove_selection().unwrap();
+        let joined = e.graph.clone();
+        assert!(e.has_path());
+        e.history(false);
+        e.follow_switch(&id, Action::Mute, true);
+        e.history(true);
+        assert!(!e.has_path());
+        e.history(false);
+        e.follow_switch(&id, Action::Mute, false);
+        e.history(true);
+        assert_eq!(e.graph, joined);
+    }
+    #[test]
+    fn a_mute_disconnects_what_has_replaced_a_plugin_that_still_plays() {
+        for undone in [false, true] {
+            let (mut e, id) = if undone {
+                let mut e = Editor::default();
+                let mut graph = e.graph.clone();
+                let id = graph.insert_plugin("D:/fx.vst3", "Gain", None).unwrap();
+                e.commit(graph, true);
+                (e, id)
+            } else {
+                with_plugin()
+            };
+            let live = e.graph.clone();
+            if undone {
+                e.history(false);
+            } else {
+                e.select(&id, false);
+                e.remove_selection().unwrap();
+                edit(&mut e, OUT, false, |n| n.name = "Desk".into());
+            }
+            assert!(e.has_path());
+            assert!(!e.hold_removed("gone", Some(&live)) && e.has_path());
+            assert!(!e.follow_switch(&id, Action::Mute, true));
+            let revision = e.revision;
+            assert!(e.hold_removed(&id, Some(&live)));
+            assert!(!e.has_path() && e.dirty && e.revision > revision);
+            // The engine can report it and refuse an edit because of it.
+            let board = (e.graph.clone(), e.revision);
+            assert!(e.hold_removed(&id, Some(&live)));
+            assert!((e.graph.clone(), e.revision) == board);
+
+            // History has the plug-in, so it knows when the mute has ended.
+            if undone {
+                e.history(true);
+            } else {
+                e.history(false);
+                assert!(!e.has_path(), "the removal itself");
+                e.history(false);
+            }
+            assert!(e.has_path() && muted(&e, &id));
+            e.follow_switch(&id, Action::Mute, false);
+            e.history(!undone);
+            assert!(e.has_path() && e.graph.node(&id).is_none());
+            assert!(!e.hold_removed("gone", Some(&live)));
+        }
+    }
+    #[test]
+    fn a_mute_disconnects_the_route_after_its_plugin_has_left_history() {
+        // Undone, and then another edit took the place of the redo.
+        let mut e = Editor::default();
+        edit(&mut e, OUT, false, |n| n.name = "Desk".into());
+        let mut graph = e.graph.clone();
+        let id = graph.insert_plugin("D:/fx.vst3", "Gain", None).unwrap();
+        e.commit(graph.clone(), true);
+        let live = graph;
+        e.history(false);
+        edit(&mut e, IN, false, |n| n.name = "Voice".into());
+        assert!(!e.follow_switch(&id, Action::Mute, true));
+        assert!(e.hold_removed(&id, Some(&live)) && !e.has_path());
+        for _ in 0..2 {
+            e.history(false);
+            assert!(!e.has_path());
+        }
+        assert!(!e.can_undo());
+
+        // Removed longer ago than history goes back.
+        let (mut e, id) = with_plugin();
+        let live = e.graph.clone();
+        e.select(&id, false);
+        e.remove_selection().unwrap();
+        for n in 0..70 {
+            edit(&mut e, OUT, false, |node| node.name = format!("Desk {n}"));
+        }
+        assert!(e.has_path());
+        assert!(e.hold_removed(&id, Some(&live)) && !e.has_path());
+        while e.can_undo() {
+            e.history(false);
+            assert!(!e.has_path());
+        }
+    }
+    #[test]
+    fn a_mute_leaves_cables_that_were_patched_by_hand() {
+        for undone in [false, true] {
+            let (mut e, id) = with_plugin();
+            let live = e.graph.clone();
+            if undone {
+                e.load(Editor::default().graph);
+                e.commit(live.clone(), true);
+                e.history(false);
+            } else {
+                e.select(&id, false);
+                e.remove_selection().unwrap();
+            }
+            e.select_cable(IN.into(), OUT.into());
+            e.remove_selection().unwrap();
+            let mut graph = e.graph.clone();
+            graph.connect(IN, OUT).unwrap();
+            e.commit(graph, true);
+            let revision = e.revision;
+            e.follow_switch(&id, Action::Mute, true);
+            assert!(!e.hold_removed(&id, Some(&live)));
+            assert!(e.has_path() && e.revision == revision);
+            // History must not open the route again by itself.
+            for _ in 0..2 {
+                e.history(false);
+                assert!(!e.has_path());
+            }
+            e.history(true);
+            e.history(true);
+            assert!(e.has_path());
+
+            // Also when it was patched after the mute.
+            e.history(false);
+            assert!(!e.hold_removed(&id, Some(&live)));
+            let mut graph = e.graph.clone();
+            graph.connect(IN, OUT).unwrap();
+            e.commit(graph, true);
+            assert!(!e.hold_removed(&id, Some(&live)) && e.has_path());
+        }
+
+        // Nor does it concern another input of the same output.
+        let (e, id) = with_plugin();
+        let mut graph = e.graph.clone();
+        let other = graph
+            .add_io(true, crate::audio_config::DeviceBinding::mono(1))
+            .unwrap();
+        graph.connect(&other, OUT).unwrap();
+        let mut e = Editor::default();
+        e.load(graph.clone());
+        e.select(&id, false);
+        e.remove_selection().unwrap();
+        e.follow_switch(&id, Action::Mute, true);
+        assert!(e.hold_removed(&id, Some(&graph)));
+        assert!(!e.routed(IN) && e.routed(&other) && e.routed(OUT));
+    }
+    /// A wide source, an effect and a wide target with these cables, among so
+    /// many others that the patch has `total` connections.
+    fn crowded(
+        into: &[(u32, u32)],
+        out: &[(u32, u32)],
+        total: usize,
+    ) -> (Graph, String, String, String) {
+        let count = |graph: &Graph| graph.to_json()["connections"].as_array().unwrap().len();
+        let mut graph = Graph::starter(1, 2);
+        let source = graph.add_plugin("D:/drums.vst3", "Drums").unwrap();
+        let effect = graph.add_plugin("D:/fx.vst3", "Gain").unwrap();
+        let target = graph.add_plugin("D:/mixer.vst3", "Mixer").unwrap();
+        let mut document = graph.to_json();
+        for node in document["nodes"].as_array_mut().unwrap() {
+            if node["id"] == source.as_str() {
+                node["num_outputs"] = serde_json::json!(64);
+            } else if node["id"] == target.as_str() {
+                node["num_inputs"] = serde_json::json!(64);
+            }
+        }
+        let mut graph = Graph::from_json(&document).unwrap();
+        graph.connect_channels(&source, &effect, into).unwrap();
+        graph.connect_channels(&effect, &target, out).unwrap();
+        let mut others = Vec::new();
+        for _ in 0..24 {
+            others.push(graph.add_plugin("D:/fx.vst3", "Gain").unwrap());
+        }
+        'fill: for (index, from) in others.iter().enumerate() {
+            for to in &others[index + 1..] {
+                if count(&graph) >= total {
+                    break 'fill;
+                }
+                graph.connect(from, to).unwrap();
+            }
+        }
+        assert_eq!(count(&graph), total);
+        (graph, source, effect, target)
+    }
+    #[test]
+    fn a_removal_counts_its_finished_cable_against_the_limit() {
+        // The default pairs of the two wide neighbours would be 64.
+        let (graph, source, effect, target) = crowded(&[(2, 0), (3, 1)], &[(0, 10), (1, 11)], 500);
+        let mut e = Editor::default();
+        e.load(graph);
+        e.select(&effect, false);
+        e.remove_selection().unwrap();
+        let mut cables = e.graph.connections.iter();
+        let cable = cables.find(|c| c.source == source).unwrap();
+        assert_eq!(cable.target, target);
+        assert_eq!(e.graph.channel_pairs(cable), [(2, 10), (3, 11)]);
+        e.graph.validate(true, None).expect("valid");
+
+        // Here, 8 connections would really become 16.
+        let into = [(0, 0), (1, 0), (2, 0), (3, 0)];
+        let out = [(0, 0), (0, 1), (0, 2), (0, 3)];
+        let (graph, _, effect, _) = crowded(&into, &out, 512);
+        let mut e = Editor::default();
+        e.load(graph.clone());
+        e.select(&effect, false);
+        let error = e.remove_selection().unwrap_err();
+        assert!(error.contains("512"), "{error}");
+        assert!(e.graph == graph && !e.can_undo() && e.selected == [effect]);
+    }
+    #[test]
+    fn removing_a_muted_effect_reports_the_open_route() {
+        use crate::app::{State, Status};
+        for (mute, live, failed) in [
+            (true, false, false),
+            (false, false, false),
+            // Whatever keeps a live edit waiting, or has failed, matters more.
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let (mut editor, id) = with_plugin();
+            edit(&mut editor, &id, true, |n| n.muted = mute);
+            editor.select(&id, false);
+            let mut s = State {
+                editor,
+                ..State::default()
+            };
+            if live {
+                s.session.running = true;
+                s.session.status = Status::Live;
+            }
+            if failed {
+                s.fail("The preset could not be saved.");
+            } else {
+                s.notice("Checking the device…");
+            }
+            let before = s.message.clone();
+            s.remove();
+            assert!(s.editor.graph.node(&id).is_none());
+            let told = mute && !live && !failed;
+            assert_eq!(s.message != before, told, "{}", s.message);
+            assert_eq!(s.message.contains("disconnected"), told);
+            assert_eq!(s.error, failed);
+        }
+    }
+    #[test]
+    fn delete_and_cut_keep_a_muted_route_silent() {
+        use crate::{app::State, shortcuts::Command};
+        for command in [Command::Delete, Command::Cut] {
+            let (mut editor, id) = with_plugin();
+            edit(&mut editor, &id, true, |n| n.muted = true);
+            editor.select(&id, false);
+            let mut s = State {
+                editor,
+                ..State::default()
+            };
+            let before = s.editor.graph.clone();
+            s.command(command);
+            assert!(s.editor.graph.node(&id).is_none(), "{command:?}");
+            assert!(!s.editor.has_path(), "{command:?}");
+            s.command(Command::Undo);
+            assert_eq!(s.editor.graph, before, "{command:?}");
+            s.command(Command::Redo);
+            assert!(!s.editor.has_path(), "{command:?}");
+            if command == Command::Cut {
+                s.command(Command::Paste);
+                let pasted = s.editor.current().expect("the cut effect");
+                assert!(pasted.muted && !s.editor.has_path());
+            }
+        }
+    }
+    #[test]
+    fn an_effect_after_a_wide_plugin_can_be_taken_out_again() {
+        let (mut e, id) = with_plugin();
+        let mut document = e.graph.to_json();
+        for node in document["nodes"].as_array_mut().unwrap() {
+            if node["id"] == id.as_str() {
+                node["num_outputs"] = serde_json::json!(4);
+            }
+        }
+        let mut graph = Graph::from_json(&document).unwrap();
+        graph
+            .set_channel_pairs(&id, OUT, &[(2, 0), (3, 1)])
+            .unwrap();
+        e.load(graph.clone());
+        let effect = graph
+            .insert_plugin("D:/verb.vst3", "Verb", Some(&id))
+            .unwrap();
+        e.commit(graph, true);
+        assert!(e.routed(&effect));
+        e.select(&effect, false);
+        e.remove_selection().unwrap();
+        assert!(e.graph.same_audio(e.saved()));
     }
 
     #[test]

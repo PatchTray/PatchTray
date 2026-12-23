@@ -61,6 +61,10 @@ set_target_properties(PatchTrayVoice PROPERTIES
   PREFIX ""
   SUFFIX ".vst3")
 
+# PatchTray.exe checks the effect's SHA-256. Cargo links it again for each build mode.
+# /Brepro uses a content hash for timestamps so identical builds keep the same checksum.
+target_link_options(PatchTrayVoice PRIVATE /Brepro)
+
 install(TARGETS PatchTrayVoice RUNTIME DESTINATION effects)
 
 set(_voice_targets PatchTrayVoiceSdk PatchTrayVoice)

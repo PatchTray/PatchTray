@@ -22,6 +22,13 @@ public:
         const CompiledMidiControlBinding& binding) = 0;
     virtual void dispatch_midi_control_parameter(
         const CompiledMidiControlBinding& binding, double value) = 0;
+    // For relative controls: `step` is the part of `value` that was added since
+    // the previous dispatch.
+    virtual void dispatch_midi_control_step(
+        const CompiledMidiControlBinding& binding, double value, double step) {
+        (void)step;
+        dispatch_midi_control_parameter(binding, value);
+    }
     virtual void dispatch_midi_runtime_control(
         const CompiledMidiControlBinding& binding, bool value) = 0;
     virtual void emit_midi_control_event(std::uint32_t kind,
@@ -55,6 +62,18 @@ public:
     void mark_targets_dirty() noexcept {
         targets_dirty_.store(true, std::memory_order_release);
     }
+    // Ends the current bindings, because the graph they were made for is being
+    // replaced by another document's. That one can have the same node ids, and
+    // apply_bindings() has yet to bring its bindings. Callable from any thread,
+    // but only with the lock that guards the graph. Whoever carries out a
+    // binding checks bindings_retired() with the same lock, so it acts on the
+    // graph it was made for or not at all.
+    void retire_bindings() noexcept {
+        bindings_retired_.store(true, std::memory_order_release);
+    }
+    bool bindings_retired() const noexcept {
+        return bindings_retired_.load(std::memory_order_acquire);
+    }
     void shutdown(MidiDeviceRegistry& registry) noexcept;
 
     bool learn_active() const noexcept { return learn_active_; }
@@ -68,7 +87,11 @@ private:
     };
 
     struct BindingRuntime {
+        // MidiControlTargetState::change_revision that the rest is based on.
+        bool has_change_revision{};
+        std::uint64_t change_revision{};
         bool pickup_acquired{};
+        // Where the control stood after its last message.
         bool has_pickup_previous{};
         double pickup_previous{};
         bool has_current{};
@@ -77,6 +100,19 @@ private:
         // Toggled parameters only.
         bool toggle_initialized{};
         bool toggle_value{};
+
+        // Starts over from the target's value if something else has set it.
+        // What is known about the control itself still holds.
+        void follow(const MidiControlTargetState& target) noexcept {
+            if (has_change_revision &&
+                change_revision != target.change_revision) {
+                pickup_acquired = false;
+                has_current = false;
+                toggle_initialized = false;
+            }
+            change_revision = target.change_revision;
+            has_change_revision = true;
+        }
     };
 
     struct Candidate {
@@ -129,6 +165,7 @@ private:
     std::uint64_t last_auxiliary_drop_revision_{};
     std::vector<MidiControlSource> control_sources_;
     std::atomic<bool> targets_dirty_{false};
+    std::atomic<bool> bindings_retired_{false};
 };
 
 }  // namespace patchtray

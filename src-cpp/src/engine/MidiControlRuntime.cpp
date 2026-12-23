@@ -27,7 +27,7 @@ MidiControlTargetState AudioEngine::Impl::resolve_midi_control_target(
     const CompiledMidiControlBinding& binding) {
     MidiControlTargetState result;
     std::lock_guard<std::mutex> lock(plugin_mutex);
-    if (!active_graph) {
+    if (!active_graph || midi_control.bindings_retired()) {
         result.error_code = "BIND_UNKNOWN_NODE";
         return result;
     }
@@ -92,8 +92,14 @@ MidiControlTargetState AudioEngine::Impl::resolve_midi_control_target(
         if (!std::isfinite(result.normalized_value)) {
             result.normalized_value = descriptor.defaultValueNormalized;
         }
-        result.normalized_value = std::clamp(result.normalized_value, 0.0, 1.0);
+        // From here on every change to the parameter is told apart by its
+        // origin. A value that is still on its way counts already.
+        auto& tracker = plugin->midi_parameters[binding.param_id];
+        tracker.seen_revision = tracker.revision;
+        result.normalized_value = std::clamp(
+            tracker.upcoming(result.normalized_value), 0.0, 1.0);
         result.boolean_value = result.normalized_value >= 0.5;
+        result.change_revision = tracker.revision;
         return result;
     }
     result.error_code = "BIND_PARAM_NOT_ELIGIBLE";
@@ -102,8 +108,29 @@ MidiControlTargetState AudioEngine::Impl::resolve_midi_control_target(
 
 void AudioEngine::Impl::dispatch_midi_control_parameter(
     const CompiledMidiControlBinding& binding, double value) {
+    MidiParameterWrite write;
+    write.minimum = binding.minimum;
+    write.maximum = binding.maximum;
+    if (binding.continuous) {
+        if (binding.mode == MidiControlMode::Absolute && binding.pickup) {
+            write.kind = MidiParameterWrite::Kind::Pickup;
+        }
+    } else if (binding.behavior == MidiControlBehavior::Toggle) {
+        write.kind = MidiParameterWrite::Kind::Toggle;
+    }
     dispatch_param_value(binding.node_id, binding.param_id,
-                         std::clamp(value, 0.0, 1.0), false);
+                         std::clamp(value, 0.0, 1.0), write);
+}
+
+void AudioEngine::Impl::dispatch_midi_control_step(
+    const CompiledMidiControlBinding& binding, double value, double step) {
+    MidiParameterWrite write;
+    write.kind = MidiParameterWrite::Kind::Step;
+    write.step = step;
+    write.minimum = binding.minimum;
+    write.maximum = binding.maximum;
+    dispatch_param_value(binding.node_id, binding.param_id,
+                         std::clamp(value, 0.0, 1.0), write);
 }
 
 void AudioEngine::Impl::dispatch_midi_runtime_control(
@@ -224,6 +251,11 @@ void AudioEngine::Impl::apply_node_runtime_control(
     bool found = false;
     {
         std::lock_guard<std::mutex> lock(plugin_mutex);
+        // Worked out just before another document's graph went live.
+        if (origin == RuntimeControlOrigin::Midi &&
+            midi_control.bindings_retired()) {
+            return;
+        }
         if (active_graph) {
             const auto entry = active_graph->node_index.find(node_id);
             if (entry != active_graph->node_index.end() &&
@@ -295,6 +327,10 @@ void AudioEngine::Impl::apply_node_runtime_control(
                 }
             }
         }
+        // Queued before another graph can go live, and so ahead of the result
+        // of the apply that brings it. Afterwards the application would take it
+        // for a switch of the new graph's node.
+        if (found) emit_node_runtime_control(node_id, action, value, origin);
     }
 
     if (!found) {
@@ -322,8 +358,6 @@ void AudioEngine::Impl::apply_node_runtime_control(
             else (void)engine_detail::safe_call_async(manager, std::move(reset));
         }
     }
-
-    emit_node_runtime_control(node_id, action, value, origin);
 }
 
 void AudioEngine::Impl::service_runtime_control_resets() {

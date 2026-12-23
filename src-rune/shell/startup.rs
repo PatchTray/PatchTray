@@ -1,10 +1,10 @@
 //! Start-with-Windows registration.
 //!
 //! Older, Tauri-based versions use the same value name, so an entry counts as ours only when it
-//! starts this very executable. Nothing here runs on its own: call [`set_enabled`] only when the
-//! user changes the setting. At launch, read [`is_enabled`] and let it correct the saved
-//! preference, so a choice made in Task Manager wins. Both touch the registry and the disk; keep
-//! them off the UI thread.
+//! starts this very executable. Nothing here runs on its own: call [`set_enabled`] and
+//! [`take_over`] only when the user asks for it. At launch, read [`login`] and let it correct the
+//! saved preference, so a choice made in Task Manager wins. All of them touch the registry and the
+//! disk; keep them off the UI thread.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -22,21 +22,40 @@ const APPROVAL_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const APPROVED: [u8; 12] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-/// Whether Windows will start this copy of PatchTray at logon.
-pub fn is_enabled() -> io::Result<bool> {
-    enabled_in(&Registry, &std::env::current_exe()?)
+/// What Windows starts at logon under PatchTray's name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Login {
+    /// Nothing: there is no entry, its program is gone, or it is turned off in Windows.
+    #[default]
+    Nothing,
+    ThisCopy,
+    /// An older version, or this one from another folder.
+    OtherCopy,
+}
+
+/// Only reads.
+pub fn login() -> io::Result<Login> {
+    login_in(&Registry, &std::env::current_exe()?)
 }
 
 /// Registers or removes this executable. Enabling replaces an entry for another version, since
 /// only one can run, and lifts a block set in Task Manager, because the user just asked for it.
-/// Disabling leaves an entry for another version alone.
-pub fn set_enabled(enabled: bool) -> io::Result<()> {
+/// Disabling leaves an entry for another version alone. Returns what Windows starts from now on.
+pub fn set_enabled(enabled: bool) -> io::Result<Login> {
     let exe = std::env::current_exe()?;
     if enabled {
-        enable_in(&Registry, &exe)
+        enable_in(&Registry, &exe)?;
     } else {
-        disable_in(&Registry, &exe)
+        disable_in(&Registry, &exe)?;
     }
+    login_in(&Registry, &exe)
+}
+
+/// Points the entry of another copy at this one. It has to start that copy at this moment: one
+/// that was removed or turned off since it was offered stays that way. Returns what Windows
+/// starts from now on.
+pub fn take_over() -> io::Result<Login> {
+    take_over_in(&Registry, &std::env::current_exe()?)
 }
 
 trait Store {
@@ -47,8 +66,24 @@ trait Store {
     fn approve(&self) -> io::Result<()>;
 }
 
-fn enabled_in(store: &impl Store, exe: &Path) -> io::Result<bool> {
-    Ok(registered_in(store, exe)? && !blocked(store.approval()?.as_deref()))
+fn login_in(store: &impl Store, exe: &Path) -> io::Result<Login> {
+    let Some(program) = store.command()?.and_then(|command| program(&command)) else {
+        return Ok(Login::Nothing);
+    };
+    Ok(if blocked(store.approval()?.as_deref()) {
+        Login::Nothing
+    } else if same_file(&program, exe) {
+        Login::ThisCopy
+    } else {
+        Login::OtherCopy
+    })
+}
+
+fn take_over_in(store: &impl Store, exe: &Path) -> io::Result<Login> {
+    if login_in(store, exe)? == Login::OtherCopy {
+        store.write_command(&command_for(exe))?;
+    }
+    login_in(store, exe)
 }
 
 fn enable_in(store: &impl Store, exe: &Path) -> io::Result<()> {
@@ -255,6 +290,70 @@ mod tests {
             command: RefCell::new(Some(command.into())),
             ..Fake::default()
         }
+    }
+
+    fn enabled_in(store: &impl Store, exe: &Path) -> io::Result<bool> {
+        Ok(login_in(store, exe)? == Login::ThisCopy)
+    }
+
+    #[test]
+    fn an_older_versions_entry_is_reported_but_only_moved_on_request() {
+        let at = installed();
+        for entry in [unquoted(&at.legacy), command_for(&at.legacy)] {
+            let store = holding(entry.clone());
+            // Both versions stay installed. Every login finds the same entry.
+            for _ in 0..2 {
+                assert_eq!(login_in(&store, &at.exe).unwrap(), Login::OtherCopy);
+                assert_eq!(login_in(&store, &at.legacy).unwrap(), Login::ThisCopy);
+                assert_eq!(store.command.borrow().as_ref(), Some(&entry));
+                assert!(store.approval.borrow().is_none());
+            }
+
+            assert_eq!(take_over_in(&store, &at.exe).unwrap(), Login::ThisCopy);
+            assert_eq!(store.command.borrow().as_ref(), Some(&command_for(&at.exe)));
+            assert!(store.approval.borrow().is_none(), "nothing to lift");
+            for _ in 0..2 {
+                assert_eq!(login_in(&store, &at.exe).unwrap(), Login::ThisCopy);
+            }
+
+            // The user turns startup on in the older version again.
+            store.write_command(&entry).unwrap();
+            assert_eq!(login_in(&store, &at.exe).unwrap(), Login::OtherCopy);
+        }
+    }
+
+    #[test]
+    fn taking_over_never_turns_on_what_windows_does_not_start() {
+        let at = installed();
+        let gone = at.dir.path().join(r"Gone App\patchtray.exe");
+        let entry = |exe: &Path, approval: Option<&[u8]>| Fake {
+            command: RefCell::new(Some(unquoted(exe))),
+            approval: RefCell::new(approval.map(<[u8]>::to_vec)),
+            // Lifting a block would fail, so this also proves nothing tries.
+            approval_locked: true,
+        };
+        for store in [
+            Fake::default(),
+            entry(&gone, None),
+            entry(&at.legacy, Some(&BLOCKED)),
+            entry(&at.exe, Some(&BLOCKED)),
+        ] {
+            let state = || {
+                (
+                    store.command.borrow().clone(),
+                    store.approval.borrow().clone(),
+                )
+            };
+            let before = state();
+            assert_eq!(login_in(&store, &at.exe).unwrap(), Login::Nothing);
+            assert_eq!(take_over_in(&store, &at.exe).unwrap(), Login::Nothing);
+            assert_eq!(state(), before);
+        }
+        // An entry the user approved in Windows is not blocked.
+        let store = entry(&at.legacy, Some(&APPROVED));
+        assert_eq!(login_in(&store, &at.exe).unwrap(), Login::OtherCopy);
+        assert_eq!(take_over_in(&store, &at.exe).unwrap(), Login::ThisCopy);
+        assert_eq!(store.approval.borrow().as_deref(), Some(&APPROVED[..]));
     }
 
     #[test]

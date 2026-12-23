@@ -119,10 +119,18 @@ pub struct Session {
     pub running: bool,
     pub pending: bool,
     pub changed: bool,
+    /// The engine has the plug-ins of the document on the board.
     pub hosted: bool,
+    /// They have, or may have, newer settings than the board. Once `hosted` has
+    /// ended, those can no longer be read. See `State::plugin_edited`.
+    pub unread: bool,
     pub replacing: bool,
     pub capturing: bool,
     pub committed: Option<Graph>,
+    /// Patches that are not live, but whose plug-ins the engine can still have:
+    /// the last live one after a stop, and one whose apply was interrupted.
+    /// Controllers still switch those plug-ins. Read it through `loaded`.
+    parked: Vec<Graph>,
     pub rate: u32,
     pub buffer: u32,
     pub latency: Option<f64>,
@@ -134,6 +142,9 @@ pub struct Session {
     switch_after_stop: Option<StartRequest>,
     stop_deadline: Option<Instant>,
     queued: Option<saved::SavedStart>,
+    /// A report of the device that has to wait. During an apply, it is the
+    /// latest one, of any status, for when the result is known. Otherwise it is
+    /// one of the live route whose warning has not been shown yet.
     pub pending_state: Option<Value>,
     pub deferred_edit: bool,
     pub restore_level: Option<(f64, f64)>,
@@ -161,6 +172,39 @@ impl Session {
     /// the engine reserved until an actual Stopped event, but allow retry.
     pub fn stop_unconfirmed(&self) -> bool {
         self.status == Status::Stopping && self.stop_deadline.is_none()
+    }
+
+    /// The patches that the engine's plug-ins can be from, the live one first.
+    fn loaded(&self) -> impl Iterator<Item = &Graph> {
+        self.committed.iter().chain(&self.parked)
+    }
+    fn loaded_mut(&mut self) -> impl Iterator<Item = &mut Graph> {
+        self.committed.iter_mut().chain(&mut self.parked)
+    }
+    /// Nothing is live any more, but the engine keeps the plug-ins.
+    fn end_live(&mut self) {
+        if let Some(live) = self.committed.take() {
+            self.park(live);
+        }
+    }
+    /// The apply of `graph` returned after a stop. If it was `applied`, nothing
+    /// older is left in the engine. Otherwise the engine may still have taken
+    /// it just before the stop, which its result does not tell.
+    fn park_interrupted(&mut self, graph: Graph, applied: bool) {
+        if applied {
+            self.parked.clear();
+        }
+        self.park(graph);
+    }
+    /// The engine can have the plug-ins of `graph`, which is not live. Only kept
+    /// if it adds one, so `removals` can limit how many there are.
+    fn park(&mut self, graph: Graph) {
+        let unknown = |id: &str| self.parked.iter().all(|g| g.node(id).is_none());
+        let mut nodes = graph.nodes.iter();
+        let adds = nodes.any(|n| n.kind == Kind::Plugin && unknown(&n.id));
+        if self.hosted && adds {
+            self.parked.push(graph.outline());
+        }
     }
 
     pub fn total_latency(&self) -> Option<f64> {
@@ -193,6 +237,16 @@ pub struct HeldSave {
     pub switch_held: bool,
 }
 
+/// What was ready to replace the document when that had to offer a save first.
+/// The answer continues it.
+pub enum Staged {
+    /// A preset that has been read.
+    Loaded(String, Graph),
+    /// Channels that were reviewed for a preset, and whether the start at a low
+    /// level was confirmed as well.
+    Route(Box<StartRequest>, bool),
+}
+
 #[derive(Default)]
 pub struct Files {
     pub choosing_folder: bool,
@@ -203,6 +257,8 @@ pub struct Files {
     pub failed_load: Option<String>,
     pub open_stopped: Option<String>,
     pub changing_startup: bool,
+    /// What Windows starts when the user signs in, as far as we last saw.
+    pub login: shell::startup::Login,
     pub presets: Vec<String>,
     pub current: Option<String>,
     pub target: String,
@@ -225,9 +281,11 @@ pub struct Files {
     pub leaving: u64,
     /// The document and plug-in revision the user agreed to discard.
     pub discarded: Option<(u64, u64)>,
-    /// A replacement that was confirmed before it had to offer a save, and
-    /// whether the start at a low level was confirmed as well.
-    pub staged: Option<(StartRequest, bool)>,
+    /// Belongs to the save prompt that is open, or to the save chosen there.
+    pub staged: Option<Staged>,
+    /// Set only while a replacement goes on right after its plug-ins were asked
+    /// for their settings, whether they answered or not.
+    plugins_read: bool,
 }
 
 #[derive(Default)]
@@ -242,6 +300,10 @@ pub struct Controllers {
 
 pub struct State {
     pub(crate) opening: Option<startup::Opening>,
+    /// What the tray asked for last while `opening`: to start audio, or to stop it.
+    pub(crate) early_audio: Option<bool>,
+    /// The check whose result answers `--quit`, as counted by `Files::leaving`.
+    pub(crate) quit_check: Option<u64>,
     pub frame: Option<crate::placement::Frame>,
     pub host: Option<Host>,
     pub handle: Option<AppHandle<Self>>,
@@ -269,8 +331,13 @@ pub struct State {
     pub after_discard: Option<String>,
     pub sidebar: bool,
     pub inspector: bool,
-    /// The destination list replaces the source control in compact layouts.
+    pub(crate) first_press: Option<ui::FirstPress>,
+    /// Where the next poll puts focus. The destination list replaces the source
+    /// control in compact layouts, and an edit on the board can take the focused
+    /// control away or select something else.
     pub(crate) focus_route: Option<String>,
+    /// When and where the pointer last pressed Disconnect in the cable list.
+    pub(crate) unpatched: Option<(f64, f32, f32)>,
     pub params: Parameters,
     pub pages: crate::pages::Pages,
     pub param_page: usize,
@@ -307,6 +374,8 @@ impl Default for State {
         Self {
             frame: None,
             opening: None,
+            early_audio: None,
+            quit_check: None,
             host: None,
             handle: None,
             shell: None,
@@ -333,7 +402,9 @@ impl Default for State {
             after_discard: None,
             sidebar: true,
             inspector: false,
+            first_press: None,
             focus_route: None,
+            unpatched: None,
             params: Parameters::default(),
             pages: Default::default(),
             param_page: 0,
@@ -490,6 +561,9 @@ impl State {
             self.clear_notice();
         }
         if self.dialog != Dialog::None && self.dialog != dialog {
+            if self.dialog == Dialog::Discard {
+                self.forget_replacement();
+            }
             self.dismiss();
         }
         self.dialog = dialog;
@@ -611,43 +685,106 @@ impl State {
             if let Some(sh) = &self.shell {
                 sh.close();
             }
-        } else if self.files.pending {
-            self.fail("A preset operation is in progress. Finish it before quitting.");
-        } else if self.editor.dirty || self.busy() {
-            // Closing again while plug-ins are being read asks immediately.
-            self.supersede_check();
-            self.open(Dialog::Quit);
+        } else if self.files.pending || self.editor.dirty || self.busy() {
+            self.hold_quit();
         } else {
             self.check_edits(Self::finish_quit);
         }
     }
+    /// Says why PatchTray cannot quit yet, or asks about unsaved changes.
+    fn hold_quit(&mut self) {
+        if self.files.pending {
+            self.fail("A preset operation is in progress. Finish it before quitting.");
+            return;
+        }
+        // Closing again while plug-ins are being read asks immediately.
+        self.supersede_check();
+        // A question that is still open keeps its explanation.
+        if self.dialog != Dialog::Quit {
+            self.open(Dialog::Quit);
+        }
+    }
     fn shell_request(&mut self, request: ShellRequest, _: &mut Tx) {
         match request {
+            // Until the profile has loaded, the device and the patch are only defaults.
+            ShellRequest::StopAudio if self.opening.is_some() => self.early_audio = Some(false),
+            ShellRequest::StartAudio if self.opening.is_some() => self.early_audio = Some(true),
             ShellRequest::StopAudio => self.stop(),
-            ShellRequest::StartAudio => {
-                if self.session.status == Status::Stopped
-                    && !self.busy()
-                    && !self.waiting_to_start()
-                    && self.dialog == Dialog::None
-                {
-                    self.toggle_audio();
-                }
-                if self.dialog != Dialog::None || self.error {
-                    if let Some(sh) = &self.shell {
-                        sh.show();
-                    }
-                }
-            }
+            ShellRequest::StartAudio => self.start_from_tray(),
             ShellRequest::Exit => {
                 self.close_window(true);
-                if self.dialog != Dialog::None || self.error {
-                    if let Some(sh) = &self.shell {
-                        sh.show();
-                    }
-                }
+                self.reveal_answer();
             }
+            ShellRequest::QuitSignal => self.quit_for_signal(),
             ShellRequest::OpenSettings => self.open(Dialog::Preferences),
         }
+    }
+    /// Shows the window if a request from outside led to a question or a problem.
+    fn reveal_answer(&self) {
+        if self.dialog != Dialog::None || self.error {
+            if let Some(sh) = &self.shell {
+                sh.show();
+            }
+        }
+    }
+    fn start_from_tray(&mut self) {
+        if self.session.status == Status::Stopped
+            && !self.busy()
+            && !self.waiting_to_start()
+            && self.dialog == Dialog::None
+        {
+            self.toggle_audio();
+        }
+        self.reveal_answer();
+    }
+    /// Does what the tray asked for before the profile had loaded. Call it once an automatic
+    /// start has been queued, so that a request to start joins it and a request to stop cancels it.
+    fn answer_early_audio(&mut self) {
+        match self.early_audio.take() {
+            // Whoever asked could not know yet that a preset is missing or that the last session
+            // was interrupted. They have to see that first.
+            Some(true) if self.error => self.reveal_answer(),
+            Some(true) => self.start_from_tray(),
+            Some(false) if self.waiting_to_start() => {
+                self.session.queued = None;
+                self.notice("Audio start cancelled.");
+            }
+            _ => {}
+        }
+    }
+
+    /// `--quit`, which setup and the uninstallers of older versions send. They have said that audio
+    /// will stop, so only work that would be lost holds it up. It can come at any time, and again
+    /// after the user has cancelled.
+    fn quit_for_signal(&mut self) {
+        if self.session.capturing && self.quit_check == Some(self.files.leaving) {
+            // The plug-ins are still being read for the last signal. That ends within seconds.
+            return;
+        }
+        // Before its first start, a patch has no plug-ins that anyone could have edited.
+        if self.files.pending || self.editor.dirty || (self.session.hosted && self.busy()) {
+            self.hold_quit();
+            self.reveal_answer();
+            return;
+        }
+        self.check_edits(Self::finish_quit_signal);
+        self.quit_check = self.session.capturing.then_some(self.files.leaving);
+    }
+    fn finish_quit_signal(&mut self, check: unsaved::Check) {
+        let settled = !self.files.pending && !(self.session.hosted && self.busy());
+        match check {
+            unsaved::Check::Saved if settled => {
+                if let Some(sh) = &self.shell {
+                    sh.exit_for_signal();
+                }
+                return;
+            }
+            unsaved::Check::Unsaved(problem) if !self.files.pending => {
+                self.offer_save(Dialog::Quit, problem);
+            }
+            _ => self.hold_quit(),
+        }
+        self.reveal_answer();
     }
 }
 

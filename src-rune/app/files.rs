@@ -77,16 +77,7 @@ impl State {
         self.files.changing_startup = true;
         runtime::pool().spawn_blocking(move || {
             let result = shell::startup::set_enabled(enabled);
-            handle.update(move |s, _| {
-                s.files.changing_startup = false;
-                match result {
-                    Ok(()) => {
-                        s.settings.preferences.start_with_windows = enabled;
-                        s.persist();
-                    }
-                    Err(e) => s.fail(format!("Windows could not change the startup entry. {e}")),
-                }
-            });
+            handle.update(move |s, _| s.login_checked(result));
         });
     }
     pub fn scan(&mut self) {
@@ -276,6 +267,7 @@ impl State {
     pub(super) fn install_document(&mut self, graph: Graph, name: Option<String>) {
         self.cancel_learn();
         self.session.reviewed_layout = false;
+        let late = std::mem::take(&mut self.editor.late);
         self.editor.load(graph);
         self.inspector = false;
         self.session.failed_plugin = None;
@@ -288,7 +280,17 @@ impl State {
         self.param_page = 0;
         self.sync_graph();
         self.session.hosted = false;
+        self.session.unread = false;
         self.session.committed = None;
+        self.session.parked.clear();
+        if self.session.status == Status::Stopped {
+            self.retire_mappings();
+        } else {
+            // An apply has loaded this document, and its mappings run already.
+            self.editor.late = late;
+            let mut applied = self.editor.graph.clone();
+            self.settle_switches(&mut applied);
+        }
         if name.is_some() {
             self.set_active(name);
         } else {
@@ -326,6 +328,16 @@ impl State {
                         return;
                     }
                 }
+                if self.must_read_first() {
+                    self.close_windows_first(move |s, edited| {
+                        if edited {
+                            s.offer_loaded(graph, name, None);
+                        } else {
+                            s.switch_document(graph, name);
+                        }
+                    });
+                    return;
+                }
                 self.apply_document(device, caps, graph, name);
             }
         } else {
@@ -341,18 +353,20 @@ impl State {
     /// read here, once the next one is known to load, so that nothing slow is
     /// left between the check and the switch.
     pub(super) fn replace_with(&mut self, graph: Graph, name: Option<String>, edits: Edits) {
-        let discard = edits == Edits::Discard || self.discard_agreed();
+        // Reading a preset takes time. `Edits::Discard` alone says nothing about
+        // what was edited since, so only the revisions can answer that here.
         // switch_document explains why a session in transition has to stop.
-        if discard || self.busy() || self.session.status == Status::Lost {
+        if self.discard_agreed() || self.busy() || self.session.status == Status::Lost {
             self.switch_document(graph, name);
         } else if self.editor.dirty {
-            self.offer_replace(name, None, None);
+            self.offer_loaded(graph, name, None);
         } else if edits == Edits::Saved {
             self.switch_document(graph, name);
         } else {
+            self.close_plugin_windows();
             self.check_edits(move |s, check| match check {
                 Check::Saved => s.switch_document(graph, name),
-                Check::Unsaved(problem) => s.offer_replace(name, None, problem),
+                Check::Unsaved(problem) => s.offer_loaded(graph, name, problem),
                 Check::Stale => {
                     s.notice("The patch changed before it could be replaced. Try again.");
                 }
@@ -372,9 +386,15 @@ impl State {
             self.leave_document(name, Edits::Protect);
         }
     }
-    /// Replaces the document without asking about unsaved changes.
+    /// Replaces the document without asking about the unsaved changes it has
+    /// now. Any that are made before the next one is ready are asked about.
     pub fn replace_document(&mut self, name: Option<String>) {
+        if self.dialog != Dialog::Discard {
+            // Left over from a save that failed before it could go on.
+            self.files.staged = None;
+        }
         self.files.discarded = Some((self.editor.revision, self.editor.plugin_revision));
+        self.close_plugin_windows();
         self.leave_document(name, Edits::Discard);
     }
     fn leave_document(&mut self, name: Option<String>, edits: Edits) {
@@ -420,6 +440,8 @@ impl State {
             };
             let result = read();
             handle.update(move |s, _| {
+                // An edit that was reported meanwhile has to count below.
+                s.drain_engine_events();
                 s.files.pending = false;
                 if rev != s.editor.revision {
                     s.fail("The patch changed while loading. Select the preset again.");
@@ -448,6 +470,8 @@ impl State {
         } else {
             AfterSave::Switch(self.after_discard.take())
         };
+        // This takes back an earlier choice to discard.
+        self.files.discarded = None;
         self.dismiss();
         self.files.after_save = Some(intent);
         self.save();
@@ -503,12 +527,8 @@ impl State {
             self.fail(e);
             return;
         }
-        if with_capture && self.plugins_unreadable() {
-            self.offer_partial_save(
-                name,
-                overwrite,
-                "The plug-ins cannot be read until audio has stopped.",
-            );
+        if let Some(reason) = self.plugins_unreadable().filter(|_| with_capture) {
+            self.offer_partial_save(name, overwrite, reason);
             return;
         }
         let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
@@ -516,6 +536,10 @@ impl State {
             return;
         };
         self.files.after_save = intent;
+        if with_capture && matches!(self.files.after_save, Some(AfterSave::Switch(_))) {
+            // The save then has the last edit that was made in one of them.
+            self.close_plugin_windows();
+        }
         let state = host.state.clone();
         let license = host.license.clone();
         let mut graph = self.editor.graph.clone();
@@ -549,6 +573,7 @@ impl State {
         runtime::pool().spawn_blocking(move||{
             let mut failed_capture=false;
             let mut conflict=None;
+            let mut captured=None;
             let result=(||->Result<(),String>{
                 let pro=state::has_pro_license(&license);
                 if !preset_policy::can_save(&storage::list(&state.presets_dir)?,&active,&name,pro) {
@@ -560,15 +585,22 @@ impl State {
                         failed_capture=true;
                         return Err(e);
                     }
+                    captured=Some(graph.clone());
                 }
                 library::voice::for_save(&mut graph);
                 conflict=conflict::store(&state.presets_dir,&name,&graph,&known,overwrite)?;
                 Ok(())
             })();
             let result=result.map(|()|graph);
-            handle.update(move|s,_|match conflict {
-                Some(conflict)=>s.hold_save(write,conflict),
-                None=>s.finish_write(write,failed_capture,result),
+            handle.update(move|s,_|{
+                // They are known now, even if the file was not written.
+                if let Some(live)=captured {
+                    s.keep_settings(&live,write.plugin_revision);
+                }
+                match conflict {
+                    Some(conflict)=>s.hold_save(write,conflict),
+                    None=>s.finish_write(write,failed_capture,result),
+                }
             });
         });
     }

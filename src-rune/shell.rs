@@ -8,8 +8,10 @@
 //! One copy runs per Windows session. A later launch brings its window to the front and exits, or
 //! waits to take over if that copy is closing: two copies would overwrite each other's settings.
 //!
-//! Older, Tauri-based versions share this one's settings and presets, so the two must not run
-//! together: [`launch`] waits for the user to exit the older one, and never closes it itself.
+//! Older, Tauri-based versions (0.5.x) share this one's presets, license and start-with-Windows
+//! entry, so the two must not run together, although this one keeps its own settings, in
+//! `settings.rune.json`. [`launch`] waits for the user to exit the older one, and never closes it
+//! itself.
 //! An older version started later cannot be stopped from here. Holding its mutex would only make
 //! it skip its own single-instance check, and answering in its place would mean posing as its
 //! window. The user is told instead.
@@ -44,14 +46,15 @@ const UNREACHABLE: &str = "PatchTray seems to be running already, but Windows do
 const LEGACY_MUTEX: &str = "io.patchtray.desktop-sim";
 const LEGACY_POLL: Duration = Duration::from_secs(3);
 const LEGACY_RUNNING: &str = "An older version of PatchTray is already running. Both versions use \
-    the same settings and presets, so only one can be open at a time.\n\n\
+    the same presets, license and start-with-Windows entry, so only one can be open at a time.\n\n\
     To use this version:\n\
     1. Save any preset changes in the older version.\n\
     2. Right-click its icon in the notification area and choose exit. Closing its window may only \
     hide it.\n\
     3. Choose Retry.";
 const LEGACY_STARTED: &str = "An older version of PatchTray was opened while this one is running. \
-    Both use the same settings and presets and can overwrite each other's changes.\n\n\
+    Both use the same presets, license and start-with-Windows entry, and can overwrite each \
+    other's changes.\n\n\
     Exit one of them from its icon in the notification area. This version's icon menu has \
     \"start audio\" and \"stop audio\"; the older one's does not.";
 
@@ -101,6 +104,8 @@ impl Instance {
 pub fn launch() -> Launch {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if has_flag(&args, QUIT_ARG) {
+        // The running copy may have to ask about unsaved changes.
+        allow_foreground();
         return Launch::Exit(match native::signal(QUIT_EVENT) {
             // Nothing running is what the caller wanted.
             Ok(_) => 0,
@@ -192,12 +197,15 @@ fn has_flag(args: &[OsString], flag: &str) -> bool {
     args.iter().any(|arg| arg == flag)
 }
 
-/// Something the tray asks of the app's state.
+/// Something the tray or `--quit` asks of the app's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellRequest {
     StopAudio,
     StartAudio,
     Exit,
+    /// `--quit`: an installer waits for PatchTray to end. Answer with
+    /// [`ShellHandle::exit_for_signal`], or keep running until it asks again.
+    QuitSignal,
     /// The window is already on its way to the front.
     OpenSettings,
 }
@@ -224,19 +232,22 @@ impl Shell {
             .claim
             .map(|claim| (claim.show, claim.closing))
             .unzip();
+        let quit = instance.quit.map(|quit| &*Box::leak(Box::new(quit)));
         let inner = Arc::new(Inner::new(
             Box::new(port),
             closing,
+            quit,
             close_to_tray,
             RETRY_FIRST,
         ));
         let mut watcher = None;
         if !instance.headless {
             inner.add_tray_icon(instance.start_hidden);
-            let (quitting, showing) = (inner.clone(), inner.clone());
+            let (asking, ending, showing) = (inner.clone(), inner.clone(), inner.clone());
             let watch = native::Watch {
-                quit: instance.quit,
-                on_quit: Arc::new(move || quitting.exit()),
+                quit,
+                on_quit: Box::new(move || asking.ask_to_quit()),
+                on_session_end: Arc::new(move || ending.exit()),
                 show,
                 on_show: Box::new(move || showing.show()),
                 rival: native::Rival::new(LEGACY_MUTEX),
@@ -292,6 +303,12 @@ impl ShellHandle {
     /// Quits PatchTray, through the app's normal teardown.
     pub fn exit(&self) {
         self.0.exit();
+    }
+
+    /// The same, as the answer to [`ShellRequest::QuitSignal`]. Copies that are started before
+    /// this one is gone then quit too, instead of taking over and holding up the installer.
+    pub fn exit_for_signal(&self) {
+        self.0.exit_for_signal();
     }
 
     /// Closes the window the way the user prefers: to the tray, or by quitting. Call it after any
@@ -395,6 +412,8 @@ struct Inner {
     app: Box<dyn AppPort>,
     /// [`native::Claim::closing`].
     closing: Option<&'static native::Event>,
+    /// [`native::Watch::quit`].
+    quit: Option<&'static native::Event>,
     /// Dropping the icon joins its thread, whose callback takes this lock: take the icon out and
     /// release the lock first.
     icon: Mutex<Option<Box<dyn Icon>>>,
@@ -411,12 +430,14 @@ impl Inner {
     fn new(
         app: Box<dyn AppPort>,
         closing: Option<&'static native::Event>,
+        quit: Option<&'static native::Event>,
         close_to_tray: bool,
         retry_first: Duration,
     ) -> Self {
         Self {
             app,
             closing,
+            quit,
             icon: Mutex::new(None),
             retry: Mutex::default(),
             retry_stopped: Condvar::new(),
@@ -457,6 +478,27 @@ impl Inner {
 
     fn exit(&self) {
         if self.stop_serving() {
+            self.app.quit();
+        }
+    }
+
+    /// `--quit` arrived. Only the app knows whether anything would be lost. Returns false if it is
+    /// closing already.
+    fn ask_to_quit(&self) -> bool {
+        let serving = !self.exiting.load(SeqCst);
+        if serving {
+            self.app.request(ShellRequest::QuitSignal);
+        }
+        serving
+    }
+
+    fn exit_for_signal(&self) {
+        let first = self.stop_serving();
+        // Only now: the watcher took the signal for this copy back, and must find it closing.
+        if let Some(quit) = self.quit {
+            quit.set();
+        }
+        if first {
             self.app.quit();
         }
     }
@@ -611,14 +653,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A shell without a tray icon, a window or anything that another process could see.
 #[cfg(test)]
-mod tests {
+pub mod fixture {
     use super::*;
-    use std::sync::atomic::AtomicU32;
-    use std::time::Instant;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Call {
+    pub enum Call {
         Open,
         ShowBehind,
         Hide,
@@ -627,16 +668,21 @@ mod tests {
         Request(ShellRequest),
     }
 
+    /// Records what would have been asked of Rune.
     #[derive(Default)]
-    struct FakeApp {
+    pub struct FakeApp {
         calls: Mutex<Vec<Call>>,
-        visible: AtomicBool,
-        minimized: AtomicBool,
+        pub visible: AtomicBool,
+        pub minimized: AtomicBool,
     }
 
     impl FakeApp {
         fn push(&self, call: Call) {
             lock(&self.calls).push(call);
+        }
+        /// The calls since the last time.
+        pub fn calls(&self) -> Vec<Call> {
+            std::mem::take(&mut lock(&self.calls))
         }
     }
 
@@ -666,6 +712,31 @@ mod tests {
             self.push(Call::Request(request));
         }
     }
+
+    pub(super) fn inner(app: &Arc<FakeApp>, close_to_tray: bool) -> Inner {
+        let event = || Some(&*Box::leak(Box::new(native::Event::new().unwrap())));
+        Inner::new(
+            Box::new(app.clone()),
+            event(),
+            event(),
+            close_to_tray,
+            Duration::from_millis(1),
+        )
+    }
+
+    /// For tests of the app. The window is hidden in the tray.
+    pub fn hidden() -> (ShellHandle, Arc<FakeApp>) {
+        let app = Arc::new(FakeApp::default());
+        (ShellHandle(Arc::new(inner(&app, true))), app)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixture::{Call, FakeApp};
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use std::time::Instant;
 
     /// Accepted by "Windows" once `refusals` retries have been used up.
     #[derive(Default)]
@@ -699,12 +770,7 @@ mod tests {
         app.visible.store(true, SeqCst);
         let icon = Arc::new(FakeIcon::default());
         icon.refusals.store(refusals, SeqCst);
-        let inner = Arc::new(Inner::new(
-            Box::new(app.clone()),
-            Some(Box::leak(Box::new(native::Event::new().unwrap()))),
-            close_to_tray,
-            Duration::from_millis(1),
-        ));
+        let inner = Arc::new(super::fixture::inner(&app, close_to_tray));
         Fixture { inner, app, icon }
     }
 
@@ -714,7 +780,7 @@ mod tests {
             self
         }
         fn calls(&self) -> Vec<Call> {
-            std::mem::take(&mut lock(&self.app.calls))
+            self.app.calls()
         }
         fn pick(&self, id: &str) {
             self.inner.on_tray_event(TrayEvent::Menu(id.into()));
@@ -805,6 +871,40 @@ mod tests {
         assert!(closing(&shell));
         shell.inner.show();
         shell.inner.exit();
+        assert_eq!(shell.calls(), []);
+    }
+
+    #[test]
+    fn a_quit_signal_asks_the_app_every_time_until_it_exits() {
+        let shell = fixture(true, 0).with_icon();
+        let quit = shell.inner.quit.unwrap();
+        let ask = Call::Request(ShellRequest::QuitSignal);
+        for _ in 0..2 {
+            assert!(shell.inner.ask_to_quit());
+            assert_eq!(shell.calls(), [ask]);
+        }
+        // Not answered, or refused: it still serves launches.
+        assert!(!shell.inner.closing.unwrap().is_set() && !quit.is_set());
+        shell.inner.show();
+        assert_eq!(shell.calls(), [Call::Open]);
+
+        ShellHandle(shell.inner.clone()).exit_for_signal();
+        assert!(shell.inner.closing.unwrap().is_set() && quit.is_set());
+        assert!(!shell.inner.ask_to_quit());
+        shell.inner.exit_for_signal();
+        assert_eq!(shell.calls(), [Call::Quit]);
+    }
+
+    #[test]
+    fn only_a_quit_signal_turns_waiting_launches_away() {
+        // Also the end of the session, which never asks the app.
+        let shell = fixture(true, 0);
+        shell.inner.exit();
+        assert!(!shell.inner.quit.unwrap().is_set());
+        assert_eq!(shell.calls(), [Call::Quit]);
+        // The answer can come after the user has quit from the tray.
+        shell.inner.exit_for_signal();
+        assert!(shell.inner.quit.unwrap().is_set());
         assert_eq!(shell.calls(), []);
     }
 

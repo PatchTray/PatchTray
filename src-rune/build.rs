@@ -12,6 +12,17 @@ fn stage_voice(out: &Path) {
     const FILE: &str = "PatchTray Voice.vst3";
     let module =
         fs::read(out.join("effects").join(FILE)).expect("CMake did not install PatchTray Voice");
+    println!(
+        "cargo:rustc-env=PATCHTRAY_VOICE_SHA256={:x}",
+        Sha256::digest(&module)
+    );
+    // Each feature set links its own copy with other bytes, and cargo test runs
+    // this script without rebuilding PatchTray.exe. Inspection and session builds
+    // must not replace the effect that belongs to a normal EXE in this profile.
+    // They load the one in OUT_DIR, see companion() in library/voice.rs.
+    if cfg!(feature = "inspection") {
+        return;
+    }
     let profile = out
         .ancestors()
         .find(|p| p.ends_with("build"))
@@ -26,10 +37,6 @@ fn stage_voice(out: &Path) {
             .expect("close the development build before updating PatchTray Voice");
     }
     println!("cargo:rerun-if-changed={}", destination.display());
-    println!(
-        "cargo:rustc-env=PATCHTRAY_VOICE_SHA256={:x}",
-        Sha256::digest(&module)
-    );
 }
 
 fn main() {

@@ -6,6 +6,7 @@ use crate::{
     graph::{Node, EXPANSION, MIN_KNOB_ZOOM, NODE_HEIGHT as NH, NODE_WIDTH as NW, PLUGIN_HEIGHT},
 };
 use rune::{memo, Align, Drag, Phase};
+use std::time::{Duration, SystemTime};
 
 /// Cards at or below this zoom are too small to hold usable jacks.
 const JACK_ZOOM: f32 = 0.35;
@@ -96,11 +97,18 @@ fn cable(shape: Shape, x1: f32, y1: f32, x2: f32, y2: f32, ink: Color, stroke: f
         .stroke_path(&curve, stroke + 3., LineCap::Round, BG)
         .stroke_path(&curve, stroke, LineCap::Round, ink)
 }
+/// Opening the inspector can shrink a fitted patch until its cables lose their
+/// handles. Focus would be on a card, where Delete removes that card.
+fn handle_gone(s: &mut State, tx: &mut Tx) {
+    if s.editor.cable.is_some() && s.editor.resolved().zoom < State::WIRE_ZOOM {
+        s.focus_selected(tx);
+    }
+}
 fn wires(s: &State, w: f32, h: f32, c: Camera) -> (El, Vec<El>) {
     let mut shape = Shape::new();
     let mut handles = vec![];
     let graph = &s.editor.graph;
-    for (index, link) in graph.connections.iter().enumerate() {
+    for link in &graph.connections {
         let (Some(a), Some(b)) = (graph.node(&link.source), graph.node(&link.target)) else {
             continue;
         };
@@ -130,7 +138,7 @@ fn wires(s: &State, w: f32, h: f32, c: Camera) -> (El, Vec<El>) {
             ink,
             if selected || STRONG.get() { 3. } else { 2. },
         );
-        if c.zoom >= 0.48 {
+        if c.zoom >= State::WIRE_ZOOM {
             let a_id = a.id.clone();
             let b_id = b.id.clone();
             let edge = (a.id.clone(), b.id.clone());
@@ -144,7 +152,7 @@ fn wires(s: &State, w: f32, h: f32, c: Camera) -> (El, Vec<El>) {
             );
             handles.push(
                 menu::cable(
-                    control(format!("wire-{index}"), name, move |s| {
+                    control(State::cable_key(&a.id, &b.id), name, move |s| {
                         s.select_wire(&a_id, &b_id)
                     }),
                     link,
@@ -152,6 +160,7 @@ fn wires(s: &State, w: f32, h: f32, c: Camera) -> (El, Vec<El>) {
                 .on_payload_drop_as(move |s: &mut State, p: &crate::library::Plugin, _, _| {
                     s.drop_effect(p, None, Some(edge.clone()));
                 })
+                .on_unmount(handle_gone)
                 .absolute(x, y)
                 .px(0.)
                 .size(28., 28.)
@@ -305,6 +314,131 @@ fn footer(s: &State, n: &Node, z: f32) -> El {
         ),
     )
 }
+/// The latest click on a card, which may be the first half of a double-click.
+pub(crate) struct FirstPress {
+    id: String,
+    /// The pointer and the card's top left corner, in window points.
+    point: [f32; 2],
+    card: [f32; 2],
+    touch: bool,
+    /// When it ended. A later press on the same spot counts from its start.
+    at: SystemTime,
+    /// Whether that later press is still down.
+    held: bool,
+}
+impl FirstPress {
+    /// Keys and screen readers press a card too, but not at a point.
+    fn new(id: &str, tx: &Tx) -> Option<Self> {
+        let p = tx.press_point()?;
+        Some(Self {
+            id: id.to_owned(),
+            point: [p.window_x, p.window_y],
+            card: [p.window_x - p.x, p.window_y - p.y],
+            touch: tx.touch_tap(),
+            at: tx.wall_time(),
+            held: false,
+        })
+    }
+    /// Whether a click can still end at `now`. The clock may have been set back.
+    fn recent(&self, now: SystemTime, interval: f64) -> bool {
+        now.duration_since(self.at)
+            .is_ok_and(|t| t < Duration::from_secs_f64(interval))
+    }
+}
+/// What a double-click on a card does.
+fn open(s: &mut State, id: &str) {
+    if s.editor
+        .graph
+        .node(id)
+        .is_some_and(|n| n.kind == Kind::Plugin)
+    {
+        s.plugin_window(id, false);
+    }
+}
+fn drag_card(s: &mut State, id: &str, d: &mut Drag) {
+    match d.phase {
+        Phase::Down => d.data = 0.,
+        Phase::Move if d.data != 0. || d.dx.abs() + d.dy.abs() > 4. => {
+            if d.data == 0. {
+                s.editor.start_drag(id);
+                d.data = 1.;
+            }
+            s.editor.move_drag(d.dx, d.dy);
+        }
+        Phase::Up if d.data != 0. => s.editor.end_drag(d.cancelled()),
+        _ => {}
+    }
+}
+/// Selecting a card opens the inspector at once. That can move the card away
+/// from a resting pointer, or cover it. Rune pairs only presses on the same
+/// element, so the second click would act on whatever took the card's place.
+/// Until a double-click is no longer possible, that spot stays the card's: a
+/// click there is the second one, and a drag or a right-click is on the card.
+/// `origin` is the board's top left corner in the window and `w` its width.
+pub(super) fn second_press(s: &State, cx: &Cx<State>, origin: [f32; 2], w: f32) -> Option<El> {
+    let first = s.first_press.as_ref()?;
+    let n = s.editor.graph.node(&first.id)?;
+    // Rune cancels a drag when its element goes, so a held press keeps it.
+    if !first.held {
+        let interval = cx.double_click_interval();
+        let current = s.editor.current().is_some_and(|c| c.id == n.id);
+        if !current || !first.recent(cx.wall_time(), interval) {
+            return None;
+        }
+        let c = s.editor.resolved();
+        let raised = if expanded(s, n, c.zoom) {
+            EXPANSION
+        } else {
+            0.
+        };
+        let (x, y) = c.project(n.x, n.y - raised);
+        // A card that stayed in place gets the press itself.
+        if (origin[0] + x - first.card[0]).abs() < 1.
+            && (origin[1] + y - first.card[1]).abs() < 1.
+            && first.point[0] < origin[0] + w
+        {
+            return None;
+        }
+        cx.wake_at_wall_time(first.at + Duration::from_secs_f64(interval));
+    }
+    // Rune's own limits for the distance between two clicks or two taps. The
+    // second one may move as far again before its release.
+    let r = if first.touch { 40. } else { 4. };
+    let r = if first.held { r * 2. } else { r };
+    let [x, y] = first.point;
+    let (id, drag) = (n.id.clone(), n.id.clone());
+    let spot = el()
+        .key("second-press")
+        .absolute(x - r, y - r)
+        .size(r * 2., r * 2.)
+        .a11y_hidden()
+        .preserve_focus_on_press(true)
+        .wheel_passes_below()
+        .on_background_press(move |s: &mut State, tx: &mut Tx| {
+            // As in Rune, a press held for longer is not a click.
+            let (now, interval) = (tx.wall_time(), tx.double_click_interval());
+            let first = s.first_press.as_ref();
+            if first.is_some_and(|f| f.recent(now, interval)) {
+                open(s, &id);
+            }
+        })
+        .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+            drag_card(s, &drag, d);
+            if let Some(first) = &mut s.first_press {
+                if d.phase == Phase::Down {
+                    first.at = tx.wall_time();
+                }
+                first.held = d.phase != Phase::Up;
+            }
+        })
+        // As in Rune, a press anywhere else ends the pair.
+        .on_any_press(|s: &mut State, _, p, _| {
+            if p.x < 0. || p.y < 0. || p.x > p.w || p.y > p.h {
+                s.first_press = None;
+            }
+        });
+    Some(menu::node(spot, s, n))
+}
 fn node(s: &State, n: &Node, c: Camera, full: bool) -> El {
     let z = c.zoom;
     let (x, y) = c.project(n.x, if full { n.y - EXPANSION } else { n.y });
@@ -342,7 +476,7 @@ fn node(s: &State, n: &Node, c: Camera, full: bool) -> El {
     } else {
         String::new()
     };
-    let (id, drag, open) = (n.id.clone(), n.id.clone(), n.id.clone());
+    let (id, drag, opened) = (n.id.clone(), n.id.clone(), n.id.clone());
     // Live meter readings would cause UI Automation to rename a focused control
     // on every level update. The inspector provides numeric peak and RMS.
     let action = match s.editor.patching.as_deref() {
@@ -366,29 +500,11 @@ fn node(s: &State, n: &Node, c: Camera, full: bool) -> El {
         .clip_soft(0.)
         .padding(if selected { 2. } else { 1. })
         .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.first_press = FirstPress::new(&id, tx);
             s.select(&id, tx.mods().shift || tx.mods().ctrl)
         })
-        .on_double_press(move |s: &mut State| {
-            if s.editor
-                .graph
-                .node(&open)
-                .is_some_and(|n| n.kind == Kind::Plugin)
-            {
-                s.plugin_window(&open, false);
-            }
-        })
-        .on_drag(move |s: &mut State, d: &mut Drag, _| match d.phase {
-            Phase::Down => d.data = 0.,
-            Phase::Move if d.data != 0. || d.dx.abs() + d.dy.abs() > 4. => {
-                if d.data == 0. {
-                    s.editor.start_drag(&drag);
-                    d.data = 1.;
-                }
-                s.editor.move_drag(d.dx, d.dy);
-            }
-            Phase::Up if d.data != 0. => s.editor.end_drag(d.cancelled()),
-            _ => {}
-        });
+        .on_double_press(move |s: &mut State| open(s, &opened))
+        .on_drag(move |s: &mut State, d: &mut Drag, _| drag_card(s, &drag, d));
     if z < 0.73 {
         let title = label(&n.name)
             .font(TextStyle::new((19. * z).clamp(11., 15.), 600.))

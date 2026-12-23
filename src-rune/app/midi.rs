@@ -14,6 +14,13 @@ const EVENT_MIDI_INPUTS: u32 = 19;
 const EVENT_PARAM_METADATA: u32 = 24;
 const EVENT_CONTROL_ACTIVITY: u32 = 29;
 
+#[cfg(test)]
+thread_local! {
+    /// The mappings and switches for the engine, which tests run without.
+    pub(super) static SENT: std::cell::RefCell<Vec<Value>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 // Opening the panel and the dialog.
 impl State {
     /// Shows the MIDI panel in the sidebar.
@@ -265,12 +272,34 @@ impl State {
         }
     }
 
+    /// Does nothing until the engine has loaded this patch. The plug-ins it may
+    /// still have are another's, and can have the same IDs. The apply that loads
+    /// the patch sends its mappings, and `keep_new_mappings` any newer ones.
     fn send_mappings(&self, graph: &Graph) -> Result<(), String> {
+        if !self.session.hosted {
+            return Ok(());
+        }
+        let document = graph.to_json();
+        self.publish_midi_bindings(midi_control::bindings_from_graph(&document), document)
+    }
+
+    /// Ends the mappings of a patch that was replaced while audio is stopped.
+    /// The engine keeps its plug-ins, and would keep running these on them. In
+    /// an apply the engine ends them itself, when the next patch goes live: if
+    /// that fails, the patch and whatever its controllers switched remain.
+    pub(super) fn retire_mappings(&self) {
+        // Should this fail, they last until the next apply. `follow_switches`
+        // and `settle_switches` still keep them off the next patch's board.
+        let _ = self.publish_midi_bindings(Value::Array(Vec::new()), Value::Null);
+    }
+
+    /// The engine handles this in order with applies and switches.
+    fn publish_midi_bindings(&self, bindings: Value, document: Value) -> Result<(), String> {
+        #[cfg(test)]
+        SENT.with_borrow_mut(|sent| sent.push(bindings.clone()));
         let Some(host) = &self.host else {
             return Ok(());
         };
-        let document = graph.to_json();
-        let bindings = midi_control::bindings_from_graph(&document);
         midi_control::set_midi_control_bindings(bindings, document, &host.state).map(drop)
     }
 

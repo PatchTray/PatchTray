@@ -74,6 +74,86 @@ void AudioEngine::Impl::set_current_device_layout(DeviceIoLayout next) {
     audio_callback.set_device_layout(current_device_layout);
 }
 
+bool AudioEngine::Impl::needs_preparing(const HostedPlugin& plugin,
+                                        StreamFormat format) noexcept {
+    // Only a failure below leaves a hosted instance suspended. It is then not
+    // ready for the format it had before either.
+    if (plugin.instance->isSuspended()) {
+        return plugin.refused_sample_rate != format.sample_rate ||
+               plugin.refused_block_size != format.block_size;
+    }
+    return plugin.prepared_sample_rate.load(std::memory_order_acquire) !=
+               format.sample_rate ||
+           plugin.prepared_block_size.load(std::memory_order_acquire) !=
+               format.block_size;
+}
+
+void AudioEngine::Impl::prepare_plugin_locked(const PluginHandle& handle,
+                                              StreamFormat format) {
+    const auto [sample_rate, block_size] = format;
+    if (!needs_preparing(*handle, format)) return;
+
+    const auto mark_active_nodes = [&](bool failed) {
+        int marked = 0;
+        if (!active_graph) return marked;
+        for (std::size_t node = 0; node < active_graph->plugin_handles.size(); ++node) {
+            if (active_graph->plugin_handles[node] == handle) {
+                active_graph->nodes[node].failed.store(failed, std::memory_order_release);
+                ++marked;
+            }
+        }
+        return marked;
+    };
+    try {
+        const double old_sample_rate =
+            handle->prepared_sample_rate.load(std::memory_order_acquire);
+        const int old_block_size =
+            handle->prepared_block_size.load(std::memory_order_acquire);
+        dbg_logf("prepare_plugin: path=%s old=%.1f/%d new=%.1f/%d",
+                 handle->path.toStdString().c_str(), old_sample_rate,
+                 old_block_size, sample_rate, block_size);
+
+        // JUCE's plug-in lifecycle requires a running processor to be
+        // suspended and released before prepareToPlay is called for a new
+        // format. Calling prepareToPlay twice without releaseResources
+        // leaves some VST3 delay/modulation buffers interpreting their
+        // existing storage at the wrong rate: audible crackling with no
+        // callback xrun. session_ready is already false, so the audio
+        // thread cannot enter processBlock during this sequence.
+        handle->instance->suspendProcessing(true);
+        if (old_sample_rate > 0.0 && old_block_size > 0) {
+            handle->instance->releaseResources();
+        }
+        handle->instance->setPlayConfigDetails(
+            std::max(1, handle->num_inputs),
+            std::max(1, handle->num_outputs), sample_rate, block_size);
+        handle->instance->prepareToPlay(sample_rate, block_size);
+        handle->instance->reset();
+        handle->instance->suspendProcessing(false);
+        handle->prepared_sample_rate.store(sample_rate, std::memory_order_release);
+        handle->prepared_block_size.store(block_size, std::memory_order_release);
+        handle->refused_sample_rate = 0.0;
+        handle->refused_block_size = 0;
+        mark_active_nodes(false);
+    } catch (...) {
+        // A partially reconfigured instance stays suspended and is bypassed, in
+        // this graph and in every later one that reuses it. Another format is
+        // tried again. At this one, Reload Plugin is the recovery path.
+        try {
+            handle->instance->suspendProcessing(true);
+        } catch (...) {
+        }
+        handle->refused_sample_rate = sample_rate;
+        handle->refused_block_size = block_size;
+        for (int left = mark_active_nodes(true); left > 0; --left) {
+            push_event(Event{
+                EVENT_ERROR, 34,
+                "Plugin could not reconfigure at the current audio format; "
+                "the slot is bypassed. Use Reload Plugin to recover it. (V34)"});
+        }
+    }
+}
+
 void AudioEngine::Impl::reprepare_graph_in_place(double sample_rate,
                                                   int block_size) {
     if (sample_rate <= 0.0 || block_size <= 0) return;
@@ -81,65 +161,11 @@ void AudioEngine::Impl::reprepare_graph_in_place(double sample_rate,
     std::lock_guard<std::mutex> lock(plugin_mutex);
     if (!active_graph) return;
     std::unordered_set<HostedPlugin*> prepared;
-    for (std::size_t i = 0; i < active_graph->plugin_handles.size(); ++i) {
-        const auto& handle = active_graph->plugin_handles[i];
+    for (const auto& handle : active_graph->plugin_handles) {
         if (!handle || !handle->instance || !prepared.insert(handle.get()).second) {
             continue;
         }
-        if (handle->prepared_sample_rate.load(std::memory_order_acquire) == sample_rate &&
-            handle->prepared_block_size.load(std::memory_order_acquire) == block_size) {
-            continue;
-        }
-        try {
-            const double old_sample_rate =
-                handle->prepared_sample_rate.load(std::memory_order_acquire);
-            const int old_block_size =
-                handle->prepared_block_size.load(std::memory_order_acquire);
-            dbg_logf("reprepare_graph_in_place: path=%s old=%.1f/%d new=%.1f/%d",
-                     handle->path.toStdString().c_str(), old_sample_rate,
-                     old_block_size, sample_rate, block_size);
-
-            // JUCE's plug-in lifecycle requires a running processor to be
-            // suspended and released before prepareToPlay is called for a new
-            // format. Calling prepareToPlay twice without releaseResources
-            // leaves some VST3 delay/modulation buffers interpreting their
-            // existing storage at the wrong rate: audible crackling with no
-            // callback xrun. session_ready is already false, so the audio
-            // thread cannot enter processBlock during this sequence.
-            handle->instance->suspendProcessing(true);
-            if (old_sample_rate > 0.0 && old_block_size > 0) {
-                handle->instance->releaseResources();
-            }
-            handle->instance->setPlayConfigDetails(
-                std::max(1, handle->num_inputs),
-                std::max(1, handle->num_outputs), sample_rate, block_size);
-            handle->instance->prepareToPlay(sample_rate, block_size);
-            handle->instance->reset();
-            handle->instance->suspendProcessing(false);
-            handle->prepared_sample_rate.store(sample_rate, std::memory_order_release);
-            handle->prepared_block_size.store(block_size, std::memory_order_release);
-            for (std::size_t node = 0; node < active_graph->plugin_handles.size(); ++node) {
-                if (active_graph->plugin_handles[node] == handle) {
-                    active_graph->nodes[node].failed.store(false, std::memory_order_release);
-                }
-            }
-        } catch (...) {
-            // A partially reconfigured instance stays suspended and is
-            // bypassed below. Reload Plugin is the explicit recovery path.
-            try {
-                handle->instance->suspendProcessing(true);
-            } catch (...) {
-            }
-            for (std::size_t node = 0; node < active_graph->plugin_handles.size(); ++node) {
-                if (active_graph->plugin_handles[node] == handle) {
-                    active_graph->nodes[node].failed.store(true, std::memory_order_release);
-                    push_event(Event{
-                        EVENT_ERROR, 34,
-                        "Plugin could not reconfigure at the current audio format; "
-                        "the slot is bypassed. Use Reload Plugin to recover it. (V34)"});
-                }
-            }
-        }
+        prepare_plugin_locked(handle, {sample_rate, block_size});
     }
 }
 
@@ -474,9 +500,15 @@ std::string AudioEngine::Impl::keep_format_for_graph_edit(
     const auto same_selection = [](auto strict, auto preferred, auto requested) {
         return (preferred > 0 ? preferred : strict) == requested;
     };
+    const bool split = device_backend_is_split(session.backend);
+    const bool same_route =
+        !split || (session.input_endpoint_id == params.input_endpoint_id &&
+                   session.output_endpoint_id == params.output_endpoint_id &&
+                   session.container_id == params.container_id &&
+                   session.latency_profile == params.latency_profile);
     if (session.backend != params.backend ||
         session.juce_type_name != params.juce_type_name ||
-        session.display_name != params.display_name ||
+        session.display_name != params.display_name || !same_route ||
         !same_selection(session.sample_rate, session.preferred_sample_rate,
                         params.sample_rate) ||
         !same_selection(session.buffer_size, session.preferred_buffer_size,
@@ -490,13 +522,17 @@ std::string AudioEngine::Impl::keep_format_for_graph_edit(
                "\" was in use, so this edit was not applied. Review the audio "
                "device and apply it to continue.";
     }
-    if (playing) {
+    if (playing && !split) {
         auto problem = asio_layout_problem(session.display_name);
         if (!problem.empty()) return problem;
     }
 
-    hold_selected_format(session, playing ? snapshot.old_rate : 0.0,
-                         playing ? snapshot.old_block : 0);
+    // A Windows route that is not playing is still asked for the selected
+    // format, unless recovery already had to do without it.
+    if (playing || !split) {
+        hold_selected_format(session, playing ? snapshot.old_rate : 0.0,
+                             playing ? snapshot.old_block : 0);
+    }
     params.sample_rate = session.sample_rate;
     params.buffer_size = session.buffer_size;
     params.preferred_sample_rate = session.preferred_sample_rate;
@@ -561,6 +597,8 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
         if (!problem.empty()) {
             dbg_logf("apply_audio_session: graph edit refused: %s",
                      problem.c_str());
+            // Recovery may have opened this session a moment ago.
+            publish_split_open_state();
             if (currently_open) resume_open_session(generation);
             ApplyResult result;
             result.status = ApplyResultStatus::failed;
@@ -675,7 +713,8 @@ void AudioEngine::Impl::continue_apply_after_open(ApplyWork work,
         complete_apply_once(work.transaction, std::move(result));
         return;
     }
-    if (work.scope == ApplyScope::graph) {
+    if (work.scope == ApplyScope::graph &&
+        work.params.backend == DeviceBackend::asio) {
         // The driver was opened again, so its channels can be new.
         auto problem = asio_layout_problem(work.params.display_name);
         if (!problem.empty()) {
@@ -699,14 +738,14 @@ void AudioEngine::Impl::start_apply_graph(ApplyWork work,
                               ? audio_callback.buffer_size() : 512;
     const bool runtime_format_changed =
         snapshot.old_was_open && operational_format_changed(new_rate, new_block);
-    if (snapshot.old_was_open &&
-        (new_rate != snapshot.old_rate || new_block != snapshot.old_block)) {
-        reprepare_graph_in_place(new_rate, new_block);
-    }
     // Only the user can accept other channels.
     auto asio_layout = work.scope == ApplyScope::graph ? accepted_asio_layout
                                                        : open_asio_layout();
 
+    // Plug-ins outlive the stream they were prepared for, so the snapshot cannot
+    // tell which ones fit this one: after Stop it has no stream, and a superseded
+    // apply may have opened this stream without preparing anything. The build
+    // checks each instance that the new graph reuses, and no other.
     const auto transaction = work.transaction;
     set_graph_async(
         std::move(work.graph_json), work.max_plugin_nodes, work.generation,
@@ -722,7 +761,8 @@ void AudioEngine::Impl::start_apply_graph(ApplyWork work,
                 std::move(params), generation, layout_unchanged,
                 runtime_format_changed, new_rate, new_block,
                 std::move(asio_layout), std::move(outcome));
-        });
+        },
+        StreamFormat{new_rate, new_block});
 }
 
 void AudioEngine::Impl::finish_audio_session_graph_apply(

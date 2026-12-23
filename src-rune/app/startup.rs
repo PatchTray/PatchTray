@@ -1,6 +1,7 @@
 //! The worker owns the opening host until the event loop (or a simultaneous
 //! Quit) receives it. The first frame never blocks on storage or drivers.
 use super::*;
+use crate::shell::startup::Login;
 use std::sync::mpsc::{self, TryRecvError};
 
 // Rune chooses its renderer before the first frame. Read only the one flag
@@ -34,8 +35,9 @@ pub(super) fn renderer() -> impl FnOnce() -> rune::CpuFirst {
     let (send, receive) = mpsc::sync_channel(1);
     if !rune::is_headless() {
         runtime::pool().spawn_blocking(move || {
-            let mode =
-                Profile::user().map_or(rune::CpuFirst::Auto, |p| renderer_hint(&p.settings_path()));
+            let mode = Profile::user().map_or(rune::CpuFirst::Auto, |p| {
+                renderer_hint(&p.settings_source())
+            });
             let _ = send.send(mode);
         });
     } else {
@@ -76,6 +78,7 @@ pub(crate) type Opening = mpsc::Receiver<Result<Opened, String>>;
 pub(crate) struct Opened {
     host: Host,
     prefs: crate::settings::SettingsLoadReport,
+    login: Login,
     license: LicenseInfo,
     files: Result<Vec<String>, String>,
     blocked: Result<Vec<PluginQuarantineRecord>, String>,
@@ -88,8 +91,9 @@ fn open(wake: Waker) -> Result<Opened, String> {
     crate::utils::install_panic_hook(profile.local.join("crashes"));
     let _ = crate::windows_audio_policy::ensure_timer_resolution_requests_are_honored();
     let mut prefs = profile.load();
-    if let Ok(enabled) = shell::startup::is_enabled() {
-        prefs.settings.preferences.start_with_windows = enabled;
+    let login = shell::startup::login();
+    if let Ok(login) = login {
+        prefs.settings.preferences.start_with_windows = login == Login::ThisCopy;
     }
     // No audio can start until the UI receives the host. Arm the crash
     // marker only after the host (which owns its cleanup) exists.
@@ -113,6 +117,7 @@ fn open(wake: Waker) -> Result<Opened, String> {
     Ok(Opened {
         host,
         prefs,
+        login: login.unwrap_or_default(),
         license,
         files,
         blocked,
@@ -162,6 +167,66 @@ impl State {
         self.settings = settings;
     }
 
+    /// The settings come from the file that other versions write. Keep them in
+    /// our own from now on, before a login can start one of those again.
+    fn finish_import(&mut self) {
+        const OFFER: &str = "Windows still opens another copy of PatchTray when you sign in. You can switch that to this one in preferences.";
+        self.persist();
+        // Preferences go on offering it, also when an error comes first here.
+        if self.files.login != Login::OtherCopy || self.error {
+            return;
+        }
+        if self.show_startup_settings {
+            self.say(OFFER.into(), LiveRegion::Polite);
+            self.message = format!("{} {OFFER}", self.message);
+        } else {
+            self.notice(OFFER);
+        }
+        self.show_startup_settings = true;
+        self.notice_expiry = None;
+    }
+
+    /// Makes Windows open this copy instead of another one. Call it only when
+    /// the user asks for that.
+    pub fn move_login(&mut self) {
+        let Some(handle) = self.handle.clone().filter(|_| self.host.is_some()) else {
+            return;
+        };
+        if self.files.changing_startup {
+            return;
+        }
+        self.files.changing_startup = true;
+        runtime::pool().spawn_blocking(move || {
+            let result = shell::startup::take_over();
+            handle.update(move |s, _| s.login_moved(result));
+        });
+    }
+    fn login_moved(&mut self, result: std::io::Result<Login>) {
+        let login = result.as_ref().ok().copied();
+        self.login_checked(result);
+        match login {
+            Some(Login::ThisCopy) => {
+                self.notice("This copy of PatchTray now starts with Windows.");
+            }
+            Some(Login::Nothing) => {
+                self.notice("The other copy no longer starts with Windows. Nothing was changed.");
+            }
+            Some(Login::OtherCopy) | None => {}
+        }
+    }
+    /// Windows was asked to change what it starts, and answered with that.
+    pub(super) fn login_checked(&mut self, result: std::io::Result<Login>) {
+        self.files.changing_startup = false;
+        match result {
+            Ok(login) => {
+                self.files.login = login;
+                self.settings.preferences.start_with_windows = login == Login::ThisCopy;
+                self.persist();
+            }
+            Err(e) => self.fail(format!("Windows could not change the startup entry. {e}")),
+        }
+    }
+
     pub(super) fn poll_startup(&mut self, tx: &mut Tx) -> bool {
         let Some(opening) = &self.opening else {
             return false;
@@ -182,6 +247,7 @@ impl State {
         let Opened {
             host,
             prefs,
+            login,
             license,
             files,
             blocked,
@@ -198,6 +264,7 @@ impl State {
         };
         self.probe_deadline = Some(Instant::now() + Duration::from_secs(25));
         self.use_preferences(prefs.settings, prefs.pre_rune);
+        self.files.login = login;
         self.license = license;
         if let Some(sh) = &self.shell {
             sh.set_close_to_tray(self.settings.preferences.minimize_to_system_tray);
@@ -231,6 +298,9 @@ impl State {
                 "Some settings could not be loaded. Review your devices before starting audio.",
             );
         }
+        if self.host.as_ref().is_some_and(|h| h.profile.imported()) {
+            self.finish_import();
+        }
         if self.settings.preferences.native.resume_audio {
             if !clean {
                 self.settings.preferences.native.resume_needs_start = true;
@@ -245,6 +315,7 @@ impl State {
                 self.queue_start(true);
             }
         }
+        self.answer_early_audio();
         self.refresh_if_due();
         self.scan();
         true
@@ -261,5 +332,109 @@ impl State {
             self.fail(reason);
         }
         self.reveal_failure();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn the_renderer_reads_the_earlier_file_only_until_we_have_our_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = Profile::isolated(tmp.path());
+        let hint = || renderer_hint(&profile.settings_source());
+        let saved = |on: bool| {
+            format!(r#"{{"schema_version":2,"preferences":{{"hardware_acceleration":{on}}}}}"#)
+        };
+        assert_eq!(hint(), rune::CpuFirst::Auto);
+        fs::create_dir_all(&profile.roaming).unwrap();
+        let earlier = profile.roaming.join("settings.json");
+        fs::write(&earlier, saved(false)).unwrap();
+        assert_eq!(hint(), rune::CpuFirst::Only);
+
+        // The import keeps the choice, whatever the other version does later.
+        profile.save(&profile.load().settings, 1).unwrap();
+        fs::write(&earlier, saved(true)).unwrap();
+        assert_eq!(hint(), rune::CpuFirst::Only);
+
+        // The settings do not fall back from a damaged file either.
+        fs::write(&earlier, saved(false)).unwrap();
+        fs::write(profile.settings_path(), "[").unwrap();
+        assert_eq!(hint(), rune::CpuFirst::Auto);
+    }
+
+    fn signing_in_with(login: Login) -> State {
+        let mut s = State::default();
+        s.files.login = login;
+        s
+    }
+
+    #[test]
+    fn an_import_is_kept_and_points_out_a_login_that_opens_another_copy() {
+        // Also in a profile without a device, where nothing else is said.
+        let mut s = signing_in_with(Login::OtherCopy);
+        s.use_preferences(AppSettings::default(), true);
+        assert!(!s.show_startup_settings);
+        s.finish_import();
+        assert!(s.message.starts_with("Windows still opens another copy"));
+        assert!(s.show_startup_settings && s.notice_expiry.is_none() && !s.error);
+        assert_eq!(s.files.save_version, 1);
+        // Nothing is switched without being asked.
+        assert_eq!(s.files.login, Login::OtherCopy);
+        assert!(!s.files.changing_startup && !s.settings.preferences.start_with_windows);
+
+        let mut s = signing_in_with(Login::OtherCopy);
+        let device = crate::audio_config::audio_config_from_legacy_selected_device("ASIO4ALL");
+        assert!(device.is_some());
+        s.use_preferences(
+            AppSettings {
+                audio_device: device,
+                ..AppSettings::default()
+            },
+            true,
+        );
+        s.finish_import();
+        assert!(s.message.starts_with("Settings imported."));
+        assert!(s.message.contains("Windows still opens another copy"));
+        assert!(s.show_startup_settings && s.notice_expiry.is_none());
+        assert_eq!(s.announcements.len(), 2, "each part is read once");
+
+        for login in [Login::Nothing, Login::ThisCopy] {
+            let mut s = signing_in_with(login);
+            s.finish_import();
+            assert!(s.message.is_empty() && !s.show_startup_settings);
+            assert_eq!(s.files.save_version, 1);
+        }
+
+        // A problem is more urgent. Preferences still have the offer.
+        let mut s = signing_in_with(Login::OtherCopy);
+        s.fail("The last preset is missing.");
+        s.finish_import();
+        assert!(s.error && s.message.contains("The last preset is missing."));
+        assert_eq!(s.files.login, Login::OtherCopy);
+        assert_eq!(s.files.save_version, 1);
+    }
+
+    #[test]
+    fn a_moved_login_is_shown_as_windows_reports_it() {
+        for (login, on) in [(Login::ThisCopy, true), (Login::Nothing, false)] {
+            let mut s = signing_in_with(Login::OtherCopy);
+            s.files.changing_startup = true;
+            s.login_moved(Ok(login));
+            assert_eq!(s.files.login, login);
+            assert_eq!(s.settings.preferences.start_with_windows, on);
+            assert!(!s.files.changing_startup && !s.error && !s.message.is_empty());
+            assert_eq!(s.files.save_version, 1);
+        }
+
+        let mut s = signing_in_with(Login::OtherCopy);
+        s.files.changing_startup = true;
+        s.login_moved(Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(s.files.login, Login::OtherCopy, "it can be tried again");
+        assert!(s.error && !s.files.changing_startup);
+        assert!(!s.settings.preferences.start_with_windows);
+        assert_eq!(s.files.save_version, 0);
     }
 }

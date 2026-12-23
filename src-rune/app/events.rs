@@ -56,6 +56,7 @@ impl State {
                 }
             }
         }
+        changed |= self.show_advisory();
         changed
     }
     fn unconfirmed_stop(&mut self, message: &str) {
@@ -91,8 +92,11 @@ impl State {
         let mut changed = self.poll_startup(tx);
         changed |= self.poll_updates(now, tx);
         if let Some(key) = self.focus_route.take() {
-            if self.editor.patching.is_some() && self.dialog == Dialog::None {
-                tx.focus_when_shown(key, true);
+            let connecting = self.editor.patching.is_some();
+            // Other places keep focus after an edit. Delete does nothing there.
+            let editing = tx.focus_within("board") || tx.focus_within("inspector");
+            if self.dialog == Dialog::None && (connecting || editing) {
+                tx.focus_when_shown(key, connecting || tx.focus_visible());
                 changed = true;
             }
         }
@@ -351,8 +355,8 @@ impl State {
         changed |= self.on_midi(kind, msg);
         if kind == 28 {
             // The engine has switched already, even if the board was ahead.
-            if let Some(live) = &mut self.session.committed {
-                mapping::apply_runtime_control(live, kind, msg);
+            for loaded in self.session.loaded_mut() {
+                mapping::apply_runtime_control(loaded, kind, msg);
             }
             if self.follow_switches(msg) {
                 self.editor.touch_plugin();
@@ -396,7 +400,7 @@ impl State {
                 // Plug-ins and their windows stay open after audio stops or
                 // the device is lost. Their edits still belong to this patch.
                 if changed && self.session.hosted {
-                    self.editor.touch_plugin();
+                    self.plugin_edited();
                 }
                 changed
             }
@@ -421,7 +425,7 @@ impl State {
         let error = data["error_message"].as_str().filter(|s| !s.is_empty());
         if self.session.pending && self.session.status != Status::Stopping {
             if matches!(status, "Running" | "Stopped" | "Error" | "Disconnected") {
-                self.session.pending_state = Some(data.clone());
+                self.session.pending_state = Some(self.with_advisory(data));
             }
             // A reconnect during the apply replaces this report.
             if matches!(status, "Error" | "Disconnected") {
@@ -467,11 +471,8 @@ impl State {
                         }
                     }
                 }
-                if data["error_code"] == "independent_route_unstable" {
-                    self.fail(
-                        error.unwrap_or("The input stream is unstable. Try a larger buffer."),
-                    );
-                }
+                // After the messages above, which would hide a warning.
+                self.advise(data);
             }
             "Stopped" if !self.session.pending || self.session.status == Status::Stopping => {
                 self.expire_stop(Instant::now());
@@ -481,10 +482,11 @@ impl State {
                 self.session.status = Status::Stopped;
                 self.session.running = false;
                 self.undo_start_gain();
-                self.session.committed = None;
+                self.session.end_live();
                 self.session.device = None;
                 self.session.changed = false;
                 self.session.deferred_edit = false;
+                self.session.pending_state = None;
                 self.session.plugin_latency = 0;
                 if let Some(host) = &self.host {
                     if let Ok(mut request) = host.state.session_request.write() {
@@ -496,7 +498,7 @@ impl State {
                 }
                 self.notice("Audio stopped.");
                 if let Some(request) = self.session.switch_after_stop.take() {
-                    self.finish_route(request, true);
+                    self.resume_after_stop(request);
                     return;
                 }
                 if let Some(name) = self.files.open_stopped.take() {

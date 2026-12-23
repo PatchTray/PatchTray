@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::{
     collections::VecDeque,
     env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex, RwLock},
     time::{Duration, Instant},
@@ -18,11 +19,17 @@ use std::{
 
 mod backup;
 
+/// Rune's own settings. Versions before Rune drop the fields they do not know
+/// whenever they save `settings.json`, which their startup entry can cause at
+/// every login. Rune reads that file once and never writes it.
+const SETTINGS: &str = "settings.rune.json";
+
 pub struct Profile {
     pub roaming: PathBuf,
     pub local: PathBuf,
     saved_version: Mutex<u64>,
     backup: Mutex<backup::Backup>,
+    imported: std::sync::atomic::AtomicBool,
     read_only: std::sync::atomic::AtomicBool,
     session_guard: std::sync::atomic::AtomicBool,
 }
@@ -41,6 +48,7 @@ impl Profile {
             local: folder("LOCALAPPDATA")?,
             saved_version: Mutex::default(),
             backup: Mutex::default(),
+            imported: Default::default(),
             read_only: Default::default(),
             session_guard: Default::default(),
         })
@@ -52,16 +60,44 @@ impl Profile {
             local: dir.join("local"),
             saved_version: Mutex::default(),
             backup: Mutex::default(),
+            imported: Default::default(),
             read_only: Default::default(),
             session_guard: Default::default(),
         }
     }
 
     pub fn settings_path(&self) -> PathBuf {
+        self.roaming.join(SETTINGS)
+    }
+    /// The file of versions before Rune, and of the first Rune previews.
+    fn earlier_settings_path(&self) -> PathBuf {
         settings::settings_path(&self.roaming)
     }
+    /// The file a launch reads. The earlier one counts only until Rune has its
+    /// own. Even a damaged file of our own wins over it, because falling back
+    /// would quietly return to an old route and old levels.
+    pub fn settings_source(&self) -> PathBuf {
+        let own = self.settings_path();
+        match own.try_exists() {
+            Ok(false) => self.earlier_settings_path(),
+            _ => own,
+        }
+    }
+    /// Whether the settings were loaded from the earlier file. Until they are
+    /// saved, another version can still change what the next launch reads.
+    pub fn imported(&self) -> bool {
+        self.imported.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub fn load(&self) -> settings::SettingsLoadReport {
-        let report = settings::load_settings_report(&self.settings_path());
+        let source = self.settings_source();
+        let own = source == self.settings_path();
+        let mut report = settings::load_settings_report(&source);
+        // Only another version's file needs the adjustments made for those.
+        report.pre_rune &= !own;
+        self.imported.store(
+            !own && report.issues.is_empty() && source.is_file(),
+            std::sync::atomic::Ordering::Release,
+        );
         if report.issues.iter().any(|issue| {
             !matches!(
                 issue,
@@ -120,15 +156,43 @@ impl Profile {
         if *last >= version {
             return Ok(());
         }
+        // A save that will be rejected replaces nothing.
+        let mut next = prefs.clone();
+        settings::normalize_settings(&mut next);
+        settings::validate_settings(&next)?;
+        let raw = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
+
         let path = self.settings_path();
-        self.backup
-            .lock()
-            .map_err(|e| e.to_string())?
-            .before_save(&path, prefs)?;
-        settings::save_settings(&path, prefs)?;
+        if backup::existing(&path)?.is_none() {
+            // Once our own file exists, the earlier one is never read again.
+            self.backup
+                .lock()
+                .map_err(|e| e.to_string())?
+                .before_import(&self.earlier_settings_path())?;
+        }
+        replace(&path, &raw).map_err(|e| format!("{}: {e}", path.display()))?;
         *last = version;
         Ok(())
     }
+}
+
+/// Whatever interrupts this, `path` keeps either all of the old contents or
+/// all of the new ones. Without the flush, a power cut could leave neither.
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let draft = path.with_extension("json.tmp");
+    let done = fs::File::create(&draft)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|_| fs::rename(&draft, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&draft);
+    }
+    done
 }
 
 #[derive(Debug)]
@@ -521,19 +585,40 @@ mod tests {
     use super::*;
     #[test]
     fn settings_read_failure_blocks_writes_even_after_the_file_becomes_readable() {
+        let own: fn(&Profile) -> PathBuf = Profile::settings_path;
+        for file in [own, Profile::earlier_settings_path] {
+            let temp = tempfile::tempdir().unwrap();
+            let profile = Profile::isolated(temp.path());
+            fs::create_dir_all(&profile.roaming).unwrap();
+            let path = file(&profile);
+            fs::write(&path, [0xff, 0xfe]).unwrap();
+            assert_eq!(
+                profile.load().issues,
+                vec![settings::SettingsLoadIssue::Unreadable]
+            );
+            assert!(!profile.imported());
+            let before = br#"{"schema_version":2,"active_preset":"Meeting"}"#;
+            fs::write(&path, before).unwrap();
+            assert!(profile.save(&AppSettings::default(), 1).is_err());
+            assert_eq!(fs::read(path).unwrap(), before);
+            assert_eq!(fs::read_dir(&profile.roaming).unwrap().count(), 1);
+        }
+    }
+    #[test]
+    fn a_save_that_cannot_finish_leaves_the_old_file_and_no_draft() {
         let temp = tempfile::tempdir().unwrap();
-        let profile = Profile::isolated(temp.path());
-        fs::create_dir_all(&profile.roaming).unwrap();
-        let path = profile.settings_path();
-        fs::write(&path, [0xff, 0xfe]).unwrap();
-        assert_eq!(
-            profile.load().issues,
-            vec![settings::SettingsLoadIssue::Unreadable]
-        );
-        let before = br#"{"schema_version":2,"active_preset":"Meeting"}"#;
-        fs::write(&path, before).unwrap();
-        assert!(profile.save(&AppSettings::default(), 1).is_err());
-        assert_eq!(fs::read(path).unwrap(), before);
+        let path = temp.path().join(SETTINGS);
+        replace(&path, b"old").unwrap();
+        replace(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+
+        // A folder in the place of the file cannot be replaced.
+        let blocked = temp.path().join("blocked.json");
+        fs::create_dir_all(blocked.join("inside")).unwrap();
+        assert!(replace(&blocked, b"new").is_err());
+        assert!(blocked.join("inside").is_dir());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
     }
     #[test]
     fn a_crash_leaves_a_marker_until_the_next_clean_exit() {

@@ -9,6 +9,7 @@
 #include "IOMeterFIFO.h"
 #include "MidiDeviceRegistry.h"
 #include "MidiControlEngine.h"
+#include "MidiParameterTracker.h"
 #include "PluginEditorWindow.h"
 #include "SafetyLimits.h"
 #include "TelemetryFIFO.h"
@@ -434,6 +435,10 @@ struct HostedPlugin {
     std::atomic<bool> editor_open{false};
     std::atomic<double> prepared_sample_rate{0.0};
     std::atomic<int> prepared_block_size{0};
+    // The format this instance last failed to prepare for. It stays suspended
+    // until another format succeeds. Serialized by AudioEngine::Impl::plugin_mutex.
+    double refused_sample_rate{0.0};
+    int refused_block_size{0};
     bool accepts_midi{};
     bool produces_midi{};
     bool is_midi_effect{};
@@ -455,6 +460,8 @@ struct HostedPlugin {
     // HostedPlugin, so the cache naturally invalidates.
     juce::Array<ParamDescriptor> param_descriptors;
     std::vector<double> last_param_values;
+    // By parameter ID, for each parameter a MIDI control has been mapped to.
+    std::unordered_map<std::uint32_t, MidiParameterTracker> midi_parameters;
     std::vector<int> meter_parameter_indices;
     std::vector<int> non_meter_parameter_indices;
     // Closed editors only need feedback for controls rendered on a node.
@@ -669,17 +676,19 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         bool old_may_resume{};
     };
 
-    // What the host says an ASIO request is for. A driver has one format for all
-    // of its clients, and it may have left the selected one by itself.
+    // What the host says a request is for. The open device may have left the
+    // selected format by itself: an ASIO driver has one for all of its clients,
+    // and a Windows route can come back from a reconnect at another one.
     enum class ApplyScope {
         // Not said. A session that was reopened at another format is opened
         // again at the selected one; one whose driver reset itself is kept.
         unspecified,
-        // An edit of the patch. Never asks the driver for another format, and is
-        // refused when the driver or its channels are not the applied ones.
+        // An edit of the patch, on any backend. Never moves a playing stream to
+        // another format, and is refused when it was made for another device or,
+        // on ASIO, when the driver's channels are not the applied ones.
         graph,
-        // The user applied the device. The selected format is asked for whenever
-        // the driver is running at another one.
+        // ASIO only: the user applied the device. The selected format is asked
+        // for whenever the driver is running at another one.
         device,
     };
 
@@ -1323,9 +1332,9 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         std::shared_ptr<ApplySessionSnapshot> snapshot = {},
         ApplyScope scope = ApplyScope::unspecified);
 
-    // Prepares a graph edit of an ASIO session. Afterwards neither `params` nor
-    // the session to go back to asks the driver for a format it does not run at.
-    // Returns why the edit cannot be applied, or nothing.
+    // Prepares a graph edit. Afterwards neither `params` nor the session to go
+    // back to asks a playing device for a format it does not run at. Returns why
+    // the edit cannot be applied, or nothing.
     std::string keep_format_for_graph_edit(ApplySessionSnapshot& snapshot,
                                            DeviceOpenParams& params);
 
@@ -1391,6 +1400,18 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     void rebuild_current_device_layout();
     void set_current_device_layout(DeviceIoLayout next);
 
+    struct StreamFormat {
+        double sample_rate{};
+        int block_size{};
+    };
+    // False when the plug-in is ready for this format, and also when it has
+    // already failed at exactly this one. Requires plugin_mutex.
+    static bool needs_preparing(const HostedPlugin& plugin,
+                                StreamFormat format) noexcept;
+    // Prepares one instance in place if needs_preparing(). A failure suspends it,
+    // marks its nodes in the active graph and reports V34. Message thread, muted
+    // session, plugin_mutex held.
+    void prepare_plugin_locked(const PluginHandle& handle, StreamFormat format);
     void reprepare_graph_in_place(double sample_rate, int block_size);
 
     bool operational_format_changed(double sample_rate,
@@ -1630,7 +1651,10 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         std::uint64_t expected_session_generation,
         bool preserve_plugin_instances,
         std::shared_ptr<ApplyTransaction> transaction,
-        std::function<void(GraphApplyOutcome)> completion);
+        std::function<void(GraphApplyOutcome)> completion,
+        // The stream this graph will play on. Reused plug-ins are prepared for
+        // it, so the caller must have muted the session.
+        std::optional<StreamFormat> stream = std::nullopt);
 
     void set_graph_internal(
         const std::string& graph_json, std::uint32_t max_plugin_nodes,
@@ -1651,9 +1675,15 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
 
     void set_param(const std::string& payload);
 
+    // `midi` is set for a write by a MIDI control. Without it the write comes
+    // from the application, which gets an acknowledgement.
     void dispatch_param_value(const std::string& node_id,
                               std::uint32_t param_id, double value,
-                              bool emit_ack);
+                              std::optional<MidiParameterWrite> midi = {});
+    // Requires plugin_mutex. Stores a value that was just read from the
+    // plug-in, on the message thread.
+    void note_param_value_locked(HostedPlugin& plugin,
+                                 ParamDescriptor& descriptor, double value);
     // Require plugin_mutex. Build the exact VST3 ParamID -> flattened JUCE
     // parameter mapping once when a catalog is committed.
     void refresh_parameter_processor_indices_locked(HostedPlugin& plugin);
@@ -1673,7 +1703,7 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // Sends event 28. Besides the switch it says who made it (`origin`), the
     // last application request handled by then (`after_request`), and whether
     // an apply accepted before the switch is still in progress
-    // (`during_apply`). Control thread only.
+    // (`during_apply`). Control thread only, with plugin_mutex held.
     void emit_node_runtime_control(const std::string& node_id,
                                    MidiRuntimeAction action, bool value,
                                    RuntimeControlOrigin origin);
@@ -1689,6 +1719,8 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         const CompiledMidiControlBinding& binding) override;
     void dispatch_midi_control_parameter(
         const CompiledMidiControlBinding& binding, double value) override;
+    void dispatch_midi_control_step(const CompiledMidiControlBinding& binding,
+                                    double value, double step) override;
     void dispatch_midi_runtime_control(
         const CompiledMidiControlBinding& binding, bool value) override;
     void emit_midi_control_event(std::uint32_t kind,

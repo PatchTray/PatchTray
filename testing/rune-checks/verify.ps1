@@ -117,8 +117,6 @@ function Test-Session {
     # Cargo replaces main in its test harness. The isolated probe needs the
     # private child entry point from a build with the same in-memory backend.
     Invoke-Tool cargo @('build', '--locked', '--bin', 'PatchTray', '--features', 'session-fixture')
-    $trace = Join-Path $WorkDir 'session-trace.log'
-    if (-not $DryRun) { Remove-Item -LiteralPath $trace -ErrorAction Ignore }
     $previousGain = $env:PATCHTRAY_TEST_GAIN_VST3
     $previousTrace = $env:PATCHTRAY_FIXTURE_TRACE
     $previousProbe = $env:PATCHTRAY_TEST_PROBE_EXE
@@ -127,19 +125,36 @@ function Test-Session {
     $docs = Join-Path $WorkDir 'session-documents'
     if (-not $DryRun) {
         New-Item -ItemType Directory -Force $docs | Out-Null
-        foreach ($name in 'preset', 'settings', 'sinks', 'voice') {
+        foreach ($name in 'preset', 'settings', 'voice') {
             Remove-Item -LiteralPath (Join-Path $docs "$name.json") -ErrorAction Ignore
         }
     }
     $env:PATCHTRAY_TEST_DOCUMENTS = $docs
-    $env:PATCHTRAY_TEST_SINK_TRACE = Join-Path $docs 'sinks.json'
     $env:PATCHTRAY_TEST_PROBE_EXE = Join-Path $target 'debug/PatchTray.exe'
     $env:PATCHTRAY_TEST_GAIN_VST3 = Join-Path $WorkDir 'fixture/fixtures/flat/PatchTrayTestGain.vst3'
-    $env:PATCHTRAY_FIXTURE_TRACE = $trace
     try {
-        Invoke-WithTestProfile {
-            Invoke-Tool cargo @('test', '--locked', '--bin', 'PatchTray', '--features', 'session-fixture',
-                '--', '--ignored', '--exact', 'scenes::tests::session::native_signal_roundtrip', '--nocapture')
+        # Each test gets its own process and traces, so that none can pass with the signal or the
+        # plug-in loads of another.
+        foreach ($test in 'native_signal_roundtrip', 'review_mute_then_remove', 'review_disk_discard_race',
+            'cancelled_swap_never_saves_old_settings') {
+            $trace = Join-Path $WorkDir "session-trace-$test.log"
+            $sinks = Join-Path $docs "sinks-$test.json"
+            if (-not $DryRun) { Remove-Item -LiteralPath $trace, $sinks -ErrorAction Ignore }
+            $env:PATCHTRAY_FIXTURE_TRACE = $trace
+            $env:PATCHTRAY_TEST_SINK_TRACE = $sinks
+            Invoke-WithTestProfile {
+                Invoke-Tool cargo @('test', '--locked', '--bin', 'PatchTray', '--features', 'session-fixture',
+                    '--', '--ignored', '--exact', "scenes::tests::session::$test", '--nocapture')
+            }
+            if ($DryRun) { continue }
+            # An empty filter also returns success. Demand independent loads in the
+            # isolated probe and in the host processing the actual signal.
+            if (-not (Test-Path -LiteralPath $trace) -or
+                -not (Select-String -Quiet -LiteralPath $trace -Pattern ' PatchTray\.exe load$') -or
+                -not (Select-String -Quiet -LiteralPath $trace -Pattern ' PatchTray-[0-9a-f]+\.exe load$')) {
+                throw "$test did not load the test VST3 in both processes."
+            }
+            Write-Host "PASS  $test processed the test VST3 with an in-memory audio device"
         }
     } finally {
         $env:PATCHTRAY_TEST_GAIN_VST3 = $previousGain
@@ -149,14 +164,6 @@ function Test-Session {
         $env:PATCHTRAY_TEST_SINK_TRACE = $previousSinks
     }
     if ($DryRun) { return }
-    # An empty filter also returns success. Demand independent loads in the
-    # isolated probe and in the host processing the actual signal.
-    if (-not (Test-Path -LiteralPath $trace) -or
-        -not (Select-String -Quiet -LiteralPath $trace -Pattern ' PatchTray\.exe load$') -or
-        -not (Select-String -Quiet -LiteralPath $trace -Pattern ' PatchTray-[0-9a-f]+\.exe load$')) {
-        throw 'The Rune session did not load the test VST3 in both processes.'
-    }
-    Write-Host 'PASS  the Rune session processed the test VST3 with an in-memory audio device'
     $voice = Get-Content -LiteralPath (Join-Path $docs 'voice.json') -Raw
     if (-not (Test-Json -Json $voice -SchemaFile (Join-Path $repo 'json_schema/preset.schema.json')) -or
         $voice -notmatch '"patchtray_effect"\s*:\s*"voice-v1"') {

@@ -99,6 +99,10 @@ inline constexpr const char* kApplyCancelled = "apply_cancelled";
 // A graph edit was not applied, because the user has to look at the audio
 // device first. The message says why.
 inline constexpr const char* kDeviceReviewRequired = "device_review_required";
+// A live edit removes a plug-in that was muted after the edit was made. Its
+// graph can join the cables around that plug-in, which would open the route the
+// mute silences, so the old graph stays. A colon and the node's ID follow.
+inline constexpr const char* kRemovedPluginMuted = "removed_plugin_muted";
 }  // namespace apply_result_code
 
 // Event kind discriminants surfaced to the frontend event log.

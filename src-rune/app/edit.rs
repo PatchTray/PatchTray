@@ -37,6 +37,7 @@ impl State {
         let state = host.state.clone();
         let mut g = self.editor.graph.clone();
         let rev = self.editor.revision;
+        let plugin_rev = self.editor.plugin_revision;
         let generation = self.session.generation;
         let selection = self.editor.selected.clone();
         let cable = self.editor.cable.clone();
@@ -63,7 +64,7 @@ impl State {
                     return;
                 }
                 // Keep runtime changes (mute or bypass) received in the meantime.
-                s.editor.graph.inherit_plugin_states(&g);
+                s.keep_settings(&g, plugin_rev);
                 then(s);
             });
         });
@@ -139,9 +140,62 @@ impl State {
         self.editor.cursor = None;
         if self.change(|g| g.connect(from, to)).is_some() {
             self.select_wire(from, to);
+            self.focus_selection();
             if !self.running() {
                 self.notice("Cable connected. Check the channel map in the inspector.");
             }
+        }
+    }
+    /// Names a cable's controls by the two nodes it joins. A position would pass
+    /// to the next cable when one goes. The length keeps the two ids apart.
+    pub(crate) fn cable_key(from: &str, to: &str) -> String {
+        format!("cable-{}-{from}-{to}", from.len())
+    }
+    /// Below this zoom, cables on the board have no handle.
+    pub(crate) const WIRE_ZOOM: f32 = 0.48;
+    /// The control for what is selected, where Delete removes just that.
+    fn selected_key(&self) -> Option<String> {
+        if let Some((from, to)) = &self.editor.cable {
+            return Some(if self.editor.resolved().zoom >= Self::WIRE_ZOOM {
+                Self::cable_key(from, to)
+            } else {
+                "close-inspector".into()
+            });
+        }
+        self.editor.current().map(|n| format!("node-{}", n.id))
+    }
+    /// Delete acts on the card that has focus. After an edit on the board that
+    /// selects something else, focus must follow, or Delete hits the old card.
+    fn focus_selection(&mut self) {
+        self.focus_route = self.selected_key();
+    }
+    /// The same without an edit. A right-click leaves focus on the old card, and
+    /// a panel that closes leaves it on the first cable.
+    pub(crate) fn focus_selected(&self, tx: &mut Tx) {
+        let astray = tx.focused().is_none() || tx.focus_within("board");
+        let Some(key) = self.selected_key() else {
+            return;
+        };
+        if astray && !tx.focus_within(&key) {
+            tx.focus(key, tx.focus_visible());
+        }
+    }
+    /// Runs `change`, which may hide the sidebar or show another panel in it.
+    /// Focus inside the old panel would go to the first cable, where Delete cuts
+    /// that cable. The panel's toolbar button is always there to take it.
+    pub(crate) fn switch_panel(&mut self, tx: &mut Tx, change: impl FnOnce(&mut Self)) {
+        let panel = self.panel;
+        let inside = tx.focus_within(&format!("sidebar-{panel:?}"));
+        change(self);
+        let gone = !self.sidebar || self.panel != panel;
+        if inside && gone && self.focus_route.is_none() {
+            let button = match self.panel {
+                Panel::Library => "library",
+                Panel::Routing => "routing",
+                Panel::Presets => "presets",
+                Panel::Midi => "midi",
+            };
+            tx.focus(button, tx.by_keys());
         }
     }
     pub fn select_wire(&mut self, from: &str, to: &str) {
@@ -181,10 +235,30 @@ impl State {
         }
     }
     fn remove_captured(&mut self) {
+        // Removing one effect joins the cables around it, unless it is muted.
+        let graph = &self.editor.graph;
+        let opened = match self.editor.selected.as_slice() {
+            [id] if self.editor.cable.is_none() => {
+                graph
+                    .node(id)
+                    .is_some_and(|n| n.kind == Kind::Plugin && n.muted)
+                    && graph.connections.iter().any(|c| !c.midi && c.target == *id)
+                    && graph.connections.iter().any(|c| !c.midi && c.source == *id)
+            }
+            _ => false,
+        };
         match self.editor.remove_selection() {
             Ok(()) => {
                 self.inspector = false;
                 self.update_live();
+                // An error, or whatever a live edit waits for, matters more.
+                let settled = self.session.pending || self.session.status == Status::Stopped;
+                if opened && settled && !self.error {
+                    self.notice("Muted effect removed. Its route is now disconnected.");
+                }
+                // Focus would move to the next card or cable, where a second
+                // Delete removes that as well. Delete does nothing here.
+                self.focus_route = Some("fit".into());
             }
             Err(e) => self.fail(e),
         }
@@ -193,6 +267,7 @@ impl State {
         if let Some(id) = self.change(|g| g.add_midi(identifier, name)) {
             self.editor.fit();
             self.select(&id, false);
+            self.focus_selection();
         }
     }
     pub fn insert(&mut self, path: &str, name: &str, inline: bool) {
@@ -261,6 +336,7 @@ impl State {
                 self.editor.fit();
             }
             self.select(&id, false);
+            self.focus_selection();
             if point.is_some() && !self.error {
                 self.notice("Plug-in placed. Connect it to a source and an output.");
             } else if !self.running() && !self.error {
@@ -299,6 +375,7 @@ impl State {
         if let Some(id) = self.change(|g| g.add_io(input, DeviceBinding::mono(channel))) {
             self.editor.fit();
             self.select(&id, false);
+            self.focus_selection();
         }
     }
     pub fn bind(&mut self, id: &str, channel: u32, stereo: bool) {
@@ -414,12 +491,14 @@ impl State {
     }
     /// Switches the running engine without applying the route again.
     fn send_switch(&mut self, id: &str, action: Action, value: bool) -> Result<(), String> {
-        let Some(host) = &self.host else {
-            return Ok(());
-        };
         let name = match action {
             Action::Bypass => "bypass",
             Action::Mute => "mute",
+        };
+        #[cfg(test)]
+        super::midi::SENT.with_borrow_mut(|sent| sent.push(serde_json::json!([id, name, value])));
+        let Some(host) = &self.host else {
+            return Ok(());
         };
         let number = crate::midi_control::request_node_runtime_control(
             id.to_owned(),
@@ -432,6 +511,8 @@ impl State {
     }
     /// Follows the bypass and mute switches that controllers made. The engine
     /// reports the UI's own too, which the board has had since they were sent.
+    /// Until it has loaded this patch, a report can be about the one before it,
+    /// whose plug-ins it keeps after a stop and which can have the same IDs.
     /// Returns whether the board changed.
     pub(super) fn follow_switches(&mut self, message: &str) -> bool {
         let Ok(event) = serde_json::from_str::<Value>(message) else {
@@ -456,8 +537,13 @@ impl State {
             if update["origin"] == "ui" || self.editor.overtaken(id, action, handled) {
                 continue;
             }
-            let moved = self.editor.follow_switch(id, action, value);
+            let moved = self.session.hosted && self.editor.follow_switch(id, action, value);
             changed |= moved;
+            if action == Action::Mute && value {
+                let revision = self.editor.revision;
+                self.hold_removed_mute(id);
+                changed |= self.editor.revision != revision;
+            }
             if !self.session.pending {
                 continue;
             }
@@ -482,21 +568,62 @@ impl State {
         }
         changed
     }
+    /// The engine says that a plug-in is muted, in a report or by refusing an
+    /// edit without it. If it has left the board but still plays, because its
+    /// removal or the undo of its insertion is not live yet, disconnects the
+    /// cables that have replaced it: they would send the dry signal instead.
+    /// Cables that the user has patched by hand since then stay.
+    ///
+    /// Returns whether the board has lost a cable to this mute, be it now or
+    /// when the same mute was reported. `session.changed` is set then, unless
+    /// nothing is live or another patch or new channels are being applied.
+    pub(super) fn hold_removed_mute(&mut self, id: &str) -> bool {
+        if !self.session.hosted {
+            return false;
+        }
+        for loaded in self.session.loaded_mut() {
+            if let Some(node) = loaded.node_mut(id) {
+                node.muted |= node.kind == Kind::Plugin;
+            }
+        }
+        if self.editor.graph.node(id).is_some() {
+            return false;
+        }
+        self.editor.follow_switch(id, Action::Mute, true);
+        // Audio may have stopped since, with the plug-in still loaded.
+        let had = self.session.loaded().find(|g| g.node(id).is_some());
+        if !self.editor.hold_removed(id, had) {
+            return false;
+        }
+        let live = self.session.pending || self.running() || self.session.status == Status::Lost;
+        self.session.changed |= live && !self.session.replacing;
+        true
+    }
     /// Brings `applied` up to date with the switches controllers made while
     /// the engine was taking it. Call this once the engine runs it, before it
-    /// becomes the live graph or the board, and only if it came from the open
-    /// document: another document starts as it was saved.
+    /// becomes the live graph or the board. Another document has to be on the
+    /// board first, which `install_document` sees to.
     pub(super) fn settle_switches(&mut self, applied: &mut Graph) {
         let (late, alone) = self.editor.take_late(self.session.generation);
         let mut settled = true;
         for late in late {
             let id = late.id.as_str();
             let Some(node) = applied.node_mut(id).filter(|n| n.kind == Kind::Plugin) else {
+                // For one that is gone, `hold_removed_mute` has corrected the
+                // board. That is an edit, so `alone` cannot cancel its apply.
                 continue;
             };
+            if !self.session.hosted {
+                // The engine has only now loaded this patch. Nothing tells a
+                // switch of the patch before it from one made just after that,
+                // so the board has not followed. Undo it in case it was that.
+                let value = *switch(node, late.action);
+                settled &= self.send_switch(id, late.action, value).is_ok();
+                continue;
+            }
             // The switch may have been made on the plug-in this one replaced.
-            let live = self.session.committed.as_ref().and_then(|g| g.node(id));
-            if live.is_some_and(|old| old.path != node.path) {
+            let loaded = self.session.loaded().find_map(|g| g.node(id));
+            if loaded.is_some_and(|old| old.path != node.path) {
                 settled = false;
                 continue;
             }
@@ -629,7 +756,7 @@ impl State {
             && !self.session.changed
             && self.params.set(id, param, value.clamp(0., 1.))
         {
-            self.editor.touch_plugin();
+            self.plugin_edited();
         }
     }
     pub fn param_ids(&self, id: &str) -> Arc<[u32]> {
@@ -740,6 +867,7 @@ impl State {
             self.editor.selected = ids;
             self.inspector = true;
             self.editor.fit();
+            self.focus_selection();
         }
     }
     pub fn command(&mut self, command: Command) {
@@ -862,21 +990,21 @@ impl State {
             }
             return true;
         }
-        if let Some(index) = key
-            .strip_prefix("wire-")
-            .and_then(|i| i.parse::<usize>().ok())
-        {
-            if cmd != Command::Delete || self.editor.patching.is_some() {
-                return false;
-            }
-            let Some(link) = self.editor.graph.connections.get(index) else {
-                return false;
-            };
-            self.editor
-                .select_cable(link.source.clone(), link.target.clone());
-            return true;
+        if cmd != Command::Delete || self.editor.patching.is_some() {
+            return false;
         }
-        false
+        let Some((from, to)) = self
+            .editor
+            .graph
+            .connections
+            .iter()
+            .find(|c| key == Self::cable_key(&c.source, &c.target))
+            .map(|c| (c.source.clone(), c.target.clone()))
+        else {
+            return false;
+        };
+        self.editor.select_cable(from, to);
+        true
     }
     pub fn key_down(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.opening.is_some() {
@@ -949,7 +1077,7 @@ impl State {
                 return false;
             }
         }
-        self.command(cmd);
+        self.switch_panel(tx, |s| s.command(cmd));
         if matches!(cmd, Command::Insert | Command::FindPlugin) {
             tx.focus_when_shown("field-plugins", true);
         }
@@ -960,7 +1088,10 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Event;
+    use crate::{
+        app::{audio::live_apply_tests, midi::SENT},
+        engine::Event,
+    };
     use serde_json::json;
 
     fn live() -> (State, String) {
@@ -969,9 +1100,24 @@ mod tests {
         let id = graph.insert_plugin("D:/fx.vst3", "Gain", None).unwrap();
         s.editor.load(graph.clone());
         s.session.committed = Some(graph);
+        s.session.hosted = true;
         s.session.status = Status::Live;
         s.session.running = true;
         (s, id)
+    }
+    /// The engine keeps the patch and its plug-ins after this.
+    fn stop(s: &mut State) {
+        s.device_state(&json!({ "status": "Stopped" }));
+        assert_eq!(s.session.status, Status::Stopped);
+        assert!(s.session.hosted && !s.running() && s.session.committed.is_none());
+    }
+    /// Opens a patch with the same IDs while audio is stopped.
+    fn open_variant(s: &mut State, id: &str) {
+        let mut next = s.editor.graph.clone();
+        next.node_mut(id).unwrap().name = "Variant".into();
+        s.switch_document(next, Some("Variant".into()));
+        assert_eq!(s.editor.graph.node(id).unwrap().name, "Variant");
+        assert!(!s.session.hosted && !s.editor.dirty);
     }
     fn report(s: &mut State, update: Value) -> bool {
         let updates = json!({ "updates": [update] });
@@ -991,7 +1137,6 @@ mod tests {
     /// The board as it is now, on its way to the engine.
     fn applying(s: &mut State) -> Graph {
         s.session.generation += 1;
-        s.session.hosted = true;
         s.session.pending = true;
         s.session.changed = false;
         s.editor.graph.clone()
@@ -1003,6 +1148,247 @@ mod tests {
         assert_eq!(s.editor.graph.node(id).unwrap().muted, muted);
         let live = s.session.committed.as_ref().unwrap();
         assert_eq!(live.node(id).unwrap().muted, muted);
+    }
+
+    const IN: &str = "device-input-1";
+    const OUT: &str = "device-output-1";
+
+    /// Takes the only effect off the board, by removing it or by undoing its
+    /// insertion. It is not muted, and the engine still runs it.
+    fn leave_board(s: &mut State, id: &str, undone: bool) {
+        if undone {
+            let live = s.editor.graph.clone();
+            let mut dry = live.clone();
+            assert!(dry.remove(id));
+            dry.connect(IN, OUT).unwrap();
+            s.editor.load(dry);
+            s.editor.commit(live, true);
+            s.history_captured(false);
+        } else {
+            s.editor.select(id, false);
+            s.remove_captured();
+        }
+        assert!(s.editor.graph.node(id).is_none() && s.editor.has_path());
+    }
+
+    #[test]
+    fn a_mute_reaches_an_edit_that_waits_to_be_applied() {
+        for undone in [false, true] {
+            for wait in ["check", "retry", "reconnect"] {
+                let (mut s, id) = live_apply_tests::live();
+                match wait {
+                    "check" => s.picker.scanning = true,
+                    "reconnect" => s.device_state(&json!({ "status": "Disconnected" })),
+                    _ => {}
+                }
+                leave_board(&mut s, &id, undone);
+                if wait == "retry" {
+                    s.session.changed = true; // the apply failed
+                }
+                assert!(s.session.changed, "{wait}");
+                assert!(report(&mut s, mute(&id, true, "midi", 0, false)));
+                assert!(!s.editor.has_path() && s.session.changed, "{wait}");
+                let live = s.session.committed.as_ref().unwrap();
+                assert!(muted(live, &id) && s.editor.dirty);
+
+                // Whatever continues the edit submits the board as it is now.
+                s.clear_notice();
+                match wait {
+                    "check" => {
+                        s.picker.scanning = false;
+                        assert!(s.continue_held_edit());
+                    }
+                    "reconnect" => {
+                        s.ready = true; // the driver answers at once
+                        s.device_state(&json!({ "status": "Running" }));
+                    }
+                    _ => s.update_live(),
+                }
+                assert!(live_apply_tests::reached_the_engine(&s), "{wait}");
+                assert!(!s.editor.has_path());
+
+                // The effect comes back as the engine has it.
+                s.history_captured(undone);
+                assert!(s.editor.has_path());
+                agree(&s, &id, true);
+            }
+        }
+    }
+    #[test]
+    fn a_mute_during_the_apply_of_a_removal_is_applied_again() {
+        for during in [true, false] {
+            // Another switch would settle without a second apply.
+            for others in [false, true] {
+                let (mut s, id) = live();
+                let mut graph = s.editor.graph.clone();
+                let other = graph.insert_plugin("D:/verb.vst3", "Verb", None).unwrap();
+                s.editor.load(graph.clone());
+                s.session.committed = Some(graph);
+                s.editor.select(&id, false);
+                s.remove_captured();
+                assert!(s.editor.has_path());
+                let mut applied = applying(&mut s);
+                if others {
+                    assert!(report(&mut s, mute(&other, true, "midi", 0, during)));
+                }
+                assert!(report(&mut s, mute(&id, true, "midi", 0, during)));
+                assert!(!s.editor.has_path() && s.session.changed);
+                s.settle_switches(&mut applied);
+                assert!(s.session.changed, "the board has yet to be applied");
+                assert_eq!(muted(&applied, &other), others);
+                // This is what the engine runs until then.
+                assert_eq!(applied.connections.len(), 2);
+            }
+        }
+
+        // The board is not what is being applied here.
+        let (mut s, id) = live();
+        leave_board(&mut s, &id, false);
+        applying(&mut s);
+        s.session.replacing = true;
+        assert!(report(&mut s, mute(&id, true, "midi", 0, true)));
+        assert!(!s.editor.has_path() && !s.session.changed);
+    }
+    #[test]
+    fn a_refused_removal_disconnects_the_route_of_the_muted_effect() {
+        for reported in [false, true] {
+            let (mut s, id) = live();
+            leave_board(&mut s, &id, false);
+            applying(&mut s);
+            if reported {
+                assert!(report(&mut s, mute(&id, true, "midi", 0, false)));
+            }
+            s.session.pending = false;
+            s.session.changed = false;
+            assert!(s.hold_removed_mute(&id));
+            assert!(!s.editor.has_path() && s.session.changed);
+            assert!(muted(s.session.committed.as_ref().unwrap(), &id));
+
+            // Once the user goes on, it has nothing left to say about that.
+            s.connect(IN, OUT);
+            assert!(!s.hold_removed_mute(&id) && s.editor.has_path());
+        }
+
+        // The user has brought it back already, or it was never there.
+        let (mut s, id) = live();
+        assert!(!s.hold_removed_mute(&id) && !s.hold_removed_mute("gone"));
+        assert!(!s.session.changed && s.editor.has_path());
+        assert!(muted(s.session.committed.as_ref().unwrap(), &id));
+        // The engine still has another patch, which can have the same IDs.
+        let (mut s, id) = live();
+        leave_board(&mut s, &id, false);
+        s.session.hosted = false;
+        assert!(!s.hold_removed_mute(&id) && s.editor.has_path());
+    }
+    #[test]
+    fn a_late_mute_leaves_a_cable_that_was_patched_by_hand() {
+        for undone in [false, true] {
+            let (mut s, id) = live();
+            leave_board(&mut s, &id, undone);
+            s.unpatch(IN, OUT);
+            assert!(!s.editor.has_path());
+            s.connect(IN, OUT);
+            assert!(s.editor.has_path());
+            s.session.changed = false;
+            assert!(!report(&mut s, mute(&id, true, "midi", 0, false)));
+            assert!(s.editor.has_path() && !s.session.changed);
+            assert!(muted(s.session.committed.as_ref().unwrap(), &id));
+        }
+    }
+    #[test]
+    fn a_mute_while_stopped_also_disconnects_a_removed_effect() {
+        let (mut s, id) = live();
+        stop(&mut s);
+        leave_board(&mut s, &id, false);
+        assert!(report(&mut s, mute(&id, true, "midi", 0, false)));
+        assert!(!s.editor.has_path());
+        // The next start takes the board, so nothing waits to be applied.
+        assert!(!s.session.changed);
+    }
+    #[test]
+    fn a_mute_while_stopped_finds_an_effect_that_has_left_history() {
+        for undone in [false, true] {
+            let (mut s, id) = live();
+            stop(&mut s);
+            leave_board(&mut s, &id, undone);
+            for n in 0..70 {
+                let mut graph = s.editor.graph.clone();
+                graph.node_mut(OUT).unwrap().name = format!("Desk {n}");
+                s.editor.commit(graph, false);
+            }
+            assert!(s.editor.has_path());
+            assert!(report(&mut s, mute(&id, true, "midi", 0, false)));
+            assert!(!s.editor.has_path());
+            while s.editor.can_undo() {
+                s.editor.history(false);
+                assert!(!s.editor.has_path());
+            }
+            // It is still a stopped session, with nothing to apply.
+            assert!(!s.running() && s.session.committed.is_none());
+            assert!(!s.session.changed);
+        }
+    }
+    #[test]
+    fn a_stop_keeps_track_of_the_switches_of_a_removed_effect() {
+        let (mut s, id) = live();
+        assert!(report(&mut s, mute(&id, true, "midi", 0, false)));
+        stop(&mut s);
+        s.editor.select(&id, false);
+        s.remove_captured();
+        assert!(s.editor.graph.node(&id).is_none() && !s.editor.has_path());
+        for value in [false, true] {
+            report(&mut s, mute(&id, value, "midi", 0, false));
+            let loaded: Vec<_> = s.session.loaded().collect();
+            assert!(loaded.len() == 1 && muted(loaded[0], &id) == value);
+        }
+
+        // Another patch is not in the engine, even if it has the same IDs.
+        let (mut s, id) = live();
+        stop(&mut s);
+        assert_eq!(s.session.loaded().count(), 1);
+        open_variant(&mut s, &id);
+        assert_eq!(s.session.loaded().count(), 0);
+    }
+    #[test]
+    fn a_mute_of_a_plugin_that_was_replaced_while_stopped_is_applied_again() {
+        let (mut s, id) = live();
+        stop(&mut s);
+        let mut graph = s.editor.graph.clone();
+        graph.node_mut(&id).unwrap().path = "D:/other.vst3".into();
+        s.editor.commit(graph, true);
+        let mut applied = applying(&mut s);
+        report(&mut s, mute(&id, true, "midi", 0, true));
+        s.settle_switches(&mut applied);
+        // The engine has muted the old one, and plays the new one.
+        assert!(!muted(&applied, &id));
+        assert!(muted(&s.editor.graph, &id) && s.session.changed);
+    }
+    #[test]
+    fn an_undo_that_the_device_refuses_keeps_the_disconnected_cable() {
+        let (mut s, id) = live_apply_tests::live();
+        let wet = s.editor.graph.clone();
+        let mut dry = wet.clone();
+        assert!(dry.remove(&id));
+        dry.connect(IN, OUT).unwrap();
+        let mut elsewhere = dry.clone();
+        let outputs = DeviceBinding::stereo([6, 7]);
+        elsewhere.set_binding(OUT, outputs).unwrap();
+        s.editor.load(elsewhere);
+        s.editor.commit(dry.clone(), true);
+        s.editor.commit(wet, true);
+
+        s.editor.follow_switch(&id, Action::Mute, true);
+        s.history_captured(false);
+        assert!(!s.editor.has_path());
+        let board = s.editor.graph.clone();
+        s.history_captured(false);
+        assert!(s.message.contains("doesn't fit"), "{}", s.message);
+        assert_eq!(s.editor.graph, board);
+
+        s.history_captured(true);
+        assert!(s.editor.follow_switch(&id, Action::Mute, false));
+        s.history_captured(false);
+        assert_eq!(s.editor.graph, dry);
     }
 
     #[test]
@@ -1110,16 +1496,25 @@ mod tests {
     #[test]
     fn settling_leaves_other_reasons_to_apply_again() {
         // The user switched back in the meantime.
-        for (during, hosted) in [(true, true), (false, true), (true, false)] {
+        for during in [true, false] {
             let (mut s, id) = live();
             let mut applied = applying(&mut s);
-            s.session.hosted = hosted;
             report(&mut s, mute(&id, true, "midi", 0, during));
             s.runtime_toggle(&id, false);
             s.settle_switches(&mut applied);
-            assert_eq!(muted(&applied, &id), during && hosted);
+            assert_eq!(muted(&applied, &id), during);
             assert!(!muted(&s.editor.graph, &id) && s.session.changed);
         }
+        // During a first start, only the user can have switched this patch.
+        let (mut s, id) = live();
+        stop(&mut s);
+        open_variant(&mut s, &id);
+        let mut applied = applying(&mut s);
+        report(&mut s, mute(&id, true, "midi", 0, true));
+        s.runtime_toggle(&id, false);
+        s.settle_switches(&mut applied);
+        assert!(!muted(&applied, &id));
+        assert!(muted(&s.editor.graph, &id) && s.session.changed);
         // The plug-in is being replaced, so the switch was on the old one.
         let (mut s, id) = live();
         let mut graph = s.editor.graph.clone();
@@ -1154,5 +1549,152 @@ mod tests {
             assert!(s.editor.history(false));
             assert!(muted(&s.editor.graph, &id));
         }
+    }
+    #[test]
+    fn a_stopped_patch_still_follows_its_controllers_through_undo() {
+        let (mut s, id) = live();
+        let mut graph = s.editor.graph.clone();
+        graph.node_mut(&id).unwrap().name = "Lead".into();
+        s.editor.commit(graph, false);
+        stop(&mut s);
+        assert!(report(&mut s, mute(&id, true, "midi", 0, false)));
+        assert!(muted(&s.editor.graph, &id));
+        for redo in [false, true] {
+            s.history(redo);
+            assert!(muted(&s.editor.graph, &id) && s.editor.dirty);
+        }
+        // A click is a step of its own, which a controller does not rewrite.
+        s.runtime_toggle(&id, false);
+        assert!(!muted(&s.editor.graph, &id));
+        s.history(false);
+        assert!(muted(&s.editor.graph, &id));
+        assert!(report(&mut s, mute(&id, false, "midi", 0, false)));
+        for redo in [true, false] {
+            s.history(redo);
+            assert!(!muted(&s.editor.graph, &id));
+        }
+        // The next start takes the board, so nothing waits to be applied.
+        assert!(!s.session.changed);
+    }
+    #[test]
+    fn a_restart_of_the_same_patch_keeps_its_controllers() {
+        let (mut s, id) = live();
+        stop(&mut s);
+        let mut applied = applying(&mut s);
+        // Made while stopped, but reported after the graph was copied.
+        assert!(report(&mut s, mute(&id, true, "midi", 0, false)));
+        assert!(muted(&s.editor.graph, &id) && s.session.changed);
+        s.settle_switches(&mut applied);
+        assert!(muted(&applied, &id) && !s.session.changed);
+    }
+    #[test]
+    fn the_previous_patch_cannot_switch_the_next_one_before_or_during_its_start() {
+        for during in [true, false] {
+            let (mut s, id) = live();
+            stop(&mut s);
+            open_variant(&mut s, &id);
+            let opened = s.editor.graph.clone();
+            // Reports that were waiting when it opened.
+            assert!(!report(&mut s, mute(&id, true, "midi", 0, false)));
+            assert!(!controller(&mut s, &id, "bypass", true));
+            let mut applied = applying(&mut s);
+            assert!(!report(&mut s, mute(&id, true, "midi", 0, during)));
+            assert!(!s.session.changed);
+            s.settle_switches(&mut applied);
+            assert!(applied == opened && s.editor.graph == opened);
+            assert!(!s.session.changed && !s.editor.dirty && !s.editor.can_undo());
+
+            // From here on the engine runs this patch, with its own mappings.
+            s.session.pending = false;
+            s.session.hosted = true;
+            s.session.committed = Some(applied);
+            assert!(report(&mut s, mute(&id, true, "midi", 0, false)));
+            agree(&s, &id, true);
+            assert!(s.editor.dirty);
+        }
+    }
+    #[test]
+    fn a_patch_opened_during_playback_ignores_switches_of_the_one_before_it() {
+        for during in [true, false] {
+            let (mut s, id) = live();
+            let mut next = s.editor.graph.clone();
+            next.node_mut(&id).unwrap().name = "Variant".into();
+            applying(&mut s);
+            s.session.status = Status::Applying;
+            s.session.replacing = true;
+            // It is still on the board, and stays there if the next one fails.
+            assert!(report(&mut s, mute(&id, true, "midi", 0, during)));
+            agree(&s, &id, true);
+
+            s.session.pending = false;
+            s.session.replacing = false;
+            SENT.take();
+            s.install_document(next.clone(), Some("Variant".into()));
+            assert!(s.editor.graph == next && !s.editor.dirty);
+            assert!(!s.session.changed && !s.editor.can_undo());
+            // In case the switch was made on the plug-in of the next patch,
+            // whose own mappings run by now and must not be ended.
+            assert_eq!(SENT.take(), [json!([id, "mute", false])]);
+
+            s.session.hosted = true;
+            s.session.status = Status::Live;
+            s.session.committed = Some(next);
+            assert!(report(&mut s, mute(&id, true, "midi", 0, false)));
+            agree(&s, &id, true);
+            assert!(s.editor.dirty);
+        }
+    }
+    #[test]
+    fn a_patch_keeps_what_its_controllers_switched_if_the_next_one_fails() {
+        let (mut s, id) = live();
+        applying(&mut s);
+        s.session.status = Status::Applying;
+        s.session.replacing = true;
+        assert!(report(&mut s, mute(&id, true, "midi", 0, true)));
+
+        // The engine has kept the patch, its switches and its mappings.
+        s.session.pending = false;
+        s.session.replacing = false;
+        s.session.status = Status::Live;
+        agree(&s, &id, true);
+        assert!(s.editor.dirty && !s.session.changed);
+        assert!(report(&mut s, mute(&id, false, "midi", 0, false)));
+        agree(&s, &id, false);
+    }
+    #[test]
+    fn mappings_last_as_long_as_the_engine_has_their_patch() {
+        let (mut s, id) = live();
+        stop(&mut s);
+        // In a form that only the engine would reject.
+        let mappings = json!([{ "id": "previous" }]);
+        let graph = &mut s.editor.graph;
+        graph.set_metadata("midi_control_bindings", Some(mappings.clone()));
+        SENT.take();
+        s.publish_mappings();
+        assert_eq!(SENT.take(), [mappings]);
+        open_variant(&mut s, &id);
+        assert_eq!(SENT.take(), [json!([])]);
+        // An undo, or a first start that failed.
+        s.publish_mappings();
+        assert!(SENT.take().is_empty());
+    }
+    #[test]
+    fn review_old_midi_binding_cannot_mute_new_stopped_patch() {
+        let (mut s, id) = live();
+        s.session.hosted = true;
+        s.session.status = Status::Stopped;
+        s.session.running = false;
+        let mut other = s.editor.graph.clone();
+        other.node_mut(&id).unwrap().name = "New preset variant".into();
+        s.install_document(other, Some("B".into()));
+        assert!(!s.session.hosted && !s.editor.dirty);
+        assert!(!muted(&s.editor.graph, &id));
+        report(&mut s, mute(&id, true, "midi", 0, false));
+        assert!(
+            !muted(&s.editor.graph, &id) && !s.editor.dirty,
+            "old MIDI switch on B: muted={} dirty={}",
+            muted(&s.editor.graph, &id),
+            s.editor.dirty
+        );
     }
 }

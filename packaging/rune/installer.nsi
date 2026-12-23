@@ -124,8 +124,8 @@ FunctionEnd
 !insertmacro CLOSE_APP_FUNCTIONS "un."
 
 ; $0 = 1 when no older edition is running, 0 when the user leaves it running. Both editions use the
-; same settings and presets, and this one refuses to start next to it. The older one is only ever
-; closed by the user: it may be in the middle of a performance.
+; same presets, license and startup entry, and this one refuses to start next to it. The older one is
+; only ever closed by the user: it may be in the middle of a performance.
 Function CheckLegacyClosed
 retry:
   ; Only looks. 0x00100000 is SYNCHRONIZE.

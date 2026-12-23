@@ -4,7 +4,7 @@ This preview runs on 64-bit Windows 10 and 11. The app is a Rune desktop executa
 
 ## Getting started
 
-1. Save any work in the earlier version and **quit it from the notification area**. Only one version should use the settings and audio devices at a time.
+1. Save any work in the earlier version and **quit it from the notification area**. Only one version should use the presets and audio devices at a time.
 2. For the portable ZIP, extract the entire archive to a writable folder and start `PatchTray.exe`. For setup, use the per-user installer. Both use the same Windows profile. Moving the portable copy also moves its executable, so check **Start PatchTray with Windows** after a move.
 3. Turn down your headphones. Choose **Windows Audio** in Devices. A new profile can suggest the current Windows defaults when both endpoints match the catalog. Review them before starting. Selecting a device can probe its capabilities. **Edit offline** skips streaming.
 4. Choose **Start audio** and then **Start at low gain**. The starter patch sends one input to the available output channels. Use the controls at the bottom right to bring the sound up. Headphones reduce the risk of a microphone feeding back through speakers.
@@ -45,13 +45,17 @@ The app supplies no virtual driver, leaves Windows defaults alone and does not c
 - **Reconnect these devices automatically** applies to the main route. Stop cancels recovery. If a headset is unavailable, reconnect it and rescan or switch to another route. The copy has its own status and must be started again.
 - A buffer that is too small can cause dropouts. Try a larger one, **Extra buffering** where available, or wired headphones. Device and DSP timing counters help distinguish scheduling issues from an overloaded chain. Displayed latency is an estimate. Bluetooth transport and audio software downstream can add delay.
 - **Extra output** can fail if its device is unavailable, a requested channel is inactive or a block is too large. The copy has a separate output clock. Unplugging it should leave the primary route intact.
-- If an ASIO driver reconnects at a different sample rate or buffer size, patch edits keep the running format. Open **Devices** to request the saved format again. Changing the channel layout can briefly interrupt the stream.
+- If a Windows device or ASIO driver reconnects at a different sample rate or buffer size, patch edits keep the current devices and the running format. Open **Devices** to apply another device or to request the saved format again. Changing the channels that a patch uses can reopen the stream and briefly interrupt the sound.
 
 ### Protect a patch
 
 If another program changes the open preset on disk, PatchTray asks before replacing it. **Cancel** keeps both the file and the unsaved patch in the editor. Copy the file somewhere safe before choosing **Replace** if you need both versions.
 
-If a driver stalls while stopping or an effect stops responding, **Save last known settings** can preserve the layout, cables and MIDI assignments. Recent changes in the plug-in window may be missing. The patch stays marked unsaved so you can retry. Wait for Stop to finish before starting another route.
+Before switching to another preset, PatchTray closes open plug-in windows. If one does not close, your patch stays open. Close the window and try again, or stop audio first. If you edit the patch while the next preset is loading, PatchTray can ask about unsaved changes again. Your earlier choice to discard does not cover the new edits.
+
+If PatchTray cannot read the current plug-in settings, **Save last known settings** can still preserve the layout, cables and MIDI assignments. This can happen when a driver stalls while stopping or an effect stops responding. Recent changes in the plug-in window may be missing. The patch stays open and marked unsaved so you can retry. Wait for Stop to finish before starting another route.
+
+Removing a muted effect leaves its path disconnected, so the unprocessed sound does not reach the output through it. **Undo** brings the effect back, still muted. You can also connect a new cable. Removing a single effect that is not muted joins the cables on either side where their channels match.
 
 ## Keyboard and accessibility
 
@@ -65,16 +69,21 @@ Both distributions use the current user's PatchTray data. The ZIP keeps its conf
 
 | Location | Contents |
 | --- | --- |
-| `%APPDATA%\io.patchtray.desktop\settings.json` | Devices, interface preferences, key bindings, folders and active preset |
-| `%APPDATA%\io.patchtray.desktop\settings.pre-rune.json` | Original settings retained on the first save over a pre-Rune profile |
+| `%APPDATA%\io.patchtray.desktop\settings.rune.json` | Devices, interface preferences, key bindings, folders and active preset of this version |
+| `%APPDATA%\io.patchtray.desktop\settings.json` | The same for 0.5.x and the first Rune previews. This version reads it once and never writes it |
+| `%APPDATA%\io.patchtray.desktop\settings.pre-rune.json` | Copy of the 0.5.x settings, made when this version took them over |
 | `%APPDATA%\io.patchtray.desktop\presets\` | Preset JSON, plug-in state and per-preset MIDI assignments |
 | `%LOCALAPPDATA%\io.patchtray.desktop\` | Local license, quarantine, crash files, window placement and session marker |
 
-Before upgrading, make a private copy of the roaming folder. Never share the license file. The first native save over older settings preserves the original bytes once. A future or unreadable settings file can block writes to prevent data loss. Older presets are read in memory. Explicitly saving writes the current preset format. The settings backup does **not** back up the presets.
+Before upgrading, make a private copy of the roaming folder. Never share the license file. Older presets are read in memory. Explicitly saving writes the current preset format. The settings backup does **not** back up the presets.
+
+The first launch imports the settings of 0.5.x or of an earlier Rune preview into `settings.rune.json`. After that the two files are independent. Changes in one version do not appear in the other, and an older version cannot drop preferences it does not know. A settings file that is unreadable or from a future version blocks saving to prevent data loss. If `settings.rune.json` is damaged, PatchTray keeps a copy and starts with defaults. It does not return to the older settings by itself. To import `settings.json` again, quit PatchTray and rename `settings.rune.json`.
 
 The first launch after migrating older settings requires manual audio start. **Start PatchTray with Windows** and **Start audio with my saved preset** are separate preferences. Start and save a connected patch before enabling automatic audio. A previous interruption or a missing or changed route pauses automatic start. A missing plug-in can be reviewed in the blocked list. Open the patch offline to repair it.
 
-To roll back, quit the Rune app from the tray, keep a copy of the new files and restore your saved roaming folder. If only settings changed, copy `settings.pre-rune.json` over `settings.json` while both apps are closed. Launch the previous executable and check its startup setting and device selection. Uninstalling the preview retains the profile. Do not run both editions together.
+Windows has one startup entry for PatchTray, whichever version it opens. If it opens another copy, such as 0.5.x, this version leaves it alone and says so after importing the settings. To switch, choose **start this copy instead** under **Windows** in Preferences. The offer stays there for as long as the entry opens another copy. An entry that is turned off in Windows stays off until you turn on **Start PatchTray with Windows**. If you keep both versions, turning startup on in the older one points the entry back to it.
+
+To roll back, quit the Rune app from the tray and start the previous executable. Its `settings.json` is as that version last left it. Check its startup setting and device selection. If you saved presets in the Rune app, first restore the `presets` folder from your copy. If you used a Rune preview that still wrote `settings.json`, copy `settings.pre-rune.json` over it while both apps are closed to get the original settings back. Uninstalling the preview retains the profile, including `settings.rune.json` for a later return. Do not run both editions together.
 
 ## Building and testing
 

@@ -14,16 +14,21 @@ const NAME: &str = "PatchTray Voice";
 const KEY: &str = "patchtray_effect";
 const TAG: &str = "voice-v1";
 
+#[cfg(not(feature = "inspection"))]
 fn companion() -> Option<PathBuf> {
-    // The session test's Cargo harness lives in another folder. Its sibling
-    // probe executable is packaged the same way as the real application.
-    #[cfg(all(test, feature = "session-fixture"))]
-    if let Some(probe) = std::env::var_os("PATCHTRAY_TEST_PROBE_EXE") {
-        return Some(Path::new(&probe).with_file_name(FILE));
-    }
     std::env::current_exe()
         .ok()
         .map(|exe| exe.with_file_name(FILE))
+}
+
+// Test only, never in a package. The file next to this program can belong to a
+// normal build, so build.rs leaves the matching effect in Cargo's OUT_DIR. The
+// test harness and its separate probe executable load it from there. Collecting
+// the components gives the path plain Windows separators.
+#[cfg(feature = "inspection")]
+fn companion() -> Option<PathBuf> {
+    let module = Path::new(env!("OUT_DIR")).join("effects").join(FILE);
+    Some(module.components().collect())
 }
 
 pub fn include(plugins: &mut Vec<Plugin>) {
@@ -165,6 +170,18 @@ mod tests {
         std::fs::write(&file, b"different").unwrap();
         add(&mut plugins, &file, &fingerprint);
         assert_eq!(plugins, vec![other]);
+    }
+
+    // A missing or different file here would leave the effect out of the list.
+    #[cfg(feature = "inspection")]
+    #[test]
+    fn inspection_builds_find_their_own_effect_in_the_build_output() {
+        let module = companion().unwrap();
+        assert!(module.starts_with(env!("OUT_DIR")));
+        assert!(!module.to_str().unwrap().contains('/'));
+        let mut plugins = Vec::new();
+        include(&mut plugins);
+        assert_eq!(plugins, vec![fixture()]);
     }
 
     #[test]

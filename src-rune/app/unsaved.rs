@@ -13,7 +13,8 @@ pub(super) enum Edits {
     /// counts: a plug-in that never returns the same state twice would
     /// otherwise ask for another save after each one.
     Saved,
-    /// The user chose to discard them.
+    /// The user chose to discard those made so far. `State::discard_agreed`
+    /// tells whether there are newer ones.
     Discard,
 }
 
@@ -30,34 +31,61 @@ fn settings(node: &graph::Node) -> Option<&str> {
     node.metadata("state").and_then(Value::as_str)
 }
 
-/// Captures the plug-ins of `live`, and returns it if one of them differs from
-/// `saved`. Those in `loaded` have to answer. Others never had an instance
-/// that could be edited, such as one added while audio was stopped.
-fn read_edits(
-    saved: &Graph,
+/// Captures the plug-ins of `live`. Those in `loaded` have to answer. Others
+/// never had an instance that could be edited, such as one added while audio
+/// was stopped.
+fn read_settings(
     mut live: Graph,
     loaded: &[String],
     capture: impl FnOnce(&mut Graph) -> Result<(), String>,
-) -> Result<Option<Graph>, String> {
+) -> Result<Graph, String> {
     // What is known so far must not pass for an answer.
     for node in live.nodes.iter_mut().filter(|n| n.kind == Kind::Plugin) {
         node.set_metadata("state", None);
     }
     capture(&mut live)?;
-    let mut edited = false;
-    for node in live.nodes.iter().filter(|n| n.kind == Kind::Plugin) {
-        match settings(node) {
-            Some(now) => {
-                let before = saved.node(&node.id).and_then(settings);
-                edited |= now != before.unwrap_or_default();
-            }
-            None if loaded.contains(&node.id) => {
-                return Err(format!("“{}” did not return its settings.", node.name));
-            }
-            None => {}
+    let mut plugins = live.nodes.iter().filter(|n| n.kind == Kind::Plugin);
+    match plugins.find(|n| settings(n).is_none() && loaded.contains(&n.id)) {
+        Some(silent) => Err(format!("“{}” did not return its settings.", silent.name)),
+        None => Ok(live),
+    }
+}
+
+/// Captures the plug-ins of `live`, and returns it if one of them differs from
+/// `saved`.
+fn read_edits(
+    saved: &Graph,
+    live: Graph,
+    loaded: &[String],
+    capture: impl FnOnce(&mut Graph) -> Result<(), String>,
+) -> Result<Option<Graph>, String> {
+    let live = read_settings(live, loaded, capture)?;
+    let edited = live
+        .nodes
+        .iter()
+        .filter(|n| n.kind == Kind::Plugin)
+        .any(|node| {
+            let before = saved.node(&node.id).and_then(settings);
+            settings(node).is_some_and(|now| now != before.unwrap_or_default())
+        });
+    Ok(edited.then_some(live))
+}
+
+/// Whether a plug-in of `graph` still has a window. `answered` says that they
+/// were read after their windows had been told to close. Both happen on one
+/// thread and in this order, so none is left then. The engine does not report
+/// every window that it closes.
+fn windows_left(
+    open: &mut std::collections::HashSet<String>,
+    graph: &Graph,
+    answered: bool,
+) -> bool {
+    if answered {
+        for node in &graph.nodes {
+            open.remove(&node.id);
         }
     }
-    Ok(edited.then_some(live))
+    graph.nodes.iter().any(|node| open.contains(&node.id))
 }
 
 impl State {
@@ -69,6 +97,16 @@ impl State {
 
     fn check_ticket(&self) -> (u64, u64) {
         (self.editor.revision, self.session.generation)
+    }
+
+    /// The plug-ins that have an instance, so that they can return settings.
+    fn loaded_plugins(&self) -> Vec<String> {
+        let nodes = self.editor.graph.nodes.iter();
+        nodes
+            .filter(|n| n.kind == Kind::Plugin)
+            .filter(|n| self.params.phase(&n.id) != crate::parameters::Phase::Idle)
+            .map(|n| n.id.clone())
+            .collect()
     }
 
     /// Finds out whether the document can go without losing anything. The
@@ -85,12 +123,7 @@ impl State {
             then(self, Check::Saved);
             return;
         }
-        let loaded: Vec<String> = nodes
-            .iter()
-            .filter(|n| n.kind == Kind::Plugin)
-            .filter(|n| self.params.phase(&n.id) != crate::parameters::Phase::Idle)
-            .map(|n| n.id.clone())
-            .collect();
+        let loaded = self.loaded_plugins();
         let ticket = self.check_ticket();
         let flushed = self.flush_commands();
         let engine = self
@@ -116,6 +149,17 @@ impl State {
         });
     }
 
+    /// Ends a wait for the plug-ins. Returns whether the app is still in use.
+    fn finish_reading(&mut self) -> bool {
+        if !self.closing {
+            // What has been reported by now still belongs to this document. The
+            // session counts as busy meanwhile, so that no edit is applied.
+            self.drain_engine_events();
+        }
+        self.session.capturing = false;
+        !self.closing
+    }
+
     fn finish_check(
         &mut self,
         request: u64,
@@ -123,8 +167,7 @@ impl State {
         result: Result<Option<Graph>, String>,
         then: impl FnOnce(&mut State, Check),
     ) {
-        self.session.capturing = false;
-        if self.closing {
+        if !self.finish_reading() {
             return;
         }
         // The document cannot be replaced during a check, only edited. What was
@@ -137,7 +180,7 @@ impl State {
                 None
             }
             Err(reason) => {
-                self.editor.touch_plugin();
+                self.plugin_edited();
                 Some(reason)
             }
         };
@@ -191,6 +234,153 @@ impl State {
     }
 }
 
+/// The windows of the plug-ins could still be used while the next document
+/// loads, which can take many seconds. Those edits would go with the old one, so
+/// the windows close first.
+impl State {
+    fn revisions(&self) -> (u64, u64) {
+        (self.editor.revision, self.editor.plugin_revision)
+    }
+
+    /// Call this once the user has decided that the document goes, or right
+    /// before its plug-ins are read for the last time. The engine keeps that
+    /// order, so what it reads includes the last edit made in a window.
+    pub(super) fn close_plugin_windows(&self) {
+        let Some(host) = self.host.as_ref().filter(|_| self.session.hosted) else {
+            return;
+        };
+        let nodes = self.editor.graph.nodes.iter();
+        for node in nodes.filter(|n| n.kind == Kind::Plugin) {
+            // Not only those known to be open: one may be opening just now. If
+            // this fails, `windows_open` still finds the window.
+            let _ = controls::close_plugin_editor(node.id.clone(), &host.state);
+        }
+    }
+
+    /// Whether edits could still be made in a window of this document.
+    fn windows_open(&self) -> bool {
+        let hosted = self.session.hosted && self.handle.is_some();
+        self.host.as_ref().filter(|_| hosted).is_some_and(|host| {
+            let open = host.state.open_editors.lock();
+            open.is_ok_and(|mut open| windows_left(&mut open, &self.editor.graph, false))
+        })
+    }
+
+    /// Whether the plug-ins have, or may have, edits that the board does not
+    /// have yet. `unread` alone cannot tell, because some are never reported.
+    /// `check_edits` finds those in a patch that looks saved, but does not look
+    /// into one that is known to have edits. A replacement asks only once, even
+    /// if that failed.
+    fn settings_unread(&self) -> bool {
+        let edited = self.session.unread || self.editor.dirty;
+        let mut nodes = self.editor.graph.nodes.iter();
+        self.session.hosted
+            && edited
+            && !self.files.plugins_read
+            && nodes.any(|n| n.kind == Kind::Plugin)
+    }
+
+    /// Whether `close_windows_first` has to run before the document is replaced.
+    /// The user may have agreed to discard its edits, but keeps the document if
+    /// Stop interrupts the replacement. By then it is too late to read them.
+    pub(super) fn must_read_first(&self) -> bool {
+        let engine = self.host.is_some() && self.handle.is_some();
+        self.windows_open() || (engine && self.settings_unread())
+    }
+
+    /// Runs `then` once no window of this document is left, and tells it whether
+    /// there were edits until then. If one stays open, so does the document.
+    /// The settings that the plug-ins return on this occasion go on the board.
+    pub(super) fn close_windows_first(
+        &mut self,
+        then: impl FnOnce(&mut State, bool) + Send + 'static,
+    ) {
+        let engine = self.host.as_ref().map(|host| host.state.clone());
+        let Some((state, handle)) = engine.zip(self.handle.clone()) else {
+            then(self, false);
+            return;
+        };
+        let request = self.supersede_check();
+        let (before, generation) = (self.revisions(), self.session.generation);
+        let windows = self.windows_open();
+        let loaded = self.loaded_plugins();
+        let board = self.editor.graph.clone();
+        // A value that was not sent is missing from what they return.
+        let sent = self.flush_commands().is_ok();
+        self.close_plugin_windows();
+        self.session.capturing = true;
+        runtime::pool().spawn_blocking(move || {
+            let mut answered = false;
+            let live = read_settings(board.clone(), &loaded, |graph| {
+                let result = engine::capture(&state, graph);
+                answered = result.is_ok();
+                result
+            });
+            let live = live.ok().filter(|_| sent);
+            let open = state.open_editors.lock();
+            let closed = open.is_ok_and(|mut open| !windows_left(&mut open, &board, answered));
+            handle.update(move |s, _| {
+                let before = s.settings_read(live.as_ref(), windows, before);
+                s.windows_closed(request, (before, generation), closed, then);
+            });
+        });
+    }
+
+    /// Keeps the settings in `live`, if every plug-in returned them. If not, a
+    /// save has to say so once they are gone. Returns the revisions that tell
+    /// `windows_closed` whether there was an edit since `before`. Without a
+    /// window, only one of the patch itself counts: the user has decided about
+    /// the others, and a control that never rests could otherwise ask forever.
+    fn settings_read(
+        &mut self,
+        live: Option<&Graph>,
+        windows: bool,
+        before: (u64, u64),
+    ) -> (u64, u64) {
+        if let Some(live) = live {
+            self.keep_settings(live, before.1);
+        } else {
+            self.session.unread = true;
+        }
+        if windows || self.closing {
+            return before;
+        }
+        self.drain_engine_events();
+        (before.0, self.editor.plugin_revision)
+    }
+
+    fn windows_closed(
+        &mut self,
+        request: u64,
+        (revisions, generation): ((u64, u64), u64),
+        closed: bool,
+        then: impl FnOnce(&mut State, bool),
+    ) {
+        if !self.finish_reading() {
+            return;
+        }
+        let superseded = self.files.leaving != request;
+        let stale = self.session.generation != generation;
+        let edited = self.revisions() != revisions;
+        // As in `finish_check`.
+        if superseded || stale || edited || !closed {
+            self.continue_held_edit();
+        }
+        if superseded {
+            return;
+        }
+        if !closed {
+            self.fail("A plug-in window did not close, so your patch is still open. Close the window and try again, or stop audio first.");
+        } else if stale {
+            self.notice("The patch changed before it could be replaced. Try again.");
+        } else {
+            self.files.plugins_read = true;
+            then(self, edited);
+            self.files.plugins_read = false;
+        }
+    }
+}
+
 /// A preset can wait for its channels or a low start to be confirmed. Plug-in
 /// windows stay open behind those dialogs, so confirming has to check again.
 impl State {
@@ -199,12 +389,17 @@ impl State {
         self.files.discarded == Some((self.editor.revision, self.editor.plugin_revision))
     }
 
+    /// Whether the user chose to discard, but the patch has changed since.
+    pub(crate) fn discard_outdated(&self) -> bool {
+        self.files.discarded.is_some() && !self.discard_agreed()
+    }
+
     /// Offers to save before `name` replaces the document. With `staged`, the
     /// answer continues that replacement instead of preparing a new one.
     pub(super) fn offer_replace(
         &mut self,
         name: Option<String>,
-        staged: Option<(StartRequest, bool)>,
+        staged: Option<Staged>,
         problem: Option<String>,
     ) {
         self.after_discard = name;
@@ -212,8 +407,59 @@ impl State {
         self.offer_save(Dialog::Discard, problem);
     }
 
+    /// The save prompt was cancelled, or another dialog has taken its place.
+    /// Its answers do not come here: they close it with `dismiss` and go on.
+    pub(super) fn forget_replacement(&mut self) {
+        self.after_discard = None;
+        self.files.staged = None;
+        self.files.discarded = None;
+    }
+
+    /// Offers to save before a document that is ready to open, and keeps it for
+    /// the answer. Reading it again would leave time for more edits, and a
+    /// control that never rests could then ask forever.
+    pub(super) fn offer_loaded(
+        &mut self,
+        graph: Graph,
+        name: Option<String>,
+        problem: Option<String>,
+    ) {
+        let staged = name.clone().map(|name| Staged::Loaded(name, graph));
+        self.offer_replace(name, staged, problem);
+    }
+
+    /// Continues a confirmed route once the lost one has stopped. Plug-ins can
+    /// still be edited until then. If they were, the answer to the save prompt
+    /// only opens the preset. Audio must not start by itself after that.
+    pub(super) fn resume_after_stop(&mut self, request: StartRequest) {
+        if self.editor.dirty && !self.discard_agreed() {
+            if let Some((name, graph)) = request.incoming {
+                self.offer_loaded(graph, Some(name), None);
+                return;
+            }
+        }
+        self.finish_route(request, true);
+    }
+
+    /// Offers to save before a preset that is ready to open on a confirmed route,
+    /// and keeps both for the answer.
+    pub(super) fn offer_route(
+        &mut self,
+        request: StartRequest,
+        consent: bool,
+        problem: Option<String>,
+    ) {
+        let name = request.incoming.as_ref().map(|(name, _)| name.clone());
+        let staged = Staged::Route(Box::new(request), consent);
+        self.offer_replace(name, Some(staged), problem);
+    }
+
     pub(super) fn confirm_replacement(&mut self, consent: bool) {
         let dialog = self.dialog;
+        if !self.editor.dirty {
+            // Otherwise the save prompt comes first, and can be cancelled.
+            self.close_plugin_windows();
+        }
         self.check_edits(move |s, check| s.replacement_checked(dialog, consent, check));
     }
 
@@ -230,28 +476,38 @@ impl State {
                     self.finish_route(request, consent);
                 }
             }
-            Check::Unsaved(problem) => {
-                let name = request.incoming.as_ref().map(|(name, _)| name.clone());
-                self.offer_replace(name, Some((request, consent)), problem);
-            }
+            Check::Unsaved(problem) => self.offer_route(request, consent, problem),
             Check::Stale => {
                 self.fail("The patch changed before it could be replaced. Try again.");
             }
         }
     }
 
-    /// Applies what was confirmed before the save prompt right away. Another
-    /// review would leave time for more edits, and a control that never rests
-    /// could then ask forever.
+    /// Applies what was confirmed or read before the save prompt right away.
+    /// Another review would leave time for more edits, and a control that never
+    /// rests could then ask forever.
     pub(super) fn resume_staged(&mut self, edits: Edits) -> bool {
-        let Some((request, consent)) = self.files.staged.take() else {
+        let staged = self.files.staged.take();
+        let Some(staged) = staged.filter(|_| edits != Edits::Protect) else {
             return false;
         };
         // The save may have overwritten the very preset that was staged.
+        let name = match &staged {
+            Staged::Loaded(name, _) => Some(name),
+            Staged::Route(request, _) => request.incoming.as_ref().map(|(name, _)| name),
+        };
         let current = self.files.current.as_deref().map(str::to_lowercase);
-        let staged = request.incoming.as_ref().map(|(n, _)| n.to_lowercase());
-        let outdated = edits == Edits::Saved && current == staged;
-        edits != Edits::Protect && !outdated && self.resume_replacement(request, consent)
+        if edits == Edits::Saved && current == name.map(|name| name.to_lowercase()) {
+            return false;
+        }
+        match staged {
+            Staged::Route(request, consent) => self.resume_replacement(*request, consent),
+            Staged::Loaded(..) if self.files.pending => false,
+            Staged::Loaded(name, graph) => {
+                self.replace_with(graph, Some(name), edits);
+                true
+            }
+        }
     }
 }
 
@@ -479,6 +735,183 @@ mod tests {
     }
 
     #[test]
+    fn a_window_counts_as_open_until_the_engine_has_looked() {
+        let (s, id) = hosted();
+        let graph = &s.editor.graph;
+        let mut open = std::collections::HashSet::from(["other".to_string()]);
+        assert!(!windows_left(&mut open, graph, false));
+        open.insert(id);
+        assert!(windows_left(&mut open, graph, false));
+        // It closed without a report. That must not block every later preset.
+        assert!(!windows_left(&mut open, graph, true));
+        assert!(!windows_left(&mut open, graph, false));
+        assert!(open.contains("other"));
+    }
+
+    #[test]
+    fn a_document_goes_only_after_its_windows_and_with_no_edit_unnoticed() {
+        // What the replacement is told, or nothing if it must not go on.
+        let wait = |closed: bool, meanwhile: fn(&mut State, &str)| {
+            let (mut s, id) = routed();
+            let request = s.supersede_check();
+            let before = (s.revisions(), s.session.generation);
+            s.session.capturing = true;
+            meanwhile(&mut s, &id);
+            let mut told = None;
+            s.windows_closed(request, before, closed, |_, edited| told = Some(edited));
+            assert!(!s.session.capturing && s.editor.graph.node(&id).is_some());
+            (told, s.error)
+        };
+        assert_eq!(wait(true, |_, _| {}), (Some(false), false));
+        assert_eq!(
+            wait(true, |s, id| assert!(turn(s, id, 0.9))),
+            (Some(true), false)
+        );
+        let renamed = wait(true, |s, id| {
+            let mut graph = s.editor.graph.clone();
+            graph.node_mut(id).unwrap().name.push('+');
+            s.editor.commit(graph, true);
+        });
+        assert_eq!(renamed, (Some(true), false));
+        // A window that is still open keeps the document.
+        assert_eq!(wait(false, |_, _| {}), (None, true));
+        // Stopped, quitting was requested, or the app is closing.
+        assert_eq!(wait(true, |s, _| s.session.generation += 1), (None, false));
+        let asked = wait(true, |s, _| {
+            s.supersede_check();
+        });
+        assert_eq!(asked, (None, false));
+        assert_eq!(wait(true, |s, _| s.closing = true), (None, false));
+    }
+
+    #[test]
+    fn unread_settings_are_asked_for_once_per_replacement() {
+        let (mut s, id) = routed();
+        assert!(!s.settings_unread(), "nothing was edited");
+        turn(&mut s, &id, 0.9);
+        assert!(s.settings_unread());
+        // There is no engine here that could answer.
+        assert!(!s.must_read_first());
+
+        // They did not answer. This replacement goes on, and says what is
+        // missing if it is interrupted. The next one asks again.
+        let request = s.supersede_check();
+        let before = (s.revisions(), s.session.generation);
+        s.session.capturing = true;
+        let mut told = None;
+        s.windows_closed(request, before, true, |s, edited| {
+            told = Some((edited, s.settings_unread()));
+        });
+        assert_eq!(told, Some((false, false)));
+        assert!(s.session.unread && s.settings_unread());
+        s.session.hosted = false;
+        assert!(!s.settings_unread(), "too late");
+    }
+
+    /// A sample was loaded in a window that is closed again. The plug-in did not
+    /// report that. Then the user renamed a card, which is all the app knows.
+    fn silently_edited() -> (State, String) {
+        let (mut s, id) = routed();
+        assert!(!s.settings_unread(), "`check_edits` looks into this one");
+        let mut graph = s.editor.graph.clone();
+        graph.node_mut(&id).unwrap().name.push('+');
+        s.editor.commit(graph, true);
+        assert!(s.editor.dirty && !s.session.unread);
+        (s, id)
+    }
+
+    #[test]
+    fn a_discard_does_not_hide_an_edit_that_was_never_reported() {
+        for answers in [true, false] {
+            let (mut s, id) = silently_edited();
+            s.request_document(Some("Next".into()));
+            discard(&mut s);
+            assert!(s.discard_agreed() && !s.session.unread);
+            assert!(s.settings_unread(), "replaced without a look");
+
+            // What the worker of `close_windows_first` found.
+            let live = with_state(&s.editor.graph, &id, NEW);
+            let request = s.supersede_check();
+            let generation = s.session.generation;
+            s.session.capturing = true;
+            let before = s.revisions();
+            let before = s.settings_read(answers.then_some(&live), false, before);
+            let mut told = None;
+            s.windows_closed(request, (before, generation), true, |s, edited| {
+                told = Some((edited, s.settings_unread()));
+            });
+            assert_eq!(told, Some((false, false)), "asked or read again");
+            assert!(s.discard_agreed(), "the user has answered already");
+
+            // Stop interrupts the apply. See `apply_interrupted`.
+            s.session.generation += 1;
+            s.session.hosted = false;
+            s.session.running = false;
+            s.session.status = Status::Stopped;
+            s.save();
+            let state = settings(s.editor.graph.node(&id).unwrap());
+            if answers {
+                assert_eq!((state, s.dialog), (Some(NEW), Dialog::None));
+                assert!(s.message.contains("storage is unavailable"));
+            } else {
+                assert_eq!((state, s.dialog), (Some(OLD), Dialog::PartialSave));
+            }
+            assert!(s.editor.dirty);
+        }
+    }
+
+    #[test]
+    fn only_a_loaded_patch_with_edits_is_read_before_it_goes() {
+        // The channels are reviewed after Discard, with time for more edits.
+        let (mut s, id) = silently_edited();
+        s.files.discarded = Some(s.revisions());
+        s.replace_with(unmatched(), Some("Next".into()), Edits::Discard);
+        assert_eq!(s.dialog, Dialog::MatchChannels);
+        assert!(s.discard_agreed() && s.settings_unread());
+
+        // A save has read them already.
+        let (revision, plugin_revision) = s.revisions();
+        let saved = with_state(&s.editor.graph, &id, NEW);
+        s.editor.mark_saved(saved, revision, plugin_revision);
+        assert!(!s.editor.dirty && !s.settings_unread());
+
+        // The engine has none of them, or there are none.
+        let (mut s, _) = silently_edited();
+        s.session.hosted = false;
+        assert!(!s.settings_unread());
+        let mut s = State::default();
+        s.session.hosted = true;
+        s.editor.lose_file();
+        assert!(s.editor.dirty && !s.settings_unread());
+    }
+
+    #[test]
+    fn a_read_before_a_replacement_keeps_the_edits_without_asking_again() {
+        let (mut s, id) = hosted();
+        turn(&mut s, &id, 0.9);
+        let live = with_state(&s.editor.graph, &id, NEW);
+        let before = s.revisions();
+        assert_eq!(s.settings_read(Some(&live), false, before), before);
+        assert_eq!(settings(s.editor.graph.node(&id).unwrap()), Some(NEW));
+        assert!(!s.session.unread && s.editor.dirty);
+
+        // This control never rests, so its last value may be missing.
+        turn(&mut s, &id, 0.2);
+        let now = s.revisions();
+        assert_ne!(now, before);
+        assert_eq!(s.settings_read(Some(&live), false, before), now);
+        assert!(s.session.unread);
+        // In a window, it can be the user who still turns it.
+        assert_eq!(s.settings_read(Some(&live), true, before), before);
+
+        // An edit of the patch counts in any case.
+        let mut graph = s.editor.graph.clone();
+        graph.node_mut(&id).unwrap().name.push('+');
+        s.editor.commit(graph, true);
+        assert_ne!(s.settings_read(None, false, now), s.revisions());
+    }
+
+    #[test]
     fn quitting_asks_when_the_plug_ins_cannot_be_read() {
         // No engine is present, so the check of a hosted patch has to fail.
         let (mut s, _) = hosted();
@@ -556,9 +989,9 @@ mod tests {
         assert!(s.editor.graph.node(&id).is_some());
     }
 
-    /// A live document, and a preset for other channels waiting for review.
-    fn matching() -> (State, String) {
-        use crate::{audio_config::DeviceBinding, devices::fixture, state::DeviceCatalogCache};
+    /// A live document on a confirmed route.
+    fn routed() -> (State, String) {
+        use crate::{devices::fixture, state::DeviceCatalogCache};
         let (mut s, id) = hosted();
         let row = fixture::pair("Microphone", "Headphones");
         let catalog = DeviceCatalogCache {
@@ -575,16 +1008,42 @@ mod tests {
         s.session.device = Some(device);
         s.session.running = true;
         s.session.status = Status::Live;
+        (s, id)
+    }
+    /// A preset for channels that the route does not have.
+    fn unmatched() -> Graph {
         let mut next = Graph::starter(2, 2);
         let output = next.nodes.iter_mut().find(|n| n.kind == Kind::Output);
-        output.unwrap().binding = Some(DeviceBinding::stereo([2, 3]));
-        s.switch_document(next, Some("Next".into()));
+        let binding = crate::audio_config::DeviceBinding::stereo([2, 3]);
+        output.unwrap().binding = Some(binding);
+        next
+    }
+    /// A live document, and a preset for other channels waiting for review.
+    fn matching() -> (State, String) {
+        let (mut s, id) = routed();
+        s.switch_document(unmatched(), Some("Next".into()));
         assert_eq!(s.dialog, Dialog::MatchChannels);
         (s, id)
     }
     /// Without an engine, an accepted replacement gets exactly this far.
     fn submitted(s: &State) -> bool {
         s.message.contains("unavailable in this view")
+    }
+    /// Answers the save prompt as its Discard button does. There is no storage
+    /// here, so a preset that has to be read never opens.
+    fn discard(s: &mut State) {
+        assert_eq!(s.dialog, Dialog::Discard);
+        let name = s.after_discard.take();
+        s.replace_document(name);
+    }
+    /// Whether "Next" has replaced the document, as far as that is possible.
+    fn opened(s: &State, id: &str) -> bool {
+        if s.running() {
+            return submitted(s);
+        }
+        let current = s.files.current.as_deref() == Some("Next");
+        assert_eq!(current, s.editor.graph.node(id).is_none());
+        current
     }
 
     #[test]
@@ -682,5 +1141,273 @@ mod tests {
         s.confirm_channels();
         assert_ne!(s.dialog, Dialog::Discard);
         assert!(s.files.staged.is_none());
+    }
+
+    /// A live document, and one that has stopped and has no device any more.
+    fn live_and_stopped() -> [(State, String); 2] {
+        [routed(), hosted()]
+    }
+
+    #[test]
+    fn a_discard_is_final_for_the_edits_it_was_made_for() {
+        for (mut s, id) in live_and_stopped() {
+            turn(&mut s, &id, 0.9);
+            s.request_document(Some("Next".into()));
+            discard(&mut s);
+            assert!(!opened(&s, &id), "not read yet");
+            s.replace_with(Graph::starter(1, 2), Some("Next".into()), Edits::Discard);
+            assert_eq!(s.dialog, Dialog::None);
+            assert!(opened(&s, &id), "{}", s.message);
+        }
+    }
+
+    #[test]
+    fn a_discard_covers_neither_a_newer_layout_nor_a_newer_plug_in_edit() {
+        let edits: [fn(&mut State, &str); 2] = [
+            |s, id| assert!(turn(s, id, 0.2)),
+            |s, id| {
+                let mut graph = s.editor.graph.clone();
+                graph.node_mut(id).unwrap().name.push('+');
+                s.editor.commit(graph, true);
+            },
+        ];
+        for edit in edits {
+            for (mut s, id) in live_and_stopped() {
+                turn(&mut s, &id, 0.9);
+                s.request_document(Some("Next".into()));
+                discard(&mut s);
+                edit(&mut s, &id);
+                let edited = s.editor.graph.clone();
+                s.replace_with(Graph::starter(1, 2), Some("Next".into()), Edits::Discard);
+                assert_eq!(s.dialog, Dialog::Discard);
+                assert_eq!(s.after_discard.as_deref(), Some("Next"));
+                assert!(s.discard_outdated() && !s.error);
+                assert!(!opened(&s, &id));
+                s.cancel_dialog();
+                assert!(s.editor.dirty && s.editor.graph == edited);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_replacement_is_not_continued_by_another_request() {
+        let cancelled = || {
+            let (mut s, id) = hosted();
+            turn(&mut s, &id, 0.9);
+            s.request_document(Some("Next".into()));
+            discard(&mut s);
+            turn(&mut s, &id, 0.2);
+            s.replace_with(Graph::starter(1, 2), Some("Next".into()), Edits::Discard);
+            assert!(s.files.staged.is_some() && s.discard_outdated());
+            s.cancel_dialog();
+            assert!(s.files.staged.is_none() && s.files.discarded.is_none());
+            assert!(s.after_discard.is_none() && s.editor.dirty);
+            s
+        };
+        for name in [None, Some("Next"), Some("Other")] {
+            let mut s = cancelled();
+            s.request_document(name.map(str::to_owned));
+            assert!(s.files.staged.is_none() && !s.discard_outdated());
+            discard(&mut s);
+            assert_ne!(s.files.current.as_deref(), Some("Next"));
+
+            let mut s = cancelled();
+            s.replace_document(name.map(str::to_owned));
+            assert!(s.files.staged.is_none());
+            assert_ne!(s.files.current.as_deref(), Some("Next"));
+        }
+    }
+
+    #[test]
+    fn the_prompt_says_when_the_patch_changed_after_the_discard() {
+        use rune::{App, AppSpec, Env, Runtime};
+        let size = (1280., 800.);
+        let app = App::new(AppSpec::new(
+            "PatchTray discard tests",
+            size,
+            State::default,
+            crate::ui::view,
+        ));
+        let mut rt = app
+            .init(|| hosted().0)
+            .headless_runtime(size, Env::new(true, 1.));
+        rt.frame(0.);
+        let id = rt.state.editor.selected[0].clone();
+        let explained = |rt: &mut Runtime<State>| {
+            assert_eq!(rt.state.dialog, Dialog::Discard);
+            rt.frame(0.016);
+            let shown = rt.elements().into_iter().filter(|e| !e.exiting);
+            let mut texts = shown.filter_map(|e| e.text);
+            texts.any(|t| t.contains("changed after you chose to discard"))
+        };
+        let next = || Some("Next".to_string());
+
+        let node = id.clone();
+        rt.update(move |s, _| {
+            turn(s, &node, 0.9);
+            s.request_document(next());
+        });
+        assert!(!explained(&mut rt), "nothing was discarded yet");
+        rt.update(move |s, _| {
+            discard(s);
+            turn(s, &id, 0.2);
+            s.replace_with(Graph::starter(1, 2), next(), Edits::Discard);
+        });
+        assert!(explained(&mut rt));
+        // Saving first is another decision. Later edits do not outdate that.
+        rt.update(move |s, _| {
+            s.save_and_continue();
+            s.replace_with(Graph::starter(1, 2), next(), Edits::Saved);
+        });
+        assert!(!explained(&mut rt));
+    }
+
+    #[test]
+    fn edits_made_while_a_lost_route_stops_are_offered_for_saving() {
+        // A preset was confirmed, and waits for the driver to stop.
+        let stopping = |discarded: bool| {
+            let (mut s, id) = matching();
+            if discarded {
+                turn(&mut s, &id, 0.9);
+                s.files.discarded = Some((s.editor.revision, s.editor.plugin_revision));
+            }
+            let request = s.session.start.clone();
+            s.dismiss();
+            s.session.running = false;
+            s.session.status = Status::Stopping;
+            s.session.switch_after_stop = request;
+            (s, id)
+        };
+        let stopped = |s: &mut State| s.device_state(&json!({ "status": "Stopped" }));
+        for discarded in [false, true] {
+            let (mut s, _) = stopping(discarded);
+            stopped(&mut s);
+            assert_eq!(s.dialog, Dialog::None);
+            assert!(submitted(&s), "{}", s.message);
+
+            let (mut s, id) = stopping(discarded);
+            turn(&mut s, &id, 0.2);
+            stopped(&mut s);
+            assert_eq!(s.dialog, Dialog::Discard);
+            assert_eq!(s.discard_outdated(), discarded);
+            assert!(!submitted(&s) && !opened(&s, &id));
+            // The preset opens, but nothing starts to play after the prompt.
+            turn(&mut s, &id, 0.4);
+            discard(&mut s);
+            assert_eq!(s.dialog, Dialog::None);
+            assert!(opened(&s, &id) && !submitted(&s), "{}", s.message);
+            assert!(!s.session.pending && s.session.status == Status::Stopped);
+        }
+
+        // Other channels for the open document do not replace its edits.
+        let (mut s, id) = stopping(false);
+        let request = s.session.switch_after_stop.as_mut().unwrap();
+        request.incoming = None;
+        request.plan = None;
+        turn(&mut s, &id, 0.2);
+        stopped(&mut s);
+        assert_ne!(s.dialog, Dialog::Discard);
+        assert!(s.editor.dirty && s.editor.graph.node(&id).is_some());
+    }
+
+    #[test]
+    fn a_control_that_never_rests_is_asked_about_once_per_read() {
+        for (mut s, id) in live_and_stopped() {
+            turn(&mut s, &id, 0.9);
+            s.request_document(Some("Next".into()));
+            discard(&mut s);
+            turn(&mut s, &id, 0.2);
+            s.replace_with(Graph::starter(1, 2), Some("Next".into()), Edits::Discard);
+            // It moves on behind the prompt, but there is nothing left to read.
+            turn(&mut s, &id, 0.4);
+            discard(&mut s);
+            assert_eq!(s.dialog, Dialog::None);
+            assert!(opened(&s, &id), "{}", s.message);
+        }
+        // The same for edits that were only found by asking the plug-ins,
+        // which fails here.
+        for (mut s, id) in live_and_stopped() {
+            s.replace_with(Graph::starter(1, 2), Some("Next".into()), Edits::Protect);
+            assert!(s.error && s.editor.dirty);
+            turn(&mut s, &id, 0.4);
+            discard(&mut s);
+            assert_eq!(s.dialog, Dialog::None);
+            assert!(opened(&s, &id), "{}", s.message);
+        }
+    }
+
+    #[test]
+    fn a_preset_kept_for_the_answer_still_gets_its_channels_reviewed() {
+        let (mut s, id) = routed();
+        turn(&mut s, &id, 0.9);
+        s.replace_with(unmatched(), Some("Next".into()), Edits::Discard);
+        discard(&mut s);
+        assert_eq!(s.dialog, Dialog::MatchChannels);
+        assert!(!submitted(&s));
+        // The discard does not cover an edit made during the review either.
+        turn(&mut s, &id, 0.2);
+        s.confirm_channels();
+        assert!(!submitted(&s));
+        turn(&mut s, &id, 0.4);
+        discard(&mut s);
+        assert_eq!(s.dialog, Dialog::None);
+        assert!(submitted(&s), "{}", s.message);
+    }
+
+    #[test]
+    fn saving_first_opens_the_preset_that_was_kept_only_if_it_is_still_right() {
+        let after_save = |change: fn(&mut State, &str)| {
+            let (mut s, id) = hosted();
+            turn(&mut s, &id, 0.9);
+            // Edited after the save, while the preset was read.
+            s.replace_with(Graph::starter(1, 2), Some("Next".into()), Edits::Saved);
+            assert_eq!(s.dialog, Dialog::Discard);
+            s.dismiss();
+            let (revision, plugin_revision) = (s.editor.revision, s.editor.plugin_revision);
+            let graph = s.editor.graph.clone();
+            s.editor.mark_saved(graph, revision, plugin_revision);
+            assert!(!s.editor.dirty);
+            change(&mut s, &id);
+            let resumed = s.resume_staged(Edits::Saved);
+            assert!(resumed || s.files.staged.is_none());
+            (resumed, opened(&s, &id), s.dialog)
+        };
+        assert_eq!(after_save(|_, _| {}), (true, true, Dialog::None));
+        // Saved over the preset itself, or another file is still being written.
+        let again = (false, false, Dialog::None);
+        let saved_over = after_save(|s, _| s.files.current = Some("NEXT".into()));
+        assert_eq!(saved_over, again);
+        assert_eq!(after_save(|s, _| s.files.pending = true), again);
+        // Edited once more.
+        let edited = after_save(|s, id| assert!(turn(s, id, 0.2)));
+        assert_eq!(edited, (true, false, Dialog::Discard));
+    }
+
+    #[test]
+    fn review_discard_cannot_drop_new_knob_turn_during_preset_read() {
+        let (mut s, id) = hosted();
+        assert!(turn(&mut s, &id, 0.65));
+        s.request_document(Some("Next".into()));
+        assert_eq!(s.dialog, Dialog::Discard);
+        s.replace_document(Some("Next".into()));
+        assert!(s.discard_agreed());
+        // No file worker in this fixture. Resume the same code as open_preset's
+        // successful read callback, with one real parameter event in between.
+        let rev = s.editor.revision;
+        s.files.pending = true;
+        assert!(turn(&mut s, &id, 0.9));
+        assert!(!s.discard_agreed());
+        assert_eq!(rev, s.editor.revision);
+        assert!(s.editor.dirty);
+        s.files.pending = false;
+        s.replace_with(Graph::starter(1, 2), Some("Next".into()), Edits::Discard);
+        assert_eq!(
+            s.dialog,
+            Dialog::Discard,
+            "open={:?} dirty={} original_present={}",
+            s.files.current,
+            s.editor.dirty,
+            s.editor.graph.node(&id).is_some()
+        );
     }
 }

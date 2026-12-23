@@ -479,6 +479,8 @@ void MidiControlEngine::apply_bindings(const std::string& payload,
     }
 
     auto immutable = std::const_pointer_cast<const BindingTable>(next);
+    // An application sends a document's bindings once its graph is live.
+    bindings_retired_.store(false, std::memory_order_release);
     table_.store(immutable, std::memory_order_release);
     runtime_table_.reset();
     runtime_.fill({});
@@ -758,9 +760,12 @@ void MidiControlEngine::process(MidiDeviceRegistry& registry,
     if (targets_dirty_.exchange(false, std::memory_order_acq_rel)) {
         runtime_.fill({});
         edge_count_ = 0;
-        emit_binding_state(sink, table,
-                           source_capacity_ok_ ? nullptr
-                                               : "BIND_LIMIT_REACHED");
+        // Retired bindings no longer have a target to report on.
+        if (!bindings_retired()) {
+            emit_binding_state(sink, table,
+                               source_capacity_ok_ ? nullptr
+                                                   : "BIND_LIMIT_REACHED");
+        }
     }
 
     // Graph applies own only the route subset. The registry increments this
@@ -778,6 +783,7 @@ void MidiControlEngine::process(MidiDeviceRegistry& registry,
 
     std::array<bool, safety_limits::kMidiControlBindings> latest_valid{};
     std::array<double, safety_limits::kMidiControlBindings> latest_value{};
+    std::array<double, safety_limits::kMidiControlBindings> latest_step{};
     std::array<bool, safety_limits::kMidiControlBindings> resolution_valid{};
     std::array<MidiControlTargetState,
                safety_limits::kMidiControlBindings>
@@ -845,6 +851,7 @@ void MidiControlEngine::process(MidiDeviceRegistry& registry,
                     continue;
                 }
                 auto& state = runtime_[index];
+                state.follow(target);
                 if (binding.continuous) {
                     double output = 0.0;
                     if (binding.mode == MidiControlMode::Absolute) {
@@ -853,20 +860,23 @@ void MidiControlEngine::process(MidiDeviceRegistry& registry,
                         output = binding.minimum +
                                  normalized *
                                      (binding.maximum - binding.minimum);
+                        // Kept up to date after pickup too. If something else
+                        // moves the parameter, the control can cross its new
+                        // value with the very next message.
+                        const bool has_previous = state.has_pickup_previous;
+                        const double previous = state.pickup_previous;
+                        state.pickup_previous = output;
+                        state.has_pickup_previous = true;
                         if (binding.pickup && !state.pickup_acquired) {
                             constexpr double deadband = 2.0 / 127.0;
                             const bool near =
                                 std::abs(output - target.normalized_value) <=
                                 deadband;
-                            const bool crossed = state.has_pickup_previous &&
-                                ((state.pickup_previous <=
-                                      target.normalized_value &&
+                            const bool crossed = has_previous &&
+                                ((previous <= target.normalized_value &&
                                   output >= target.normalized_value) ||
-                                 (state.pickup_previous >=
-                                      target.normalized_value &&
+                                 (previous >= target.normalized_value &&
                                   output <= target.normalized_value));
-                            state.pickup_previous = output;
-                            state.has_pickup_previous = true;
                             if (!near && !crossed) {
                                 ++tick_pickup_wait_count;
                                 latest_pickup_wait_binding = &binding;
@@ -893,11 +903,13 @@ void MidiControlEngine::process(MidiDeviceRegistry& registry,
                         auto delta = relative_delta(binding.mode,
                                                     message->value);
                         if (binding.invert) delta = -delta;
+                        const double start = state.current;
                         state.current = std::clamp(
                             state.current +
                                 static_cast<double>(delta) *
                                     binding.sensitivity / 100.0,
                             binding.minimum, binding.maximum);
+                        latest_step[index] += state.current - start;
                         output = state.current;
                     }
                     latest_valid[index] = true;
@@ -953,7 +965,8 @@ void MidiControlEngine::process(MidiDeviceRegistry& registry,
                         enqueue(target.boolean_value);
                     } else {
                         // A parameter's value is read back later, so between
-                        // ticks it may not show the last press yet.
+                        // ticks it may not show the last press yet. follow()
+                        // has dropped the state if something else set it.
                         if (!state.toggle_initialized) {
                             state.toggle_value =
                                 target.normalized_value >=
@@ -983,8 +996,14 @@ void MidiControlEngine::process(MidiDeviceRegistry& registry,
     } else {
         for (std::size_t index = 0; index < table->bindings.size(); ++index) {
             if (!latest_valid[index]) continue;
-            sink.dispatch_midi_control_parameter(table->bindings[index],
-                                                 latest_value[index]);
+            const auto& binding = table->bindings[index];
+            if (binding.mode == MidiControlMode::Absolute) {
+                sink.dispatch_midi_control_parameter(binding,
+                                                     latest_value[index]);
+            } else {
+                sink.dispatch_midi_control_step(binding, latest_value[index],
+                                                latest_step[index]);
+            }
             ++tick_dispatches;
         }
         for (std::size_t edge = 0; edge < edge_count_; ++edge) {

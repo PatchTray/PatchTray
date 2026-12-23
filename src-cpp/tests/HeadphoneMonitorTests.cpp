@@ -3623,7 +3623,7 @@ void test_49_a_graph_edit_never_follows_a_changed_device() {
     }
 }
 
-void test_50_only_marked_asio_requests_are_treated_differently() {
+void test_50_graph_edits_keep_the_live_asio_or_windows_route() {
     // The earlier shell asserts a revision with everything it sends, including
     // presets that it has read from a file. A marker in one of those is ignored.
     for (const std::string scope : {"", "graph", "device"}) {
@@ -3671,12 +3671,24 @@ void test_50_only_marked_asio_requests_are_treated_differently() {
         rig.scope = "graph";
         rig.expect_edits_keep_the_driver();
     }
-    // Windows routes do not know the marker.
-    for (const std::string scope : {"graph", "device", "other"}) {
+    // On Windows only a graph edit must keep the current endpoints.
+    for (const std::string scope : {"", "graph", "device", "other"}) {
         EngineRig rig;
         rig.go_live();
         rig.scope = scope;
         rig.apply(kSpeakersId, false);
+        if (scope == "graph") {
+            const auto result = rig.wait(rig.submit(kHeadsetId));
+            PT_REQUIRE(result.status == patchtray::ApplyResultStatus::failed);
+            PT_REQUIRE_DETAIL(result.error_code == "device_review_required",
+                              result.error_code);
+            PT_REQUIRE(result.active_session_available);
+            PT_REQUIRE(rig.impl.audio_callback.session_ready());
+            PT_REQUIRE(rig.main().playing);
+            PT_REQUIRE(rig.type.created_count("Headset") == 0);
+            // Unmarked, the same request switches the route.
+            rig.scope.clear();
+        }
         rig.apply(kHeadsetId);
         PT_REQUIRE(rig.stream("Headset").playing && !rig.main().playing);
     }
@@ -3777,8 +3789,8 @@ int patchtray_run_headphone_monitor_tests() {
          test_48_an_edit_of_the_channels_reopens_the_driver_as_it_runs},
         {"49 a graph edit never follows a changed device",
          test_49_a_graph_edit_never_follows_a_changed_device},
-        {"50 only marked ASIO requests are treated differently",
-         test_50_only_marked_asio_requests_are_treated_differently},
+        {"50 graph edits keep the live ASIO or Windows route",
+         test_50_graph_edits_keep_the_live_asio_or_windows_route},
     }};
 
     int passed = 0;

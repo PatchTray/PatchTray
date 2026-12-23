@@ -7,10 +7,13 @@ Quit any older copy from the system tray. For the portable version, extract
 the whole ZIP to a folder and open PatchTray.exe there. Leave the DLLs in
 that folder. Setup installs a copy for your Windows user.
 
-Both versions use the same settings and presets as earlier releases.
-To keep a copy of your old patches, back up the presets folder under
-%APPDATA%\io.patchtray.desktop before saving changes. The first save over
-older settings keeps settings.pre-rune.json beside settings.json.
+Both versions use the same presets as earlier releases. To keep a copy of
+your old patches, back up the presets folder under
+%APPDATA%\io.patchtray.desktop before saving changes. The first start
+copies your earlier settings. After that, each release keeps its own.
+
+If Windows still opens an earlier release when you sign in, open
+Preferences and choose Start this copy instead.
 
 Hear your first route
 ---------------------
@@ -54,6 +57,8 @@ lets you patch without dragging. Adjust interface size in Preferences.
 
 For dropouts, try a larger buffer or a wired headset. If a device goes
 away, stop audio, reconnect the device and rescan under Devices. For an
-effect problem, bypass it or remove it from the patch. For help, open
-Preferences and choose About & diagnostics to copy a technical report.
-To exit completely, use Quit in Preferences or the system tray.
+effect problem, bypass it or remove it from the patch. Removing a muted
+effect leaves its route disconnected on purpose. Undo or add a cable to
+connect it again. For help, open Preferences and choose About &
+diagnostics to copy a technical report. To exit completely, use Quit in
+Preferences or the system tray.

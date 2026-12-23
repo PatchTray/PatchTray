@@ -25,15 +25,21 @@ impl State {
         }
     }
 
-    /// After an unconfirmed stop, the engine may still be loading the plug-ins
-    /// of another patch, or never have taken the last edits. What it returns
-    /// then must not pass for the settings of the patch on the board.
-    pub(super) fn plugins_unreadable(&self) -> bool {
+    /// Why a save would miss settings that only the plug-ins have.
+    pub(super) fn plugins_unreadable(&self) -> Option<&'static str> {
         let nodes = &self.editor.graph.nodes;
-        self.session.stop_unconfirmed()
-            && self.session.hosted
-            && (self.session.pending || self.session.changed)
-            && nodes.iter().any(|n| n.kind == Kind::Plugin)
+        if !nodes.iter().any(|n| n.kind == Kind::Plugin) {
+            return None;
+        }
+        if !self.session.hosted {
+            return self.session.unread.then_some("Your latest plug-in changes can no longer be read, because audio was stopped while another patch was loading.");
+        }
+        // After an unconfirmed stop, the engine may still be loading the
+        // plug-ins of another patch, or never have taken the last edits. What it
+        // returns then must not pass for the settings of the patch on the board.
+        let uncertain =
+            self.session.stop_unconfirmed() && (self.session.pending || self.session.changed);
+        uncertain.then_some("The plug-ins cannot be read until audio has stopped.")
     }
 
     /// Asks before saving without the current plug-in settings. What was meant
@@ -52,6 +58,32 @@ impl State {
             Some(AfterSave::Switch(_)) if self.session.stop_unconfirmed() => (None, true),
             intent => (intent, false),
         }
+    }
+}
+
+/// An edit made in a plug-in stays there until something reads it. If Stop
+/// interrupts the apply of another document, it may be too late for that.
+impl State {
+    /// A loaded plug-in was edited, or did not say whether it was. Other reasons
+    /// to save, such as a lost file, only need `Editor::touch_plugin`.
+    pub(in crate::app) fn plugin_edited(&mut self) {
+        self.editor.touch_plugin();
+        self.session.unread = true;
+    }
+
+    /// Puts the settings that the plug-ins returned on the board. An edit after
+    /// `revision`, where the reading began, may have come too late for it.
+    pub(in crate::app) fn keep_settings(&mut self, live: &Graph, revision: u64) {
+        self.editor.graph.inherit_plugin_states(live);
+        if self.editor.plugin_revision == revision {
+            self.session.unread = false;
+        }
+    }
+
+    /// An apply has succeeded. Unless it preserved the plug-ins, they start with
+    /// the settings on the board. Returns whether that dropped newer ones.
+    pub(in crate::app) fn settings_loaded(&mut self, preserved: bool) -> bool {
+        !preserved && std::mem::take(&mut self.session.unread)
     }
 }
 

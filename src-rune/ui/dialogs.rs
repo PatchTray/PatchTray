@@ -3,6 +3,7 @@ use crate::{devices, graph::error_message, storage::Conflict};
 mod channels;
 mod device;
 mod headphones;
+mod login;
 mod support;
 
 /// What a dialog says or asks. A screen reader reads it with the title.
@@ -185,6 +186,8 @@ fn simple(s: &State) -> El {
         Dialog::OpenOffline=>body.child(para(format!("“{}” could not start. You can stop monitoring and open the preset to fix the route or remove unavailable plug-ins.",s.files.failed_load.as_deref().unwrap_or("Preset")))),
         Dialog::Discard|Dialog::Quit=>body.child(para(if s.dialog==Dialog::Quit{
             "Quitting stops audio and discards unsaved changes. You can keep PatchTray running in the tray instead."
+        }else if s.discard_outdated(){
+            "The patch changed after you chose to discard it, so it is still open. Save it first to keep this version, or discard the new changes as well."
         }else{"You have unsaved changes. Save the patch first to keep this version."})),
         Dialog::Start=>{
             let device=s.session.start.as_ref().map(|req|&req.device);
@@ -386,6 +389,7 @@ fn preferences(s: &State) -> El {
         }))
         .child(rule())
         .child(label("Windows"))
+        .children(login::offer(s))
         .child(toggle(
             "tray",
             "Keep audio running in the tray when closing",

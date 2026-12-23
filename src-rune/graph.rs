@@ -24,7 +24,7 @@ use crate::audio_config::{self, codes, DeviceBinding, DeviceCapabilities};
 use crate::{graph_policy, presets};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -310,8 +310,11 @@ pub struct Connection {
 #[derive(Clone, Debug, PartialEq)]
 struct ChannelMap {
     widths: (u32, u32),
-    pairs: Vec<(u32, u32)>,
+    pairs: Pairs,
 }
+
+/// `(source, target)` channels, zero-based and relative to each node.
+type Pairs = Vec<(u32, u32)>;
 
 impl Connection {
     fn new(source: &str, target: &str, midi: bool) -> Self {
@@ -566,6 +569,9 @@ impl Graph {
     /// * `None`: goes before the first output that receives audio, else before
     ///   the first output. With no output the plug-in is left unconnected.
     ///
+    /// Every destination keeps exactly the source channels it had. Fails if
+    /// that takes more than the two channels of the new plug-in.
+    ///
     /// Nodes to the right move over when there is not enough room.
     pub fn insert_plugin(
         &mut self,
@@ -595,25 +601,33 @@ impl Graph {
         let before = anchor.kind == Kind::Output;
         let (anchor_id, anchor_y) = (anchor.id.clone(), anchor.y);
 
+        let moves = |c: &Connection| {
+            let end = if before { &c.target } else { &c.source };
+            !c.midi && *end == anchor_id
+        };
+        let cables: Vec<&Connection> = self.connections.iter().filter(|c| moves(c)).collect();
+
         let mut next = self.clone();
         let id = next.add_plugin(path, name)?;
-        // The new plug-in has stereo ports. Carry the actual mono routing
+        // The new plug-in has stereo ports, which fit the cables of a stereo
+        // anchor as they are. Carry the actual routing of any other width
         // through it, even when a source feeds several different outputs.
-        let incoming_mono = !before && anchor.output_channels() == 1;
-        let maps: Vec<_> = self
-            .connections
-            .iter()
-            .filter(|c| {
-                !c.midi
-                    && ((before && c.target == anchor_id && anchor.input_channels() == 1)
-                        || (incoming_mono && c.source == anchor_id))
-            })
-            .map(|c| (c.source.clone(), c.target.clone(), self.channel_pairs(c)))
-            .collect();
-        for cable in next.connections.iter_mut().filter(|c| !c.midi) {
-            if before && cable.target == anchor_id {
+        let mut maps = Vec::new();
+        if before && anchor.input_channels() == 1 {
+            for c in &cables {
+                maps.push((c.source.clone(), id.clone(), self.channel_pairs(c)));
+            }
+        } else if !before && !matches!(anchor.output_channels(), 0 | 2) && !cables.is_empty() {
+            let (incoming, onward) = self.split_for_stereo(&cables)?;
+            maps.push((anchor_id.clone(), id.clone(), incoming));
+            for (c, pairs) in cables.iter().zip(onward) {
+                maps.push((id.clone(), c.target.clone(), pairs));
+            }
+        }
+        for cable in next.connections.iter_mut().filter(|c| moves(c)) {
+            if before {
                 cable.target = id.clone();
-            } else if !before && cable.source == anchor_id {
+            } else {
                 cable.source = id.clone();
             }
         }
@@ -626,22 +640,8 @@ impl Graph {
         if !next.channel_pairs(&cable).is_empty() {
             next.connections.push(cable);
         }
-        let mut inputs = Vec::new();
-        for (a, b, pairs) in maps {
-            if before {
-                next.set_channel_pairs(&a, &id, &pairs)?;
-            } else {
-                let mut onward = Vec::new();
-                for (src, dst) in pairs {
-                    let via = dst.min(1);
-                    inputs.push((src, via));
-                    onward.push((via, dst));
-                }
-                next.set_channel_pairs(&id, &b, &onward)?;
-            }
-        }
-        if !inputs.is_empty() {
-            next.set_channel_pairs(&anchor_id, &id, &inputs)?;
+        for (source, target, pairs) in maps {
+            next.map_channels(&source, &target, &pairs)?;
         }
         next.check_connection_limit()?;
         next.place_in_path(&id, anchor_y);
@@ -697,6 +697,24 @@ impl Graph {
         })
     }
 
+    /// Connects two nodes for audio with these channel pairs. Only they count
+    /// towards the connection limit, not the default pairs of such a cable.
+    pub fn connect_channels(
+        &mut self,
+        source: &str,
+        target: &str,
+        pairs: &[(u32, u32)],
+    ) -> Result<(), String> {
+        let cable = self.candidate(source, target)?;
+        self.connections.push(cable);
+        let mapped = self.map_channels(source, target, pairs);
+        let result = mapped.and_then(|_| self.check_connection_limit());
+        if result.is_err() {
+            self.connections.pop();
+        }
+        result
+    }
+
     /// Check a destination without cloning any plug-in state or changing the patch.
     pub fn candidate(&self, source: &str, target: &str) -> Result<Connection, String> {
         let from = self.node(source).ok_or_else(|| unknown_node(source))?;
@@ -745,8 +763,9 @@ impl Graph {
         Ok(cable)
     }
 
-    /// Insert into just one audio cable. A branch, and any custom mono/stereo
-    /// pairs on that branch, must keep exactly the same source and destination.
+    /// Insert into just one audio cable. A branch, and any custom channel pairs
+    /// on that branch, must keep exactly the same source and destination. Fails
+    /// if that takes more than the two channels of the new plug-in.
     pub fn insert_on_cable(
         &mut self,
         path: &str,
@@ -762,31 +781,66 @@ impl Graph {
         if link.midi {
             return Err("Choose an audio cable to insert an effect.".into());
         }
-        let pairs = self.channel_pairs(link);
-        if pairs.is_empty() {
+        if self.channel_pairs(link).is_empty() {
             return Err("This cable has no audio channels.".into());
         }
+        let (incoming, onward) = self.split_for_stereo(&[link])?;
         let a = self.node(from).ok_or_else(|| unknown_node(from))?;
         let b = self.node(to).ok_or_else(|| unknown_node(to))?;
         let y = (a.y + b.y) * 0.5;
-        let mono = a.output_channels() == 1;
         let mut next = self.clone();
         let id = next.add_plugin(path, name)?;
         next.disconnect(from, to);
-        next.connect(from, &id)?;
-        next.connect(&id, to)?;
-        let mut incoming = Vec::new();
-        let mut outgoing = Vec::new();
-        for (src, dst) in pairs {
-            let via = if mono { dst } else { src };
-            incoming.push((src, via));
-            outgoing.push((via, dst));
+        let hops = [
+            (from, id.as_str(), &incoming),
+            (id.as_str(), to, &onward[0]),
+        ];
+        for (source, target, pairs) in hops {
+            let cable = next.candidate(source, target)?;
+            next.connections.push(cable);
+            next.map_channels(source, target, pairs)?;
         }
-        next.set_channel_pairs(from, &id, &incoming)?;
-        next.set_channel_pairs(&id, to, &outgoing)?;
+        next.check_connection_limit()?;
         next.place_in_path(&id, y);
         *self = next;
         Ok(id)
+    }
+
+    /// Channel pairs into, and per cable out of, a stereo effect placed on some
+    /// or all of the audio cables of one source.
+    fn split_for_stereo(&self, cables: &[&Connection]) -> Result<(Pairs, Vec<Pairs>), String> {
+        let mut routes = Vec::new();
+        for (index, cable) in cables.iter().enumerate() {
+            for (source, target) in self.channel_pairs(cable) {
+                routes.push((source, (index, target)));
+            }
+        }
+        routes.sort_unstable();
+        let source = cables.first().and_then(|c| self.node(&c.source));
+        let lanes: Option<Vec<u32>> = if source.is_some_and(|n| n.output_channels() == 2) {
+            Some(routes.iter().map(|route| route.0).collect())
+        } else {
+            stereo_lanes(&routes)
+        };
+        let Some(lanes) = lanes else {
+            let from = source.map_or("", |n| n.name.as_str());
+            return Err(match cables {
+                [cable] => format!(
+                    "The cable from “{from}” to “{}” carries more separate channels than a stereo effect can. Change its channel map first.",
+                    self.node(&cable.target).map_or("", |n| n.name.as_str())
+                ),
+                _ => format!(
+                    "“{from}” sends more separate channels than one stereo effect can carry. Select one of its cables and insert the effect there."
+                ),
+            });
+        };
+        let mut incoming: Pairs = Vec::new();
+        let mut onward: Vec<Pairs> = vec![Vec::new(); cables.len()];
+        for ((source, (index, target)), lane) in routes.into_iter().zip(lanes) {
+            incoming.push((source, lane));
+            onward[index].push((lane, target));
+        }
+        Ok((incoming, onward))
     }
 
     pub fn place_plugin(&mut self, id: &str, x: f32, y: f32) {
@@ -863,7 +917,7 @@ impl Graph {
     /// The `(source, target)` channel pairs an audio cable carries, zero-based
     /// and relative to each node. Empty for MIDI cables. Fewer pairs than
     /// either node has channels means some channel stays silent (rule V23).
-    pub fn channel_pairs(&self, connection: &Connection) -> Vec<(u32, u32)> {
+    pub fn channel_pairs(&self, connection: &Connection) -> Pairs {
         if connection.midi {
             return Vec::new();
         }
@@ -884,6 +938,20 @@ impl Graph {
         target: &str,
         pairs: &[(u32, u32)],
     ) -> Result<(), String> {
+        let (index, previous) = self.map_channels(source, target, pairs)?;
+        self.check_connection_limit().inspect_err(|_| {
+            self.connections[index].route = previous;
+        })
+    }
+
+    /// [`Graph::set_channel_pairs`] without the connection limit, for an edit
+    /// that checks its finished graph. Returns the cable and its previous map.
+    fn map_channels(
+        &mut self,
+        source: &str,
+        target: &str,
+        pairs: &[(u32, u32)],
+    ) -> Result<(usize, Option<ChannelMap>), String> {
         let widths = self.widths(source, target);
         let mut pairs = pairs.to_vec();
         pairs.sort_unstable();
@@ -899,9 +967,7 @@ impl Graph {
         let route = (!pairs.is_empty() && pairs != default_pairs(widths))
             .then_some(ChannelMap { widths, pairs });
         let previous = std::mem::replace(&mut self.connections[index].route, route);
-        self.check_connection_limit().inspect_err(|_| {
-            self.connections[index].route = previous;
-        })
+        Ok((index, previous))
     }
 
     /// Limits a MIDI cable to some channels (1 to 16). Empty means all.
@@ -1130,6 +1196,16 @@ impl Graph {
                 }
             }
         }
+    }
+
+    /// The nodes with their switches, and the cables, without anything else the
+    /// document holds. Plug-in settings in particular can be large.
+    pub fn outline(mut self) -> Self {
+        self.extra = Arc::default();
+        for node in &mut self.nodes {
+            node.extra = Arc::default();
+        }
+        self
     }
 
     /// Audio changes require a fresh graph submission. Layout changes do not.
@@ -1475,8 +1551,54 @@ fn connection_limit_message() -> String {
     )
 }
 
-fn default_pairs(widths: (u32, u32)) -> Vec<(u32, u32)> {
+fn default_pairs(widths: (u32, u32)) -> Pairs {
     (0..widths.0.min(widths.1)).map(|n| (n, n)).collect()
+}
+
+/// Picks the channel of a stereo effect that carries each route, given as a
+/// source channel and a destination (cable and channel), in sorted order.
+///
+/// Whatever shares a channel is mixed there. To give every destination its old
+/// sources, once each, the routes on one channel must therefore join each of
+/// their sources to each of their destinations. `None` if no choice does that.
+fn stereo_lanes(routes: &[(u32, (usize, u32))]) -> Option<Vec<u32>> {
+    let fits = |lanes: &Vec<u32>| {
+        lanes.iter().all(|lane| *lane < 2)
+            && (0..2u32).all(|lane| {
+                let shared = routes.iter().zip(lanes).filter(|(_, l)| **l == lane);
+                let (sources, ends): (BTreeSet<_>, BTreeSet<_>) =
+                    shared.clone().map(|(route, _)| *route).unzip();
+                sources.len() * ends.len() == shared.count()
+            })
+    };
+    // Keep left on the left, which also puts a mono source on both sides. Else
+    // only equally routed sources, or equally fed destinations, can share.
+    let sides: Vec<u32> = routes.iter().map(|route| route.1 .1 % 2).collect();
+    let by_source = routes.iter().map(|own| {
+        let same = routes.iter().filter(|route| route.0 == own.0);
+        same.map(|route| route.1).collect::<Vec<_>>()
+    });
+    let by_end = routes.iter().map(|own| {
+        let same = routes.iter().filter(|route| route.1 == own.1);
+        same.map(|route| route.0).collect::<Vec<_>>()
+    });
+    [sides, numbered(by_source), numbered(by_end)]
+        .into_iter()
+        .find(fits)
+}
+
+/// Numbers equal keys alike, in order of appearance.
+fn numbered<K: PartialEq>(keys: impl Iterator<Item = K>) -> Vec<u32> {
+    let mut seen: Vec<K> = Vec::new();
+    let mut numbers = Vec::new();
+    for key in keys {
+        let known = seen.iter().position(|other| *other == key);
+        numbers.push(known.unwrap_or(seen.len()) as u32);
+        if known.is_none() {
+            seen.push(key);
+        }
+    }
+    numbers
 }
 
 /// Sorted and unique; "all sixteen" becomes empty. Out-of-range numbers are
@@ -1609,6 +1731,41 @@ mod tests {
     fn pairs(graph: &Graph, source: &str, target: &str) -> Vec<(u32, u32)> {
         let cable = graph.connections.iter().find(|c| c.joins(source, target));
         graph.channel_pairs(cable.expect("cable"))
+    }
+
+    /// What gets from one node to another through an inserted one. A signal
+    /// that arrives twice is listed twice.
+    fn through(graph: &Graph, source: &str, via: &str, target: &str) -> Vec<(u32, u32)> {
+        let onward = pairs(graph, via, target);
+        let mut found = Vec::new();
+        for (from, middle) in pairs(graph, source, via) {
+            for &(lane, to) in &onward {
+                if lane == middle {
+                    found.push((from, to));
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// A starter patch, as loaded from a file, whose plug-in has four outputs.
+    fn wide(routes: &[(u32, u32)]) -> (Graph, String) {
+        let mut graph = Graph::starter(1, 2);
+        let id = graph.insert_plugin(EQ, "Drums", None).unwrap();
+        graph.node_mut(&id).unwrap().plugin_channels = (2, 4);
+        graph.set_channel_pairs(&id, OUT, routes).unwrap();
+        (Graph::from_json(&graph.to_json()).unwrap(), id)
+    }
+
+    /// Inserts on the only cable between two nodes, or after the first one.
+    fn insert(graph: &mut Graph, on_cable: bool, source: &str, target: &str) -> String {
+        let result = if on_cable {
+            graph.insert_on_cable(EQ, "EQ", source, target)
+        } else {
+            graph.insert_plugin(EQ, "EQ", Some(source))
+        };
+        result.expect("a representable insert")
     }
 
     fn assert_no_overlap(graph: &Graph) {
@@ -2183,5 +2340,244 @@ mod tests {
         let encoded = graph.to_json();
         assert!(encoded["connections"].as_array().unwrap().len() <= 512);
         graph.validate(true, None).expect("still valid");
+    }
+
+    #[test]
+    fn review_insert_after_four_outputs_keeps_channel_pair() {
+        let mut g = Graph::starter(1, 2);
+        let id = g.insert_plugin(EQ, "Four outputs", None).unwrap();
+        g.node_mut(&id).unwrap().plugin_channels = (2, 4);
+        g.set_channel_pairs(&id, OUT, &[(2, 0), (3, 1)]).unwrap();
+        let mut loaded = Graph::from_json(&g.to_json()).unwrap();
+        let original = pairs(&loaded, &id, OUT);
+        assert_eq!(original, [(2, 0), (3, 1)]);
+        let effect = loaded
+            .insert_plugin("C:/VST3/Echo.vst3", "Echo", Some(&id))
+            .expect("two channels fit a stereo effect");
+        let onward = pairs(&loaded, &effect, OUT);
+        let mut combined = vec![];
+        for (a, b) in pairs(&loaded, &id, &effect) {
+            for &(c, d) in &onward {
+                if b == c {
+                    combined.push((a, d));
+                }
+            }
+        }
+        assert_eq!(
+            combined, original,
+            "the source pair changed after insertion"
+        );
+        assert_eq!(onward, [(0, 0), (1, 1)], "left stays left in the effect");
+        loaded.validate(true, None).expect("valid");
+        assert_eq!(Graph::from_json(&loaded.to_json()).unwrap(), loaded);
+    }
+
+    #[test]
+    fn an_insert_after_a_wide_plugin_keeps_custom_routes() {
+        let cases = [
+            vec![(0, 0), (1, 1)],
+            vec![(2, 1), (3, 0)],
+            vec![(2, 0), (2, 1)],
+            vec![(1, 0), (2, 1)],
+            vec![(3, 1)],
+            // Several channels mixed down on each side.
+            vec![(0, 0), (1, 1), (2, 0), (3, 1)],
+            vec![(0, 0), (1, 0), (1, 1), (2, 1)],
+        ];
+        for routes in cases {
+            for on_cable in [false, true] {
+                let (mut graph, id) = wide(&routes);
+                let effect = insert(&mut graph, on_cable, &id, OUT);
+                assert_eq!(through(&graph, &id, &effect, OUT), routes, "{on_cable}");
+                assert_eq!(pairs(&graph, IN, &id), [(0, 0), (0, 1)]);
+                assert_eq!(graph.connections.len(), 3);
+                graph.validate(true, None).expect("valid");
+            }
+        }
+    }
+
+    #[test]
+    fn an_insert_keeps_every_destination_of_a_wide_plugin() {
+        let (mut graph, id) = wide(&[(2, 0), (3, 1)]);
+        let mono = graph.add_io(false, DeviceBinding::mono(2)).unwrap();
+        let both = graph.add_io(false, DeviceBinding::stereo([4, 5])).unwrap();
+        graph.connect(&id, &mono).unwrap();
+        graph.connect(&id, &both).unwrap();
+        // Channel 4 alone, channel 3 on both sides, and channels 3 and 4 mixed.
+        for (to_mono, to_both) in [
+            (vec![(3, 0)], vec![(2, 0), (2, 1)]),
+            (vec![(2, 0), (3, 0)], vec![(2, 1), (3, 0)]),
+        ] {
+            graph.set_channel_pairs(&id, &mono, &to_mono).unwrap();
+            graph.set_channel_pairs(&id, &both, &to_both).unwrap();
+            let mut next = graph.clone();
+            let effect = next.insert_plugin(EQ, "EQ", Some(&id)).unwrap();
+            assert_eq!(through(&next, &id, &effect, OUT), [(2, 0), (3, 1)]);
+            assert_eq!(through(&next, &id, &effect, &mono), to_mono);
+            assert_eq!(through(&next, &id, &effect, &both), to_both);
+            assert_eq!(next.connections.len(), graph.connections.len() + 1);
+            next.validate(true, None).expect("valid");
+        }
+    }
+
+    #[test]
+    fn an_insert_that_cannot_carry_every_channel_changes_nothing() {
+        let (mut graph, id) = wide(&[(0, 0), (1, 1)]);
+        let phones = graph.add_io(false, DeviceBinding::stereo([2, 3])).unwrap();
+        graph.connect(&id, &phones).unwrap();
+        graph
+            .set_channel_pairs(&id, &phones, &[(2, 0), (3, 1)])
+            .unwrap();
+        let before = graph.clone();
+        let error = graph.insert_plugin(EQ, "EQ", Some(&id)).unwrap_err();
+        assert!(error.contains("“Drums”"), "{error}");
+        assert!(error.contains("Select one of its cables"), "{error}");
+        assert_eq!(graph, before);
+
+        // What the message suggests works, and leaves the other pair alone.
+        let effect = insert(&mut graph, true, &id, &phones);
+        assert_eq!(through(&graph, &id, &effect, &phones), [(2, 0), (3, 1)]);
+        assert_eq!(pairs(&graph, &id, OUT), [(0, 0), (1, 1)]);
+        graph.validate(true, None).expect("valid");
+
+        // Four separate channels on one cable do not fit either way.
+        let (mut graph, id) = wide(&[]);
+        let quad = graph.add_plugin(EQ, "Quad").unwrap();
+        graph.node_mut(&quad).unwrap().plugin_channels = (4, 2);
+        graph.disconnect(&id, OUT);
+        graph.connect(&id, &quad).unwrap();
+        let before = graph.clone();
+        for error in [
+            graph.insert_plugin(EQ, "EQ", Some(&id)).unwrap_err(),
+            graph.insert_on_cable(EQ, "EQ", &id, &quad).unwrap_err(),
+        ] {
+            assert!(error.contains("from “Drums” to “Quad”"), "{error}");
+            assert!(error.contains("channel map"), "{error}");
+        }
+        assert_eq!(graph, before);
+    }
+
+    #[test]
+    fn an_insert_keeps_routes_into_a_wide_plugin() {
+        let routes = [
+            vec![(0, 2), (0, 3)],
+            vec![(0, 3)],
+            vec![(0, 0), (0, 1), (0, 2), (0, 3)],
+        ];
+        for routes in routes {
+            for on_cable in [false, true] {
+                let mut graph = Graph::starter(1, 2);
+                let quad = graph.insert_plugin(EQ, "Quad", None).unwrap();
+                graph.node_mut(&quad).unwrap().plugin_channels = (4, 2);
+                graph.set_channel_pairs(IN, &quad, &routes).unwrap();
+                let effect = insert(&mut graph, on_cable, IN, &quad);
+                assert_eq!(through(&graph, IN, &effect, &quad), routes);
+                if routes.len() > 1 {
+                    let both = [(0, 0), (0, 1)];
+                    assert_eq!(pairs(&graph, IN, &effect), both, "a mono source");
+                }
+                graph.validate(true, None).expect("valid");
+            }
+        }
+    }
+
+    #[test]
+    fn an_insert_keeps_a_stereo_swap_in_its_place() {
+        for on_cable in [false, true] {
+            let mut graph = Graph::from_json(&rich_preset()).unwrap();
+            let effect = insert(&mut graph, on_cable, "fx", "out");
+            assert_eq!(pairs(&graph, "fx", &effect), [(0, 0), (1, 1)]);
+            assert_eq!(pairs(&graph, &effect, "out"), [(0, 1), (1, 0)]);
+        }
+    }
+
+    #[test]
+    fn an_insert_before_an_output_keeps_a_wide_source() {
+        let (mut graph, id) = wide(&[(2, 0), (3, 1)]);
+        let effect = graph.insert_plugin(EQ, "EQ", None).unwrap();
+        assert_eq!(through(&graph, &id, &effect, OUT), [(2, 0), (3, 1)]);
+
+        let (mut graph, id) = wide(&[]);
+        graph.set_binding(OUT, DeviceBinding::mono(0)).unwrap();
+        let mixed = [(2, 0), (3, 0)];
+        graph.set_channel_pairs(&id, OUT, &mixed).unwrap();
+        let effect = graph.insert_plugin(EQ, "EQ", Some(OUT)).unwrap();
+        assert_eq!(through(&graph, &id, &effect, OUT), mixed);
+    }
+
+    #[test]
+    fn an_insert_counts_its_finished_routes_against_the_limit() {
+        let count = |graph: &Graph| graph.to_json()["connections"].as_array().unwrap().len();
+        let (mut graph, id) = wide(&[(2, 0)]);
+        let mut plugins = Vec::new();
+        for _ in 0..24 {
+            plugins.push(graph.add_plugin(EQ, "EQ").unwrap());
+        }
+        'fill: for (index, source) in plugins.iter().enumerate() {
+            for target in &plugins[index + 1..] {
+                if count(&graph) >= 511 {
+                    break 'fill;
+                }
+                graph.connect(source, target).unwrap();
+            }
+        }
+        assert_eq!(count(&graph), 511);
+
+        // One route becomes two, although default stereo cables would not fit.
+        let mut other = graph.clone();
+        insert(&mut other, true, &id, OUT);
+        assert_eq!(count(&other), 512);
+        let effect = insert(&mut graph, false, &id, OUT);
+        assert_eq!(count(&graph), 512);
+        graph.validate(true, None).expect("at the limit");
+
+        let full = graph.clone();
+        for error in [
+            graph.insert_plugin(EQ, "EQ", Some(&id)).unwrap_err(),
+            graph.insert_on_cable(EQ, "EQ", &id, &effect).unwrap_err(),
+        ] {
+            assert!(error.contains("512"), "{error}");
+        }
+        assert_eq!(graph, full);
+    }
+
+    #[test]
+    fn stereo_lanes_are_exact_and_found_whenever_they_exist() {
+        let ends: [(usize, u32); 3] = [(0, 0), (0, 1), (1, 0)];
+        let mut all = Vec::new();
+        for source in 0..3u32 {
+            for end in ends {
+                all.push((source, end));
+            }
+        }
+        // Does each destination get its own sources once, and no others?
+        let exact = |routes: &[(u32, (usize, u32))], lanes: &[u32]| {
+            all.iter().all(|&(source, end)| {
+                let mut paths = 0;
+                for lane in 0..2u32 {
+                    let mut used = routes.iter().zip(lanes).filter(|(_, l)| **l == lane);
+                    let fed = used.clone().any(|(route, _)| route.0 == source);
+                    paths += usize::from(fed && used.any(|(route, _)| route.1 == end));
+                }
+                paths == usize::from(routes.contains(&(source, end)))
+            })
+        };
+        for chosen in 1..(1u32 << all.len()) {
+            let mut routes = Vec::new();
+            for (bit, route) in all.iter().enumerate() {
+                if (chosen >> bit) & 1 == 1 {
+                    routes.push(*route);
+                }
+            }
+            let found = stereo_lanes(&routes);
+            if let Some(lanes) = &found {
+                assert!(exact(&routes, lanes), "{routes:?} on {lanes:?}");
+            }
+            let possible = (0..(1u32 << routes.len())).any(|split| {
+                let lanes: Vec<u32> = (0..routes.len()).map(|n| (split >> n) & 1).collect();
+                exact(&routes, &lanes)
+            });
+            assert_eq!(found.is_some(), possible, "{routes:?}");
+        }
     }
 }

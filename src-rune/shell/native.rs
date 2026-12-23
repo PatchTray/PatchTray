@@ -286,7 +286,7 @@ fn unless_quit<T: Send + 'static>(
 }
 
 struct SessionContext {
-    on_quit: Arc<dyn Fn() + Send + Sync>,
+    on_end: Arc<dyn Fn() + Send + Sync>,
     finished: Arc<Event>,
     grace: Duration,
 }
@@ -298,9 +298,14 @@ thread_local! {
 
 /// What a [`Watcher`] looks out for. The callbacks run on its thread and must not wait.
 pub(super) struct Watch {
-    pub(super) quit: Option<Event>,
-    /// `quit` was signalled, or the session ends.
-    pub(super) on_quit: Arc<dyn Fn() + Send + Sync>,
+    /// Never closed, like [`Claim::closing`]: once this copy is closing, the signal has to hold for
+    /// launches that wait for it.
+    pub(super) quit: Option<&'static Event>,
+    /// `quit` was signalled. Returns whether this copy still runs normally. It may then refuse to
+    /// quit, so the next signal has to reach it as well.
+    pub(super) on_quit: Box<dyn Fn() -> bool + Send>,
+    /// The session ends, and nothing can hold that up for long.
+    pub(super) on_session_end: Arc<dyn Fn() + Send + Sync>,
     /// [`Claim::show`].
     pub(super) show: Option<Event>,
     /// `show` was signalled, before or after the watcher started.
@@ -358,7 +363,7 @@ enum Signal {
 impl Watch {
     fn run(mut self, stop: &Event, finished: Arc<Event>) {
         SESSION.set(Some(SessionContext {
-            on_quit: self.on_quit.clone(),
+            on_end: self.on_session_end.clone(),
             finished,
             grace: SESSION_END_GRACE,
         }));
@@ -371,7 +376,7 @@ impl Watch {
         loop {
             let (handles, signals): (Vec<HANDLE>, Vec<Signal>) = [
                 (Some(stop), Signal::Stop),
-                (self.quit.as_ref(), Signal::Quit),
+                (self.quit, Signal::Quit),
                 (self.show.as_ref(), Signal::Show),
             ]
             .into_iter()
@@ -393,11 +398,7 @@ impl Watch {
             }
             match signals.get((woke.0 - WAIT_OBJECT_0.0) as usize) {
                 Some(Signal::Stop) => break,
-                Some(Signal::Quit) => {
-                    // The event stays signalled for other instances, so stop waiting on it here.
-                    self.quit = None;
-                    (self.on_quit)();
-                }
+                Some(Signal::Quit) => self.answer_quit(),
                 Some(Signal::Show) => (self.on_show)(),
                 None => pump_messages(),
             }
@@ -407,6 +408,18 @@ impl Watch {
             let _ = unsafe { DestroyWindow(window) };
         }
         SESSION.set(None);
+    }
+
+    fn answer_quit(&mut self) {
+        let Some(quit) = self.quit else { return };
+        // Taken back before asking, so that a signal from here on counts as another one. No launch
+        // depends on it: while this copy is not closing, later ones end by themselves.
+        quit.reset();
+        if !(self.on_quit)() {
+            // Closing already. Launches that wait for that have to quit too, not take over.
+            quit.set();
+            self.quit = None;
+        }
     }
 }
 
@@ -506,7 +519,7 @@ unsafe extern "system" fn session_procedure(
             if wparam.0 != 0 {
                 SESSION.with_borrow(|context| {
                     if let Some(context) = context {
-                        (context.on_quit)();
+                        (context.on_end)();
                         if !context.finished.wait(context.grace) {
                             eprintln!("shell: the session ended before teardown finished");
                         }
@@ -542,13 +555,21 @@ mod tests {
         unique(&format!("{name}-rival"))
     }
 
-    /// Watches names of the test's own, and reports quits and rivals.
+    fn leaked(name: &str) -> &'static Event {
+        Box::leak(Box::new(Event::named(name).unwrap()))
+    }
+
+    /// Watches names of the test's own, and reports quits and rivals. The app never quits.
     fn watch(name: &str) -> (Watch, Receiver<()>, Receiver<()>) {
         let (quit, quits) = channel();
         let (rival, rivals) = channel();
         let watch = Watch {
-            quit: Some(Event::named(&unique(name)).unwrap()),
-            on_quit: Arc::new(move || quit.send(()).unwrap()),
+            quit: Some(leaked(&unique(name))),
+            on_quit: Box::new(move || {
+                quit.send(()).unwrap();
+                true
+            }),
+            on_session_end: Arc::new(|| {}),
             show: None,
             on_show: Box::new(|| {}),
             rival: Rival::new(&rival_name(name)),
@@ -556,6 +577,17 @@ mod tests {
             poll: Duration::from_millis(5),
         };
         (watch, quits, rivals)
+    }
+
+    /// The same for a copy that is closing by the time a signal arrives.
+    fn watch_closing(name: &str) -> (Watch, Receiver<()>) {
+        let (mut watch, _, _) = watch(name);
+        let (quit, quits) = channel();
+        watch.on_quit = Box::new(move || {
+            quit.send(()).unwrap();
+            false
+        });
+        (watch, quits)
     }
 
     /// Holds a mutex the way older versions do.
@@ -804,13 +836,52 @@ mod tests {
     }
 
     #[test]
-    fn quit_event_reaches_the_watcher_exactly_once() {
+    fn each_quit_signal_reaches_the_watcher_exactly_once() {
         let (watch, quits, _rivals) = watch("quit");
         let _watcher = Watcher::start(watch).unwrap();
-        assert!(signal(&unique("quit")).unwrap());
+        // The user can cancel, and setup can then ask again.
+        for _ in 0..3 {
+            assert!(signal(&unique("quit")).unwrap());
+            quits.recv_timeout(SOON).unwrap();
+            // The event is manual reset: the watcher must not spin on it.
+            assert!(quits.recv_timeout(NEVER).is_err());
+        }
+    }
+
+    #[test]
+    fn a_refused_quit_does_not_turn_later_launches_away() {
+        let first = launch("refused", false, SOON);
+        let claim = first.first();
+        let (mut watch, quits, _rivals) = watch("refused");
+        let quit = format!("{}.quit", unique("refused"));
+        watch.quit = Some(leaked(&quit));
+        let _watcher = Watcher::start(watch).unwrap();
+        assert!(signal(&quit).unwrap());
         quits.recv_timeout(SOON).unwrap();
-        // The event is manual reset: the watcher must not spin on it.
-        assert!(quits.recv_timeout(NEVER).is_err());
+        // A signal that stayed set would end this launch without showing the first copy.
+        let second = launch("refused", false, SOON);
+        assert!(matches!(second.result(), Claimed::Running));
+        assert!(claim.show.wait(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_closing_copy_leaves_the_signal_for_launches_that_wait() {
+        let first = launch("leaves", false, SOON);
+        first.first().closing.set();
+        let early = launch("leaves", false, SOON);
+        assert!(early.is_waiting());
+        let (mut watch, quits) = watch_closing("leaves");
+        let quit = format!("{}.quit", unique("leaves"));
+        watch.quit = Some(leaked(&quit));
+        let watcher = Watcher::start(watch).unwrap();
+        assert!(signal(&quit).unwrap());
+        quits.recv_timeout(SOON).unwrap();
+        assert!(quits.recv_timeout(NEVER).is_err(), "answered twice");
+        assert!(matches!(early.result(), Claimed::Quit));
+        // The watcher ends a little before the process does.
+        drop(watcher);
+        let late = launch("leaves", false, SOON);
+        assert!(matches!(late.result(), Claimed::Quit));
     }
 
     #[test]
@@ -822,9 +893,9 @@ mod tests {
     }
 
     #[test]
-    fn one_signal_reaches_every_instance() {
-        let (first, first_quits, _first_rivals) = watch("all");
-        let (second, second_quits, _second_rivals) = watch("all");
+    fn one_signal_reaches_every_closing_instance() {
+        let (first, first_quits) = watch_closing("all");
+        let (second, second_quits) = watch_closing("all");
         let _first = Watcher::start(first).unwrap();
         let _second = Watcher::start(second).unwrap();
         assert!(signal(&unique("all")).unwrap());
@@ -896,7 +967,7 @@ mod tests {
     ) -> (bool, bool) {
         let finished = Arc::new(Event::new().unwrap());
         let (quit, quits) = channel();
-        let on_quit = {
+        let on_end = {
             let finished = finished.clone();
             move || {
                 quit.send(()).unwrap();
@@ -911,7 +982,7 @@ mod tests {
         };
         let window = create_session_window().unwrap();
         SESSION.set(Some(SessionContext {
-            on_quit: Arc::new(on_quit),
+            on_end: Arc::new(on_end),
             finished: finished.clone(),
             grace,
         }));

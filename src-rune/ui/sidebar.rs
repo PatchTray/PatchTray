@@ -15,11 +15,22 @@ fn header(title: &str, count: usize) -> El {
                 .label(format!("{count} {title}")),
         )
         .child(spacer())
-        .child(tool("hide-side", "Hide sidebar", CLOSE, |s| {
-            s.sidebar = false
-        }))
+        .child(
+            tool("hide-side", "Hide sidebar", CLOSE, |_| {})
+                .on_press(|s: &mut State, tx: &mut Tx| s.switch_panel(tx, |s| s.sidebar = false)),
+        )
+}
+/// In a small window the inspector takes this panel's place, along with the
+/// control that opened it. Focus would move to the first cable, where Delete
+/// cuts that cable. Focus what the inspector shows instead.
+fn hand_over(s: &State, panel: Panel, tx: &mut Tx) {
+    let replaced = s.sidebar && s.inspector && s.panel == panel;
+    if replaced && s.dialog == Dialog::None && s.opening.is_none() {
+        s.focus_selected(tx);
+    }
 }
 pub(super) fn panel(s: &State, w: f32, h: f32) -> El {
+    let shown = s.panel;
     let outer = col()
         .key(format!("sidebar-{:?}", s.panel))
         .role("region")
@@ -31,7 +42,8 @@ pub(super) fn panel(s: &State, w: f32, h: f32) -> El {
         })
         .size(w, h)
         .clip_soft(0.)
-        .fill(SURFACE);
+        .fill(SURFACE)
+        .on_unmount(move |s: &mut State, tx: &mut Tx| hand_over(s, shown, tx));
     match s.panel {
         Panel::Library => library(s, outer),
         Panel::Presets => presets(s, outer),
@@ -464,9 +476,35 @@ fn presets(s: &State, pane: El) -> El {
                 ),
         )
 }
+/// The next row moves up under the pointer, so the second click of a pair must
+/// not disconnect it too. Focus leaves the rows, so a second Enter cannot either.
+fn disconnect(s: &mut State, from: &str, to: &str, tx: &mut Tx) {
+    // Keys and screen readers press without a point.
+    let press = tx
+        .press_point()
+        .map(|p| (tx.clock(), p.window_x, p.window_y));
+    let again = match (s.unpatched, press) {
+        (Some((t, x, y)), Some((now, px, py))) => {
+            now - t < tx.double_click_interval() && (px - x).abs().max((py - y).abs()) < 20.
+        }
+        _ => false,
+    };
+    s.unpatched = press;
+    if !again {
+        s.unpatch(from, to);
+    }
+    tx.focus("routing-list", tx.by_keys());
+}
 fn routing(s: &State, pane: El) -> El {
     let g = &s.editor.graph;
-    let mut list = scroll("routing-list").px(12.).py(8.).gap(7.);
+    let mut list = scroll("routing-list")
+        .label("Nodes and cables")
+        // Only `disconnect` puts focus here. Tab goes straight to the rows.
+        .focusable(true)
+        .tab_index(-1)
+        .px(12.)
+        .py(8.)
+        .gap(7.);
     if let Some(from) = &s.editor.patching {
         if let Some(node) = g.node(from) {
             list = list
@@ -516,23 +554,30 @@ fn routing(s: &State, pane: El) -> El {
                 .child(label(n.name.clone()).w_full().truncate())
                 .child(mono(format!("{} · {}", board::kind(n), board::binding(n))).truncate()),
         );
-        list = list.child(row().w_full().gap(5.).center_y().child(entry).children(
-            (!target && n.kind != Kind::Output).then(|| {
-                tool(
-                    &format!("start-{i}"),
-                    &format!("Start a cable from {}", n.name),
-                    ROUTE,
-                    move |s| s.wire(&b),
-                )
-            }),
-        ));
+        list = list.child(
+            row()
+                .key(format!("route-row-{}", n.id))
+                .w_full()
+                .gap(5.)
+                .center_y()
+                .child(entry)
+                .children((!target && n.kind != Kind::Output).then(|| {
+                    tool(
+                        &format!("start-{i}"),
+                        &format!("Start a cable from {}", n.name),
+                        ROUTE,
+                        move |s| s.wire(&b),
+                    )
+                })),
+        );
     }
     list = list
         .child(rule())
         .child(mono(format!("cables  /  {}", g.connections.len())).h(22.));
-    for (i, link) in g.connections.iter().enumerate() {
+    for link in &g.connections {
         let (a, b) = (link.source.clone(), link.target.clone());
         let (c, d) = (a.clone(), b.clone());
+        let key = State::cable_key(&a, &b);
         let name = format!(
             "{} → {}",
             g.node(&a).map_or("?", |n| n.name.as_str()),
@@ -540,12 +585,13 @@ fn routing(s: &State, pane: El) -> El {
         );
         list = list.child(
             row()
+                .key(format!("row-{key}"))
                 .w_full()
                 .gap(5.)
                 .center_y()
                 .child(
                     control(
-                        format!("edit-link-{i}"),
+                        format!("edit-{key}"),
                         format!("Configure {name}"),
                         move |s| s.select_wire(&a, &b),
                     )
@@ -554,12 +600,15 @@ fn routing(s: &State, pane: El) -> El {
                     .min_w(0.)
                     .child(mono(name.clone()).color(INK).truncate().a11y_hidden()),
                 )
-                .child(tool(
-                    &format!("disconnect-{i}"),
-                    &format!("Disconnect {name}"),
-                    CLOSE,
-                    move |s| s.unpatch(&c, &d),
-                )),
+                .child(
+                    tool(
+                        &format!("disconnect-{key}"),
+                        &format!("Disconnect {name}"),
+                        CLOSE,
+                        |_| {},
+                    )
+                    .on_press(move |s: &mut State, tx: &mut Tx| disconnect(s, &c, &d, tx)),
+                ),
         );
     }
     pane.child(header("routing", g.nodes.len()))
@@ -572,6 +621,8 @@ fn routing(s: &State, pane: El) -> El {
                 .gap(5.)
                 .child(button("add-input", "+ in", |s| s.add_port(true)))
                 .child(button("add-output", "+ out", |s| s.add_port(false)))
-                .child(button("add-midi", "+ MIDI", State::mapping_panel)),
+                .child(button("add-midi", "+ MIDI", |_| {}).on_press(
+                    |s: &mut State, tx: &mut Tx| s.switch_panel(tx, State::mapping_panel),
+                )),
         )
 }

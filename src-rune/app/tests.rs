@@ -1,9 +1,10 @@
 //! Run the session state machine without acquiring an endpoint or starting
 //! the real tray. Late probe replies and disconnects can be injected in order.
-use super::*;
+use super::{audio::live_apply_tests::live, *};
 use crate::{
     devices::fixture::{caps, pair},
     engine::Event,
+    shell::fixture::{hidden, Call, FakeApp},
     state::DeviceCatalogCache,
 };
 use serde_json::json;
@@ -698,4 +699,318 @@ fn speech_retains_distinct_results_even_if_a_new_message_arrives_in_the_same_fra
     assert_eq!(s.announcements.len(), 8);
     assert_eq!(s.announcements[0].1, LiveRegion::Assertive);
     assert_eq!(s.announcements.last().unwrap().0, "Change 49");
+}
+
+#[test]
+fn review_tray_start_does_not_open_setup_during_profile_load() {
+    use rune::{App, AppSpec, Env};
+    let app = App::new(AppSpec::new(
+        "tray test",
+        (1280., 800.),
+        State::default,
+        crate::ui::view,
+    ));
+    let mut rt = app.headless_runtime((1280., 800.), Env::new(true, 1.));
+    let (_loader, rx) = std::sync::mpsc::channel();
+    rt.update(move |s, tx| {
+        s.opening = Some(rx);
+        s.shell_request(ShellRequest::StartAudio, tx);
+        assert_eq!(s.dialog, Dialog::None);
+    });
+}
+
+/// Delivers `requests` one after the other on the UI thread, as the shell does.
+fn ask(s: State, requests: &[ShellRequest]) -> State {
+    use rune::{App, AppSpec, Env};
+    let size = (1280., 800.);
+    let app = App::new(AppSpec::new(
+        "shell request tests",
+        size,
+        State::default,
+        crate::ui::view,
+    ));
+    let mut rt = app.headless_runtime(size, Env::new(true, 1.));
+    rt.state = s;
+    for request in requests.iter().copied() {
+        rt.update(move |s, tx| s.shell_request(request, tx));
+    }
+    std::mem::take(&mut rt.state)
+}
+fn quit_signal(s: State) -> State {
+    ask(s, &[ShellRequest::QuitSignal])
+}
+
+#[test]
+fn a_quit_signal_closes_a_clean_patch_without_a_question() {
+    for case in 0..7 {
+        let mut s = configured();
+        let (shell, app) = hidden();
+        s.shell = Some(shell);
+        match case {
+            0 => {}
+            // The installer has already said that audio will stop.
+            1 | 2 => {
+                s.session.hosted = true;
+                s.session.running = case == 1;
+                s.session.status = if case == 1 {
+                    Status::Live
+                } else {
+                    Status::Lost
+                };
+            }
+            // The first route is opening, or its start was cancelled.
+            3 | 4 => {
+                s.session.pending = true;
+                s.session.status = if case == 3 {
+                    Status::Applying
+                } else {
+                    Status::Stopping
+                };
+            }
+            // Windows started PatchTray a moment ago.
+            5 => s.opening = Some(std::sync::mpsc::channel().1),
+            _ => {
+                s.open(Dialog::Preferences);
+                s.fail("An older problem");
+            }
+        }
+        assert!(!s.editor.dirty, "{case}");
+        let s = quit_signal(s);
+        assert_eq!(app.calls(), [Call::Quit], "{case}");
+        assert_ne!(s.dialog, Dialog::Quit, "{case}");
+    }
+}
+
+#[test]
+fn a_quit_signal_asks_about_unsaved_work_as_often_as_it_comes() {
+    let mut s = configured();
+    let (shell, app) = hidden();
+    s.shell = Some(shell);
+    s.editor.touch_plugin();
+    // Hidden in the tray, and again while the question is still open.
+    for _ in 0..2 {
+        s = quit_signal(s);
+        assert_eq!(s.dialog, Dialog::Quit);
+        assert_eq!(app.calls(), [Call::Open]);
+    }
+    s.cancel_dialog();
+    assert!(s.editor.dirty && s.dialog == Dialog::None);
+    s = quit_signal(s);
+    assert_eq!(s.dialog, Dialog::Quit);
+    assert_eq!(app.calls(), [Call::Open]);
+    // Cancelled once more, and saved before setup tries again.
+    s.cancel_dialog();
+    let (graph, revision) = (s.editor.graph.clone(), s.editor.revision);
+    let plugin_revision = s.editor.plugin_revision;
+    s.editor.mark_saved(graph, revision, plugin_revision);
+    assert!(!s.editor.dirty);
+    quit_signal(s);
+    assert_eq!(app.calls(), [Call::Quit]);
+}
+
+#[test]
+fn a_quit_signal_does_not_interrupt_a_save() {
+    for dirty in [false, true] {
+        let mut s = configured();
+        let (shell, app) = hidden();
+        s.shell = Some(shell);
+        s.files.pending = true;
+        if dirty {
+            s.editor.touch_plugin();
+        }
+        let mut s = quit_signal(s);
+        assert!(s.error && s.message.contains("preset operation"));
+        // Its question would offer to quit without waiting for the file.
+        assert_eq!(s.dialog, Dialog::None);
+        assert_eq!(app.calls(), [Call::Open]);
+        s.files.pending = false;
+        let s = quit_signal(s);
+        let (dialog, call) = if dirty {
+            (Dialog::Quit, Call::Open)
+        } else {
+            (Dialog::None, Call::Quit)
+        };
+        assert_eq!(s.dialog, dialog);
+        assert_eq!(app.calls(), [call]);
+    }
+}
+
+#[test]
+fn a_quit_signal_reads_the_plug_ins_first() {
+    use unsaved::Check;
+    // No engine is present, so the plug-ins cannot answer.
+    let (mut s, _) = live();
+    let (shell, app) = hidden();
+    s.shell = Some(shell);
+    let mut s = quit_signal(s);
+    assert_eq!(s.dialog, Dialog::Quit);
+    assert!(s.editor.dirty && s.error);
+    let calls = app.calls();
+    assert!(calls.contains(&Call::Open) && !calls.contains(&Call::Quit));
+    // Asking again must not hide the reason.
+    let reason = s.message.clone();
+    s = quit_signal(s);
+    assert!(s.error && s.message == reason && s.dialog == Dialog::Quit);
+
+    for (check, exits) in [
+        (Check::Saved, true),
+        (Check::Stale, false),
+        (Check::Unsaved(None), false),
+    ] {
+        let (mut s, _) = live();
+        let (shell, app) = hidden();
+        s.shell = Some(shell);
+        s.session.capturing = true;
+        s.quit_check = Some(s.supersede_check());
+        // One installer can signal twice. The answer is on its way.
+        let mut s = quit_signal(s);
+        assert_eq!(s.dialog, Dialog::None);
+        assert_eq!(app.calls(), []);
+        s.session.capturing = false;
+        s.finish_quit_signal(check);
+        let calls = app.calls();
+        assert_eq!(calls.contains(&Call::Quit), exits);
+        assert_eq!(calls.contains(&Call::Open), !exits);
+        assert_eq!(s.dialog == Dialog::Quit, !exits);
+    }
+
+    // Something else is reading them, or the user has taken over from the signal's own check.
+    for superseded in [false, true] {
+        let (mut s, _) = live();
+        let (shell, app) = hidden();
+        s.shell = Some(shell);
+        s.session.capturing = true;
+        if superseded {
+            s.quit_check = Some(s.supersede_check());
+            s.close_window(true);
+            s.cancel_dialog();
+        }
+        let s = quit_signal(s);
+        assert_eq!(s.dialog, Dialog::Quit);
+        assert_eq!(app.calls(), [Call::Open]);
+    }
+}
+
+#[test]
+fn work_that_starts_during_the_check_still_holds_a_quit_signal_up() {
+    use unsaved::Check;
+    for pending_file in [true, false] {
+        let (mut s, _) = live();
+        let (shell, app) = hidden();
+        s.shell = Some(shell);
+        s.files.pending = pending_file;
+        s.session.pending = !pending_file;
+        s.finish_quit_signal(Check::Saved);
+        assert_eq!(app.calls(), [Call::Open]);
+        assert_eq!(s.dialog == Dialog::Quit, !pending_file);
+        assert_eq!(s.error, pending_file);
+    }
+}
+
+#[test]
+fn leaving_from_the_tray_still_asks_before_audio_stops() {
+    let mut s = configured();
+    let (shell, app) = hidden();
+    s.shell = Some(shell);
+    s.session.running = true;
+    s.session.status = Status::Live;
+    let s = ask(s, &[ShellRequest::Exit]);
+    assert_eq!(s.dialog, Dialog::Quit);
+    assert!(!app.calls().contains(&Call::Quit));
+}
+
+/// The tray is used while the profile loads. Then its saved route is there, but the list of
+/// devices is not. `automatic` is what the profile starts by itself.
+fn loaded(requests: &[ShellRequest], automatic: bool) -> (State, Arc<FakeApp>) {
+    let (shell, app) = hidden();
+    let opening = State {
+        opening: Some(std::sync::mpsc::channel().1),
+        shell: Some(shell),
+        ..State::default()
+    };
+    let opening = ask(opening, requests);
+    assert_eq!(opening.dialog, Dialog::None);
+    assert!(!opening.waiting_to_start() && !opening.error);
+    assert_eq!(app.calls(), []);
+    let mut s = State {
+        early_audio: opening.early_audio,
+        shell: opening.shell,
+        ..configured()
+    };
+    s.picker.scanning = true;
+    s.settings.preferences.native.resume_audio = automatic;
+    if automatic {
+        s.queue_start(true);
+    }
+    (s, app)
+}
+
+#[test]
+fn an_early_tray_start_runs_once_the_profile_is_there() {
+    const START: ShellRequest = ShellRequest::StartAudio;
+    const STOP: ShellRequest = ShellRequest::StopAudio;
+    let cases: [(&[ShellRequest], bool, bool); 11] = [
+        (&[START], false, true),
+        // A second request must not cancel the first, or the automatic start.
+        (&[START, START], false, true),
+        (&[START], true, true),
+        (&[START, START], true, true),
+        (&[], true, true),
+        (&[], false, false),
+        // The last request counts, and outranks the automatic start.
+        (&[START, STOP], false, false),
+        (&[START, STOP], true, false),
+        (&[STOP], true, false),
+        (&[STOP, START], false, true),
+        (&[STOP, START], true, true),
+    ];
+    for (requests, automatic, starts) in cases {
+        let case = format!("{requests:?}, automatic: {automatic}");
+        let (mut s, app) = loaded(requests, automatic);
+        s.answer_early_audio();
+        assert_eq!(s.waiting_to_start(), starts, "{case}");
+        assert!(s.early_audio.is_none() && !s.error, "{case}");
+        assert_eq!(s.dialog, Dialog::None, "{case}");
+        assert_eq!(app.calls(), [], "{case}");
+        let cancelled = automatic && !starts;
+        assert_eq!(s.message.contains("cancelled"), cancelled, "{case}");
+        // Nothing is left to start it again later.
+        s.answer_early_audio();
+        assert_eq!(s.waiting_to_start(), starts, "{case}");
+        s.picker.scanning = false;
+        s.advance_start(Instant::now());
+        assert!(!s.waiting_to_start(), "{case}");
+        // It reached the native submit.
+        let submitted = s.message.contains("unavailable in this view");
+        assert_eq!(submitted, starts, "{case}: {}", s.message);
+    }
+}
+
+#[test]
+fn an_early_tray_start_gives_way_to_what_loading_reports() {
+    // A missing preset, damaged settings or an interrupted session.
+    let (mut s, app) = loaded(&[ShellRequest::StartAudio], false);
+    s.fail("The last preset is missing.");
+    s.answer_early_audio();
+    assert!(!s.waiting_to_start() && s.dialog == Dialog::None);
+    assert!(s.error && s.message.contains("missing"));
+    assert_eq!(app.calls(), [Call::Open]);
+
+    // No device was ever chosen, so setup is open already.
+    let (mut s, app) = loaded(&[ShellRequest::StartAudio], false);
+    s.settings.audio_device = None;
+    s.open(Dialog::Devices);
+    s.answer_early_audio();
+    assert!(!s.waiting_to_start() && s.dialog == Dialog::Devices);
+    assert_eq!(app.calls(), [Call::Open]);
+
+    // The route was never confirmed. An early request is no consent to that either.
+    let (mut s, app) = loaded(&[ShellRequest::StartAudio], false);
+    s.settings.preferences.native.confirmed_route.clear();
+    s.settings.preferences.native.recent_routes.clear();
+    s.answer_early_audio();
+    s.picker.scanning = false;
+    s.advance_start(Instant::now());
+    assert_eq!(s.dialog, Dialog::Start);
+    assert_eq!(app.calls(), [Call::Open]);
 }

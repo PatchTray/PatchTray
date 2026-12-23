@@ -103,10 +103,16 @@ fn edit_without_devices_and_insert_then_undo_redo() {
     press(&mut rt, "redo");
     assert_eq!(rt.state.editor.graph.nodes.len(), 3);
 }
+/// The first cable's handle on the board.
+fn first_wire(rt: &Runtime<State>) -> String {
+    let link = &rt.state.editor.graph.connections[0];
+    State::cable_key(&link.source, &link.target)
+}
 #[test]
 fn wiring_is_possible_without_dragging() {
     let mut rt = driver(empty, 1240., 720.);
-    press(&mut rt, "wire-0");
+    let wire = first_wire(&rt);
+    press(&mut rt, &wire);
     assert!(rt.state.editor.cable.is_some());
     press(&mut rt, "disconnect");
     assert!(!rt.state.editor.has_path());
@@ -418,7 +424,8 @@ fn a_board_edit_targets_the_focused_node_or_wire() {
     stroke(&mut rt, Key::Left, false);
     assert_eq!(rt.state.editor.graph.node(&a).unwrap().x, left);
     assert_eq!(rt.state.editor.graph.node(&b).unwrap().x, right - 12.);
-    focus(&mut rt, "wire-0");
+    let wire = first_wire(&rt);
+    focus(&mut rt, &wire);
     stroke(&mut rt, Key::Delete, false);
     assert_eq!(rt.state.editor.graph.nodes.len(), 2);
     assert!(rt.state.editor.graph.connections.is_empty());
@@ -444,7 +451,8 @@ fn a_board_edit_targets_the_focused_node_or_wire() {
 fn connect_shows_and_focuses_a_destination_at_narrow_widths() {
     for (w, h, shortcut) in [(1280., 800., false), (860., 560., true)] {
         let mut rt = driver(empty, w, h);
-        press(&mut rt, "wire-0");
+        let wire = first_wire(&rt);
+        press(&mut rt, &wire);
         press(&mut rt, "disconnect");
         let id = rt.state.editor.graph.nodes[0].id.clone();
         press(&mut rt, &format!("node-{id}"));
@@ -621,7 +629,7 @@ fn library_drop_on_an_audio_cable_preserves_the_mono_channel_map() {
     let before = rt.state.editor.graph.clone();
     let first = &before.connections[0];
     let old = before.channel_pairs(first);
-    let target = rt.find("wire-0").unwrap();
+    let target = rt.find(&first_wire(&rt)).unwrap();
     drag_item(&mut rt, "plugin-3", target);
     let g = &rt.state.editor.graph;
     assert_eq!(g.nodes.len(), before.nodes.len() + 1);
