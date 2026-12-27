@@ -448,6 +448,7 @@ void test_06_catalog_json_roundtrip() {
     split.input_endpoint_id = "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}";
     split.container_id = "";
     split.input_endpoint_name = "Mic \xE6\xBC\xA2";
+    split.input_virtual_cable = true;
     split.duplex = false;
     split.unavailable_reason = "capture_only";
     split.catalog_id = patchtray::split_catalog_id(
@@ -477,6 +478,10 @@ void test_06_catalog_json_roundtrip() {
     PT_REQUIRE(row0.getProperty("input_direct_sound_guid", {}).isVoid());
     PT_REQUIRE(static_cast<bool>(row0.getProperty("duplex", {})));
     PT_REQUIRE(row0.getProperty("unavailable_reason", {}).isVoid());
+    for (const char* side : {"input_virtual_cable", "output_virtual_cable"}) {
+        PT_REQUIRE(row0.getProperty(side, {}).isBool());
+        PT_REQUIRE(!static_cast<bool>(row0.getProperty(side, {})));
+    }
 
     const auto row1 = rows->getUnchecked(1);
     PT_REQUIRE(row1.getProperty("backend", {}).toString() == "wasapi_exclusive");
@@ -488,6 +493,8 @@ void test_06_catalog_json_roundtrip() {
     PT_REQUIRE(!static_cast<bool>(row1.getProperty("duplex", {})));
     PT_REQUIRE(row1.getProperty("unavailable_reason", {}).toString() ==
                "capture_only");
+    PT_REQUIRE(static_cast<bool>(row1.getProperty("input_virtual_cable", {})));
+    PT_REQUIRE(!static_cast<bool>(row1.getProperty("output_virtual_cable", {})));
     // Serialized JSON must itself be valid UTF-8 with no raw control chars.
     PT_REQUIRE(json.find('\t') == std::string::npos);
 }

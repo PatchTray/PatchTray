@@ -50,10 +50,9 @@ impl State {
         if self.account.checking {
             return;
         }
-        let (Some(license), Some(handle)) = (
-            self.host.as_ref().map(|h| h.license.clone()),
-            self.handle.clone(),
-        ) else {
+        let (Some(license), Some(handle)) =
+            (self.host.as_ref().map(|h| h.license.clone()), self.reply())
+        else {
             return;
         };
         let Some(local) = license
@@ -75,7 +74,7 @@ impl State {
                 let was_pro=s.license.is_pro;
                 s.sync_license();
                 if was_pro && !s.license.is_pro {
-                    s.notice("Your Pro license is no longer active on this device. Open License for options.");
+                    s.notice("Your Pro license is no longer active on this device. Open the License & Pro tiers tab of the settings for options.");
                 }
                 true
             });
@@ -272,18 +271,22 @@ impl State {
     }
 
     pub fn open_pricing(&mut self, tx: &mut Tx) {
-        let queued = tx.open_url_then(PRICING_URL, |s: &mut State, result, tx| {
+        self.browse(PRICING_URL, tx);
+    }
+    /// Opens a page in the default browser. If that fails, somebody can still go there.
+    pub(crate) fn browse(&mut self, url: &'static str, tx: &mut Tx) {
+        let queued = tx.open_url_then(url, move |s: &mut State, result, tx| {
             if result.is_err() {
-                s.pricing_failed(tx);
+                s.browser_failed(url, tx);
             }
         });
         if queued.is_err() {
-            self.pricing_failed(tx);
+            self.browser_failed(url, tx);
         }
     }
-    fn pricing_failed(&mut self, tx: &mut Tx) {
+    pub(crate) fn browser_failed(&mut self, url: &str, tx: &mut Tx) {
         self.tell(
-            format!("Your browser did not open. Visit {PRICING_URL} instead."),
+            format!("Your browser did not open. Visit {url} instead."),
             true,
             tx,
         );
@@ -312,10 +315,9 @@ impl State {
         if self.licensing {
             return;
         }
-        let (Some(license), Some(handle)) = (
-            self.host.as_ref().map(|h| h.license.clone()),
-            self.handle.clone(),
-        ) else {
+        let (Some(license), Some(handle)) =
+            (self.host.as_ref().map(|h| h.license.clone()), self.reply())
+        else {
             self.tell("License services are unavailable in this view.", true, tx);
             return;
         };

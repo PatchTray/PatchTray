@@ -41,7 +41,13 @@ impl State {
             }
             let overflow = inbox.overflow;
             for event in inbox.events() {
-                changed |= self.ingest(event);
+                let measures = Levels::measures(event.kind());
+                let shown = self.ingest(event);
+                if measures {
+                    self.measured |= shown;
+                } else {
+                    changed |= shown;
+                }
             }
             if overflow {
                 let snapshot = self.host.as_ref().and_then(|h| {
@@ -71,7 +77,7 @@ impl State {
         if self.session.status == Status::Stopping
             && self.session.stop_deadline.is_some_and(|end| now >= end)
         {
-            self.unconfirmed_stop("The driver has not confirmed that audio stopped. Try Stop again or quit PatchTray. No device switch will run.");
+            self.unconfirmed_stop("The driver has not confirmed that audio stopped. Choose Retry stop or quit PatchTray. No device switch will run.");
             return true;
         }
         false
@@ -88,18 +94,54 @@ impl State {
     }
     pub fn poll(&mut self, time: f64, tx: &mut Tx) -> bool {
         self.time = time;
+        let mut changed = self.poll_question(tx);
         let now = Instant::now();
-        let mut changed = self.poll_startup(tx);
-        changed |= self.poll_updates(now, tx);
-        if let Some(key) = self.focus_route.take() {
-            let connecting = self.editor.patching.is_some();
-            // Other places keep focus after an edit. Delete does nothing there.
-            let editing = tx.focus_within("board") || tx.focus_within("inspector");
-            if self.dialog == Dialog::None && (connecting || editing) {
-                tx.focus_when_shown(key, connecting || tx.focus_visible());
-                changed = true;
+        changed |= self.poll_guide(tx);
+        changed |= self.filter_params();
+        changed |= self.goes_on(tx);
+        // What somebody has done is drawn before a result is let in. So each of the two is
+        // seen for what it did.
+        if self.steady.results_wait(changed) {
+            tx.wake_after_key(wake::RESULT, Duration::ZERO);
+        } else {
+            changed |= self.result(None, tx, |s, tx| s.poll_results(now, tx));
+        }
+        changed |= crate::ui::follow_levels(self, tx);
+        // They have their own places, and nothing that can be pressed changes with them.
+        changed |= std::mem::take(&mut self.measured);
+        if !self.busy() && self.flush_commands().is_err() {
+            changed = true;
+        }
+        if let Some(end) = self.gain_write_at {
+            if end <= now {
+                self.gain_write_at = None;
+                self.write_prefs();
+            } else {
+                tx.wake_after_key(wake::GAIN, end - now);
             }
         }
+        for (text, priority) in self.announcements.drain(..) {
+            tx.announce(text, priority);
+            changed = true;
+        }
+        changed
+    }
+    /// What is typed above the controls of an effect says which of them are there.
+    fn filter_params(&mut self) -> bool {
+        let shown = self.dialog == Dialog::None && self.inspector;
+        if !shown || self.shown_filter == self.param_search.text {
+            return false;
+        }
+        self.shown_filter.clone_from(&self.param_search.text);
+        self.param_page = 0;
+        self.refresh_visible_params();
+        true
+    }
+    /// All that comes from the engine and the devices, and all times that are over.
+    fn poll_results(&mut self, now: Instant, tx: &mut Tx) -> bool {
+        let mut changed = self.poll_startup(tx);
+        changed |= self.poll_first_run(tx);
+        changed |= self.poll_updates(now, tx);
         // Expire first so a late acknowledgement after sleep cannot start
         // a route the user requested before the machine was suspended.
         changed |= self.expire_stop(now);
@@ -134,26 +176,6 @@ impl State {
         if let Some(deadline) = self.midi.monitor.next_expiry() {
             tx.wake_after_key(wake::MIDI, deadline.saturating_duration_since(now));
         }
-        if self.dialog == Dialog::None
-            && self.inspector
-            && self.shown_filter != self.param_search.text
-        {
-            self.shown_filter.clone_from(&self.param_search.text);
-            self.param_page = 0;
-            self.refresh_visible_params();
-            changed = true;
-        }
-        if !self.busy() && self.flush_commands().is_err() {
-            changed = true;
-        }
-        if let Some(end) = self.gain_write_at {
-            if end <= now {
-                self.gain_write_at = None;
-                self.write_prefs();
-            } else {
-                tx.wake_after_key(wake::GAIN, end - now);
-            }
-        }
         if let Some(end) = self.notice_expiry.filter(|_| !self.notice_focused) {
             if end <= now {
                 self.clear_notice();
@@ -162,12 +184,7 @@ impl State {
                 tx.wake_after_key(wake::NOTICE, end - now);
             }
         }
-        changed |= self.poll_start(now, tx);
-        for (text, priority) in self.announcements.drain(..) {
-            tx.announce(text, priority);
-            changed = true;
-        }
-        changed
+        changed | self.poll_start(now, tx)
     }
     pub(super) fn refresh_inserts(&mut self) {
         self.insert_warnings = match (&self.session.device, &self.session.committed) {
@@ -195,7 +212,7 @@ impl State {
                 let saved = if self.first_catalog
                     || !matches!(
                         self.dialog,
-                        Dialog::Devices | Dialog::Start | Dialog::MatchChannels
+                        Dialog::Devices | Dialog::OtherApps | Dialog::Start | Dialog::MatchChannels
                     ) {
                     self.settings.audio_device.as_ref()
                 } else {
@@ -206,8 +223,7 @@ impl State {
                 // IMMDevice can wait on Windows Audio. Only the initial,
                 // untouched setup may be prefilled, and only while opening it.
                 if let Some(handle) = self
-                    .handle
-                    .clone()
+                    .reply()
                     .filter(|_| self.host.is_some() && !cfg!(feature = "session-fixture"))
                 {
                     let revision = self.picker.catalog.revision;
@@ -233,7 +249,7 @@ impl State {
                             || !self.present(&r.device)
                     })
                 {
-                    self.open(Dialog::Devices);
+                    self.open_unasked(Dialog::Devices);
                     self.fail("Your device list changed. Review and confirm this route again.");
                 }
                 if self.picker.device().is_some()
@@ -273,12 +289,14 @@ impl State {
                     Some("device_not_found")=>"Device not found. Reconnect it and rescan.",
                     Some("unsupported_backend")=>"This driver is unavailable. Try Windows Audio.",
                     Some("stale_capability_revision")=>"The device list changed. Rescan and select the route again.",
+                    Some(controls::VIRTUAL_CABLE_LOOP)=>controls::messages::VIRTUAL_CABLE_LOOP,
                     _=>"PatchTray could not check this device. Close other apps using it, or choose another route."
                 };
                 self.picker.error = Some(message.into());
+                self.forget_refusal();
                 let waiting = event.data["error"] != "unsupported_backend"
                     && self.retry_start(Instant::now());
-                if !waiting && self.dialog != Dialog::Devices {
+                if !waiting && !self.choosing() {
                     let message = self.check_failure(message);
                     self.fail(message);
                 }
@@ -389,8 +407,18 @@ impl State {
                     .as_u64()
                     .unwrap_or_default()
                     .min(u32::MAX as u64) as u32;
+                let report = serde_json::from_str::<Value>(msg).unwrap_or_default();
+                let plugins = report["plugins"].as_array().into_iter().flatten();
+                let latency = |p: &Value| {
+                    let samples = p["latency_samples"].as_u64()?;
+                    let samples = samples.min(u32::MAX as u64) as u32;
+                    Some((p["node_id"].as_str()?.to_owned(), samples))
+                };
+                self.session.latencies = plugins.filter_map(latency).collect();
                 true
             }
+            // A plug-in's window has opened or closed, which its card says.
+            4 => true,
             13 => {
                 self.warm_pages();
                 self.refresh_visible_params();
@@ -422,7 +450,12 @@ impl State {
     }
     pub(super) fn device_state(&mut self, data: &Value) {
         let status = data["status"].as_str().unwrap_or_default();
-        let error = data["error_message"].as_str().filter(|s| !s.is_empty());
+        let error = if data["error_code"] == controls::VIRTUAL_CABLE_LOOP {
+            // It says what to change as well, which the engine cannot know.
+            Some(controls::messages::VIRTUAL_CABLE_LOOP)
+        } else {
+            data["error_message"].as_str().filter(|s| !s.is_empty())
+        };
         if self.session.pending && self.session.status != Status::Stopping {
             if matches!(status, "Running" | "Stopped" | "Error" | "Disconnected") {
                 self.session.pending_state = Some(self.with_advisory(data));
@@ -488,6 +521,7 @@ impl State {
                 self.session.deferred_edit = false;
                 self.session.pending_state = None;
                 self.session.plugin_latency = 0;
+                self.session.latencies.clear();
                 if let Some(host) = &self.host {
                     if let Ok(mut request) = host.state.session_request.write() {
                         *request = None;
@@ -507,8 +541,9 @@ impl State {
             }
             "Error" if self.session.status == Status::Stopping => {
                 self.unconfirmed_stop(
-                    error
-                        .unwrap_or("The driver reported a problem while stopping. Try Stop again."),
+                    error.unwrap_or(
+                        "The driver reported a problem while stopping. Choose Retry stop.",
+                    ),
                 );
             }
             "Disconnected" | "Error"
@@ -520,8 +555,8 @@ impl State {
                 self.insert_warnings.clear();
                 self.session.status = Status::Lost;
                 self.session.running = false;
-                self.cancel_learn();
                 self.fail(error.unwrap_or("Audio disconnected. Check the devices and reconnect."));
+                self.interrupt_learn();
                 if let Some(sh) = &self.shell {
                     sh.set_audio_running(true);
                 }

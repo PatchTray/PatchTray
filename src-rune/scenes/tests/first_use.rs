@@ -1,15 +1,14 @@
-//! What a clean install shows below its only effect. The guide explains the
-//! next step. It must never take that step or appear in anyone else's library.
+//! What a clean install shows below its only effect: the way to a folder with others. It
+//! must never take a step by itself or appear in anyone else's library.
 //! The effect has no window, so asking for its editor leads to the inspector.
 use super::*;
 use crate::{graph::Kind, plugin_probe::PluginQuarantineRecord};
 use std::slice::from_ref;
 
-const GUIDE: &str = "library-guide";
 const ADD_FOLDER: &str = "add-plugin-folder";
 
 fn change(rt: &mut Runtime<State>, f: impl FnOnce(&mut State)) {
-    rt.update(|s, _| f(s));
+    rt.update(|s, tx| s.comes(tx, f));
     rt.frame(0.016);
     rt.frame(0.016);
 }
@@ -19,21 +18,13 @@ fn settle(rt: &mut Runtime<State>) {
     }
 }
 fn shown(rt: &Runtime<State>) -> bool {
-    rt.find(GUIDE).is_some()
+    rt.find(ADD_FOLDER).is_some()
 }
-fn guide_text(rt: &Runtime<State>) -> String {
-    let elements = rt.elements();
-    let guide = elements
-        .iter()
-        .find(|e| e.key.as_deref() == Some(GUIDE))
-        .expect("first-use guide");
-    let inside = format!("{}/", guide.path);
-    let text: Vec<_> = elements
-        .iter()
-        .filter(|e| e.path.starts_with(&inside))
-        .filter_map(|e| e.text.as_deref())
-        .collect();
-    text.join("\n")
+/// All that the list of effects shows.
+fn listed(rt: &Runtime<State>) -> Vec<String> {
+    let all = rt.elements().into_iter();
+    let inside = all.filter(|e| e.path.contains("/plugin-list") || e.path.contains("/plugin-help"));
+    inside.filter_map(|e| e.text).collect()
 }
 fn fully_visible(rt: &Runtime<State>, key: &str) -> bool {
     rt.elements()
@@ -52,15 +43,10 @@ fn assert_accessible(rt: &Runtime<State>) {
 }
 
 #[test]
-fn a_clean_library_explains_its_effect_and_does_nothing_by_itself() {
+fn a_clean_library_has_its_effect_and_a_way_to_others_without_a_sentence() {
     let mut rt = driver(first_use, 1280., 800.);
     let before = rt.state.editor.graph.clone();
     settle(&mut rt);
-    assert!(shown(&rt));
-    let text = guide_text(&rt);
-    for part in ["optional", "Start audio", "bypass", "rescan"] {
-        assert!(text.contains(part), "no '{part}' in: {text}");
-    }
     let row = rt
         .elements()
         .into_iter()
@@ -70,56 +56,79 @@ fn a_clean_library_explains_its_effect_and_does_nothing_by_itself() {
         row.as_deref(),
         Some("Insert PatchTray Voice, included · voice tools")
     );
+    let texts = listed(&rt);
+    assert!(texts.iter().any(|text| text == "[ + add folder ]"));
+    assert!(!texts.iter().any(|text| text.contains(". ")), "{texts:?}");
     assert_eq!(rt.state.editor.graph, before);
     assert!(rt.state.editor.has_path() && !rt.state.editor.dirty);
     assert!(!rt.state.running() && !rt.state.waiting_to_start());
     assert_eq!(rt.state.dialog, Dialog::None);
+
+    // The same without any effect, where the list says that it has none.
+    let rt = driver(empty, 1280., 800.);
+    assert_eq!(listed(&rt), ["No VST3 plugins found", "[ + add folder ]"]);
 }
 
 #[test]
-fn the_guide_follows_the_first_effect_and_ends_with_a_saved_patch() {
+fn nothing_below_the_effect_changes_with_what_was_done() {
     // Wide enough for the library and the inspector.
     let mut rt = driver(first_use, 1440., 860.);
+    let first = listed(&rt);
     let before = rt.state.editor.graph.clone();
-    let first = guide_text(&rt);
-    assert!(first.contains("Choose PatchTray Voice above"));
-
     press(&mut rt, "plugin-0");
     assert_eq!(effects(&rt), 1);
     assert!(rt.state.editor.has_path() && !rt.state.running());
+    // Nothing asks or explains anything because of it.
     assert_eq!(rt.state.dialog, Dialog::None);
-    let listen = guide_text(&rt);
-    assert!(!listen.contains("Voice above") && listen.contains("Start audio"));
+    assert_eq!(listed(&rt), first);
     assert_accessible(&rt);
-
     press(&mut rt, "undo");
     assert_eq!(rt.state.editor.graph, before);
-    assert_eq!(guide_text(&rt), first);
     press(&mut rt, "redo");
-    assert_eq!(guide_text(&rt), listen);
-
+    assert_eq!(effects(&rt), 1);
+    assert_eq!(listed(&rt), first);
     change(&mut rt, |s| {
         s.session.running = true;
         s.session.status = Status::Live;
     });
-    let compare = guide_text(&rt);
-    assert!(!compare.contains("Start audio") && compare.contains("Bypass"));
-    assert_accessible(&rt);
-
+    assert_eq!(listed(&rt), first);
     change(&mut rt, |s| s.files.current = Some("Speech".into()));
-    assert!(!guide_text(&rt).to_lowercase().contains("bypass"));
-    assert!(rt.find(ADD_FOLDER).is_some());
+    assert_eq!(listed(&rt), first);
     assert_accessible(&rt);
 }
 
+/// Every scene: it is in nobody else's library, unless that has no effect at all and says
+/// so. The quick guide has the one of a newcomer, and so does its menu, but for the scenes
+/// with an interface, a board or a search of their own.
 #[test]
-fn only_an_unfiltered_library_with_just_the_included_effect_has_a_guide() {
-    for &(name, scene) in SCENES {
-        let rt = driver(scene, 1280., 800.);
-        assert_eq!(shown(&rt), name == "first-use", "{name}");
-    }
+fn only_an_unfiltered_library_with_just_the_included_effect_has_it() {
+    let new = |name: &str| {
+        let guide = name.strip_prefix("coach-");
+        let own = [
+            "share-asio",
+            "save-insert",
+            "offer-full",
+            "add-search",
+            "add-below",
+            "add-page",
+        ];
+        let newcomer = ["first-use", "menu-guide"].contains(&name);
+        newcomer || guide.is_some_and(|rest| !own.contains(&rest))
+    };
+    std::thread::scope(|threads| {
+        for scenes in SCENES.chunks(24) {
+            threads.spawn(move || {
+                for &(name, scene) in scenes {
+                    let rt = driver(scene, 1280., 800.);
+                    let none = rt.state.files.plugins.is_empty();
+                    assert_eq!(shown(&rt) && !none, new(name), "{name}");
+                }
+            });
+        }
+    });
 
     let mut rt = driver(first_use, 1280., 800.);
+    assert!(shown(&rt));
     change(&mut rt, |s| s.files.filter = rune::TextEdit::new("voice"));
     assert!(!shown(&rt) && rt.find("plugin-0").is_some());
     change(&mut rt, |s| s.files.filter = rune::TextEdit::new(""));
@@ -148,21 +157,21 @@ fn only_an_unfiltered_library_with_just_the_included_effect_has_a_guide() {
 }
 
 #[test]
-fn the_whole_guide_fits_without_scrolling_at_1000_by_650() {
+fn it_is_in_sight_without_scrolling_at_1000_by_650() {
     let fits = |rt: &mut Runtime<State>, state: &str| {
         settle(rt);
-        for key in ["plugin-0", GUIDE, ADD_FOLDER] {
+        for key in ["plugin-0", ADD_FOLDER] {
             assert!(fully_visible(rt, key), "{key} is cut off: {state}");
         }
-        // The button ends above the row that holds rescan.
+        // The button ends above the foot, which holds the folders.
         let elements = rt.elements();
         let rect = |key| {
             let mut all = elements.iter();
             all.find(|e| e.key.as_deref() == Some(key)).unwrap().rect
         };
-        let (folder, rescan) = (rect(ADD_FOLDER), rect("scan"));
+        let (folder, foot) = (rect(ADD_FOLDER), rect("folders"));
         let end = folder[1] + folder[3];
-        assert!(end < rescan[1], "{end} reaches {}: {state}", rescan[1]);
+        assert!(end < foot[1], "{end} reaches {}: {state}", foot[1]);
     };
     let live = |s: &mut State| {
         s.session.running = true;
@@ -173,8 +182,6 @@ fn the_whole_guide_fits_without_scrolling_at_1000_by_650() {
     fits(&mut rt, "stopped");
     change(&mut rt, live);
     fits(&mut rt, "live");
-    let text = guide_text(&rt);
-    assert!(!text.contains("Start audio") && text.contains("bypass"));
 
     let mut rt = driver(first_use, 1000., 650.);
     press(&mut rt, "plugin-0");
@@ -186,7 +193,7 @@ fn the_whole_guide_fits_without_scrolling_at_1000_by_650() {
 }
 
 #[test]
-fn the_whole_guide_can_be_read_by_keyboard_in_a_small_window() {
+fn the_keyboard_comes_to_it_in_a_small_window() {
     let large: fn(&mut State) = |s| {
         first_use(s);
         s.settings.preferences.ui_scale = 150;
@@ -200,32 +207,8 @@ fn the_whole_guide_can_be_read_by_keyboard_in_a_small_window() {
         settle(&mut rt);
         assert_accessible(&rt);
         assert!(fully_visible(&rt, "plugin-0"), "{w}");
-        let elements = rt.elements();
-        let guide = elements
-            .iter()
-            .find(|e| e.key.as_deref() == Some(GUIDE))
-            .unwrap();
-        let inside = format!("{}/", guide.path);
-        let right = guide.rect[0] + guide.rect[2];
-        for e in elements.iter().filter(|e| e.path.starts_with(&inside)) {
-            assert!(!e.text_cut, "{w} cuts {:?}", e.text);
-            assert!(e.rect[0] + e.rect[2] <= right + 1., "{w} {:?}", e.text);
-        }
-
-        // Paging scrolls the text without leaving the effect's row.
-        focus(&mut rt, "plugin-0");
-        for _ in 0..6 {
-            stroke(&mut rt, Key::PageDown, false);
-            settle(&mut rt);
-        }
-        assert_eq!(focused(&rt).as_deref(), Some("plugin-0"));
-        assert!(fully_visible(&rt, ADD_FOLDER), "{w}");
-
         // Tab goes from the list to the button and brings it into view.
-        for _ in 0..6 {
-            stroke(&mut rt, Key::PageUp, false);
-            settle(&mut rt);
-        }
+        focus(&mut rt, "plugin-0");
         stroke(&mut rt, Key::Tab, false);
         settle(&mut rt);
         assert_eq!(focused(&rt).as_deref(), Some(ADD_FOLDER), "{w}");
@@ -248,7 +231,7 @@ fn adding_a_folder_keeps_focus_and_never_leaves_it_on_an_insert_row() {
     });
     assert_eq!(focused(&rt).as_deref(), Some(ADD_FOLDER));
 
-    // The guide goes away as soon as the scan finds something else.
+    // It goes away as soon as the scan finds something else.
     change(&mut rt, |s| {
         s.files.scanning = false;
         s.files.plugins.push(Plugin {
@@ -258,13 +241,13 @@ fn adding_a_folder_keeps_focus_and_never_leaves_it_on_an_insert_row() {
         });
     });
     assert!(!shown(&rt) && rt.find("plugin-1").is_some());
-    let key = focused(&rt).expect("focus after the guide closes");
+    let key = focused(&rt).expect("focus after it has gone");
     assert!(!key.starts_with("plugin-"), "Enter would insert {key}");
     stroke(&mut rt, Key::Enter, false);
     assert_eq!(effects(&rt), 0);
 }
 
-const WAYS: [&str; 4] = ["button", "shortcut", "menu", "card"];
+const WAYS: [&str; 5] = ["button", "shortcut", "menu", "gui", "card"];
 
 fn included() -> String {
     crate::library::voice::fixture().path
@@ -274,6 +257,7 @@ fn included() -> String {
 fn live_effect(path: &str, w: f32, h: f32) -> (Runtime<State>, String) {
     let path = path.to_owned();
     let app = App::new(AppSpec {
+        poll: Some(State::poll),
         on_key: Some(State::key_down),
         ..AppSpec::new(
             "PatchTray UI tests",
@@ -282,7 +266,6 @@ fn live_effect(path: &str, w: f32, h: f32) -> (Runtime<State>, String) {
             crate::ui::view,
         )
     });
-    let handle = app.handle();
     let mut rt = app
         .init(move || {
             let mut s = State::default();
@@ -295,9 +278,9 @@ fn live_effect(path: &str, w: f32, h: f32) -> (Runtime<State>, String) {
             s.session.running = true;
             s.session.status = Status::Live;
             s.session.committed = Some(s.editor.graph.clone());
-            s.handle = Some(handle);
             s
         })
+        .on_key_capture(State::key_first)
         .headless_runtime((w, h), Env::new(true, 1.));
     rt.frame(0.);
     let id = effect_id(&rt);
@@ -336,6 +319,15 @@ fn ask_for_editor(rt: &mut Runtime<State>, id: &str, way: &str) {
             node_menu(rt, id);
             rt.resolve_popup(Some("editor")).unwrap();
         }
+        "gui" => {
+            // A fitted card in a small window is too small for its commands.
+            change(rt, |s| {
+                let fitted = s.editor.resolved().zoom;
+                s.editor.zoom(1. / fitted);
+            });
+            focus(rt, &format!("gui-{id}"));
+            stroke(rt, Key::Enter, false);
+        }
         _ => {
             // Select first, because the board moves when the inspector opens.
             change(rt, |s| s.select(id, false));
@@ -344,8 +336,8 @@ fn ask_for_editor(rt: &mut Runtime<State>, id: &str, way: &str) {
             let card = elements
                 .find(|e| e.key.as_deref() == Some(card.as_str()))
                 .unwrap();
-            // The title is clear of the knobs.
-            let (x, y) = (card.rect[0] + card.rect[2] * 0.5, card.rect[1] + 8.);
+            // The title is clear of the knobs and of the commands.
+            let (x, y) = (card.rect[0] + card.rect[2] * 0.3, card.rect[1] + 8.);
             for _ in 0..2 {
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
@@ -369,7 +361,8 @@ fn every_way_to_open_the_included_editor_reaches_its_controls() {
             assert!(rt.state.inspector && rt.state.message.is_empty(), "{way}");
             assert_eq!(rt.state.dialog, Dialog::None);
             assert_eq!(rt.state.editor.graph, graph);
-            assert_eq!(name(&rt, "open-editor").as_deref(), Some("controls"));
+            let said = name(&rt, "open-editor").unwrap_or_default();
+            assert!(said.starts_with("GUI: show the controls of "), "{said}");
             assert_accessible(&rt);
         }
     }
@@ -424,7 +417,8 @@ fn a_same_named_effect_keeps_its_editor_and_both_keep_reload() {
         let key = focused(&rt).unwrap_or_default();
         assert!(!key.starts_with("value-"), "{way} moved to {key}");
         assert!(rt.state.message.is_empty(), "{way}");
-        assert_eq!(name(&rt, "open-editor").as_deref(), Some("editor"));
+        let said = name(&rt, "open-editor").unwrap_or_default();
+        assert!(said.starts_with("GUI: open the window of "), "{said}");
     }
 
     for path in [included(), OTHER.to_owned()] {
@@ -489,14 +483,13 @@ fn review_delete_immediately_after_inserting_voice() {
         settle(&mut rt);
         let still = rt.state.editor.graph.node(&id).is_some();
         let path = rt.state.editor.has_path();
-        // The library stays in a wide window, and so does focus. Delete does
-        // nothing there. Elsewhere it removes the card that looks selected.
-        let wide = w >= 1320.;
-        let card = format!("node-{id}");
-        let expected = if wide { "plugin-0" } else { card.as_str() };
+        // The library stays in a wide window, and so does focus. Elsewhere the
+        // inspector has it. Nobody went to the card, so Delete does nothing.
+        let wide = w >= 1200.;
+        let expected = if wide { "plugin-0" } else { "close-inspector" };
         assert_eq!(foc.as_deref(), Some(expected), "{w}, via Enter={key}");
         assert_eq!(sel, from_ref(&id), "{w}, via Enter={key}");
-        assert_eq!(still, wide, "{w}, via Enter={key}");
+        assert!(still, "{w}, via Enter={key}");
         // Another Delete finds nothing to remove.
         let graph = rt.state.editor.graph.clone();
         stroke(&mut rt, Key::Delete, false);
@@ -509,9 +502,9 @@ fn review_delete_immediately_after_inserting_voice() {
         "(width, via Enter, focus, selected, effect remains, still routed) {outcomes:?}"
     );
 
-    // The routing list gives way to the inspector too. Whatever it opened is
-    // what Delete removes, and never the first cable.
-    for (w, h) in [(1280., 800.), (860., 560.)] {
+    // The routing list gives way to the inspector too. Delete removes what
+    // somebody went to on the board, and nothing before that.
+    for (w, h) in [(1199., 800.), (860., 560.)] {
         // Inspect the effect.
         let mut rt = driver(routing, w, h);
         let id = effect_id(&rt);
@@ -521,7 +514,11 @@ fn review_delete_immediately_after_inserting_voice() {
         stroke(&mut rt, Key::Enter, false);
         settle(&mut rt);
         assert!(rt.find("routing-list").is_none(), "{w}");
-        assert_eq!(focused(&rt), Some(format!("node-{id}")), "{w}");
+        assert_eq!(focused(&rt).as_deref(), Some("close-inspector"), "{w}");
+        stroke(&mut rt, Key::Delete, false);
+        settle(&mut rt);
+        assert!(rt.state.editor.graph.node(&id).is_some(), "{w}");
+        focus(&mut rt, &format!("node-{id}"));
         stroke(&mut rt, Key::Delete, false);
         settle(&mut rt);
         assert!(rt.state.editor.graph.node(&id).is_none(), "{w}");
@@ -538,8 +535,12 @@ fn review_delete_immediately_after_inserting_voice() {
         stroke(&mut rt, Key::Enter, false);
         settle(&mut rt);
         assert_eq!(rt.state.editor.cable.as_ref(), Some(last), "{w}");
-        assert_eq!(focused(&rt).as_ref(), Some(&key), "{w}");
+        assert_eq!(focused(&rt).as_deref(), Some("close-inspector"), "{w}");
         assert_accessible(&rt);
+        stroke(&mut rt, Key::Delete, false);
+        settle(&mut rt);
+        assert_eq!(cables(&rt), all, "{w}");
+        focus(&mut rt, &key);
         for _ in 0..2 {
             stroke(&mut rt, Key::Delete, false);
             settle(&mut rt);
@@ -559,7 +560,7 @@ fn review_delete_immediately_after_inserting_voice() {
         stroke(&mut rt, Key::Enter, false);
         settle(&mut rt);
         assert_eq!(cables(&rt), all, "{w}");
-        assert_eq!(focused(&rt).as_ref(), Some(&key), "{w}");
+        assert_eq!(focused(&rt).as_deref(), Some("close-inspector"), "{w}");
 
         // The inspector's own button goes with it. A second Enter is harmless.
         focus(&mut rt, "disconnect");
@@ -819,6 +820,14 @@ fn a_cable_that_loses_its_handle_does_not_aim_delete_at_a_card() {
             settle(&mut rt);
         }
         assert_eq!(rt.state.editor.cable.as_ref(), Some(&link), "{menu}");
+        // The inspector no longer shrinks the patch. Zooming out still does.
+        assert_eq!(focused(&rt), Some(key.clone()), "{menu}");
+        change(&mut rt, |s| {
+            while s.editor.resolved().zoom >= State::WIRE_ZOOM {
+                s.editor.zoom(1. / 1.18);
+            }
+        });
+        settle(&mut rt);
         assert!(rt.find(&key).is_none(), "{menu}");
         assert_eq!(focused(&rt).as_deref(), Some("close-inspector"), "{menu}");
         stroke(&mut rt, Key::Delete, false);
@@ -844,10 +853,10 @@ fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
 fn card(rt: &Runtime<State>, id: &str) -> [f32; 4] {
     rect(rt, &format!("node-{id}"))
 }
-/// Where to click a card's title, clear of the knobs.
+/// Where to click a card's title, clear of the knobs and of the commands.
 fn card_title(rt: &Runtime<State>, id: &str) -> (f32, f32) {
     let [x, y, w, _] = card(rt, id);
-    (x + w * 0.5, y + 8.)
+    (x + w * 0.3, y + 8.)
 }
 fn click(rt: &mut Runtime<State>, (x, y): (f32, f32)) {
     rt.pointer_down(x, y);
@@ -862,6 +871,24 @@ fn unselected_effect(path: &str, w: f32, h: f32) -> (Runtime<State>, String) {
     (rt, id)
 }
 const SPOT: &str = "second-press";
+/// Pans until this card begins at `x`. A click on a card that is whole in view
+/// moves nothing, so what is about a card that moves starts from one that is not.
+fn pan_to(rt: &mut Runtime<State>, id: &str, x: f32) {
+    let by = x - card(rt, id)[0];
+    change(rt, |s| {
+        s.editor.camera = s.editor.resolved();
+        s.editor.camera.x += by;
+    });
+    assert!((card(rt, id)[0] - x).abs() < 0.5);
+}
+/// The same until the place for a click on its title is just inside the left
+/// edge of the board. The click brings the card in, and the place is empty.
+fn half_out(rt: &mut Runtime<State>, id: &str) -> (f32, f32) {
+    let edge = rect(rt, "board")[0];
+    let ahead = card_title(rt, id).0 - card(rt, id)[0];
+    pan_to(rt, id, edge + 6. - ahead);
+    card_title(rt, id)
+}
 
 #[test]
 fn review_unselected_card_double_press() {
@@ -903,6 +930,8 @@ fn review_unselected_card_double_press() {
             }
             rt.pointer_up(x, y);
             rt.frame(0.016);
+            // A notice goes in real time, which a slow test run can use up.
+            rt.state.notice_expiry = None;
             settle(&mut rt);
             let first = if live {
                 format!("value-{}", rt.state.param_ids(&id)[0])
@@ -922,6 +951,57 @@ fn review_unselected_card_double_press() {
             assert_eq!(rt.state.editor.graph, graph, "{case}");
             assert_accessible(&rt);
         }
+    }
+}
+
+/// With the preference that a selection leaves the inspector closed. The controls
+/// of the included effect are only there, so every way to them opens it.
+#[test]
+fn the_ways_to_the_included_editor_open_the_inspector_that_a_selection_does_not() {
+    let quiet = |path: &str, w, h| {
+        let (mut rt, id) = unselected_effect(path, w, h);
+        change(&mut rt, |s| {
+            s.settings.preferences.native.quiet_selection = true
+        });
+        (rt, id)
+    };
+    for (w, h) in [(1280., 800.), (800., 500.)] {
+        // The button is in the inspector itself.
+        for way in WAYS.into_iter().filter(|way| *way != "button") {
+            let (mut rt, id) = quiet(&included(), w, h);
+            change(&mut rt, |s| s.select(&id, false));
+            assert!(!rt.state.inspecting(), "{way} at {w}");
+            ask_for_editor(&mut rt, &id, way);
+            let first = format!("value-{}", rt.state.param_ids(&id)[0]);
+            assert_eq!(focused(&rt), Some(first.clone()), "{way} at {w}");
+            assert!(fully_visible(&rt, &first), "{way} at {w}");
+            assert!(rt.state.inspecting(), "{way} at {w}");
+            assert!(rt.state.message.is_empty(), "{way} at {w}");
+        }
+
+        // The first click of two only selects, and the card stays under the second.
+        let (mut rt, id) = quiet(&included(), w, h);
+        let (at, before) = (card_title(&rt, &id), card(&rt, &id));
+        click(&mut rt, at);
+        assert_eq!(rt.state.editor.selected, from_ref(&id), "{w}");
+        assert!(!rt.state.inspecting() && rt.find(SPOT).is_none(), "{w}");
+        assert_eq!(card(&rt, &id), before, "{w}");
+        click(&mut rt, at);
+        settle(&mut rt);
+        assert!(rt.state.inspecting(), "{w}");
+        let first = format!("value-{}", rt.state.param_ids(&id)[0]);
+        assert_eq!(focused(&rt), Some(first), "{w}");
+
+        // An effect with its own window has no need of the inspector.
+        let (mut rt, id) = quiet("D:/VST3/Other.vst3", w, h);
+        let at = card_title(&rt, &id);
+        for _ in 0..3 {
+            click(&mut rt, at);
+        }
+        settle(&mut rt);
+        assert_eq!(rt.state.editor.selected, from_ref(&id), "{w}");
+        assert!(!rt.state.inspecting(), "{w}");
+        assert_eq!(focused(&rt), Some(format!("node-{id}")), "{w}");
     }
 }
 
@@ -955,21 +1035,24 @@ fn a_double_click_on_any_card_never_reaches_what_replaced_it() {
 #[test]
 fn only_a_second_click_in_time_opens_the_controls() {
     // Later, the same place is the empty canvas that is drawn there.
-    let (mut rt, id) = unselected_effect(&included(), 1280., 800.);
-    let at = card_title(&rt, &id);
+    let (mut rt, id) = unselected_effect(&included(), 1440., 860.);
+    let at = half_out(&mut rt, &id);
     click(&mut rt, at);
     assert!(rt.find(SPOT).is_some());
     settle(&mut rt);
     assert!(rt.find(SPOT).is_none());
     assert_eq!(focused(&rt), Some(format!("node-{id}")));
+    // Nobody has touched the pointer since the canvas came up under it again.
+    settle(&mut rt);
     click(&mut rt, at);
     settle(&mut rt);
     assert!(rt.state.editor.selected.is_empty() && !rt.state.inspector);
 
     // A press on something else ends the pair.
-    let (mut rt, id) = unselected_effect(&included(), 1280., 800.);
-    let at = card_title(&rt, &id);
+    let (mut rt, id) = unselected_effect(&included(), 1440., 860.);
+    let at = half_out(&mut rt, &id);
     click(&mut rt, at);
+    assert!(rt.find(SPOT).is_some());
     press(&mut rt, "zoom-in");
     assert_eq!(rt.state.editor.selected, [id]);
     assert!(rt.find(SPOT).is_none());
@@ -977,8 +1060,8 @@ fn only_a_second_click_in_time_opens_the_controls() {
     // The second click has as long as the first. It may end after the time for
     // two clicks, and move a little, but a press held for longer is no click.
     for (frames, step, opens) in [(10, 0., true), (10, 3., true), (30, 0., false)] {
-        let (mut rt, id) = unselected_effect(&included(), 1280., 800.);
-        let (x, y) = card_title(&rt, &id);
+        let (mut rt, id) = unselected_effect(&included(), 1440., 860.);
+        let (x, y) = half_out(&mut rt, &id);
         click(&mut rt, (x, y));
         for _ in 0..20 {
             rt.frame(0.02);
@@ -1011,8 +1094,8 @@ fn only_a_second_click_in_time_opens_the_controls() {
 
 #[test]
 fn a_drag_or_right_click_after_a_click_is_still_on_that_card() {
-    // The input card shrinks but stays under the pointer. The effect moves
-    // away from it, or the inspector covers it.
+    // The input card moves but stays under the pointer. The effect moves away
+    // from it, or the inspector covers it.
     for (w, h, input) in [
         (1440., 860., true),
         (1280., 800., false),
@@ -1022,9 +1105,14 @@ fn a_drag_or_right_click_after_a_click_is_still_on_that_card() {
             let (mut rt, effect) = unselected_effect(&included(), w, h);
             let (id, at) = if input {
                 let id = rt.state.editor.graph.nodes[0].id.clone();
+                let edge = rect(&rt, "board")[0];
+                pan_to(&mut rt, &id, edge - 10.);
                 let [x, y, w, h] = card(&rt, &id);
                 (id, (x + w * 0.2, y + h * 0.5))
             } else {
+                if w > 900. {
+                    pan_to(&mut rt, &effect, w - 340.);
+                }
                 let at = card_title(&rt, &effect);
                 (effect, at)
             };

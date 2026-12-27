@@ -260,6 +260,8 @@
         "strong_contrast": { "type": "boolean" },
         "check_for_updates": { "type": "boolean", "default": false },
         "minimap": { "type": "boolean" },
+        "still_cables": { "type": "boolean", "default": false },
+        "quiet_selection": { "type": "boolean", "default": false },
         "confirmed_route": { "type": "string", "maxLength": 512 },
         "confirmed_layout": { "type": "string", "maxLength": 512 },
         "recent_routes": { "type": "array", "maxItems": 7, "items": { "$ref": "#/$defs/rememberedRoute" } },
@@ -378,6 +380,25 @@
           "maximum": 5,
           "default": 0,
           "description": "0 = not in progress; 1-5 = last active step"
+        },
+        "guide": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The quick guide of the Rune edition. Optional; missing key → no place to go on from, and it is not offered.",
+          "properties": {
+            "offer": {
+              "type": "boolean",
+              "default": false,
+              "description": "True for a new profile until the offer at the first start of audio is answered."
+            },
+            "step": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5,
+              "default": 0,
+              "description": "0 = nowhere; 1-5 = the step it was left at"
+            }
+          }
         }
       }
     },

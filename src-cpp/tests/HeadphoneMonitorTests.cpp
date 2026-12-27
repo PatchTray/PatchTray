@@ -317,6 +317,8 @@ public:
     std::map<std::string, std::shared_ptr<Stream>> streams;
     std::map<std::string, FakeDevice*> devices;
     std::vector<std::string> created;  // output names
+    // Endpoint IDs that are ends of a virtual cable, with its device path.
+    std::map<std::string, std::string> cable_ends;
     std::function<void()> while_creating;
 
     // Windows reports that some endpoint came or went.
@@ -364,6 +366,12 @@ public:
             endpoint.friendly_name = output.name;
             endpoint.direction = patchtray::EndpointDirection::render;
             result.endpoints.push_back(endpoint);
+        }
+        for (auto& endpoint : result.endpoints) {
+            const auto end = cable_ends.find(endpoint.endpoint_id);
+            if (end == cable_ends.end()) continue;
+            endpoint.virtual_cable = true;
+            endpoint.device_parent = end->second;
         }
         return result;
     }
@@ -3694,10 +3702,52 @@ void test_50_graph_edits_keep_the_live_asio_or_windows_route() {
     }
 }
 
+void test_51_the_cable_that_is_the_input_never_gets_the_copy() {
+    // The main input is the recording end of a virtual cable, and the extra output
+    // would be its playback end.
+    EngineRig rig;
+    rig.type.cable_ends = {{kMicId, "ROOT\\MEDIA\\0000"},
+                           {kPhonesId, "ROOT\\MEDIA\\0000"}};
+    rig.go_live();
+    rig.events();
+    rig.send(Command{}.json());
+    PT_REQUIRE_DETAIL(rig.state().status == "Error", rig.state().status);
+    PT_REQUIRE(rig.state().error_code == "virtual_cable_loop");
+    PT_REQUIRE(!rig.state().message.empty());
+    PT_REQUIRE(rig.type.created_count("Headphones") == 0);
+    rig.expect_closed();
+    rig.check_main();
+    const auto sent = rig.events();
+    PT_REQUIRE(sent.size() == 1);
+    PT_REQUIRE(sent[0]["error_code"].toString() == "virtual_cable_loop");
+
+    // Another output works, and says nothing about the refusal any more.
+    Command headset;
+    headset.output = kHeadsetId;
+    rig.enable(headset);
+    PT_REQUIRE(rig.state().error_code.empty());
+    PT_REQUIRE(rig.events()[0]["error_code"].toString().isEmpty());
+
+    // The playback end of a second cable goes somewhere else.
+    rig.type.cable_ends[kPhonesId] = "ROOT\\MEDIA\\0001";
+    rig.enable();
+    // The playback end is an ordinary extra output for any other input.
+    rig.type.cable_ends = {{kPhonesId, "ROOT\\MEDIA\\0000"}};
+    rig.send(disable_json(2));
+    rig.enable();
+
+    // An ASIO driver does not say which endpoint it records from.
+    AsioRig asio;
+    asio.type.cable_ends = {{kMicId, "ROOT\\MEDIA\\0000"},
+                            {kPhonesId, "ROOT\\MEDIA\\0000"}};
+    asio.go_live_asio();
+    asio.enable(asio_command());
+}
+
 }  // namespace
 
 int patchtray_run_headphone_monitor_tests() {
-    const std::array<NamedTest, 50> tests{{
+    const std::array<NamedTest, 51> tests{{
         {"01 requests are parsed strictly", test_01_requests_are_parsed_strictly},
         {"02 state JSON and event limits", test_02_state_json_and_event_limits},
         {"03 the tap sees the final output and changes nothing",
@@ -3791,6 +3841,8 @@ int patchtray_run_headphone_monitor_tests() {
          test_49_a_graph_edit_never_follows_a_changed_device},
         {"50 graph edits keep the live ASIO or Windows route",
          test_50_graph_edits_keep_the_live_asio_or_windows_route},
+        {"51 the cable that is the input never gets the copy",
+         test_51_the_cable_that_is_the_input_never_gets_the_copy},
     }};
 
     int passed = 0;

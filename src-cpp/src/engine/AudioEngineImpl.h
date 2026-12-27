@@ -1525,6 +1525,16 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     ResolvedSplitOpenTarget resolve_split_open_target(
         const DeviceOpenParams& params);
 
+    // The Windows endpoints that a request is checked against, read afresh.
+    EndpointScanResult scan_endpoints();
+    // True when the route would play into the virtual cable that it records from.
+    // Reads the endpoints and opens nothing.
+    bool route_is_virtual_cable_loop(const DeviceOpenParams& params);
+    // Goes with device_error_code::kVirtualCableLoop.
+    static constexpr const char* kVirtualCableLoopMessage =
+        "a virtual cable cannot be the input while PatchTray sends sound to it, "
+        "because the sound would go round in a circle and howl";
+
     // --- Headphone monitor (AudioEngineHeadphones.cpp) ------------------------
     // Control thread. Parses and posts one command 28.
     void set_headphone_monitor(const std::string& payload);
@@ -1560,9 +1570,11 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     void service_headphone_monitor(std::uint64_t now);
 
     // Finds one active Windows Audio (shared) output by its exact endpoint ID in
-    // a fresh scan. Fills in outcome, device_type, and render_token.
+    // a fresh scan. Fills in outcome, device_type, and render_token. Refuses the
+    // playback end of the virtual cable that `main_input_id` records from; that ID
+    // is empty when the main input is not a Windows endpoint.
     ResolvedSplitOpenTarget resolve_shared_render_endpoint(
-        const std::string& endpoint_id);
+        const std::string& endpoint_id, const std::string& main_input_id = {});
 
     // WIN-12 hardware-regression fix: the single source of truth for routing a
     // bounced automatic reconnect attempt. A recoverable failure during
@@ -1756,6 +1768,9 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // resolve_shared_render_endpoint() uses. Matching stays the real code.
     std::function<EndpointScanResult(juce::AudioIODeviceType*&)>
         test_render_scan_hook;
+    // Replaces the Windows scan behind scan_endpoints(). Without it, a test that
+    // sets test_open_hook scans nothing.
+    std::function<EndpointScanResult()> test_endpoint_scan_hook;
     // Runs after candidate construction but immediately before the
     // generation/publication guard. This deterministically models a newer
     // control-thread apply arriving at the final commit boundary.

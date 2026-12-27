@@ -125,7 +125,9 @@ fn window(scene: impl Fn(&mut State, &str) + 'static) -> Runtime<State> {
         scene(&mut s, &id);
         s
     });
-    let mut rt = app.headless_runtime(size, Env::new(true, 1.));
+    let mut rt = app
+        .on_key_capture(State::key_first)
+        .headless_runtime(size, Env::new(true, 1.));
     rt.frame(0.);
     rt
 }

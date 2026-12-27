@@ -31,7 +31,7 @@ impl State {
             self.fail(e);
             return;
         }
-        let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
+        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
             return;
         };
         let state = host.state.clone();
@@ -82,6 +82,14 @@ impl State {
         Some(outcome)
     }
     pub fn select(&mut self, id: &str, add: bool) {
+        self.select_and(id, add, |s| s.follow(!s.editor.selected.is_empty()));
+    }
+    /// Selects this card alone and leaves the panels as they are.
+    pub(crate) fn select_in_place(&mut self, id: &str) {
+        let open = self.inspecting();
+        self.select_and(id, false, |s| s.inspector = open);
+    }
+    fn select_and(&mut self, id: &str, add: bool, panels: impl FnOnce(&mut Self)) {
         if let Some(from) = self.editor.patching.clone() {
             if from != id {
                 self.connect(&from, id);
@@ -93,10 +101,117 @@ impl State {
             self.param_search = TextEdit::new("");
             self.param_page = 0;
         }
-        self.editor.select(id, add);
-        self.inspector = !self.editor.selected.is_empty();
+        self.keep_view(|s| {
+            s.editor.select(id, add);
+            panels(s);
+        });
         self.editor.reveal_selection();
         self.refresh_visible_params();
+    }
+    pub(crate) fn deselect(&mut self) {
+        self.keep_view(|s| {
+            s.editor.clear_selection();
+            s.inspector = false;
+        });
+    }
+    /// Whether a selection opens the inspector by itself. This is a preference.
+    pub(crate) fn selection_opens(&self) -> bool {
+        !self.settings.preferences.native.quiet_selection
+    }
+    /// The preference. What a selection has opened goes with it, so that it can
+    /// be seen to work.
+    pub(crate) fn switch_selection_opens(&mut self) {
+        let native = &mut self.settings.preferences.native;
+        native.quiet_selection = !native.quiet_selection;
+        if !self.selection_opens() {
+            self.keep_view(|s| s.inspector = false);
+        }
+        self.persist();
+    }
+    /// Whether the inspector is in the window. It shows what is selected, so
+    /// without that there is none.
+    pub(crate) fn inspecting(&self) -> bool {
+        self.inspector && (self.editor.current().is_some() || self.editor.cable.is_some())
+    }
+    /// The same for this card.
+    pub(crate) fn inspects(&self, id: &str) -> bool {
+        self.inspecting() && self.editor.current().is_some_and(|n| n.id == id)
+    }
+    /// The selection has changed. That opens the inspector, unless the preference
+    /// says otherwise. One that is open then goes on to what is `selected` now.
+    fn follow(&mut self, selected: bool) {
+        self.inspector = selected && (self.inspector || self.selection_opens());
+    }
+    /// Without a selection the inspector has gone, whatever took that. What is
+    /// selected next must not bring it back.
+    pub(super) fn settle_inspector(&mut self) {
+        self.inspector &= self.selection_opens() || self.inspecting();
+    }
+    /// Opens or closes the inspector because somebody asked for that. Focus can
+    /// stay where it is, so this says what a screen reader would not notice.
+    pub(crate) fn set_inspector(&mut self, open: bool) {
+        if open == self.inspecting() {
+            return;
+        }
+        self.keep_view(|s| s.inspector = open);
+        if open {
+            self.reveal_selected();
+            self.refresh_visible_params();
+        }
+        let done = ["Inspector closed.", "Inspector opened."][open as usize];
+        self.say(done.into(), LiveRegion::Polite);
+    }
+    fn toggle_inspector(&mut self) {
+        if self.editor.current().is_none() && self.editor.cable.is_none() {
+            self.notice("Select a card or a cable first. The inspector shows its settings.");
+            return;
+        }
+        self.set_inspector(!self.inspecting());
+    }
+    /// The command with the keyboard. A card or a cable that has the focus is what
+    /// is meant, as for every other command.
+    fn inspector_key(&mut self, tx: &Tx) {
+        let on = tx.focused().filter(|_| tx.focus_within("board"));
+        if let Some(key) = on.filter(|_| !self.inspecting()) {
+            self.target_for_key(Command::Inspector, key);
+            // The selection can have opened it.
+            if self.inspecting() {
+                return;
+            }
+        }
+        self.toggle_inspector();
+    }
+    /// A message that sends somebody to the inspector says how to open it, where
+    /// the selection has not done that.
+    fn with_way(&self, message: &str) -> String {
+        if self.selection_opens() || self.inspecting() || !message.contains("in the inspector") {
+            return message.into();
+        }
+        match shortcuts::hint(&self.settings, Command::Inspector) {
+            Some(keys) => format!("{message} {keys} opens it."),
+            None => format!("{message} Its menu opens it."),
+        }
+    }
+    /// Brings what is selected into view. The inspector may have come up over it.
+    fn reveal_selected(&mut self) {
+        let cable = self.editor.cable.as_ref();
+        match cable.and_then(|(from, to)| crate::ui::cable_handle(self, from, to)) {
+            Some(handle) => self.editor.reveal(handle),
+            None => self.editor.reveal_selection(),
+        }
+    }
+    /// Runs a change that can open or close the inspector. Every card stays where
+    /// it is in the window, and as large as it is: a pointer may rest on one, and
+    /// the next click must not land on something else.
+    pub(crate) fn keep_view(&mut self, change: impl FnOnce(&mut Self)) {
+        let (view, sidebar) = (self.editor.resolved(), self.sidebar);
+        change(self);
+        let room = self.editor.room.get();
+        let panels = crate::ui::panels(self, room.window.0);
+        // Somebody who opens or hides the sidebar has asked for other room.
+        if sidebar == self.sidebar && panels != room.panels && room.window.0 > 0. {
+            self.editor.keep(view, panels);
+        }
     }
     pub fn wire(&mut self, id: &str) {
         if let Some(from) = self.editor.patching.take() {
@@ -115,10 +230,12 @@ impl State {
             self.fail("Begin the cable at an input or plug-in.");
             return;
         }
-        self.editor.select(id, false);
-        self.editor.patching = Some(id.into());
-        self.inspector = false;
-        self.panel(Panel::Routing);
+        self.keep_view(|s| {
+            s.editor.select(id, false);
+            s.editor.patching = Some(id.into());
+            s.inspector = false;
+            s.panel(Panel::Routing);
+        });
         let first = self
             .editor
             .graph
@@ -142,7 +259,8 @@ impl State {
             self.select_wire(from, to);
             self.focus_selection();
             if !self.running() {
-                self.notice("Cable connected. Check the channel map in the inspector.");
+                let done = "Cable connected. Check the channel map in the inspector.";
+                self.notice(self.with_way(done));
             }
         }
     }
@@ -158,8 +276,10 @@ impl State {
         if let Some((from, to)) = &self.editor.cable {
             return Some(if self.editor.resolved().zoom >= Self::WIRE_ZOOM {
                 Self::cable_key(from, to)
-            } else {
+            } else if self.inspecting() {
                 "close-inspector".into()
+            } else {
+                "fit".into()
             });
         }
         self.editor.current().map(|n| format!("node-{}", n.id))
@@ -199,8 +319,11 @@ impl State {
         }
     }
     pub fn select_wire(&mut self, from: &str, to: &str) {
-        self.editor.select_cable(from.into(), to.into());
-        self.inspector = true;
+        self.keep_view(|s| {
+            s.editor.select_cable(from.into(), to.into());
+            s.follow(true);
+        });
+        self.reveal_selected();
     }
     pub fn channel_map(&mut self, from: &str, to: &str, pairs: &[(u32, u32)]) {
         if self
@@ -249,7 +372,7 @@ impl State {
         };
         match self.editor.remove_selection() {
             Ok(()) => {
-                self.inspector = false;
+                self.keep_view(|s| s.inspector = false);
                 self.update_live();
                 // An error, or whatever a live edit waits for, matters more.
                 let settled = self.session.pending || self.session.status == Status::Stopped;
@@ -260,13 +383,13 @@ impl State {
                 // Delete removes that as well. Delete does nothing here.
                 self.focus_route = Some("fit".into());
             }
-            Err(e) => self.fail(e),
+            Err(e) => self.fail(self.with_way(&e)),
         }
     }
     pub fn add_midi(&mut self, identifier: &str, name: &str) {
         if let Some(id) = self.change(|g| g.add_midi(identifier, name)) {
-            self.editor.fit();
             self.select(&id, false);
+            self.editor.fit();
             self.focus_selection();
         }
     }
@@ -306,17 +429,37 @@ impl State {
             self.fail("This plug-in is blocked. Review it in the blocked list.");
             return;
         }
-        let anchor = self
-            .editor
-            .current()
-            .filter(|n| n.kind != Kind::Midi)
-            .map(|n| n.id.clone());
+        // The guide says that `[ + ]` puts it in the signal path. Where there is one, it
+        // does that whatever is selected. Without one this makes no cable that it would
+        // not make at any other time.
+        let way = (inline && self.guide_adds()).then(|| self.editor.way());
+        let way = way.filter(|way| !way.is_empty());
+        let on = |id: &str| {
+            let mut ends = way.iter().flatten();
+            way.is_none() || ends.any(|(from, to)| from == id || to == id)
+        };
+        let cable = cable.filter(|cable| way.as_ref().is_none_or(|way| way.contains(cable)));
+        let output = || {
+            let all = way.as_ref().map(|_| &self.editor.graph.nodes)?.iter();
+            let mut outputs = all.filter(|n| n.kind == Kind::Output);
+            outputs.find(|n| on(&n.id))
+        };
+        let chosen = self.editor.current().filter(|n| n.kind != Kind::Midi);
+        let anchor = chosen.filter(|n| on(&n.id)).or_else(output);
+        let anchor = anchor.map(|n| n.id.clone());
         let camera = self.editor.resolved();
         if let Some(id) = self.change(|g| {
             if let Some((from, to)) = &cable {
                 g.insert_on_cable(path, name, from, to)
             } else if inline {
-                g.insert_plugin(path, name, anchor.as_deref())
+                // Not every place takes one: see `insert_plugin`.
+                g.insert_plugin(path, name, anchor.as_deref()).or_else(|e| {
+                    let mut cables = way.iter().flatten();
+                    let one = |(from, to): &(String, String)| {
+                        g.insert_on_cable(path, name, from, to).ok()
+                    };
+                    cables.find_map(one).ok_or(e)
+                })
             } else {
                 let id = g.add_plugin(path, name)?;
                 if let Some((x, y)) = point {
@@ -332,10 +475,11 @@ impl State {
             self.editor.clear_selection();
             if point.is_some() {
                 self.editor.camera = camera;
-            } else {
-                self.editor.fit();
             }
             self.select(&id, false);
+            if point.is_none() {
+                self.editor.fit();
+            }
             self.focus_selection();
             if point.is_some() && !self.error {
                 self.notice("Plug-in placed. Connect it to a source and an output.");
@@ -373,8 +517,8 @@ impl State {
             return;
         };
         if let Some(id) = self.change(|g| g.add_io(input, DeviceBinding::mono(channel))) {
-            self.editor.fit();
             self.select(&id, false);
+            self.editor.fit();
             self.focus_selection();
         }
     }
@@ -412,7 +556,7 @@ impl State {
         } else if self.editor.graph.metadata("midi_control_bindings") != mappings.as_ref() {
             self.publish_mappings();
         }
-        self.inspector = self.editor.current().is_some();
+        self.keep_view(|s| s.follow(s.editor.current().is_some()));
     }
     pub fn arrange(&mut self) {
         let mut g = self.editor.graph.clone();
@@ -474,7 +618,9 @@ impl State {
         let action = if bypass { Action::Bypass } else { Action::Mute };
         let value = !*switch(n, action);
         *switch(n, action) = value;
-        if self.running() && !self.session.pending && !self.session.changed {
+        // With a change of the route on its way, the switch comes with that.
+        let at_once = self.running() && !self.session.pending && !self.session.changed;
+        if at_once {
             let result = self.send_switch(id, action, value);
             if self.report(result).is_none() {
                 return;
@@ -484,9 +630,15 @@ impl State {
                 node.muted = n.muted;
             }
         }
+        // The switch cuts no cable, so the one in the inspector stays there.
+        let cable = self.editor.cable.clone();
         self.editor.commit(graph, true);
+        self.editor.cable = cable;
         if self.session.pending || self.session.status == Status::Lost {
             self.session.changed = true;
+        }
+        if bypass && at_once {
+            self.guide_switched(id);
         }
     }
     /// Switches the running engine without applying the route again.
@@ -539,6 +691,9 @@ impl State {
             }
             let moved = self.session.hosted && self.editor.follow_switch(id, action, value);
             changed |= moved;
+            if action == Action::Bypass && moved {
+                self.guide_switched(id);
+            }
             if action == Action::Mute && value {
                 let revision = self.editor.revision;
                 self.hold_removed_mute(id);
@@ -668,7 +823,8 @@ impl State {
             }
             self.select(id, false);
         }
-        self.inspector = true;
+        self.keep_view(|s| s.inspector = true);
+        self.editor.reveal_selection();
         self.refresh_visible_params();
         let Some(n) = self.editor.graph.node(id) else {
             return;
@@ -701,12 +857,7 @@ impl State {
         };
         // Like a window that opens, this takes the keyboard. Callers include
         // shortcuts and menus, so ask here instead of in each of them.
-        if let Some(handle) = &self.handle {
-            handle.update(move |_, tx| {
-                tx.focus_when_shown(key, true);
-                tx.scroll_into_view(reveal);
-            });
-        }
+        self.controls_shown = Some((key, reveal));
     }
     pub fn plugin_window(&mut self, id: &str, reload: bool) {
         if !reload && self.controls_in_inspector(id) {
@@ -729,7 +880,7 @@ impl State {
         else {
             return;
         };
-        let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
+        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
             return;
         };
         let state = host.state.clone();
@@ -863,9 +1014,10 @@ impl State {
             }
             Ok(added)
         });
-        if let Some(ids) = result {
+        // A copy that took its time does not call anybody back from where they are now.
+        if let Some(ids) = result.filter(|_| !self.gone_on()) {
             self.editor.selected = ids;
-            self.inspector = true;
+            self.follow(true);
             self.editor.fit();
             self.focus_selection();
         }
@@ -957,12 +1109,13 @@ impl State {
             ZoomOut => self.editor.zoom(1. / 1.18),
             AutoLayout => self.arrange(),
             Minimap => self.appearance(self.contrast, !self.minimap),
+            Inspector => self.toggle_inspector(),
             Theme => self.appearance(!self.contrast, self.minimap),
             ToggleAudio => self.toggle_audio(),
             Panic => self.panic_midi(),
             Devices => self.open(Dialog::Devices),
             Settings => self.open(Dialog::Preferences),
-            Help => self.open(Dialog::Help),
+            Help => self.run_guide(),
         }
     }
     /// Tabbing onto another card must not leave edits aimed at a previous card.
@@ -978,6 +1131,7 @@ impl State {
                     | Command::Copy
                     | Command::Cut
                     | Command::Duplicate
+                    | Command::Inspector
                     | Command::NudgeLeft
                     | Command::NudgeRight
                     | Command::NudgeUp
@@ -990,7 +1144,8 @@ impl State {
             }
             return true;
         }
-        if cmd != Command::Delete || self.editor.patching.is_some() {
+        let cable = matches!(cmd, Command::Delete | Command::Inspector);
+        if !cable || self.editor.patching.is_some() {
             return false;
         }
         let Some((from, to)) = self
@@ -1022,9 +1177,14 @@ impl State {
                 self.editor.patching = None;
                 self.editor.cursor = None;
                 self.notice("Connection cancelled.");
+            } else if self.guiding()
+                && self.editor.selected.is_empty()
+                && self.editor.cable.is_none()
+                && !tx.focused().is_some_and(|k| k.starts_with("field-"))
+            {
+                self.leave_guide(tx);
             } else {
-                self.editor.clear_selection();
-                self.inspector = false;
+                self.deselect();
             }
             return true;
         }
@@ -1034,22 +1194,7 @@ impl State {
         if self.dialog != Dialog::None && !matches!(cmd, Command::Panic) {
             return false;
         }
-        if tx.focused().is_some_and(|k| k.starts_with("field-"))
-            && matches!(
-                cmd,
-                Command::Copy
-                    | Command::Cut
-                    | Command::Paste
-                    | Command::Undo
-                    | Command::Redo
-                    | Command::Delete
-                    | Command::SelectAll
-                    | Command::NudgeLeft
-                    | Command::NudgeRight
-                    | Command::NudgeUp
-                    | Command::NudgeDown
-            )
-        {
+        if tx.focused().is_some_and(|k| k.starts_with("field-")) && cmd.edits_text() {
             return false;
         }
         if !cmd.repeats() && tx.key_repeat() {
@@ -1077,9 +1222,16 @@ impl State {
                 return false;
             }
         }
+        if cmd == Command::Inspector {
+            self.inspector_key(tx);
+            return true;
+        }
         self.switch_panel(tx, |s| s.command(cmd));
         if matches!(cmd, Command::Insert | Command::FindPlugin) {
             tx.focus_when_shown("field-plugins", true);
+        }
+        if cmd == Command::Help {
+            ui::bring_guide(self, tx, true);
         }
         true
     }

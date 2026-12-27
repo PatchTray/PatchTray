@@ -47,11 +47,24 @@ pub(crate) mod wake {
     pub const NOTICE: WakeKey = WakeKey::new(8);
     pub const HEADPHONES: WakeKey = WakeKey::new(9);
     pub const UPDATE: WakeKey = WakeKey::new(10);
+    pub const QUESTION: WakeKey = WakeKey::new(11);
+    pub const LEVEL: WakeKey = WakeKey::new(12);
+    pub const SHIELD: WakeKey = WakeKey::new(20);
+    pub const FIRST_RUN: WakeKey = WakeKey::new(21);
+    pub const CONTROLS: WakeKey = WakeKey::new(22);
+    pub const HELD: WakeKey = WakeKey::new(23);
+    pub const RESULT: WakeKey = WakeKey::new(24);
+    pub const GUIDE: WakeKey = WakeKey::new(25);
 }
+mod device_page;
+pub(crate) mod door;
 mod edit;
+pub(crate) mod first_run;
+pub(crate) mod guide;
 mod routes;
 mod saved;
 mod startup;
+pub(crate) mod steady;
 pub(crate) mod support;
 pub use edit::PAGE;
 pub(crate) mod account;
@@ -63,6 +76,10 @@ mod midi;
 #[cfg(test)]
 mod tests;
 mod unsaved;
+
+/// What to do about a lost device that nothing looks for.
+pub(crate) const RECONNECT_OFF: &str =
+    "Automatic reconnect is off. Switch or retry in the audio device settings.";
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
@@ -78,13 +95,14 @@ pub enum Dialog {
     #[default]
     None,
     Devices,
+    /// The steps to send to other programs, which the devices open.
+    OtherApps,
     MatchChannels,
     Preferences,
     Save,
     Rename,
     Delete,
     Discard,
-    Help,
     License,
     Quarantine,
     Shortcuts,
@@ -99,6 +117,7 @@ pub enum Dialog {
     About,
     Notices,
     Headphones,
+    Block,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +159,7 @@ pub struct Session {
     pub output_gain: f64,
     pub start: Option<StartRequest>,
     switch_after_stop: Option<StartRequest>,
-    stop_deadline: Option<Instant>,
+    pub(crate) stop_deadline: Option<Instant>,
     queued: Option<saved::SavedStart>,
     /// A report of the device that has to wait. During an apply, it is the
     /// latest one, of any status, for when the result is known. Otherwise it is
@@ -151,6 +170,8 @@ pub struct Session {
     pub startup_format: bool,
     pub reviewed_layout: bool,
     pub plugin_latency: u32,
+    /// What each plug-in adds to that, in samples, by its node.
+    pub latencies: std::collections::HashMap<String, u32>,
     pub failed_plugin: Option<(String, String, String)>,
 }
 
@@ -296,17 +317,26 @@ pub struct Controllers {
     pub monitor: mapping::Monitor,
     pub params: mapping::Params,
     pub confirm: Option<mapping::Change>,
+    pub(crate) list: midi::Place,
+    /// Where the bar of a learn lies in the window: its left, top, width and
+    /// height, as the view found it.
+    pub(crate) bar: std::cell::Cell<Option<[f32; 4]>>,
+    /// The bar has more text than it shows.
+    pub(crate) bar_scrolls: bool,
 }
 
 pub struct State {
     pub(crate) opening: Option<startup::Opening>,
+    pub(crate) first_run: first_run::FirstRun,
+    pub(crate) guide: guide::Guide,
     /// What the tray asked for last while `opening`: to start audio, or to stop it.
     pub(crate) early_audio: Option<bool>,
     /// The check whose result answers `--quit`, as counted by `Files::leaving`.
     pub(crate) quit_check: Option<u64>,
     pub frame: Option<crate::placement::Frame>,
     pub host: Option<Host>,
-    pub handle: Option<AppHandle<Self>>,
+    /// The window, for what works beside it: see `State::reply`.
+    pub(crate) handle: Option<door::Door>,
     pub shell: Option<ShellHandle>,
     pub settings: AppSettings,
     pub license: LicenseInfo,
@@ -319,6 +349,9 @@ pub struct State {
     pub recovering: bool,
     pub licensing: bool,
     pub picker: Picker,
+    /// The audio system, input and output that the user has chosen in the setup.
+    pub(crate) setup_chosen: [Option<String>; 3],
+    pub(crate) device_page: device_page::DevicePage,
     pub input_search: TextEdit,
     pub output_search: TextEdit,
     pub editor: Editor,
@@ -332,10 +365,18 @@ pub struct State {
     pub sidebar: bool,
     pub inspector: bool,
     pub(crate) first_press: Option<ui::FirstPress>,
+    pub(crate) rises: ui::Rises,
+    pub(crate) notice_scroll: ui::NoticeScroll,
+    pub(crate) page: ui::Page,
+    pub(crate) menu: Option<ui::menu::Open>,
+    pub(crate) steady: steady::Steady,
     /// Where the next poll puts focus. The destination list replaces the source
     /// control in compact layouts, and an edit on the board can take the focused
     /// control away or select something else.
     pub(crate) focus_route: Option<String>,
+    /// The control of an effect that is about to come up in the inspector and takes focus
+    /// then, and what of it has to be in view.
+    pub(crate) controls_shown: Option<(String, String)>,
     /// When and where the pointer last pressed Disconnect in the cable list.
     pub(crate) unpatched: Option<(f64, f32, f32)>,
     pub params: Parameters,
@@ -345,6 +386,8 @@ pub struct State {
     pub shown_filter: String,
     pub param_index: SearchResults,
     pub levels: Levels,
+    /// They have changed, and the window has to be drawn for that.
+    pub(crate) measured: bool,
     pub inserts: crate::insert_advice::InsertAdvice,
     pub insert_warnings: Vec<String>,
     pub midi: Controllers,
@@ -361,6 +404,13 @@ pub struct State {
     pub recording: Option<(crate::shortcuts::Command, usize)>,
     pub clipboard: Option<Graph>,
     pub minimap: bool,
+    /// Whether the sidebar shows the plug-ins below their head.
+    pub plugins: bool,
+    /// Whether the sidebar shows the engine load in full.
+    pub telemetry: bool,
+    /// Whether the sidebar shows the master faders. Unset, the height of the
+    /// window decides.
+    pub faders: Option<bool>,
     pub contrast: bool,
     pub renaming_node: bool,
     pub advanced: bool,
@@ -371,9 +421,14 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
+        // The tests never run main, and must lay text out as the app does.
+        #[cfg(test)]
+        crate::register_fonts();
         Self {
             frame: None,
             opening: None,
+            first_run: Default::default(),
+            guide: Default::default(),
             early_audio: None,
             quit_check: None,
             host: None,
@@ -392,6 +447,8 @@ impl Default for State {
             recovering: false,
             licensing: false,
             picker: Picker::default(),
+            setup_chosen: Default::default(),
+            device_page: Default::default(),
             editor: Editor::default(),
             session: Session::default(),
             faults: Default::default(),
@@ -403,7 +460,13 @@ impl Default for State {
             sidebar: true,
             inspector: false,
             first_press: None,
+            rises: Default::default(),
+            notice_scroll: Default::default(),
+            page: Default::default(),
+            menu: None,
+            steady: Default::default(),
             focus_route: None,
+            controls_shown: None,
             unpatched: None,
             params: Parameters::default(),
             pages: Default::default(),
@@ -412,6 +475,7 @@ impl Default for State {
             shown_filter: String::new(),
             param_index: Default::default(),
             levels: Levels::default(),
+            measured: false,
             inserts: Default::default(),
             insert_warnings: Vec::new(),
             midi: Controllers::default(),
@@ -428,6 +492,9 @@ impl Default for State {
             recording: None,
             clipboard: None,
             minimap: false,
+            plugins: true,
+            telemetry: false,
+            faders: None,
             contrast: false,
             renaming_node: false,
             advanced: false,
@@ -525,6 +592,7 @@ impl State {
     }
     pub fn fail(&mut self, error: impl AsRef<str>) {
         self.show_startup_settings = false;
+        self.forget_refusal();
         self.faults.message_replaced();
         self.message = graph::error_message(error.as_ref());
         self.error = true;
@@ -540,7 +608,17 @@ impl State {
             }
         }
     }
+    /// Hides the window and leaves the audio running, whatever the close
+    /// preference says.
+    pub fn hide_to_tray(&mut self) {
+        self.cancel_learn();
+        if let Some(sh) = &self.shell {
+            sh.hide_to_tray();
+        }
+    }
     pub fn panel(&mut self, panel: Panel) {
+        // Whoever asks for the library wants its plug-ins, not only its head.
+        self.plugins |= panel == Panel::Library;
         self.panel = panel;
         self.sidebar = true;
     }
@@ -606,10 +684,12 @@ impl State {
             self.code = TextEdit::new("").secure();
         }
         if self.dialog == Dialog::Learn {
-            self.cancel_learn();
+            self.close_learn();
         }
         self.renaming_node = false;
         self.recording = None;
+        self.leave_devices();
+        self.steady.rewind();
         self.dialog = Dialog::None;
     }
     pub fn running(&self) -> bool {
@@ -704,7 +784,7 @@ impl State {
             self.open(Dialog::Quit);
         }
     }
-    fn shell_request(&mut self, request: ShellRequest, _: &mut Tx) {
+    fn shell_request(&mut self, request: ShellRequest, tx: &mut Tx) {
         match request {
             // Until the profile has loaded, the device and the patch are only defaults.
             ShellRequest::StopAudio if self.opening.is_some() => self.early_audio = Some(false),
@@ -715,7 +795,13 @@ impl State {
                 self.close_window(true);
                 self.reveal_answer();
             }
-            ShellRequest::QuitSignal => self.quit_for_signal(),
+            // All the others are in the menu of the tray, where somebody has chosen them.
+            ShellRequest::QuitSignal => {
+                self.result(None, tx, |s, _| {
+                    s.quit_for_signal();
+                    true
+                });
+            }
             ShellRequest::OpenSettings => self.open(Dialog::Preferences),
         }
     }
@@ -728,13 +814,7 @@ impl State {
         }
     }
     fn start_from_tray(&mut self) {
-        if self.session.status == Status::Stopped
-            && !self.busy()
-            && !self.waiting_to_start()
-            && self.dialog == Dialog::None
-        {
-            self.toggle_audio();
-        }
+        self.start_audio();
         self.reveal_answer();
     }
     /// Does what the tray asked for before the profile had loaded. Call it once an automatic
@@ -805,6 +885,8 @@ pub fn run() {
         on_key: Some(State::key_down),
         #[cfg(feature = "inspection")]
         scenes: crate::scenes::SCENES,
+        // For the text that Rune sets by itself, such as tooltips.
+        families: ("Geist", "Geist Mono"),
         ..AppSpec::new(
             "PatchTray",
             crate::placement::NORMAL,
@@ -813,14 +895,14 @@ pub fn run() {
         )
     };
     rune::orderly_exit();
-    let app = App::new(spec);
+    let app = ui::menu::wire(App::new(spec));
     let handle = app.handle();
     let shell = shell::Shell::start(instance, app.handle(), true, State::shell_request);
     let port = shell.handle();
     let mut app = app
         .init(move || State {
             shell: Some(port),
-            handle: Some(handle),
+            handle: Some(handle.into()),
             ..State::default()
         })
         .color_scheme(rune::ColorScheme::Dark)
@@ -836,7 +918,6 @@ pub fn run() {
         // With release_gpu_when_closed the pinned Rune revision can reference
         // discarded layout nodes on reopen. See the private desktop smoke test.
         .keep_running()
-        .on_key_capture(|s, e, tx| s.recording.is_some() && ui::shortcuts::record(s, e, tx))
         .on_focus(|s, focused, _| {
             if !focused {
                 s.cancel_learn();

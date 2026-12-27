@@ -666,7 +666,8 @@ private:
 
 class EndpointType final : public juce::AudioIODeviceType {
 public:
-    EndpointType() : juce::AudioIODeviceType("Windows Audio") {}
+    explicit EndpointType(const juce::String& name = "Windows Audio")
+        : juce::AudioIODeviceType(name) {}
 
     EndpointConfig capture_config;
     EndpointConfig render_config;
@@ -3484,10 +3485,283 @@ void test_57_an_asio_session_follows_the_same_rules() {
     device.stop();
 }
 
+// --- 58-61: a known virtual cable, which must never hear itself -----------------
+
+const std::string kCableInId = "{0.0.0.00000000}.{cable-in}";
+const std::string kCableOutId = "{0.0.1.00000000}.{cable-out}";
+const std::string kSoftwareContainer = "{00000000-0000-0000-FFFF-FFFFFFFFFFFF}";
+
+// A USB microphone and headphones, and both ends of a virtual cable.
+std::vector<patchtray::EndpointIdentity> endpoints_with_a_cable() {
+    const auto endpoint = [](const std::string& id, bool capture,
+                             const char* name, const std::string& container,
+                             const char* parent) {
+        patchtray::EndpointIdentity out;
+        out.endpoint_id = id;
+        out.direction = capture ? patchtray::EndpointDirection::capture
+                                : patchtray::EndpointDirection::render;
+        out.friendly_name = name;
+        out.container_id = container;
+        out.device_parent = parent;
+        out.virtual_cable = std::string(parent) == "ROOT\\MEDIA\\0000";
+        return out;
+    };
+    return {
+        endpoint(kMicId, true, "Mic", "{22222222-2222-2222-2222-222222222222}",
+                 "USB\\MIC\\1"),
+        endpoint(kCableOutId, true, "CABLE Output", kSoftwareContainer,
+                 "ROOT\\MEDIA\\0000"),
+        endpoint(kPhonesId, false, "Headphones",
+                 "{33333333-3333-3333-3333-333333333333}", "USB\\PHONES\\1"),
+        endpoint(kCableInId, false, "CABLE Input", kSoftwareContainer,
+                 "ROOT\\MEDIA\\0000"),
+    };
+}
+
+RouteRequest independent_request(const std::string& input,
+                                 const std::string& output) {
+    RouteRequest request;
+    request.input = input;
+    request.output = output;
+    request.container = patchtray::independent_route_container_id(input, output);
+    return request;
+}
+
+void test_58_catalog_shows_the_cable_loop_but_never_offers_it() {
+    const auto endpoints = endpoints_with_a_cable();
+    const auto rows = patchtray::engine_device::independent_route_descriptors(
+        endpoints, patchtray::pair_endpoints_by_container(endpoints),
+        {{kMicId, "Mic"}, {kCableOutId, "CABLE Output"}},
+        {{kPhonesId, "Headphones"}, {kCableInId, "CABLE Input"}});
+    PT_REQUIRE(rows.size() == 4);
+    for (const auto& row : rows) {
+        const bool from = row.input_endpoint_id == kCableOutId;
+        const bool to = row.output_endpoint_id == kCableInId;
+        PT_REQUIRE(row.input_virtual_cable == from);
+        PT_REQUIRE(row.output_virtual_cable == to);
+        PT_REQUIRE(row.duplex == !(from && to));
+        PT_REQUIRE(row.unavailable_reason ==
+                   (from && to ? "virtual_cable_loop" : ""));
+        // The app takes the name of the other end from here.
+        PT_REQUIRE(row.input_endpoint_name == (from ? "CABLE Output" : "Mic"));
+        PT_REQUIRE(row.output_endpoint_name ==
+                   (to ? "CABLE Input" : "Headphones"));
+        PT_REQUIRE(row.container_id == patchtray::independent_route_container_id(
+                                           row.input_endpoint_id,
+                                           row.output_endpoint_id));
+    }
+}
+
+void test_59_the_cable_loop_is_refused_before_a_device_opens() {
+    using patchtray::device_error_code::kVirtualCableLoop;
+    // As the catalog of today names it, and as one device, which an earlier
+    // version could have saved.
+    const auto loop = independent_request(kCableOutId, kCableInId);
+    auto saved_pair = loop;
+    saved_pair.container = kSoftwareContainer;
+
+    for (const auto& request : {loop, saved_pair}) {
+        ApplyHarness h;
+        auto endpoints = endpoints_with_a_cable();
+        h.impl.test_endpoint_scan_hook = [&endpoints] {
+            return patchtray::EndpointScanResult{endpoints, true, {}};
+        };
+        // Nothing runs yet.
+        auto result = h.apply(request);
+        PT_REQUIRE(result.status == patchtray::ApplyResultStatus::failed);
+        PT_REQUIRE_DETAIL(result.error_code == kVirtualCableLoop, result.error_code);
+        PT_REQUIRE(!result.error_message.empty());
+        PT_REQUIRE(!result.active_session_available && h.opens.empty());
+
+        // Each end is fine with another device.
+        PT_REQUIRE(applied(h.apply(independent_request(kCableOutId, kPhonesId))));
+        PT_REQUIRE(applied(h.apply(independent_request(kMicId, kCableInId))));
+        PT_REQUIRE(h.opens.size() == 2);
+
+        // What is playing goes on, and is not opened again.
+        result = h.apply(request);
+        PT_REQUIRE(result.status == patchtray::ApplyResultStatus::failed);
+        PT_REQUIRE_DETAIL(result.error_code == kVirtualCableLoop, result.error_code);
+        PT_REQUIRE(result.active_session_available && !result.rollback_attempted);
+        PT_REQUIRE(h.opens.size() == 2);
+        PT_REQUIRE(h.impl.audio_callback.session_ready());
+        PT_REQUIRE(h.impl.active_device_identity.input_endpoint_id == kMicId);
+        PT_REQUIRE(h.impl.reconnect_device_identity.input_endpoint_id == kMicId);
+
+        // Without the device those IDs mean nothing. The open decides.
+        for (auto& endpoint : endpoints) endpoint.virtual_cable = false;
+        PT_REQUIRE(applied(h.apply(request)) && h.opens.size() == 3);
+    }
+}
+
+void test_60_every_open_refuses_the_cable_loop() {
+    patchtray::AudioEngine engine{
+        patchtray::AudioEngine::MessageThread::current_for_tests};
+    auto& impl = *engine.impl_;
+    // The only device type, so that no real one is ever listed.
+    auto fake = std::make_unique<EndpointType>();
+    auto& type = *fake;
+    impl.device_manager.addAudioDeviceType(std::move(fake));
+    impl.test_endpoint_scan_hook = [] {
+        return patchtray::EndpointScanResult{endpoints_with_a_cable(), true,
+                                             {}};
+    };
+    const auto params_for = [](const RouteRequest& request) {
+        Impl::DeviceOpenParams params;
+        params.backend = DeviceBackend::wasapi_shared;
+        params.juce_type_name = "Windows Audio";
+        params.input_endpoint_id = request.input;
+        params.output_endpoint_id = request.output;
+        params.container_id = request.container;
+        return params;
+    };
+    const auto loop = independent_request(kCableOutId, kCableInId);
+    auto saved_pair = loop;
+    saved_pair.container = kSoftwareContainer;
+    for (const auto& request : {loop, saved_pair}) {
+        for (const bool reconnect : {false, true}) {
+            auto params = params_for(request);
+            params.reconnect_attempt = reconnect;
+            const auto outcome =
+                impl.open_device_on_message_thread(params, reconnect ? 0 : 1);
+            PT_REQUIRE(!outcome.success && !outcome.recoverable);
+            PT_REQUIRE_DETAIL(outcome.error_code ==
+                                  patchtray::device_error_code::kVirtualCableLoop,
+                              outcome.error_code);
+        }
+    }
+    PT_REQUIRE(type.created.empty());
+    PT_REQUIRE(!impl.audio_callback_registered.load());
+
+    // The same check lets every other route through.
+    const auto fine =
+        impl.resolve_split_open_target(params_for(independent_request(
+            kMicId, kPhonesId)));
+    PT_REQUIRE_DETAIL(fine.outcome.success, fine.outcome.error_message);
+
+    // A probe opens devices too.
+    patchtray::DeviceDescriptor row;
+    row.backend = DeviceBackend::wasapi_shared;
+    row.juce_type_name = "Windows Audio";
+    row.input_endpoint_id = loop.input;
+    row.output_endpoint_id = loop.output;
+    row.container_id = loop.container;
+    patchtray::Event event;
+    while (engine.poll_event(event)) {
+    }
+    impl.probe_device_on_message_thread(row,
+                                        impl.probe_request_generation.load());
+    bool refused = false;
+    while (engine.poll_event(event)) {
+        if (event.kind != patchtray::EVENT_DEVICE_CAPABILITIES) continue;
+        const auto json = juce::JSON::parse(juce::String(event.message));
+        refused = json["error"].toString() == "virtual_cable_loop";
+    }
+    PT_REQUIRE(refused && type.created.empty());
+}
+
+// The other three systems that name Windows endpoints. They have no separate
+// routes: an earlier version listed the two ends there as one device.
+void test_61_the_loop_is_refused_in_every_system_that_names_endpoints() {
+    using patchtray::device_error_code::kVirtualCableLoop;
+    struct System {
+        const char* wire;
+        const char* type_name;
+        DeviceBackend backend;
+    };
+    const std::array<System, 3> systems{{
+        {"wasapi_exclusive", "Windows Audio (Exclusive Mode)",
+         DeviceBackend::wasapi_exclusive},
+        {"wasapi_low_latency", "Windows Audio (Low Latency Mode)",
+         DeviceBackend::wasapi_low_latency},
+        {"direct_sound", "DirectSound", DeviceBackend::direct_sound},
+    }};
+    for (const auto& system : systems) {
+        const std::string name = system.wire;
+        RouteRequest loop;
+        loop.input = kCableOutId;
+        loop.output = kCableInId;
+        loop.container = kSoftwareContainer;
+        loop.backend = system.wire;
+        loop.type_name = system.type_name;
+        RouteRequest other = loop;
+        other.input = kMicId;
+        other.output = kPhonesId;
+        other.container = "{22222222-2222-2222-2222-222222222222}";
+
+        ApplyHarness h;
+        auto endpoints = endpoints_with_a_cable();
+        h.impl.test_endpoint_scan_hook = [&endpoints] {
+            return patchtray::EndpointScanResult{endpoints, true, {}};
+        };
+        // Nothing runs yet.
+        auto result = h.apply(loop);
+        PT_REQUIRE_DETAIL(result.status == patchtray::ApplyResultStatus::failed,
+                          name);
+        PT_REQUIRE_DETAIL(result.error_code == kVirtualCableLoop,
+                          name + ": " + result.error_code);
+        PT_REQUIRE_DETAIL(!result.active_session_available && h.opens.empty(),
+                          name);
+
+        // What is playing goes on, and is not opened again.
+        result = h.apply(other);
+        PT_REQUIRE_DETAIL(applied(result), name + ": " + result.error_code +
+                                               " " + result.error_message);
+        PT_REQUIRE_DETAIL(h.opens.size() == 1, name);
+        result = h.apply(loop);
+        PT_REQUIRE_DETAIL(result.status == patchtray::ApplyResultStatus::failed,
+                          name);
+        PT_REQUIRE_DETAIL(result.error_code == kVirtualCableLoop,
+                          name + ": " + result.error_code);
+        PT_REQUIRE_DETAIL(
+            result.active_session_available && !result.rollback_attempted, name);
+        PT_REQUIRE_DETAIL(h.opens.size() == 1, name);
+        PT_REQUIRE_DETAIL(h.impl.audio_callback.session_ready(), name);
+        PT_REQUIRE_DETAIL(
+            h.impl.active_device_identity.input_endpoint_id == kMicId, name);
+    }
+
+    // The open itself. These are the only device types, so that no real one is
+    // ever listed.
+    patchtray::AudioEngine engine{
+        patchtray::AudioEngine::MessageThread::current_for_tests};
+    auto& impl = *engine.impl_;
+    std::vector<EndpointType*> types;
+    for (const auto& system : systems) {
+        auto fake = std::make_unique<EndpointType>(system.type_name);
+        types.push_back(fake.get());
+        impl.device_manager.addAudioDeviceType(std::move(fake));
+    }
+    impl.test_endpoint_scan_hook = [] {
+        return patchtray::EndpointScanResult{endpoints_with_a_cable(), true,
+                                             {}};
+    };
+    for (const auto& system : systems) {
+        const std::string name = system.wire;
+        for (const bool reconnect : {false, true}) {
+            Impl::DeviceOpenParams params;
+            params.backend = system.backend;
+            params.juce_type_name = system.type_name;
+            params.input_endpoint_id = kCableOutId;
+            params.output_endpoint_id = kCableInId;
+            params.container_id = kSoftwareContainer;
+            params.reconnect_attempt = reconnect;
+            PT_REQUIRE_DETAIL(impl.route_is_virtual_cable_loop(params), name);
+            const auto outcome =
+                impl.open_device_on_message_thread(params, reconnect ? 0 : 1);
+            PT_REQUIRE_DETAIL(!outcome.success && !outcome.recoverable, name);
+            PT_REQUIRE_DETAIL(outcome.error_code == kVirtualCableLoop,
+                              name + ": " + outcome.error_code);
+        }
+    }
+    for (const auto* type : types) PT_REQUIRE(type->created.empty());
+    PT_REQUIRE(!impl.audio_callback_registered.load());
+}
+
 }  // namespace
 
 int patchtray_run_independent_route_tests() {
-    const std::array<NamedTest, 57> tests{{
+    const std::array<NamedTest, 61> tests{{
         {"01 kernel has unity gain in every phase",
          test_01_kernel_has_unity_gain_in_every_phase},
         {"02 unsupported formats are rejected, not clamped",
@@ -3597,6 +3871,14 @@ int patchtray_run_independent_route_tests() {
          test_56_a_failed_reopen_of_a_lost_route_leaves_nothing_open},
         {"57 an ASIO session follows the same rules",
          test_57_an_asio_session_follows_the_same_rules},
+        {"58 the catalog shows the cable loop but never offers it",
+         test_58_catalog_shows_the_cable_loop_but_never_offers_it},
+        {"59 the cable loop is refused before a device opens",
+         test_59_the_cable_loop_is_refused_before_a_device_opens},
+        {"60 every open refuses the cable loop",
+         test_60_every_open_refuses_the_cable_loop},
+        {"61 the loop is refused in every system that names endpoints",
+         test_61_the_loop_is_refused_in_every_system_that_names_endpoints},
     }};
 
     int passed = 0;

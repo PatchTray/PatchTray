@@ -119,6 +119,10 @@ const DirectSoundDevice* find_direct_sound_device(
 // One duplex descriptor for every capture/render combination that is not
 // already a same-container pair. Endpoints without a resolved JUCE token are
 // left out because they could not be opened by exact identity.
+//
+// Two ends of one known virtual cable also get a row, but not a duplex one: it says
+// that this combination exists and why it cannot be chosen. It is also where the
+// app learns the name of the other end.
 std::vector<DeviceDescriptor> independent_route_descriptors(
     const std::vector<EndpointIdentity>& endpoints,
     const std::vector<EndpointPair>& pairs,
@@ -157,7 +161,13 @@ std::vector<DeviceDescriptor> independent_route_descriptors(
                 capture.endpoint_id, render.endpoint_id);
             descriptor.input_endpoint_name = capture_token->second.toStdString();
             descriptor.output_endpoint_name = render_token->second.toStdString();
-            descriptor.duplex = true;
+            descriptor.input_virtual_cable = capture.virtual_cable;
+            descriptor.output_virtual_cable = render.virtual_cable;
+            descriptor.duplex = !is_virtual_cable_loop(capture, render);
+            if (!descriptor.duplex) {
+                descriptor.unavailable_reason =
+                    device_error_code::kVirtualCableLoop;
+            }
             descriptor.catalog_id = split_catalog_id(
                 device_backend_wire_name(backend), descriptor.juce_type_name,
                 descriptor.input_endpoint_id, descriptor.output_endpoint_id,
@@ -803,6 +813,8 @@ void AudioEngine::Impl::enumerate_devices_on_message_thread(
         }
         descriptor.input_endpoint_name = capture_token.toStdString();
         descriptor.output_endpoint_name = render_token.toStdString();
+        descriptor.input_virtual_cable = pair.capture.virtual_cable;
+        descriptor.output_virtual_cable = pair.render.virtual_cable;
         if (backend == DeviceBackend::direct_sound) {
             descriptor.input_direct_sound_guid =
                 pair.capture.direct_sound_guid;
@@ -1095,7 +1107,7 @@ void AudioEngine::Impl::probe_device_on_message_thread(
     }
     const bool independent = route == EndpointRoute::independent;
     type->scanForDevices();
-    const EndpointScanResult scan = scan_active_endpoints();
+    const EndpointScanResult scan = scan_endpoints();
     if (!scan.ok) {
         fail(device_error_code::kProbeFailed);
         return;
@@ -1121,6 +1133,11 @@ void AudioEngine::Impl::probe_device_on_message_thread(
     }
     if (capture_endpoint == nullptr && render_endpoint == nullptr) {
         fail(device_error_code::kInvalidRequest);
+        return;
+    }
+    if (is_virtual_cable_loop(scan.endpoints, descriptor.input_endpoint_id,
+                              descriptor.output_endpoint_id)) {
+        fail(device_error_code::kVirtualCableLoop);
         return;
     }
     // Container gate (V4): a duplex probe requires equal non-empty
@@ -2598,6 +2615,24 @@ AudioEngine::Impl::open_device_on_message_thread(
     return DeviceOpenOutcome::ok();
 }
 
+EndpointScanResult AudioEngine::Impl::scan_endpoints() {
+#if PATCHTRAY_NATIVE_TESTS
+    if (test_endpoint_scan_hook) return test_endpoint_scan_hook();
+    // That hook opens devices which this computer does not have.
+    if (test_open_hook) return {};
+#endif
+    return scan_active_endpoints();
+}
+
+bool AudioEngine::Impl::route_is_virtual_cable_loop(
+    const DeviceOpenParams& params) {
+    // An ASIO driver names no Windows endpoints, so nothing is known about it.
+    if (!device_backend_is_split(params.backend)) return false;
+    return is_virtual_cable_loop(scan_endpoints().endpoints,
+                                 params.input_endpoint_id,
+                                 params.output_endpoint_id);
+}
+
 AudioEngine::Impl::ResolvedSplitOpenTarget
 AudioEngine::Impl::resolve_split_open_target(const DeviceOpenParams& params) {
     ResolvedSplitOpenTarget resolved;
@@ -2619,11 +2654,19 @@ AudioEngine::Impl::resolve_split_open_target(const DeviceOpenParams& params) {
     }
     resolved.independent = route == EndpointRoute::independent;
 
-    const EndpointScanResult scan = scan_active_endpoints();
+    const EndpointScanResult scan = scan_endpoints();
     if (!scan.ok) {
         resolved.outcome = DeviceOpenOutcome::failure(
             device_error_code::kDeviceNotFound,
             "Core Audio endpoint scan failed", true);
+        return resolved;
+    }
+    // Every open comes through here, also a rollback and a reconnect.
+    if (is_virtual_cable_loop(scan.endpoints, params.input_endpoint_id,
+                              params.output_endpoint_id)) {
+        resolved.outcome = DeviceOpenOutcome::failure(
+            device_error_code::kVirtualCableLoop, kVirtualCableLoopMessage,
+            false);
         return resolved;
     }
     const EndpointIdentity* capture_endpoint = nullptr;
@@ -2735,7 +2778,7 @@ AudioEngine::Impl::resolve_split_open_target(const DeviceOpenParams& params) {
 
 AudioEngine::Impl::ResolvedSplitOpenTarget
 AudioEngine::Impl::resolve_shared_render_endpoint(
-    const std::string& endpoint_id) {
+    const std::string& endpoint_id, const std::string& main_input_id) {
     ResolvedSplitOpenTarget resolved;
     const auto fail = [&resolved](const char* code, const char* message,
                                   bool recoverable) {
@@ -2765,6 +2808,10 @@ AudioEngine::Impl::resolve_shared_render_endpoint(
     if (!present) {
         return fail(device_error_code::kDeviceNotFound,
                     "the headphone device is not connected", true);
+    }
+    if (is_virtual_cable_loop(scan.endpoints, main_input_id, endpoint_id)) {
+        return fail(device_error_code::kVirtualCableLoop,
+                    kVirtualCableLoopMessage, false);
     }
     type->scanForDevices();
     const auto tokens = resolve_wasapi_tokens(type, false, scan.endpoints);

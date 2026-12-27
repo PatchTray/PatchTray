@@ -166,6 +166,7 @@ std::string headphone_monitor_state_json(const HeadphoneMonitorState& state) {
     object->setProperty("token", text(state.token));
     object->setProperty("output_endpoint_id", text(state.output_endpoint_id));
     object->setProperty("message", text(state.message));
+    object->setProperty("error_code", text(state.error_code));
     object->setProperty("sample_rate", state.sample_rate);
     object->setProperty("buffer_size", state.buffer_size);
     object->setProperty("latency_ms", state.latency_ms);
@@ -177,6 +178,7 @@ bool headphone_event_due(const HeadphoneMonitorState& sent,
                          const HeadphoneMonitorState& current,
                          std::chrono::steady_clock::duration since_sent) noexcept {
     if (current.status != sent.status || current.message != sent.message ||
+        current.error_code != sent.error_code ||
         current.output_endpoint_id != sent.output_endpoint_id ||
         current.sample_rate != sent.sample_rate ||
         current.buffer_size != sent.buffer_size ||

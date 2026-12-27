@@ -9,6 +9,8 @@ use crate::{
     state::DeviceCatalogCache,
 };
 use serde_json::json;
+#[cfg(feature = "inspection")]
+mod levels;
 
 const LAYOUT: &str = "test-layout";
 

@@ -535,6 +535,8 @@ std::string device_catalog_json(
                        nullable_string(descriptor.input_direct_sound_guid));
         d->setProperty("output_direct_sound_guid",
                        nullable_string(descriptor.output_direct_sound_guid));
+        d->setProperty("input_virtual_cable", descriptor.input_virtual_cable);
+        d->setProperty("output_virtual_cable", descriptor.output_virtual_cable);
         d->setProperty("duplex", descriptor.duplex);
         d->setProperty("unavailable_reason",
                        nullable_string(descriptor.unavailable_reason));

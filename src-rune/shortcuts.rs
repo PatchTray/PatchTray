@@ -65,6 +65,7 @@ pub enum Command {
     ZoomOut,
     AutoLayout,
     Minimap,
+    Inspector,
     Theme,
     // Application
     ToggleAudio,
@@ -165,7 +166,7 @@ const fn spec(
 
 /// One entry per command, in the order of the enum.
 #[rustfmt::skip]
-static SPECS: [Spec; 42] = [
+static SPECS: [Spec; 43] = [
     spec(Command::Save, "save-preset", Group::Presets, "Save preset",
         "Save the current graph as a preset.", &[ctrl("KeyS")]),
     spec(Command::SaveAs, "save-preset-as", Group::Presets, "Save preset as",
@@ -203,7 +204,7 @@ static SPECS: [Spec; 42] = [
     spec(Command::Output, "add-device-output", Group::Nodes, "Add device output",
         "Add an audio device output node to the graph.", &[ctrl_shift("KeyO")]),
     spec(Command::Midi, "add-midi-input", Group::Nodes, "Add MIDI input",
-        "Add a MIDI input node to the graph.", &[ctrl_shift("KeyK")]),
+        "Open the MIDI panel to map a controller.", &[ctrl_shift("KeyK")]),
     spec(Command::Connect, "connect-selection", Group::Nodes, "Connect",
         "Connect the selected node to another node.", &[ctrl("KeyL")]),
     spec(Command::Bypass, "toggle-bypass", Group::Nodes, "Toggle bypass",
@@ -213,9 +214,9 @@ static SPECS: [Spec; 42] = [
     spec(Command::Editor, "toggle-plugin-editor", Group::Nodes, "Toggle plug-in editor",
         "Open or close the editor window of the selected plug-in.", &[ctrl_shift("KeyE")]),
     spec(Command::Rename, "rename-selection", Group::Nodes, "Rename selection",
-        "Rename the selected plug-in node inline.", &[bare("F2")]),
+        "Rename the selected node.", &[bare("F2")]),
     spec(Command::ConfigureParameters, "toggle-param-config", Group::Nodes, "Toggle parameter config",
-        "Toggle configure mode for the selected node's parameter grid.", &[ctrl("KeyE")]),
+        "Open the parameter pages of the selected plug-in.", &[ctrl("KeyE")]),
     spec(Command::PreviousParameterPage, "previous-param-page", Group::Nodes, "Previous parameter page",
         "Show the previous parameter page on the selected node.", &[bare("PageUp")]),
     spec(Command::NextParameterPage, "next-param-page", Group::Nodes, "Next parameter page",
@@ -241,8 +242,10 @@ static SPECS: [Spec; 42] = [
         "Arrange the nodes automatically.", &[ctrl_shift("KeyL")]),
     spec(Command::Minimap, "toggle-minimap", Group::View, "Toggle minimap",
         "Show or hide the canvas minimap.", &[ctrl("KeyM")]),
+    spec(Command::Inspector, "toggle-inspector", Group::View, "Toggle inspector",
+        "Open or close the inspector of the selected node or cable.", &[ctrl("KeyI")]),
     spec(Command::Theme, "toggle-theme", Group::View, "Toggle high contrast",
-        "Switch between normal and stronger contrast.", &[ctrl_shift("KeyD")]),
+        "Turn stronger borders and focus rings on or off.", &[ctrl_shift("KeyD")]),
 
     spec(Command::ToggleAudio, "toggle-audio", Group::Application, "Toggle audio",
         "Start or stop the audio engine.", &[ctrl_shift("KeyP")]),
@@ -252,8 +255,8 @@ static SPECS: [Spec; 42] = [
         "Open the audio device settings.", &[ctrl_shift("Comma")]),
     spec(Command::Settings, "open-settings", Group::Application, "Open settings",
         "Open the settings dialog.", &[ctrl("Comma")]),
-    spec(Command::Help, "open-shortcuts", Group::Application, "Keyboard shortcuts",
-        "Show the keyboard shortcuts.", &[bare("F1")]),
+    spec(Command::Help, "open-shortcuts", Group::Application, "Quick guide",
+        "Open the quick guide.", &[bare("F1")]),
 ];
 
 impl Command {
@@ -310,6 +313,70 @@ impl Command {
                 | Self::Rename
                 | Self::PreviousParameterPage
                 | Self::NextParameterPage
+                | Self::NudgeLeft
+                | Self::NudgeRight
+                | Self::NudgeUp
+                | Self::NudgeDown
+        )
+    }
+
+    /// Whether it does something to what has focus, or to what is selected. What only
+    /// shows more of that is not meant.
+    pub fn acts_on_focus(self) -> bool {
+        self.needs_canvas_focus()
+            || matches!(
+                self,
+                Self::Copy
+                    | Self::Cut
+                    | Self::Duplicate
+                    | Self::Connect
+                    | Self::Bypass
+                    | Self::Mute
+                    | Self::Editor
+                    | Self::ConfigureParameters
+            )
+    }
+
+    /// Whether it changes the patch, or puts another one in its place. In a patch that has
+    /// just come it would do that to something else than it was meant for.
+    pub fn changes_patch(self) -> bool {
+        matches!(
+            self,
+            Self::New
+                | Self::ClearGraph
+                | Self::Undo
+                | Self::Redo
+                | Self::Cut
+                | Self::Paste
+                | Self::Duplicate
+                | Self::Delete
+                | Self::Input
+                | Self::Output
+                | Self::Connect
+                | Self::Bypass
+                | Self::Mute
+                | Self::Rename
+                | Self::PreviousParameterPage
+                | Self::NextParameterPage
+                | Self::NudgeLeft
+                | Self::NudgeRight
+                | Self::NudgeUp
+                | Self::NudgeDown
+                | Self::AutoLayout
+        )
+    }
+
+    /// Whether the same keys are for the text while a field has focus.
+    pub fn edits_text(self) -> bool {
+        matches!(
+            self,
+            Self::Copy
+                | Self::Cut
+                | Self::Paste
+                | Self::Undo
+                | Self::Redo
+                | Self::Delete
+                | Self::SelectAll
                 | Self::NudgeLeft
                 | Self::NudgeRight
                 | Self::NudgeUp

@@ -36,7 +36,9 @@ pub(super) fn renderer() -> impl FnOnce() -> rune::CpuFirst {
     if !rune::is_headless() {
         runtime::pool().spawn_blocking(move || {
             let mode = Profile::user().map_or(rune::CpuFirst::Auto, |p| {
-                renderer_hint(&p.settings_source())
+                let settings = p.settings_source();
+                first_run::look_for(&settings);
+                renderer_hint(&settings)
             });
             let _ = send.send(mode);
         });
@@ -133,6 +135,7 @@ pub(super) fn setup(s: &mut State, wake: Waker) {
     }
     let (send, receive) = mpsc::sync_channel(1);
     s.opening = Some(receive);
+    s.look_for_first_run();
     s.picker.scanning = true;
     runtime::pool().spawn_blocking(move || {
         let result = open(wake.clone());
@@ -170,7 +173,7 @@ impl State {
     /// The settings come from the file that other versions write. Keep them in
     /// our own from now on, before a login can start one of those again.
     fn finish_import(&mut self) {
-        const OFFER: &str = "Windows still opens another copy of PatchTray when you sign in. You can switch that to this one in preferences.";
+        const OFFER: &str = "Windows still opens another copy of PatchTray when you sign in. You can switch that to this one in the settings, on the Preferences tab.";
         self.persist();
         // Preferences go on offering it, also when an error comes first here.
         if self.files.login != Login::OtherCopy || self.error {
@@ -189,7 +192,7 @@ impl State {
     /// Makes Windows open this copy instead of another one. Call it only when
     /// the user asks for that.
     pub fn move_login(&mut self) {
-        let Some(handle) = self.handle.clone().filter(|_| self.host.is_some()) else {
+        let Some(handle) = self.reply().filter(|_| self.host.is_some()) else {
             return;
         };
         if self.files.changing_startup {
@@ -279,7 +282,7 @@ impl State {
             }
         }
         if self.settings.audio_device.is_none() && !self.settings.setup.completed {
-            self.open(Dialog::Devices);
+            self.open_unasked(Dialog::Devices);
         }
         if let Some(files) = self.report(files) {
             self.files.presets = files;

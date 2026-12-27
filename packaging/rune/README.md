@@ -73,12 +73,12 @@ Check the installer itself in Windows Sandbox or a virtual machine before a rele
 
 1. Install, start PatchTray from the last page, and save a preset.
 2. Run setup again while PatchTray is running. It should ask, close the app and update in place.
-3. Turn on start with Windows, then uninstall. The program folder, shortcuts and startup entry should be gone, and both `io.patchtray.desktop` folders should remain.
+3. Turn on **Start PatchTray with Windows** in **Settings**, on the **Preferences** tab, then uninstall. The program folder, shortcuts and startup entry should be gone, and both `io.patchtray.desktop` folders should remain.
 4. Repeat with a user name or folder that has spaces and non-English letters.
 
 ## Limitations
 
 - Nothing is signed, so SmartScreen will warn. To sign, sign `PatchTray.exe` before packaging with `-SkipBuild`, then sign the setup and regenerate `SHA256SUMS.txt`. The embedded `Uninstall.exe` stays unsigned unless `installer.nsi` gains an `!uninstfinalize` step.
-- Setup and the Rune app detect the older MSI edition when it is running. Exit that edition from the tray before continuing. Both editions use the same presets, license and startup entry. The Rune edition imports the older settings once and then keeps its own in `settings.rune.json`. Setup leaves the older installation and its startup entry in place. If that entry still opens the older edition, the Rune app offers to switch it under Preferences. Avoid launching it while the Rune edition is open.
+- Setup and the Rune app detect the older MSI edition when it is running. Exit that edition from the tray before continuing. Both editions use the same presets, license and startup entry. The Rune edition imports the older settings once and then keeps its own in `settings.rune.json`. Setup leaves the older installation and its startup entry in place. If that entry still opens the older edition, the Rune app offers to switch it in **Settings**, on the **Preferences** tab under **Windows**. Avoid launching it while the Rune edition is open.
 - The portable edition keeps its settings in the user profile, not next to the program.
 - The installer's text is English only.

@@ -181,6 +181,8 @@ mod tests {
             strong_contrast: true,
             check_for_updates: true,
             minimap: true,
+            still_cables: true,
+            quiet_selection: true,
             confirmed_route: "sha256:route".into(),
             confirmed_layout: "sha256:layout".into(),
             recent_routes: vec![RememberedRoute {

@@ -6,6 +6,7 @@ use crate::audio_config::{
 };
 use crate::state::DeviceCatalogCache;
 use std::collections::HashSet;
+pub mod virtual_cable;
 mod windows_defaults;
 pub use windows_defaults::WindowsPair;
 
@@ -94,6 +95,10 @@ pub fn config_for_row(row: &Device, saved: &AudioDeviceConfig) -> Option<AudioDe
     Some(device)
 }
 
+/// The driver does not have the sample rate or the buffer size of before any more.
+pub const FORMAT_CHANGED: &str =
+    "The saved format has changed. Review the device defaults before starting.";
+
 #[derive(Clone, Debug)]
 pub struct Picker {
     pub defaults: Option<WindowsPair>,
@@ -132,8 +137,13 @@ impl Default for Picker {
 }
 
 impl Picker {
+    /// Never an end of a virtual cable, whatever Windows says. Nobody would have
+    /// asked for the voice to go there, or to be taken from there.
     pub fn windows_default(&self) -> Option<&Device> {
-        self.defaults.as_ref()?.find(&self.catalog)
+        self.defaults
+            .as_ref()?
+            .find(&self.catalog)
+            .filter(|row| !row.input_virtual_cable && !row.output_virtual_cable)
     }
     pub fn set_catalog(&mut self, catalog: DeviceCatalogCache, saved: Option<&AudioDeviceConfig>) {
         if self.catalog.revision > catalog.revision {
@@ -182,6 +192,18 @@ impl Picker {
         if let Some(row) = device {
             self.input = row.input_endpoint_id.clone();
             self.selected = Some(row.catalog_id.clone());
+        } else if crate::audio_config::is_virtual_cable_loop(
+            &self.catalog.descriptors,
+            config.input_endpoint_id.as_deref(),
+            config.output_endpoint_id.as_deref(),
+        ) {
+            // Both are there. The input stays, so the list of the outputs shows
+            // which one it cannot have.
+            self.input = config
+                .input_endpoint_id
+                .clone()
+                .filter(|_| self.backend == Backend::WasapiShared);
+            self.error = Some(crate::controls::messages::VIRTUAL_CABLE_LOOP.into());
         } else {
             self.error = Some(format!(
                 "{} is unavailable. Reconnect it or choose a different route.",
@@ -214,12 +236,16 @@ impl Picker {
             self.selected = self
                 .outputs()
                 .into_iter()
-                .find(|row| row.output_endpoint_id.as_deref() == Some(&output))
+                .find(|row| row.duplex && row.output_endpoint_id.as_deref() == Some(&output))
                 .map(|d| d.catalog_id.clone());
         }
     }
 
     pub fn choose(&mut self, id: &str) {
+        // Some rows are only there to say why they cannot be chosen.
+        if self.listed().any(|d| d.catalog_id == id && !d.duplex) {
+            return;
+        }
         if self.selected.as_deref() != Some(id) {
             self.clear_pair();
         }
@@ -235,6 +261,7 @@ impl Picker {
         self.rows().find(|d| d.catalog_id == id)
     }
 
+    /// What can be opened. The lists also have what cannot: see `listed`.
     pub fn rows(&self) -> impl Iterator<Item = &Device> {
         self.catalog
             .descriptors
@@ -244,7 +271,7 @@ impl Picker {
 
     pub fn inputs(&self) -> Vec<&Device> {
         let mut seen = HashSet::new();
-        self.rows()
+        self.listed()
             .filter(|d| {
                 d.input_endpoint_id
                     .as_ref()
@@ -253,7 +280,7 @@ impl Picker {
             .collect()
     }
     pub fn outputs(&self) -> Vec<&Device> {
-        self.rows()
+        self.listed()
             .filter(|d| d.input_endpoint_id == self.input)
             .collect()
     }
@@ -287,9 +314,7 @@ impl Picker {
         {
             self.rate = None;
             self.buffer = None;
-            self.error = Some(
-                "The saved format has changed. Review the device defaults before starting.".into(),
-            );
+            self.error = Some(FORMAT_CHANGED.into());
         } else {
             self.error = None;
         }
@@ -343,6 +368,8 @@ pub mod fixture {
             unavailable_reason: None,
             input_direct_sound_guid: None,
             output_direct_sound_guid: None,
+            input_virtual_cable: false,
+            output_virtual_cable: false,
             catalog_id: crate::audio_config::split_catalog_id(backend, juce, i, o, &container),
         }
     }

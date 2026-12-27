@@ -1,5 +1,5 @@
 //! What the devices button reads. Windows names are often longer than the
-//! toolbar has room for, and one cut at the right end would hide the output.
+//! strip has room for, and one cut at the right end would hide the output.
 //! Rune measures the text and cuts it between graphemes. This only lays the
 //! names out so that the part that tells two devices apart gives way last.
 use super::*;
@@ -7,8 +7,9 @@ use crate::audio_config::AudioDeviceConfig;
 use rune::GridTrack;
 
 /// A space in the button's font.
-const SPACE: f32 = 7.5;
-/// An adapter name never shrinks past its ellipsis, so a cut always shows.
+const SPACE: f32 = COLUMN;
+/// An adapter name never shrinks past its ellipsis, so a cut always shows. A
+/// column, rounded up.
 const ELLIPSIS: f32 = 8.;
 
 /// The names `devices::describe` gives, on one line that fits its parent.
@@ -36,8 +37,14 @@ pub(super) fn caption(device: &AudioDeviceConfig) -> El {
 /// The adapter gives up its room first. Many endpoints share one adapter, and
 /// identical adapters are numbered at the start: "(2- USB Audio Device)". Each
 /// part keeps both of its ends, because either can be the one that differs.
-fn name(full: &str) -> El {
-    let part = |text: &str| mono(text).color(INK).truncate_middle();
+pub(in crate::ui) fn name(full: &str) -> El {
+    // Lowercase is for the eye. The button has the names as Windows does.
+    let part = |text: &str| {
+        mono(text)
+            .color(INK)
+            .text_case(TextCase::Lowercase)
+            .truncate_middle()
+    };
     let (endpoint, adapter) = split(full);
     let endpoint = part(endpoint).key("endpoint");
     let adapter =
@@ -75,13 +82,13 @@ mod tests {
     use crate::devices::describe;
     use rune::{App, AppSpec, ElementInfo, Env, Runtime};
 
-    /// Both sides of every change in the toolbar's layout.
-    const WIDTHS: [f32; 10] = [
-        788., 804., 805., 919., 920., 1000., 1099., 1100., 1280., 1450.,
+    /// The strip names the devices at these widths, also at 1280 and 1600
+    /// pixels at 150%, with the audio stopped and with it running.
+    const WIDTHS: [f32; 12] = [
+        720., 760., 800., 853.34, 900., 960., 1024., 1066.67, 1160., 1280., 1450., 1920.,
     ];
     /// Room for "Microphone…", the least that says what a device is.
     const READABLE: f32 = 12. * SPACE;
-
     fn route(input: &str, output: &str) -> AudioDeviceConfig {
         let backend = DeviceBackend::WasapiShared;
         AudioDeviceConfig {
@@ -100,21 +107,33 @@ mod tests {
             latency_profile: None,
         }
     }
-    /// The real view with no window, network, settings or engine.
-    fn show(device: Option<&AudioDeviceConfig>, w: f32) -> Runtime<State> {
+    /// The strip alone, with no window, network, settings or engine.
+    fn show(device: Option<&AudioDeviceConfig>, live: bool) -> Runtime<State> {
         let device = device.cloned();
+        let w = WIDTHS[0];
         let app = App::new(AppSpec::new(
             "PatchTray device label tests",
-            (w, 720.),
+            (w, 30.),
             State::default,
-            crate::ui::view,
+            |s: &State, cx: &mut Cx<State>| {
+                super::super::status(s, cx.window_size().0, 30., false, false)
+            },
         ))
         .init(move || {
             let mut s = State::default();
             s.settings.audio_device = device;
+            if live {
+                s.session.status = Status::Live;
+                s.session.running = true;
+                s.session.rate = 48_000;
+                s.session.buffer = 256;
+                s.session.latency = Some(14.7);
+            }
             s
         });
-        let mut rt = app.headless_runtime((w, 720.), Env::new(true, 1.));
+        let mut rt = app
+            .on_key_capture(State::key_first)
+            .headless_runtime((w, 30.), Env::new(true, 1.));
         rt.frame(0.);
         rt
     }
@@ -123,6 +142,22 @@ mod tests {
     }
     fn right(e: &ElementInfo) -> f32 {
         e.rect[0] + e.rect[2]
+    }
+    /// Draws the device at each of these widths, with the audio stopped and
+    /// with it running.
+    fn each(
+        device: Option<&AudioDeviceConfig>,
+        widths: &[f32],
+        mut check: impl FnMut(&Runtime<State>, f32),
+    ) {
+        for live in [false, true] {
+            let mut rt = show(device, live && device.is_some());
+            for w in widths {
+                rt.set_viewport((*w, 30.), 1.);
+                rt.frame(0.016);
+                check(&rt, *w);
+            }
+        }
     }
     /// The devices button and the texts in it, from left to right.
     fn shown(rt: &Runtime<State>) -> (ElementInfo, Vec<ElementInfo>) {
@@ -148,13 +183,14 @@ mod tests {
     }
     /// Checks what holds for any pair at any width, and returns its two sides.
     #[track_caller]
-    fn sides(device: &AudioDeviceConfig, w: f32) -> [Vec<ElementInfo>; 2] {
-        let full = describe(device);
-        let (button, texts) = shown(&show(Some(device), w));
+    fn sides(rt: &Runtime<State>, w: f32) -> [Vec<ElementInfo>; 2] {
+        let full = describe(rt.state.settings.audio_device.as_ref().expect("device"));
+        let (button, texts) = shown(rt);
         // Assistive technology and the tooltip always get the whole route.
-        assert_eq!(button.label.as_deref(), Some(full.as_str()), "{w}");
+        assert_eq!(button.label, Some(format!("Devices: {full}")), "{w}");
         assert_eq!(button.help.as_deref(), Some(full.as_str()), "{w}");
         assert_eq!(reads(&texts), full, "{w}");
+        assert!(button.rect[2] <= 428.1, "{w}: {}", button.rect[2]);
         assert!(texts[0].rect[0] >= button.rect[0], "{w}");
         assert!(right(texts.last().unwrap()) <= right(&button) + 0.6, "{w}");
         assert!(
@@ -186,14 +222,14 @@ mod tests {
             "Fixture Microphone (PatchTray Session Fixture)",
             "Fixture Cable (PatchTray Cable)",
         );
-        for w in WIDTHS {
-            let sides = sides(&device, w);
+        each(Some(&device), &WIDTHS, |rt, w| {
+            let sides = sides(rt, w);
             assert!(sides.iter().flatten().any(|e| e.text_cut), "{w}");
             for side in &sides {
                 assert!(width(side) >= READABLE, "{w}: {}", width(side));
                 assert!(w < 1280. || !side[0].text_cut, "{w}: {}", words(&side[0]));
             }
-        }
+        });
     }
 
     #[test]
@@ -203,25 +239,36 @@ mod tests {
             route("USB microphone", "CABLE Input"),
             route("Mic (USB Audio)", "Line 1 (VAC)"),
         ] {
-            for w in WIDTHS {
-                let sides = sides(&device, w);
+            each(Some(&device), &WIDTHS, |rt, w| {
+                let sides = sides(rt, w);
                 let cut = sides.iter().flatten().find(|e| e.text_cut);
                 assert!(cut.is_none(), "{w} cuts {:?}", cut.map(words));
-            }
+            });
         }
+        // A small strip does not say "devices" when the names fit it too.
+        each(Some(&route("mic", "phones")), &[600., 640.], |rt, w| {
+            sides(rt, w);
+        });
     }
 
     #[test]
     fn a_short_name_leaves_its_room_to_a_long_one() {
         let long = "Headphones (2- Studio Reference USB Audio Interface)";
-        for w in WIDTHS {
-            let [short, wide] = sides(&route("Line 3", long), w);
-            assert!(!short[0].text_cut, "{w}");
-            let [wide_first, _] = sides(&route(long, "Line 3"), w);
-            for side in [wide, wide_first] {
-                assert!(width(&side) > 2. * width(&short), "{w}");
-                assert!(!side[0].text_cut, "{w}");
-            }
+        for (device, first) in [
+            (route("Line 3", long), true),
+            (route(long, "Line 3"), false),
+        ] {
+            each(Some(&device), &WIDTHS, |rt, w| {
+                let [input, output] = sides(rt, w);
+                let (short, wide) = if first {
+                    (input, output)
+                } else {
+                    (output, input)
+                };
+                assert!(!short[0].text_cut, "{w}");
+                assert!(width(&wide) > 2. * width(&short), "{w}");
+                assert!(!wide[0].text_cut, "{w}");
+            });
         }
     }
 
@@ -231,20 +278,18 @@ mod tests {
             "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)",
             "Voicemeeter Out A3 (VB-Audio Voicemeeter VAIO)",
         );
-        for w in [1280., 1450.] {
-            for side in sides(&device, w) {
+        each(Some(&device), &[1280., 1450.], |rt, w| {
+            for side in sides(rt, w) {
                 assert!(!side[0].text_cut && side[1].text_cut, "{w}");
             }
-        }
+        });
         // Without an adapter to drop, both ends of the name itself are kept.
         let names = [
             "Focusrite Scarlett 18i20 USB Playback Channel 1",
             "Focusrite Scarlett 18i20 USB Playback Channel 7",
         ];
-        let device = route(names[0], names[1]);
-        for w in WIDTHS {
-            let sides = sides(&device, w);
-            let rt = show(Some(&device), w);
+        each(Some(&route(names[0], names[1])), &WIDTHS, |rt, w| {
+            let sides = sides(rt, w);
             let keys = ["devices-input/endpoint", "devices-output/endpoint"];
             for ((key, name), side) in keys.into_iter().zip(names).zip(&sides) {
                 let [x, y, width, height] = side[0].rect;
@@ -256,7 +301,7 @@ mod tests {
                     "{w}: the end is hidden"
                 );
             }
-        }
+        });
     }
 
     #[test]
@@ -265,15 +310,15 @@ mod tests {
             "マイク配列 (インテル® スマート・サウンド・テクノロジー)",
             "E\u{301}couteurs 👩🏽\u{200d}💻 de la re\u{301}gie (Carte son intégrée)",
         );
-        for w in WIDTHS {
-            for side in sides(&device, w) {
+        each(Some(&device), &WIDTHS, |rt, w| {
+            for side in sides(rt, w) {
                 assert!(width(&side) >= READABLE, "{w}: {}", width(&side));
             }
-        }
+        });
         let device = route("מיקרופון (שמע USB)", "سماعات الرأس (USB)");
-        for w in WIDTHS {
-            sides(&device, w);
-        }
+        each(Some(&device), &WIDTHS, |rt, w| {
+            sides(rt, w);
+        });
     }
 
     #[test]
@@ -287,64 +332,63 @@ mod tests {
         unnamed.input_endpoint_name = None;
         unnamed.output_endpoint_name = None;
         for device in [unnamed, named] {
-            for w in WIDTHS {
-                let (button, texts) = shown(&show(Some(&device), w));
+            each(Some(&device), &WIDTHS, |rt, w| {
+                let (button, texts) = shown(rt);
                 assert_eq!(reads(&texts), driver, "{w}");
                 assert!(texts.iter().all(|e| !e.text_cut), "{w}");
-                assert_eq!(button.label.as_deref(), Some(driver), "{w}");
+                assert_eq!(button.label, Some(format!("Devices: {driver}")), "{w}");
                 assert_eq!(button.help.as_deref(), Some(driver), "{w}");
-            }
+            });
         }
     }
 
     #[test]
-    fn a_compact_toolbar_says_devices_and_still_names_the_route() {
+    fn a_compact_strip_says_devices_and_still_names_the_route() {
+        const COMPACT: [f32; 3] = [533., 560., 600.];
         let device = route("Microphone (USB Audio)", "Headphones (USB Audio)");
         let full = describe(&device);
-        for w in [640., 787.] {
-            let (button, texts) = shown(&show(Some(&device), w));
+        each(Some(&device), &COMPACT, |rt, w| {
+            let (button, texts) = shown(rt);
             assert_eq!(reads(&texts), "devices", "{w}");
             assert!(!texts[0].text_cut, "{w}");
-            assert_eq!(button.label.as_deref(), Some(full.as_str()), "{w}");
+            assert_eq!(button.label, Some(format!("Devices: {full}")), "{w}");
             assert_eq!(button.help.as_deref(), Some(full.as_str()), "{w}");
-        }
-        for w in WIDTHS {
-            let (button, texts) = shown(&show(None, w));
-            assert_eq!(reads(&texts), "choose devices", "{w}");
+        });
+        each(None, &[&COMPACT[..], &WIDTHS].concat(), |rt, w| {
+            let (button, texts) = shown(rt);
+            let short = w <= 600. && reads(&texts) == "devices";
+            assert!(short || reads(&texts) == "choose devices", "{w}");
             assert!(!texts[0].text_cut, "{w}");
-            assert_eq!(button.label.as_deref(), Some("Choose audio devices"));
-        }
+            assert_eq!(button.label.as_deref(), Some("Choose devices"));
+        });
     }
 
     #[test]
     fn a_long_route_never_pushes_another_control_out() {
         let long = "A device with a name that is much too long (Studio USB Audio Interface)";
         let device = route(long, &long.to_uppercase());
-        for w in WIDTHS {
-            let all = show(Some(&device), w).elements();
-            let bar = all
-                .iter()
-                .find(|e| e.key.as_deref() == Some("commands"))
-                .expect("toolbar");
-            let at = |key: &str| {
-                let path = format!("{}/{key}", bar.path);
-                all.iter().find(|e| e.path == path)
-            };
+        let widths = [&[533., 600., 640.], &WIDTHS[..]].concat();
+        each(Some(&device), &widths, |rt, w| {
+            let all = rt.elements();
+            let find = |key: &str| all.iter().find(|e| e.key.as_deref() == Some(key));
+            // The guide and the delay's own item give way in a small window.
             let controls: Vec<_> = [
-                "library",
-                "routing",
-                "presets",
-                "midi",
-                "undo",
-                "redo",
-                "headphones",
-                "devices",
-                "run",
+                ("devices", true),
+                ("status-message", true),
+                ("help", false),
+                ("delay", false),
+                ("engine-state", true),
+                ("volume-down", true),
+                ("master-level", true),
+                ("volume-up", true),
             ]
             .into_iter()
-            .filter_map(at)
+            .filter_map(|(key, kept)| {
+                let e = find(key);
+                assert!(e.is_some() || !kept, "{w}: no {key}");
+                e
+            })
             .collect();
-            assert_eq!(controls.len(), if w < 805. { 7 } else { 9 }, "{w}");
             for pair in controls.windows(2) {
                 assert!(
                     right(pair[0]) <= pair[1].rect[0] + 0.6,
@@ -354,9 +398,8 @@ mod tests {
                 );
             }
             assert!(right(controls[controls.len() - 1]) <= w - 9., "{w}");
-        }
+        });
     }
-
     #[test]
     fn only_a_trailing_adapter_is_split_off() {
         for (endpoint, adapter) in [

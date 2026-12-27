@@ -16,10 +16,18 @@ pub(super) fn store(
         let agreed = overwrite == Overwrite::Agreed;
         return storage::save(dir, name, &document, agreed).map(|()| None);
     }
-    // Loading migrates old presets and moves the included effect in memory
-    // only. A file that differs in nothing else has not changed.
-    storage::save_over(dir, name, &document, &known.to_json(), |found| {
-        Ok(decode(found)?.to_json())
+    // Loading migrates old presets, moves the included effect, and spreads cards
+    // of the application before this one, all in memory only. A file that differs
+    // in nothing else has not changed.
+    let known = known.to_json();
+    storage::save_over(dir, name, &document, &known, |found| {
+        let shown = shown(found)?.to_json();
+        // The user can also have put the cards there, and saved them like that.
+        Ok(if shown == known {
+            shown
+        } else {
+            decode(found)?.to_json()
+        })
     })
 }
 
@@ -107,6 +115,146 @@ mod tests {
             assert_eq!(stored, Ok(None), "step {step}");
             known = next;
         }
+    }
+
+    /// Two effects beside each other, as they were saved while cards were narrow.
+    fn narrow_preset() -> Value {
+        let mut graph = decode(&old_preset()).unwrap();
+        graph.insert_plugin("C:/Fx/EQ.vst3", "EQ", None).unwrap();
+        for (i, id) in ["in", "fx", "out"].into_iter().enumerate() {
+            let node = graph.node_mut(id).unwrap();
+            // The new one is between the other effect and the output.
+            (node.x, node.y) = ([80., 370., 950.][i], 180.);
+        }
+        let mut nodes = graph.nodes.iter_mut();
+        let new = nodes.find(|n| n.name == "EQ").unwrap();
+        (new.x, new.y) = (660., 180.);
+        let mut document = graph.to_json();
+        // Nothing marked the places then.
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("layout_version")
+            .unwrap();
+        document
+    }
+
+    /// Every way from the editor to a file and back, for cards that lie on each
+    /// other because somebody put them there.
+    #[test]
+    fn places_that_were_saved_here_are_the_places_that_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let places = |graph: &Graph| -> Vec<_> { graph.nodes.iter().map(|n| (n.x, n.y)).collect() };
+        storage::save(dir, "Show", &narrow_preset(), false).unwrap();
+        // The first opening spreads the narrow layout. A pile is made after it.
+        let known = read_patch(dir, "Show", false).unwrap();
+        let mut piled = known.clone();
+        let at = piled.node("fx").map(|n| (n.x + 20., n.y + 30.)).unwrap();
+        let eq = piled.nodes.iter_mut().find(|n| n.name == "EQ").unwrap();
+        (eq.x, eq.y) = at;
+        let mut apart = piled.clone();
+        apart.spread();
+        assert_ne!(
+            places(&apart),
+            places(&piled),
+            "nothing lies on anything here"
+        );
+
+        // Save, save as, and replacing after a question.
+        assert_eq!(
+            store(dir, "Show", &piled, &known, Overwrite::OwnVersion),
+            Ok(None)
+        );
+        assert_eq!(
+            store(dir, "Other", &piled, &known, Overwrite::Never),
+            Ok(None)
+        );
+        assert_eq!(
+            store(dir, "Other", &piled, &known, Overwrite::Agreed),
+            Ok(None)
+        );
+        for name in ["Show", "Other"] {
+            let opened = read_patch(dir, name, false).unwrap();
+            assert_eq!(places(&opened), places(&piled), "{name}");
+            // Opened and saved again, by somebody who moved nothing, twice.
+            let mut known = opened;
+            for state in ["ONE", "TWO"] {
+                let next = with_state(&known, state);
+                assert_eq!(
+                    store(dir, name, &next, &known, Overwrite::OwnVersion),
+                    Ok(None)
+                );
+                known = read_patch(dir, name, false).unwrap();
+                assert_eq!(places(&known), places(&piled), "{name} {state}");
+            }
+        }
+
+        // The application before this one drops the mark. What it saved is apart
+        // again when it opens here, and is still a version somebody else wrote.
+        let known = read_patch(dir, "Show", false).unwrap();
+        let mut theirs = known.to_json();
+        theirs
+            .as_object_mut()
+            .unwrap()
+            .remove("layout_version")
+            .unwrap();
+        theirs["nodes"][0]["label"] = json!("Theirs");
+        storage::save(dir, "Show", &theirs, true).unwrap();
+        assert_ne!(
+            places(&read_patch(dir, "Show", false).unwrap()),
+            places(&piled)
+        );
+        let stored = store(dir, "Show", &known, &known, Overwrite::OwnVersion);
+        assert_eq!(stored, Ok(Some(Conflict::Changed)));
+    }
+
+    #[test]
+    fn a_layout_that_was_spread_is_no_edit_and_no_other_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let file = || std::fs::read(dir.join("Show.json")).unwrap();
+        let narrow = narrow_preset();
+        storage::save(dir, "Show", &narrow, false).unwrap();
+        let before = file();
+        let known = read_patch(dir, "Show", false).unwrap();
+        let places = |graph: &Graph| -> Vec<_> { graph.nodes.iter().map(|n| n.x).collect() };
+        let written = decode(&narrow).unwrap();
+        assert_ne!(places(&known), places(&written));
+        assert_eq!(known.connections, written.connections);
+        // Opening it writes nothing, and leaves nothing to save.
+        assert_eq!(file(), before);
+        let mut s = State::default();
+        s.replace_with(known.clone(), Some("Show".into()), Edits::Discard);
+        assert_eq!(s.files.current.as_deref(), Some("Show"));
+        assert!(!s.editor.dirty && s.editor.graph.same_document(&known));
+
+        // The first save is over the narrow layout, the next over the wide one.
+        let mut known = known;
+        for state in ["ONE", "TWO"] {
+            let next = with_state(&known, state);
+            let stored = store(dir, "Show", &next, &known, Overwrite::OwnVersion);
+            assert_eq!(stored, Ok(None), "{state}");
+            assert_eq!(
+                places(&read_patch(dir, "Show", false).unwrap()),
+                places(&known)
+            );
+            known = next;
+        }
+        // Cards that the user has put on each other are the same version too.
+        let mut piled = known.clone();
+        piled.node_mut("fx").unwrap().x = 100.;
+        let stored = store(dir, "Show", &piled, &known, Overwrite::OwnVersion);
+        assert_eq!(stored, Ok(None));
+        let next = with_state(&piled, "THREE");
+        let stored = store(dir, "Show", &next, &piled, Overwrite::OwnVersion);
+        assert_eq!(stored, Ok(None));
+        // One that somebody else has moved a card in is not.
+        let mut theirs = next.clone();
+        theirs.node_mut("out").unwrap().x += 500.;
+        storage::save(dir, "Show", &theirs.to_json(), true).unwrap();
+        let stored = store(dir, "Show", &next, &next, Overwrite::OwnVersion);
+        assert_eq!(stored, Ok(Some(Conflict::Changed)));
     }
 
     #[test]

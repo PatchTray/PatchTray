@@ -130,7 +130,7 @@ impl State {
             .host
             .as_ref()
             .map(|host| host.state.clone())
-            .zip(self.handle.clone());
+            .zip(self.reply());
         let Some((state, handle)) = engine.filter(|_| flushed.is_ok()) else {
             let reason = flushed
                 .err()
@@ -296,7 +296,7 @@ impl State {
         then: impl FnOnce(&mut State, bool) + Send + 'static,
     ) {
         let engine = self.host.as_ref().map(|host| host.state.clone());
-        let Some((state, handle)) = engine.zip(self.handle.clone()) else {
+        let Some((state, handle)) = engine.zip(self.reply()) else {
             then(self, false);
             return;
         };
@@ -1230,6 +1230,7 @@ mod tests {
         ));
         let mut rt = app
             .init(|| hosted().0)
+            .on_key_capture(State::key_first)
             .headless_runtime(size, Env::new(true, 1.));
         rt.frame(0.);
         let id = rt.state.editor.selected[0].clone();

@@ -45,12 +45,18 @@ fn quoted(names: &[String]) -> String {
     names.join(", ")
 }
 
-fn explain(names: &[String]) -> String {
+/// `selects` is whether a selection shows the button that reloads the effect.
+fn explain(names: &[String], selects: bool) -> String {
     let who = quoted(names);
+    let reload = if selects {
+        "Select each one to reload it."
+    } else {
+        "Reload each one from its menu."
+    };
     if names.len() == 1 {
         format!("{who} stopped working, so PatchTray took it out of the signal path. Audio continues without it. Reload it to try again.")
     } else {
-        format!("{who} stopped working, so PatchTray took them out of the signal path. Audio continues without them. Select each one to reload it.")
+        format!("{who} stopped working, so PatchTray took them out of the signal path. Audio continues without them. {reload}")
     }
 }
 
@@ -113,7 +119,7 @@ impl State {
             self.faults.unseen = false;
             return false;
         }
-        let text = explain(&names);
+        let text = explain(&names, self.selection_opens());
         if self.dialog != Dialog::None || (self.error && self.faults.shown.is_empty()) {
             if std::mem::replace(&mut self.faults.spoken, true) {
                 return false;
@@ -183,6 +189,18 @@ mod tests {
         // The graph was applied. Only this effect has failed in it.
         assert!(s.running() && s.session.failed_plugin.is_none());
         assert!(s.fault(s.editor.graph.node(&a).unwrap()).is_none());
+    }
+    #[test]
+    fn several_faults_say_where_each_effect_is_reloaded() {
+        for (quiet, way) in [
+            (false, "Select each one to reload it."),
+            (true, "Reload each one from its menu."),
+        ] {
+            let (mut s, a, b) = live();
+            s.settings.preferences.native.quiet_selection = quiet;
+            report(&mut s, &[(&a, 1), (&b, 2)]);
+            assert!(s.message.ends_with(way), "{}", s.message);
+        }
     }
     #[test]
     fn a_dismissed_fault_stays_on_its_card_and_is_not_repeated() {

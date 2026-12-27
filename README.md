@@ -7,9 +7,9 @@ PatchTray is a Windows x64 VST3 host for live audio. Route a microphone or inter
 ## First sound
 
 1. **Quit any earlier PatchTray from the system tray.** Closing its window may leave audio running. Extract the entire portable ZIP and launch `PatchTray.exe`, or run the per-user installer.
-2. Connect headphones and turn their volume down. In **Devices**, choose **Windows Audio**. Check the suggested Windows input and output or choose your own. A microphone and a headset can be on different devices.
+2. Connect headphones and turn their volume down. On a new profile **Setup** opens by itself. Otherwise open **Settings** at the top and its **Audio device** tab. Choose **Windows Audio**. Check the suggested Windows input and output or choose your own. A microphone and a headset can be on different devices.
 3. Choose **Start audio** and confirm **Start at low gain**. Speak into the mic, check the meters and raise output gain gradually. A microphone near speakers can feed back. **Edit offline** lets you patch without starting a stream.
-4. Select **PatchTray Voice** in the plug-in library to try the included effect, or choose a different VST3. Select a cable first to affect just that branch. Use **Ctrl+S** to save. Open **?** for the guide and keyboard commands.
+4. Select **PatchTray Voice** in the plug-in library to try the included effect, or choose a different VST3. Select a cable first to affect just that branch. Use **Ctrl+S** to save. Open **Guide and keyboard help** (`guide` at the bottom of the window) for the guide and keyboard commands.
 
 ## Choose a route
 
@@ -24,9 +24,9 @@ In the calling app select the **recording** end of the cable. For VB-CABLE, sele
 
 ## Editing and accessibility
 
-- Use the **Routing** list to connect ports without dragging. **F6** and **Shift+F6** switch panes. **Tab** moves through controls. **Shift+F10** opens the focused item's menu.
-- Use arrows for a one-step adjustment, or drag a knob. Set interface size, stronger contrast, keyboard shortcuts and graphics acceleration in **Preferences**.
-- Save a preset and confirm its devices once to enable optional automatic startup. Extra output stays off on launch. Choose **Quit** from the tray or Preferences to exit fully.
+- Open the **Routing** list at the left edge to connect ports without dragging. **F6** and **Shift+F6** switch panes. **Tab** moves through controls. **Shift+F10** opens the focused item's menu.
+- Use arrows for a one-step adjustment, or drag a knob. Set interface size, stronger borders and graphics acceleration in **Settings**, on the **Preferences** tab. Keyboard shortcuts are on the **Keyboard** tab.
+- Save a preset and confirm its devices once to enable optional automatic startup. Extra output stays off on launch. Choose **Exit** in the tray menu, or **Quit** at the end of the **Preferences** tab, to exit fully.
 
 ## Build and verify
 

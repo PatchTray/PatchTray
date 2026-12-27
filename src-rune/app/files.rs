@@ -6,6 +6,14 @@ use super::{
 mod conflict;
 mod recovery;
 
+#[cfg(test)]
+thread_local! {
+    /// The preset that the last save was to write, and over what. Tests run without
+    /// any storage.
+    static ASKED: std::cell::RefCell<Option<(String, Overwrite)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What a save has to know once its file is written.
 struct Write {
     name: String,
@@ -18,8 +26,18 @@ struct Write {
 }
 
 pub(super) fn read_patch(dir: &std::path::Path, name: &str, pro: bool) -> Result<Graph, String> {
-    let graph = decode(&storage::load(dir, name)?)?;
+    let graph = shown(&storage::load(dir, name)?)?;
     graph.validate(pro, None)?;
+    Ok(graph)
+}
+
+/// The patch in a preset document, with its cards where the editor puts them:
+/// where they were saved, or apart if the application before this one saved them.
+fn shown(document: &Value) -> Result<Graph, String> {
+    let mut graph = decode(document)?;
+    if !Graph::has_own_places(document) {
+        graph.spread();
+    }
     Ok(graph)
 }
 
@@ -45,7 +63,7 @@ impl State {
         if self.files.saving || self.closing || self.gain_write_at.is_some() {
             return;
         }
-        let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
+        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
             return;
         };
         self.files.saving = true;
@@ -67,7 +85,7 @@ impl State {
         });
     }
     pub fn toggle_startup(&mut self) {
-        let Some(handle) = self.handle.clone().filter(|_| self.host.is_some()) else {
+        let Some(handle) = self.reply().filter(|_| self.host.is_some()) else {
             return;
         };
         if self.files.changing_startup {
@@ -81,7 +99,7 @@ impl State {
         });
     }
     pub fn scan(&mut self) {
-        let Some(handle) = self.handle.clone().filter(|_| self.host.is_some()) else {
+        let Some(handle) = self.reply().filter(|_| self.host.is_some()) else {
             return;
         };
         self.files.cancel.store(true, Ordering::Release);
@@ -133,7 +151,7 @@ impl State {
         if self.files.choosing_folder || rune::is_headless() {
             return;
         }
-        let Some(handle) = self.handle.clone().filter(|_| self.host.is_some()) else {
+        let Some(handle) = self.reply().filter(|_| self.host.is_some()) else {
             return;
         };
         let dialog = crate::file_dialog::owned().set_title("Choose a VST3 folder");
@@ -175,7 +193,7 @@ impl State {
         });
     }
     pub fn refresh_blocked(&mut self) {
-        let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
+        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
             return;
         };
         let probe = host.state.plugin_probe.clone();
@@ -189,7 +207,7 @@ impl State {
         });
     }
     pub fn block(&mut self, path: String, blocked: bool) {
-        let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
+        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
             return;
         };
         let probe = host.state.plugin_probe.clone();
@@ -210,7 +228,7 @@ impl State {
         if self.busy() {
             return;
         }
-        let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
+        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
             return;
         };
         let probe = host.state.plugin_probe.clone();
@@ -219,31 +237,44 @@ impl State {
         runtime::pool().spawn_blocking(move || {
             let result = probe.clear_quarantine(path.clone());
             handle.update(move |s, _| {
-                if s.report(result).is_none() {
-                    return;
-                }
-                s.files
-                    .quarantine
-                    .retain(|row| !row.path.eq_ignore_ascii_case(&path));
-                s.session.failed_plugin = None;
-                if s.session.generation == ticket
-                    && s.editor.revision == revision
-                    && !s.busy()
-                    && s.dialog == Dialog::None
-                {
-                    if s.running() {
-                        s.update_live();
-                    } else if s.session.status == Status::Stopped {
-                        s.toggle_audio();
-                    }
-                } else {
-                    s.notice("Plug-in unblocked. Start or update the route to retry it.");
+                if s.report(result).is_some() {
+                    s.retry_unblocked(&path, ticket, revision);
                 }
             });
         });
     }
+    /// The plug-in at `path` is unblocked, as asked for in this session and with this
+    /// revision of the patch.
+    pub(super) fn retry_unblocked(&mut self, path: &str, ticket: u64, revision: u64) {
+        self.files
+            .quarantine
+            .retain(|row| !row.path.eq_ignore_ascii_case(path));
+        self.session.failed_plugin = None;
+        if let Some(looks) = self.lost() {
+            // Nothing can start now. With the device the route comes back, and edits that
+            // wait are applied.
+            self.notice(if looks {
+                "Plug-in unblocked. It loads when the audio device is back.".into()
+            } else {
+                format!("Plug-in unblocked. {RECONNECT_OFF}")
+            });
+        } else if self.session.generation == ticket
+            && self.editor.revision == revision
+            && !self.busy()
+            && self.dialog == Dialog::None
+        {
+            if self.running() {
+                self.update_live();
+            } else {
+                // A start that waits already does it, and goes on.
+                self.start_audio();
+            }
+        } else {
+            self.notice("Plug-in unblocked. Start or update the route to retry it.");
+        }
+    }
     pub fn refresh_presets(&mut self) {
-        let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
+        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
             return;
         };
         let dir = host.state.presets_dir.clone();
@@ -264,7 +295,17 @@ impl State {
         self.persist();
         self.refresh_presets();
     }
-    pub(super) fn install_document(&mut self, graph: Graph, name: Option<String>) {
+    pub(crate) fn install_document(&mut self, graph: Graph, name: Option<String>) {
+        self.steady.patch_came();
+        // What is open on the one that goes closes with it. A menu sees to that itself.
+        if match self.dialog {
+            Dialog::Save | Dialog::Overwrite | Dialog::PartialSave | Dialog::Pages => true,
+            Dialog::Rename => self.renaming_node,
+            _ => false,
+        } {
+            self.cancel_dialog();
+        }
+        self.first_press = None;
         self.cancel_learn();
         self.session.reviewed_layout = false;
         let late = std::mem::take(&mut self.editor.late);
@@ -374,6 +415,7 @@ impl State {
         }
     }
     pub fn request_document(&mut self, name: Option<String>) {
+        self.steady.asks_nowhere();
         self.session.queued = None;
         if self.files.pending || self.busy() {
             self.notice("Wait for the current operation to finish.");
@@ -385,6 +427,12 @@ impl State {
         } else {
             self.leave_document(name, Edits::Protect);
         }
+    }
+    /// The same for a control on screen. When the patch is there, the keyboard is still
+    /// on this control.
+    pub fn request_document_here(&mut self, name: Option<String>) {
+        self.request_document(name);
+        self.steady.asks();
     }
     /// Replaces the document without asking about the unsaved changes it has
     /// now. Any that are made before the next one is ready are asked about.
@@ -421,7 +469,7 @@ impl State {
         if self.files.pending {
             return;
         }
-        let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
+        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
             return;
         };
         let dir = host.state.presets_dir.clone();
@@ -531,7 +579,9 @@ impl State {
             self.offer_partial_save(name, overwrite, reason);
             return;
         }
-        let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
+        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
+            #[cfg(test)]
+            ASKED.set(Some((name, overwrite)));
             self.fail("Preset storage is unavailable in this view.");
             return;
         };
@@ -604,6 +654,24 @@ impl State {
             });
         });
     }
+    /// What the last save was to write, once.
+    #[cfg(test)]
+    pub(crate) fn asked_to_write() -> Option<(String, Overwrite)> {
+        ASKED.take()
+    }
+    /// What follows once the file of a save is there, for tests without any storage.
+    #[cfg(test)]
+    pub(crate) fn written(&mut self, name: &str) {
+        let write = Write {
+            name: name.into(),
+            overwrite: Overwrite::OwnVersion,
+            with_capture: true,
+            switch_held: false,
+            revision: self.editor.revision,
+            plugin_revision: self.editor.plugin_revision,
+        };
+        self.finish_write(write, false, Ok(self.editor.graph.clone()));
+    }
     fn finish_write(&mut self, write: Write, failed_capture: bool, result: Result<Graph, String>) {
         self.files.pending = false;
         let intent = self.files.after_save.take();
@@ -622,6 +690,7 @@ impl State {
             self.editor.touch_plugin();
         }
         self.set_active(Some(name.clone()));
+        self.guide_saved();
         if matches!(
             self.dialog,
             Dialog::Save | Dialog::Overwrite | Dialog::PartialSave
@@ -657,7 +726,7 @@ impl State {
         if self.files.pending {
             return;
         }
-        let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
+        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
             return;
         };
         let dir = host.state.presets_dir.clone();

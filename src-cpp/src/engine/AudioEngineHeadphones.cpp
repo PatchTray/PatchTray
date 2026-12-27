@@ -266,8 +266,10 @@ void AudioEngine::Impl::open_headphone_monitor(
                               " is not in use");
         }
     }
-    const auto target = resolve_shared_render_endpoint(request.output_endpoint_id);
+    const auto target = resolve_shared_render_endpoint(
+        request.output_endpoint_id, active_device_identity.input_endpoint_id);
     if (!target.outcome.success) {
+        state.error_code = target.outcome.error_code;
         return reject(target.outcome.recoverable ? headphone_status::kDisconnected
                                                  : headphone_status::kError,
                       target.outcome.error_message);

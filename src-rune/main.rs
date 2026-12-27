@@ -84,6 +84,22 @@ mod runtime {
     }
 }
 
+/// Geist and Geist Mono, the design system's typefaces. They travel inside the
+/// executable, so the text never depends on what is installed. One variable
+/// file holds every weight of a face. Rune reads the bytes where they are.
+pub(crate) fn register_fonts() {
+    static FONTS: std::sync::Once = std::sync::Once::new();
+    FONTS.call_once(|| {
+        for font in [
+            include_bytes!("../assets/fonts/Geist-Variable.ttf").as_slice(),
+            include_bytes!("../assets/fonts/GeistMono-Variable.ttf"),
+        ] {
+            let names = rune::text::add_static_font(font);
+            debug_assert!(!names.is_empty(), "Rune cannot read a bundled font");
+        }
+    });
+}
+
 fn main() {
     // A probe child never opens UI, touches user state or claims the tray.
     if let Some(code) = plugin_probe::maybe_run_child(std::env::args_os().skip(1)) {
@@ -93,6 +109,8 @@ fn main() {
         eprintln!("This test build uses a simulated audio device. Rebuild without session-fixture to launch PatchTray.");
         std::process::exit(2);
     }
+    // Before any text is laid out, in the window and in every headless mode.
+    register_fonts();
     #[cfg(all(windows, feature = "inspection"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--inspect-window")) {
         std::process::exit(window_probe::run(std::env::args_os().skip(2)));
@@ -116,4 +134,46 @@ fn main() {
         return;
     }
     app::run();
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{row, text, text::advance, App, AppSpec, Env, Family, TextStyle};
+
+    /// A name that Rune cannot find silently falls back to another font, and
+    /// the status strip plans its width by the column of this one.
+    #[test]
+    fn text_is_set_in_the_bundled_fonts() {
+        crate::register_fonts();
+        let of = |name, text: &str| {
+            advance(text, TextStyle::new(100., 450.).family(Family::Named(name)))
+        };
+        for text in ["iiii", "MMMM", "[──]", "→·×—"] {
+            let width = of("Geist Mono", text);
+            assert!((width - 240.).abs() < 0.5, "{text} is {width} wide");
+        }
+        let (sans, missing) = (of("Geist", "PatchTray"), of("No such font", "PatchTray"));
+        assert!((sans - missing).abs() > 1., "Geist fell back to {missing}");
+        // The same faces behind Rune's own two slots, which its tooltips use.
+        let size = (900., 200.);
+        let view = |_: &(), _: &mut rune::Cx<()>| {
+            row().child(
+                text("iiii")
+                    .key("slot")
+                    .font(TextStyle::new(100., 450.).mono()),
+            )
+        };
+        let app = App::new(AppSpec {
+            families: ("Geist", "Geist Mono"),
+            ..AppSpec::new("Fonts", size, || (), view)
+        });
+        let mut rt = app.headless_runtime(size, Env::new(true, 1.));
+        rt.frame(0.);
+        let slot = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("slot"));
+        let width = slot.expect("the text").rect[2];
+        assert!((width - 240.).abs() < 0.5, "the mono slot is {width} wide");
+    }
 }

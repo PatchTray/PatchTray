@@ -9,6 +9,8 @@ use crate::{
     parameters::{Param, Phase, Widget},
 };
 use mapping::{Command, Reaction};
+use rune::ScrollPos;
+use std::{cell::Cell, rc::Rc};
 
 const EVENT_MIDI_INPUTS: u32 = 19;
 const EVENT_PARAM_METADATA: u32 = 24;
@@ -19,6 +21,64 @@ thread_local! {
     /// The mappings and switches for the engine, which tests run without.
     pub(super) static SENT: std::cell::RefCell<Vec<Value>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Where the list of the panel is scrolled to. A message takes some of the
+/// panel's height for a while. When it gives that back, a list at its end would
+/// move down under the pointer.
+#[derive(Clone, Default)]
+pub struct Place(Rc<Cell<At>>);
+
+#[derive(Clone, Copy, Default)]
+struct At {
+    /// The height of the panel when the rest was so.
+    panel: f32,
+    offset: f32,
+    room: f32,
+    /// How high the list is by itself, with the space around it.
+    text: f32,
+}
+
+impl Place {
+    /// The most that a message takes.
+    const MESSAGE: f32 = 66.;
+
+    /// Follows how the list is scrolled in a panel of this height.
+    pub(crate) fn follow(&self, panel: f32) -> impl Fn(ScrollPos) + 'static {
+        let at = self.0.clone();
+        move |now| {
+            at.set(At {
+                panel,
+                offset: now.offset[1],
+                room: now.viewport[1],
+                ..at.get()
+            });
+        }
+    }
+
+    /// The same for the list itself, which has the height `space` around it.
+    pub(crate) fn measure(&self, space: f32) -> impl Fn([f32; 4], &mut Tx) + 'static {
+        let at = self.0.clone();
+        move |[_, _, _, height], tx| {
+            at.set(At {
+                text: height + space,
+                ..at.get()
+            });
+            tx.live_only();
+        }
+    }
+
+    /// The least height of the list that keeps it where it is scrolled to, in a
+    /// panel of this height.
+    pub(crate) fn held(&self, panel: f32) -> f32 {
+        let at = self.0.get();
+        let more = panel - at.panel;
+        if at.offset > 0.5 && more <= Self::MESSAGE {
+            (at.offset + at.room + more).min(at.text + Self::MESSAGE)
+        } else {
+            0.
+        }
+    }
 }
 
 // Opening the panel and the dialog.
@@ -34,33 +94,64 @@ impl State {
     pub fn learn_control(&mut self) {
         self.sync_midi();
         self.midi.confirm = None;
-        self.midi.learn.view = mapping::View {
-            node: self.editor.current().map(|node| node.id.clone()),
-            ..Default::default()
-        };
+        let node = self.editor.current().map(|node| node.id.clone());
+        self.midi.learn.view = self.start_of_learn(node);
         if let Some(command) = self.midi.learn.choose_target() {
             self.send_learn(command);
         }
         self.open(Dialog::Learn);
     }
 
-    /// Starts learning a control for `target`, and opens the dialog.
+    /// Starts learning a control for `target`. The bar at the foot of the window
+    /// shows it.
     pub fn learn_target(&mut self, target: mapping::Target) {
         self.sync_midi();
         self.midi.confirm = None;
-        let node = target.node_id().to_owned();
+        let view = self.start_of_learn(Some(target.node_id().to_owned()));
         let midi = &mut self.midi;
         match midi.learn.start(target, &self.editor.graph, &midi.params) {
             Ok(command) => {
-                midi.learn.view = mapping::View {
-                    node: Some(node),
-                    ..Default::default()
-                };
+                midi.learn.view = view;
                 self.send_learn(command);
                 self.open(Dialog::Learn);
             }
             Err(error) => self.fail(error),
         }
+    }
+
+    /// What learning leads back to, however it ends: the window, or the step of
+    /// the settings that started it. Choosing a target comes between the two.
+    fn start_of_learn(&self, node: Option<String>) -> mapping::View {
+        let before = &self.midi.learn.view;
+        if self.dialog != Dialog::Learn {
+            return mapping::View {
+                node,
+                ..Default::default()
+            };
+        }
+        let lists = !self.midi.learn.is_active() && before.editing.is_none();
+        mapping::View {
+            node,
+            listed: before.listed || lists,
+            retargeting: false,
+            ..before.clone()
+        }
+    }
+
+    /// Whether the bar at the foot of the window has what is learned: from the
+    /// moment that there is a target until it is over. The settings are open
+    /// instead where there is a choice among many, of targets or of devices.
+    pub fn learning(&self) -> bool {
+        use mapping::Phase as Learning;
+        let midi = &self.midi;
+        let waits = matches!(
+            midi.learn.phase(),
+            Learning::Listening | Learning::Confirming | Learning::Failed
+        );
+        waits
+            && self.dialog == Dialog::Learn
+            && (midi.confirm.as_ref()).is_none_or(mapping::Change::is_learned)
+            && (midi.learn.sources(&self.editor.graph, &midi.inputs)).is_empty()
     }
 
     /// Opens the settings of a mapping.
@@ -82,6 +173,21 @@ impl State {
         self.open(Dialog::Learn);
     }
 
+    /// Leaves the settings of a mapping, for the lists that led there or for the
+    /// window.
+    pub fn leave_mapping(&mut self) {
+        if !self.midi.learn.view.listed {
+            return self.dismiss();
+        }
+        if self.error {
+            self.clear_notice();
+        }
+        self.midi.learn.view = mapping::View {
+            listed: true,
+            ..Default::default()
+        };
+    }
+
     pub fn mapping_rows(&self) -> Vec<mapping::Row> {
         let midi = &self.midi;
         mapping::rows(
@@ -101,22 +207,51 @@ impl State {
         if !self.midi.learn.is_active() {
             return;
         }
+        // Why it had ended is news also after it, and so is anything else that
+        // failed while the bar had the place of the message.
+        let told =
+            self.error && (self.learning() || self.midi.learn.error() == Some(&self.message));
         if let Some(command) = self.midi.learn.cancel() {
             self.send_learn(command);
         }
-        self.learn_ended();
+        if !told {
+            self.notice(self.midi.learn.announcement().to_owned());
+        }
+        self.decline_mapping();
     }
 
-    fn learn_ended(&mut self) {
-        self.notice(self.midi.learn.announcement().to_owned());
-        self.decline_mapping();
+    /// Leaves nothing of the dialog for the next time it opens: no question that
+    /// nobody answered, and no mapping whose settings were open.
+    pub(super) fn close_learn(&mut self) {
+        self.midi.confirm = None;
+        self.midi.learn.view = Default::default();
+        self.cancel_learn();
+    }
+
+    /// Stops learning because of the failure that the message is about. The
+    /// dialog stays and says so: a click on its way to an answer would land on
+    /// what is behind it.
+    pub(crate) fn interrupt_learn(&mut self) {
+        if let Some(command) = self.midi.learn.interrupt(&self.message) {
+            self.send_learn(command);
+        }
+        self.forget_learned();
+    }
+
+    /// A question about a control that was found goes with its session.
+    fn forget_learned(&mut self) {
+        if self.midi.learn.phase() == mapping::Phase::Failed {
+            self.midi.confirm = None;
+        }
     }
 
     /// Closes the dialog once it has nothing left to show.
     fn close_if_done(&mut self) {
         let midi = &self.midi;
-        let idle = !midi.learn.is_active() && midi.learn.view.editing.is_none();
+        let view = &midi.learn.view;
+        let idle = !midi.learn.is_active() && view.editing.is_none() && !view.listed;
         if idle && midi.confirm.is_none() && self.dialog == Dialog::Learn {
+            self.steady.rewind();
             self.dialog = Dialog::None;
         }
     }
@@ -124,6 +259,11 @@ impl State {
     /// Discards the control that was found, or recovers from a failure.
     pub fn retry_learn(&mut self) {
         self.midi.confirm = None;
+        // It was about the control that was found.
+        let refused = self.midi.learn.phase() == mapping::Phase::Confirming;
+        if refused && self.error && self.midi.learn.error() == Some(&self.message) {
+            self.clear_notice();
+        }
         if let Some(command) = self.midi.learn.retry() {
             self.send_learn(command);
         }
@@ -141,7 +281,7 @@ impl State {
     /// Maps the control that was found, after asking about conflicts.
     pub fn accept_learned(&mut self) {
         let midi = &mut self.midi;
-        // A refusal is shown by the dialog as `learn.error()`.
+        // The bar shows a refusal as `learn.error()`.
         if let Ok(change) = midi.learn.accept(&self.editor.graph, &midi.params) {
             self.propose_mapping(change);
         }
@@ -237,28 +377,31 @@ impl State {
             .apply(&mut next)
             .and_then(|()| self.send_mappings(&next));
         if let Err(error) = applied {
-            self.midi.learn.apply_failed(&change, &error);
-            return self.fail(error);
+            self.fail(error);
+            // The same words, or the bar would say it twice.
+            self.midi.learn.apply_failed(&change, &self.message);
+            return;
         }
         // Mappings are already live, so the route need not be applied again.
         self.editor.commit(next, false);
         self.keep_live_mappings();
 
-        let was_learning = self.midi.learn.is_active();
         if let Some(command) = self.midi.learn.applied(&change) {
             self.send_learn(command);
         }
-        let learned = was_learning && !self.midi.learn.is_active();
         let graph = &self.editor.graph;
         let view = &mut self.midi.learn.view;
         view.retargeting = false;
-        view.editing = if learned {
-            // Show the settings of the new mapping.
-            change.focus().and_then(|id| mapping::key(graph, id))
-        } else {
-            let editing = view.editing.take();
-            editing.filter(|key| mapping::position(graph, key).is_some())
-        };
+        let editing = view.editing.take();
+        view.editing = editing.and_then(|key| {
+            if mapping::position(graph, &key).is_some() {
+                return Some(key);
+            }
+            // The control that was learned was its own, so it is among those that
+            // were replaced. What took its place has its settings.
+            let next = change.focus().filter(|_| change.is_learned())?;
+            mapping::key(graph, next)
+        });
         self.notice(change.announcement());
         self.close_if_done();
     }
@@ -334,11 +477,15 @@ impl State {
             }
             changed = true;
         }
+        let bar = self.learning();
         match self.midi.learn.event(kind, message) {
             Reaction::Ignored => return changed,
-            Reaction::Changed => {}
-            Reaction::Ended => self.learn_ended(),
+            Reaction::Changed => self.forget_learned(),
             Reaction::Send(command) => self.send_learn(command),
+        }
+        if bar && !self.learning() {
+            // Too many devices. The settings come back to choose among them.
+            self.shown_unasked();
         }
         true
     }

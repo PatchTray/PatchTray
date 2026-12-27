@@ -586,6 +586,7 @@ fn exercise(
     options: Options,
 ) -> Result<(), String> {
     let editor = scene("editor")?;
+    let midi = scene("midi")?;
     let devices = scene("devices")?;
     stages.enter("start");
     // Without this, Rune ends the process on quit and `try_run` never returns.
@@ -601,12 +602,13 @@ fn exercise(
             s.poll(t, tx)
         }),
         on_key: Some(State::key_down),
+        families: ("Geist", "Geist Mono"),
         ..AppSpec::new(TITLE, NORMAL, State::default, crate::ui::view)
     };
     let (send, frames) = mpsc::channel();
     let encoded = Rc::new(Cell::new(None));
     let seen = encoded.clone();
-    let app = App::new(spec);
+    let app = crate::ui::menu::wire(App::new(spec));
     let handle = app.handle();
     let app = app
         // Rune would otherwise read this process's own arguments.
@@ -675,7 +677,7 @@ fn exercise(
                 };
                 let mut facts = json!({});
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    probe.drive(editor, devices, &mut facts, options)
+                    probe.drive([editor, midi, devices], &mut facts, options)
                 }))
                 .unwrap_or_else(|_| Err("the probe panicked; see the log".into()));
                 if result.is_err() {
@@ -745,8 +747,7 @@ struct Probe {
 impl Probe {
     fn drive(
         &self,
-        editor: fn(&mut State),
-        devices: fn(&mut State),
+        [editor, midi, devices]: [fn(&mut State); 3],
         facts: &mut Value,
         options: Options,
     ) -> Result<(), String> {
@@ -831,6 +832,19 @@ impl Probe {
             self.set_gain(-6.);
             self.accessible(&client, facts, &window, "changed gain", |nodes| {
                 uia::main_window(nodes, -6.)
+            })?;
+            self.show_scene(midi);
+            self.accessible(&client, facts, &window, "MIDI panel", uia::midi_panel)?;
+            // A menu is part of the window, so Rune's tree has to describe it.
+            self.show_scene(editor);
+            self.handle.update(|s, tx| {
+                s.minimap = true;
+                crate::ui::menu::probe(s, tx);
+            });
+            self.accessible(&client, facts, &window, "open menu", uia::board_menu)?;
+            self.handle.update(|_, tx| tx.resolve_popup_menu(None));
+            self.accessible(&client, facts, &window, "closed menu", |nodes| {
+                uia::main_window(nodes, 0.)
             })?;
             Some(client)
         } else {

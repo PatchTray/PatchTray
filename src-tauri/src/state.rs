@@ -1245,6 +1245,8 @@ mod tests {
                 output_endpoint_name: Some("Driver X".to_string()),
                 input_direct_sound_guid: None,
                 output_direct_sound_guid: None,
+                input_virtual_cable: false,
+                output_virtual_cable: false,
                 duplex: true,
                 unavailable_reason: None,
             }],

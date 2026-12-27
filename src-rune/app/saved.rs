@@ -21,7 +21,7 @@ impl State {
     }
     pub(super) fn queue_start(&mut self, automatic: bool) {
         let Some(device) = self.settings.audio_device.clone() else {
-            self.open(Dialog::Devices);
+            self.open_unasked(Dialog::Devices);
             return;
         };
         self.session.queued = Some(SavedStart {
@@ -64,7 +64,7 @@ impl State {
         self.session.queued = None;
         let reason = reason.into();
         if self.dialog == Dialog::None {
-            self.open(Dialog::Devices);
+            self.open_unasked(Dialog::Devices);
             self.picker.error = Some(reason);
         } else {
             self.fail(reason);
@@ -120,6 +120,12 @@ impl State {
         if self.files.pending || self.busy() || self.picker.scanning || self.picker.probing {
             self.session.queued = Some(q);
             return false;
+        }
+        // Settings from before can hold it, or the device has come since. Another
+        // scan would not help, so nothing waits for one.
+        if self.howls(&q.device) {
+            self.start_problem(controls::messages::VIRTUAL_CABLE_LOOP);
+            return true;
         }
         if q.automatic && (self.error || !self.can_resume()) {
             self.abandon_resume("Check your saved preset and devices before starting audio.");

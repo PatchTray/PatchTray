@@ -544,7 +544,7 @@ fn is_loopback(name: &str) -> bool {
 /// The same for a whole input device, by its Windows name. Only the part before
 /// the adapter in "Stereo Mix (Realtek Audio)" says what the endpoint records,
 /// and a "Stereo Mixer" is an ordinary input.
-fn is_loopback_endpoint(name: &str) -> bool {
+pub(crate) fn is_loopback_endpoint(name: &str) -> bool {
     let endpoint = name.split('(').next().unwrap_or_default();
     is_loopback(&endpoint.to_lowercase().replace("mixer", ""))
 }

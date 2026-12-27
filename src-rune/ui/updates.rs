@@ -1,4 +1,6 @@
 //! Updates panel, one step at a time. Its dialog supplies width and scrolling.
+use super::account::{answers, beside, fact_list, item, report, title};
+use super::dialogs::large;
 use super::*;
 use crate::updates::{Step, CHECK, CURRENT, DOWNLOAD, SAVE};
 use rune::TxHandler;
@@ -7,75 +9,84 @@ const AUTOMATIC: &str = "update-automatic";
 
 pub(super) fn panel(s: &State) -> El {
     let u = &s.updates;
+    // A check that failed leaves nothing else to say about the version.
+    let unchecked = u.problem.is_some() && matches!(u.step, Step::Idle);
+    let (name, ink) = if unchecked {
+        ("check failed", DANGER)
+    } else {
+        standing(&u.step)
+    };
     col()
         .key("updates-panel")
         .w_full()
         .gap(16.)
+        .child(intro(
+            "Application updates",
+            "Check for new PatchTray releases and install them when you are ready.",
+        ))
         .child(
-            col()
-                .w_full()
-                .gap(5.)
-                .child(heading(u.headline()).level(2).w_full().wrap())
-                .child(mono(format!("installed  /  {CURRENT}")).w_full().wrap()),
+            card()
+                // The state goes below the headline where both have no room.
+                .child(beside(title(u.headline()), lamp(name, ink)))
+                .child(rule())
+                .child(versions(&u.step))
+                .children(progress(&u.step)),
         )
-        .children(u.problem.as_deref().map(problem))
         .child(detail(s))
+        // Next to the action that tries again, which is also where focus goes.
+        .children(u.problem.as_deref().map(|problem| {
+            if unchecked {
+                // The head has the word for it.
+                let words = label(problem).w_full().wrap().selectable(true);
+                framed(DANGER).key("update-problem").child(words)
+            } else {
+                report("update-problem", "failed", DANGER, problem)
+            }
+        }))
         .child(actions(&u.step))
         .child(rule())
         .child(automatic(s.settings.preferences.native.check_for_updates))
 }
 
-/// The preference and what it means, shown before anyone turns it on.
-fn automatic(on: bool) -> El {
-    let name = "Check for updates automatically";
-    col()
-        .w_full()
-        .gap(6.)
-        .child(
-            row()
-                .key(AUTOMATIC)
-                .role("checkbox")
-                .checked(on)
-                .label(name)
-                .focusable(true)
-                .w_full()
-                .min_h(37.)
-                .border(1., border_color(PANEL))
-                .px(8.)
-                .py(5.)
-                .gap(10.)
-                .center_y()
-                .hover_fill(RAISED)
-                .on_press(State::toggle_update_checks)
-                .child(
-                    mono(if on { "[x]" } else { "[ ]" })
-                        .color(if on { ORANGE } else { INK })
-                        .a11y_hidden(),
-                )
-                .child(label(name).min_w(0.).grow(1.).wrap().a11y_hidden()),
-        )
-        .child(para("When this is on, PatchTray asks GitHub for the newest version after it opens and about every four hours. GitHub sees your IP address, but no account or patch details are sent. A new version only adds a small link to the status bar."))
+/// The step in a word or two. The headline beside it says it in full.
+fn standing(step: &Step) -> (&'static str, Color) {
+    match step {
+        Step::Idle => ("not checked", MUTED),
+        Step::Checking => ("checking", ORANGE),
+        Step::Unpublished => ("no release", MUTED),
+        Step::Current => ("up to date", GREEN),
+        Step::Available(_) => ("available", ORANGE),
+        Step::Downloading { .. } => ("downloading", ORANGE),
+        Step::Ready(_) => ("verified", GREEN),
+        Step::Saving(_) => ("saving", ORANGE),
+        Step::Saved { .. } => ("saved", GREEN),
+    }
 }
 
-// The handlers announce outcomes themselves, so this isn't a live region too.
-fn problem(message: &str) -> El {
-    row()
-        .key("update-problem")
-        .w_full()
-        .gap(10.)
-        .px(12.)
-        .py(10.)
-        .fill(SURFACE)
-        .border(1., DANGER)
-        .child(mono("!").color(DANGER).a11y_hidden())
-        .child(
-            label(message)
-                .color(DANGER)
-                .wrap()
-                .grow(1.)
-                .min_w(0.)
-                .selectable(true),
-        )
+fn versions(step: &Step) -> El {
+    let newer = match step {
+        Step::Available(release) | Step::Downloading { release, .. } => Some(&release.version),
+        Step::Ready(package) | Step::Saving(package) => Some(&package.release.version),
+        Step::Saved { version, .. } => Some(version),
+        _ => None,
+    };
+    fact_list("Versions")
+        .child(item("Installed", CURRENT.into()))
+        .children(newer.map(|version| item("Available", version.to_string())))
+}
+
+/// The preference and what it means, shown before anyone turns it on.
+fn automatic(on: bool) -> El {
+    card()
+        .child(toggle(
+            AUTOMATIC,
+            "Check for updates automatically",
+            "Asks GitHub for the newest version after PatchTray opens and about every four hours.",
+            on,
+            State::toggle_update_checks,
+        ))
+        .child(rule())
+        .child(para("GitHub sees your IP address, but no account or patch details are sent. A new version only adds a small link to the status bar."))
 }
 
 fn detail(s: &State) -> El {
@@ -91,12 +102,16 @@ fn detail(s: &State) -> El {
         Step::Available(release)=>page()
             .children((!release.notes.is_empty()).then(||notes(&release.notes)))
             .child(para("PatchTray checks the publisher's signature before you can save the installer. Audio keeps running while it downloads.")),
-        Step::Downloading{received,total,..}=>page().child(progress(*received,*total))
+        Step::Downloading{..}=>page()
             .child(para("You can close this dialog. The download continues.")),
-        Step::Ready(_)|Step::Saving(_)=>page()
+        Step::Ready(_)=>page()
             .child(para("The signature is valid. Choose where to keep the installer. PatchTray will not open it.")),
+        // The place has been chosen by now.
+        Step::Saving(_)=>page()
+            .child(para("The signature is valid. PatchTray writes the installer and will not open it.")),
         Step::Saved{path,..}=>page()
-            .child(mono(path.display().to_string()).key("update-path").color(INK).selectable(true).w_full().wrap())
+            .child(card().gap(3.).px(12.).py(10.)
+                .child(fact("Installer",readout(path.display().to_string()).key("update-path").selectable(true).w_full().wrap_anywhere()).w_full()))
             .child(para(if s.running()||s.editor.dirty {
                 "Save your patch first. When you can stop the audio, open this file to update. Your presets and settings stay in place."
             }else{"Open this file when you are ready to update. Your presets and settings stay in place."}))
@@ -111,44 +126,61 @@ fn notes(text: &str) -> El {
         .label("Release notes")
         .w_full()
         .gap(8.)
-        .padding(12.)
-        .fill(SURFACE)
-        .border(1., border_color(LINE))
-        .child(mono("release notes"))
-        .child(label(text).w_full().wrap().selectable(true))
+        .child(lead("Release notes"))
+        // What somebody else wrote, with the orange line of the old page beside it.
+        .child(
+            mono(text)
+                .font(LABEL.lh(18.))
+                .selectable(true)
+                .w_full()
+                .wrap()
+                .pl(12.)
+                .border_sides([0., 0., 0., 1.], ORANGE.alpha(0.5)),
+        )
 }
 
-fn progress(received: u64, total: Option<u64>) -> El {
+fn progress(step: &Step) -> Option<El> {
+    let Step::Downloading {
+        received, total, ..
+    } = step
+    else {
+        return None;
+    };
     let part = total
         .filter(|t| *t > 0)
-        .map(|t| (received as f64 / t as f64).min(1.));
-    let words = amount(received, total);
-    col()
+        .map(|t| (*received as f64 / t as f64).min(1.));
+    let words = amount(*received, *total);
+    let bar = row()
+        .key("update-progress")
+        .role("progressbar")
+        .label("Download")
         .w_full()
-        .gap(8.)
+        .h(4.)
+        .fill(LED_OFF)
+        .range_value(part.unwrap_or(f64::NAN), 0., 1.)
+        .a11y_value(words.clone())
         .child(
+            el().h_full()
+                .w_frac(part.unwrap_or(0.) as f32)
+                .fill(ORANGE)
+                .a11y_hidden(),
+        );
+    Some(
+        col().w_full().gap(6.).child(bar).child(
             row()
-                .key("update-progress")
-                .role("progressbar")
-                .label("Download")
                 .w_full()
-                .h(6.)
-                .fill(RAISED)
-                .range_value(part.unwrap_or(f64::NAN), 0., 1.)
-                .a11y_value(words.clone())
-                .child(
-                    el().h_full()
-                        .w_frac(part.unwrap_or(0.) as f32)
-                        .fill(ORANGE)
-                        .a11y_hidden(),
-                ),
-        )
-        .child(mono(words).a11y_hidden())
+                .a11y_hidden()
+                .child(mono(words))
+                .child(spacer())
+                .children(part.map(|part| mono(format!("{:.0}%", (part * 100.).floor())))),
+        ),
+    )
 }
 
-// Focus starts on the main action of a step, or on the only one.
+// Focus starts on the main action of a step, or on the only one. The main one
+// is last, as at the foot of every dialog.
 fn actions(step: &Step) -> El {
-    let pane = row().w_full().gap(8.).flex_wrap();
+    let pane = answers();
     let again = || act(CHECK, "check again", false, false, State::check_updates);
     match step {
         Step::Idle => pane.child(act(
@@ -160,40 +192,37 @@ fn actions(step: &Step) -> El {
         )),
         Step::Checking => pane.child(act(CHECK, "checking…", true, true, State::check_updates)),
         Step::Unpublished | Step::Current | Step::Saved { .. } => pane.child(again().autofocus()),
-        Step::Available(_) => pane
-            .child(act(
-                DOWNLOAD,
-                "download",
-                true,
-                false,
-                State::download_update,
-            ))
-            .child(again()),
-        // Cancel never takes the pressed button's place, so a second click can't hit it.
+        Step::Available(_) => pane.child(again()).child(act(
+            DOWNLOAD,
+            "download",
+            true,
+            false,
+            State::download_update,
+        )),
+        // The row ends with the pressed button, which only grows. So cancel never
+        // takes its place, and a second click can't hit it.
         Step::Downloading { .. } => pane
-            .child(act(
-                DOWNLOAD,
-                "downloading…",
-                true,
-                true,
-                State::download_update,
-            ))
             .child(act(
                 "update-cancel",
                 "cancel",
                 false,
                 false,
                 State::cancel_update,
-            )),
-        Step::Ready(_) => pane
-            .child(act(
-                SAVE,
-                "save installer…",
-                true,
-                false,
-                State::save_update,
             ))
-            .child(again()),
+            .child(act(
+                DOWNLOAD,
+                "downloading…",
+                true,
+                true,
+                State::download_update,
+            )),
+        Step::Ready(_) => pane.child(again()).child(act(
+            SAVE,
+            "save installer…",
+            true,
+            false,
+            State::save_update,
+        )),
         Step::Saving(_) => pane.child(act(SAVE, "saving…", true, true, State::save_update)),
     }
 }
@@ -206,16 +235,9 @@ fn act(key: &str, name: &str, main: bool, pending: bool, action: fn(&mut State, 
     } else {
         button(key, name, |_| {})
     };
-    let base = base.h(36.).on_press(TxHandler::new(action));
-    if pending {
-        base.aria_disabled(true).opacity(0.55)
-    } else {
-        base
-    }
-}
-
-fn para(value: &str) -> El {
-    label(value).color(MUTED).w_full().wrap()
+    large(base)
+        .on_press(TxHandler::new(action))
+        .pending(pending)
 }
 
 fn amount(received: u64, total: Option<u64>) -> String {
@@ -275,7 +297,7 @@ mod tests {
             s.updates.step=step(index);
             s.updates.problem=problem.then(||"A long example of a problem that has to wrap inside the panel instead of running past its edge.".into());
             s
-        }).headless_runtime((w,h),Env::new(true,1.));
+        }).on_key_capture(State::key_first).headless_runtime((w,h),Env::new(true,1.));
         rt.frame(0.);
         rt
     }
@@ -298,10 +320,14 @@ mod tests {
     fn every_step_is_named_and_stays_inside_the_panel() {
         let mut issues = vec![];
         for index in 0..STEPS {
-            for (problem, scale, size) in [(false, 100, (1280., 800.)), (true, 150, (860., 560.))] {
+            for (problem, scale, size) in [
+                (false, 100, (1280., 800.)),
+                (true, 150, (860., 560.)),
+                (true, 150, (533., 400.)),
+            ] {
                 let rt = show(index, problem, scale, size);
                 issues.extend(
-                    rt.a11y_audit()
+                    crate::ui::heard::audit(&rt)
                         .iter()
                         .map(|issue| format!("{index}/{scale}: {issue:?}")),
                 );
@@ -319,6 +345,20 @@ mod tests {
             }
         }
         assert!(issues.is_empty(), "{}", issues.join("\n"));
+    }
+
+    #[test]
+    fn the_headline_has_the_room_that_the_state_would_take() {
+        for index in 0..STEPS {
+            let rt = show(index, false, 150, (533., 400.));
+            let all = rt.elements();
+            let headline = all
+                .iter()
+                .find(|e| e.role == "heading" && e.level == Some(3));
+            let headline = headline.unwrap();
+            let lines = (headline.rect[3] / 17.).round();
+            assert!(lines < 3., "{:?}: {:?}", headline.text, headline.rect);
+        }
     }
 
     #[test]

@@ -125,17 +125,29 @@ impl State {
         }
     }
 
+    /// Down at once. While anything can be heard, a level climbs to a higher one
+    /// (see `ui::follow_levels`).
     pub(super) fn apply_levels(&mut self, (i, o): (f64, f64)) -> bool {
-        if let Some(host) = &self.host {
-            if let Err(e) = controls::set_gain(i, o, &host.state) {
-                self.session.queued = None;
-                self.fail(e);
-                return false;
-            }
+        let first = self.no_louder((i, o));
+        if !self.set_levels(first) {
+            return false;
         }
-        self.session.input_gain = i;
-        self.session.output_gain = o;
+        self.rises
+            .climb(ui::Gain::Input, (first.0 < i).then_some(i));
+        self.rises
+            .climb(ui::Gain::Output, (first.1 < o).then_some(o));
         true
+    }
+    /// What can be set at once on the way to these levels.
+    fn no_louder(&self, (i, o): (f64, f64)) -> (f64, f64) {
+        if self.audible() {
+            (
+                self.session.input_gain.min(i),
+                self.session.output_gain.min(o),
+            )
+        } else {
+            (i, o)
+        }
     }
     pub fn restore_gains(&mut self) {
         if let Some(levels) = self
@@ -156,20 +168,29 @@ impl State {
         // A first VoiceMeeter Insert carries the strip's normal level. Never
         // inherit gain or attenuation from the previous sound card.
         let target = self.levels_for(device).unwrap_or((0., 0.));
-        let before = (self.session.input_gain, self.session.output_gain);
-        if before == target {
+        let now = (self.session.input_gain, self.session.output_gain);
+        // A level may still be climbing after the last switch.
+        let before = self.levels_set();
+        if before == target && now == target {
             return Ok(None);
         }
-        let staged = if self.running() {
-            (before.0.min(target.0), before.1.min(target.1))
-        } else {
-            target
-        };
-        if before != staged && !self.apply_levels(staged) {
+        let staged = self.no_louder(target);
+        if !self.set_levels(staged) {
             return Err(());
         }
+        self.rises.switching();
         self.session.restore_level = Some(before);
         Ok((staged != target).then_some(target))
+    }
+    /// The new route plays, and its levels come back (see `prepare_switch`). Only
+    /// those of an Insert that was never used here do so at once.
+    pub(super) fn finish_switch(&mut self, levels: (f64, f64), insert: bool) -> bool {
+        let levels = self.rises.within(levels);
+        if insert {
+            self.set_levels(levels)
+        } else {
+            self.apply_levels(levels)
+        }
     }
 
     /// Called after a successful native apply. Opening the picker or saving a
@@ -183,6 +204,7 @@ impl State {
         else {
             return false;
         };
+        let (input, output) = self.levels_set();
         let p = &mut self.settings.preferences.native;
         let changed =
             id != p.confirmed_route || *layout != p.confirmed_layout || p.resume_needs_start;
@@ -205,24 +227,28 @@ impl State {
         p.confirmed_route = id;
         p.confirmed_layout.clone_from(layout);
         p.resume_needs_start = false;
-        p.input_gain_tenths = (self.session.input_gain * 10.).round() as i32;
-        p.output_gain_tenths = (self.session.output_gain * 10.).round() as i32;
+        p.input_gain_tenths = (input * 10.).round() as i32;
+        p.output_gain_tenths = (output * 10.).round() as i32;
         changed
     }
 
-    pub(super) fn remember_gain(&mut self) {
+    /// Whether they were different before.
+    pub(super) fn remember_gain(&mut self) -> bool {
+        let (input, output) = self.levels_set();
         let Some(device) = &self.settings.audio_device else {
-            return;
+            return false;
         };
         let p = &mut self.settings.preferences.native;
-        let i = (self.session.input_gain * 10.).round() as i32;
-        let o = (self.session.output_gain * 10.).round() as i32;
-        if is_route(&p.confirmed_route, device) {
-            p.input_gain_tenths = i;
-            p.output_gain_tenths = o;
+        let (i, o) = if is_route(&p.confirmed_route, device) {
+            (&mut p.input_gain_tenths, &mut p.output_gain_tenths)
         } else if let Some(route) = p.recent_routes.iter_mut().find(|r| is_route(&r.id, device)) {
-            route.input_gain_tenths = i;
-            route.output_gain_tenths = o;
-        }
+            (&mut route.input_gain_tenths, &mut route.output_gain_tenths)
+        } else {
+            return false;
+        };
+        let next = ((input * 10.).round() as i32, (output * 10.).round() as i32);
+        let changed = (*i, *o) != next;
+        (*i, *o) = next;
+        changed
     }
 }

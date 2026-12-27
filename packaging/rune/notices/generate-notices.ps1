@@ -764,6 +764,10 @@ try {
     Write-Heading '2. USER INTERFACE TOOLKIT'
     if ($rune.Count -eq 0) { throw 'Rune is not among the dependencies. This script is for the native build.' }
     Write-RuneSection $rune
+    # The typefaces PatchTray adds itself, see register_fonts in src-rune\main.rs.
+    Write-Entry 'Geist and Geist Mono fonts (variable, version 1.900), embedded in PatchTray.exe' ([ordered]@{
+        License = 'OFL-1.1'; Source = 'https://github.com/vercel/geist-font, release v1.10.0'
+        Texts = Add-TextFile (Join-Path $repo 'assets\fonts\Geist-LICENSE.txt') 'Geist' })
 
     Write-Heading '3. RUST CRATES'
     foreach ($crate in $crates | Where-Object { -not $_.IsRune }) { Write-Package $crate }

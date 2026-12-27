@@ -9,6 +9,8 @@ use crate::{
 };
 use serde_json::json;
 
+mod safety;
+
 fn draft() -> State {
     let mut s = State {
         ready: true,
@@ -240,6 +242,16 @@ fn reported_latency_includes_effects_and_gain_is_bounded() {
         data: json!({"kind":9,"code":480,"message":""}),
     });
     assert_eq!(s.session.total_latency(), Some(19.));
+    // What each effect adds to that, for its card.
+    let report = json!({"plugins":[
+        {"node_id":"fx","latency_samples":480}, {"node_id":"eq","latency_samples":0}, {}
+    ]});
+    s.ingest(Event {
+        channel: "engine-event",
+        data: json!({"kind":9,"code":480,"message":report.to_string()}),
+    });
+    assert_eq!(s.session.latencies.get("fx"), Some(&480));
+    assert_eq!(s.session.latencies.len(), 2);
     s.gain(false, -1.);
     s.gain(false, f64::NAN);
     assert_eq!(s.session.output_gain, -1.);
@@ -313,7 +325,9 @@ fn a_handoff_cannot_raise_either_gain_until_the_old_device_closes() {
     assert_eq!((s.session.input_gain, s.session.output_gain), (-5., -42.));
     assert_eq!(after, Some((6., -42.)));
     s.undo_start_gain();
-    assert_eq!((s.session.input_gain, s.session.output_gain), (-5., -3.));
+    // The old route plays on, so its levels climb back.
+    assert_eq!((s.session.input_gain, s.session.output_gain), (-5., -42.));
+    assert_eq!(s.levels_set(), (-5., -3.));
     s.session.running = false;
     s.session.status = Status::Stopped;
     assert_eq!(s.prepare_switch(&first), Ok(None));
@@ -341,6 +355,44 @@ fn the_saved_start_is_bound_to_its_original_preset_device_and_graph() {
         s.picker.scanning = false;
         s.advance_start(Instant::now());
         assert!(!s.waiting_to_start() && !s.session.pending && !s.running() && !s.error);
+    }
+}
+
+/// Two presses ask for it twice, and the first start can still wait for its driver
+/// when the second answer comes.
+#[test]
+fn a_plugin_that_is_unblocked_twice_starts_the_audio_once() {
+    let mut s = configured();
+    s.picker.scanning = true;
+    let (ticket, revision) = (s.session.generation, s.editor.revision);
+    for answer in 1..=2 {
+        s.retry_unblocked("C:/VST3/Gate.vst3", ticket, revision);
+        assert!(s.waiting_to_start(), "answer {answer}: {}", s.message);
+    }
+}
+
+/// Nothing can start while the device is gone, and the answer says what happens
+/// instead. The recovery goes on, also if the patch has been edited meanwhile.
+#[test]
+fn a_plugin_that_is_unblocked_without_the_device_says_when_it_loads() {
+    for (looks, edited) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut s = configured();
+        s.session.status = Status::Lost;
+        let mut device = s.settings.audio_device.clone().unwrap();
+        device.auto_reconnect = looks;
+        s.session.device = Some(device);
+        let (ticket, revision) = (s.session.generation, s.editor.revision);
+        s.editor.revision += u64::from(edited);
+        s.retry_unblocked("C:/VST3/Gate.vst3", ticket, revision);
+        let says = if looks {
+            "Plug-in unblocked. It loads when the audio device is back.".into()
+        } else {
+            format!("Plug-in unblocked. {RECONNECT_OFF}")
+        };
+        assert_eq!((s.message.as_str(), s.error), (says.as_str(), false));
+        assert_eq!(s.session.status, Status::Lost, "looks {looks}");
+        assert!(!s.waiting_to_start() && !s.session.pending && !s.running());
+        assert_eq!(s.dialog, Dialog::None);
     }
 }
 
@@ -512,7 +564,9 @@ fn an_unfamiliar_insert_starts_at_unity_without_boosting_the_old_route() {
     assert_eq!(s.session.input_gain, 0.);
     assert_eq!(s.session.output_gain, -24.);
     s.undo_start_gain();
-    assert_eq!((s.session.input_gain, s.session.output_gain), (12., -24.));
+    // The old route plays on, so its level climbs back.
+    assert_eq!((s.session.input_gain, s.session.output_gain), (0., -24.));
+    assert_eq!(s.levels_set(), (12., -24.));
 }
 
 #[test]
@@ -710,7 +764,9 @@ fn review_tray_start_does_not_open_setup_during_profile_load() {
         State::default,
         crate::ui::view,
     ));
-    let mut rt = app.headless_runtime((1280., 800.), Env::new(true, 1.));
+    let mut rt = app
+        .on_key_capture(State::key_first)
+        .headless_runtime((1280., 800.), Env::new(true, 1.));
     let (_loader, rx) = std::sync::mpsc::channel();
     rt.update(move |s, tx| {
         s.opening = Some(rx);
@@ -729,7 +785,9 @@ fn ask(s: State, requests: &[ShellRequest]) -> State {
         State::default,
         crate::ui::view,
     ));
-    let mut rt = app.headless_runtime(size, Env::new(true, 1.));
+    let mut rt = app
+        .on_key_capture(State::key_first)
+        .headless_runtime(size, Env::new(true, 1.));
     rt.state = s;
     for request in requests.iter().copied() {
         rt.update(move |s, tx| s.shell_request(request, tx));
@@ -1013,4 +1071,55 @@ fn an_early_tray_start_gives_way_to_what_loading_reports() {
     s.advance_start(Instant::now());
     assert_eq!(s.dialog, Dialog::Start);
     assert_eq!(app.calls(), [Call::Open]);
+}
+
+#[test]
+fn a_device_that_is_lost_in_silence_is_noticed_at_once() {
+    let (mut s, _) = live();
+    let engine = |kind: u32, message: serde_json::Value| Event {
+        channel: "engine-event",
+        data: json!({"kind":kind,"code":0,"message":message.to_string()}),
+    };
+    let load = |calls: u64| {
+        engine(
+            3,
+            json!({
+                "cpu_load": 0.047, "peak_load": 0.11, "headroom_us": 1200, "xrun_count": 0,
+                "device_xrun_count": 0, "dsp_xrun_count": 0, "callback_count": calls, "xrun": false
+            }),
+        )
+    };
+    let quiet = || {
+        let one = |channel: u32| json!({"channel":channel,"peak":0,"rms":0,"clipped":false});
+        engine(
+            18,
+            json!({"generation":1,"inputs":[one(0)],"outputs":[one(0), one(1)]}),
+        )
+    };
+    let device = |status: &str| {
+        engine(
+            7,
+            json!({
+                "status": status, "driver_name": "USB", "sample_rate": 48000.0, "buffer_size": 256,
+                "input_latency": 256, "output_latency": 256, "session_generation": 1,
+                "error_message": if status == "Running" { "" } else { "Reconnect the headset." }
+            }),
+        )
+    };
+    assert!(s.ingest(load(0)) && s.ingest(quiet()));
+    for i in 1..=150 {
+        assert!(!s.ingest(load(6 * i)) && !s.ingest(quiet()), "report {i}");
+    }
+    assert_eq!(s.levels.stats().unwrap().callback_count, 900);
+
+    assert!(s.ingest(device("Disconnected")));
+    assert_eq!(s.session.status, Status::Lost);
+    assert!(s.levels.stats().is_none() && !s.running());
+    // What was still on its way says nothing new.
+    assert!(!s.ingest(load(900)) && !s.ingest(quiet()));
+
+    assert!(s.ingest(device("Running")));
+    assert_eq!(s.session.status, Status::Live);
+    assert!(s.ingest(load(6)) && s.levels.stats().is_some());
+    assert!(!s.ingest(load(12)));
 }

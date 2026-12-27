@@ -198,6 +198,9 @@ impl DeviceBackend {
 pub enum UnavailableReason {
     CaptureOnly,
     RenderOnly,
+    /// Both ends of one virtual cable: the input records what the output plays.
+    /// Such a row has both endpoints, and it can never be opened.
+    VirtualCableLoop,
 }
 
 /// VoiceMeeter Insert profile resolved from capabilities (spec §5.1).
@@ -244,6 +247,13 @@ pub struct DeviceDescriptor {
     /// `PKEY_AudioEndpoint_GUID` correlation for DirectSound, else `None`.
     pub input_direct_sound_guid: Option<String>,
     pub output_direct_sound_guid: Option<String>,
+    /// The input is the recording end of a virtual cable, such as VB-CABLE. The
+    /// engine knows it by the hardware ID of its driver. A name never says so.
+    #[serde(default)]
+    pub input_virtual_cable: bool,
+    /// The output is a playback end of such a cable.
+    #[serde(default)]
+    pub output_virtual_cable: bool,
     pub duplex: bool,
     pub unavailable_reason: Option<UnavailableReason>,
 }
@@ -297,6 +307,28 @@ pub enum LatencyProfile {
 pub fn is_independent(backend: DeviceBackend, container: Option<&str>) -> bool {
     backend == DeviceBackend::WasapiShared
         && container.is_some_and(|v| v.starts_with("independent-route-v1:sha256:"))
+}
+
+/// Whether this input records what this output plays, because both are ends of
+/// one virtual cable. Only the engine can tell. It lists each such
+/// combination as a row of its own, and this looks for it.
+pub fn is_virtual_cable_loop(
+    rows: &[DeviceDescriptor],
+    input_endpoint_id: Option<&str>,
+    output_endpoint_id: Option<&str>,
+) -> bool {
+    let (Some(input), Some(output)) = (input_endpoint_id, output_endpoint_id) else {
+        return false;
+    };
+    let same = |id: &Option<String>, other: &str| {
+        id.as_deref()
+            .is_some_and(|id| !id.is_empty() && id.eq_ignore_ascii_case(other))
+    };
+    rows.iter().any(|row| {
+        row.unavailable_reason == Some(UnavailableReason::VirtualCableLoop)
+            && same(&row.input_endpoint_id, input)
+            && same(&row.output_endpoint_id, output)
+    })
 }
 
 /// The tagged group of a separately selected input and output. This must stay
@@ -585,6 +617,7 @@ pub fn validate_descriptor_for_apply(descriptor: &DeviceDescriptor) -> Result<()
         let reason = match descriptor.unavailable_reason {
             Some(UnavailableReason::CaptureOnly) => "capture-only",
             Some(UnavailableReason::RenderOnly) => "render-only",
+            Some(UnavailableReason::VirtualCableLoop) => "a loop through a virtual cable",
             None => "not full-duplex",
         };
         return Err(ValidationError::new(
@@ -841,6 +874,8 @@ mod tests {
             output_endpoint_name: Some(asio_driver_name().to_string()),
             input_direct_sound_guid: None,
             output_direct_sound_guid: None,
+            input_virtual_cable: false,
+            output_virtual_cable: false,
             duplex: true,
             unavailable_reason: None,
         }
@@ -868,6 +903,8 @@ mod tests {
             output_endpoint_name: Some("Speakers (USB Audio Device)".to_string()),
             input_direct_sound_guid: Some("{44444444-4444-4444-4444-444444444444}".to_string()),
             output_direct_sound_guid: Some("{55555555-5555-5555-5555-555555555555}".to_string()),
+            input_virtual_cable: false,
+            output_virtual_cable: false,
             duplex: true,
             unavailable_reason: None,
         }
@@ -1096,6 +1133,35 @@ mod tests {
             let err = validate_descriptor_for_apply(&descriptor).expect_err("V3 at apply");
             assert_eq!(err.code, codes::V3);
         }
+    }
+
+    /// The engine alone says which two endpoints are a loop. What the ends are
+    /// called, and that both are known to be a virtual cable's, is not enough: they
+    /// can be ends of two of them.
+    #[test]
+    fn a_virtual_cable_loop_is_a_row_that_the_engine_calls_one() {
+        let mut row = split_descriptor(DeviceBackend::WasapiShared);
+        row.input_virtual_cable = true;
+        row.output_virtual_cable = true;
+        let ends = [&row.input_endpoint_id, &row.output_endpoint_id].map(Clone::clone);
+        let [input, output] = ends.each_ref().map(|id| id.as_deref());
+        assert!(!is_virtual_cable_loop(&[row.clone()], input, output));
+
+        let mut wire = serde_json::to_value(&row).unwrap();
+        wire["duplex"] = false.into();
+        wire["unavailable_reason"] = "virtual_cable_loop".into();
+        let row: DeviceDescriptor = serde_json::from_value(wire).unwrap();
+        assert!(row.input_virtual_cable && row.output_virtual_cable);
+        let rows = [asio_descriptor(), row];
+        assert!(is_virtual_cable_loop(&rows, input, output));
+        let lower = input.unwrap().to_lowercase();
+        assert!(is_virtual_cable_loop(&rows, Some(&lower), output));
+        assert!(!is_virtual_cable_loop(&rows, output, input));
+        assert!(!is_virtual_cable_loop(&rows, input, input));
+        assert!(!is_virtual_cable_loop(&rows, None, None));
+        assert!(!is_virtual_cable_loop(&rows, None, output));
+        let error = validate_descriptor_for_apply(&rows[1]).unwrap_err();
+        assert_eq!(error.code, codes::V3);
     }
 
     #[test]

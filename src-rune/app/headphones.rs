@@ -1,7 +1,8 @@
 //! Explicit post-effects monitoring. Only the selected main output is copied.
 //! The main graph, master gain, preset and Windows defaults never change here.
 use super::*;
-use crate::audio_config::{DeviceBackend, DeviceDescriptor};
+use crate::audio_config::{DeviceBackend, DeviceDescriptor, UnavailableReason};
+use crate::devices::virtual_cable::{self, COPY_LOOP};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
@@ -25,6 +26,25 @@ struct Route {
     safe: bool,
     /// The stream it was started on, as rate, buffer and channel layout.
     stream: (Option<u32>, Option<u32>, Option<String>),
+}
+/// Whether an input records what an output plays, by their Windows names. VB-CABLE
+/// gives back at "CABLE Output" what goes to "CABLE Input". Both ends of a Virtual
+/// Audio Cable have one name, and "Stereo Mix" records its own adapter.
+fn records(input: &str, output: &str) -> bool {
+    let parts = |name: &str| {
+        let name = name.to_lowercase();
+        let (end, adapter) = name.split_once('(').unwrap_or((&name, ""));
+        (end.trim().to_owned(), adapter.trim().to_owned())
+    };
+    let ((from, of), (to, on)) = (parts(input), parts(output));
+    let same = of == on;
+    if !same && !of.is_empty() && !on.is_empty() {
+        return false;
+    }
+    let ends = from.strip_suffix(" output").zip(to.strip_suffix(" input"));
+    ends.is_some_and(|(a, b)| a == b && a.contains("cable"))
+        || from == to && of.contains("cable")
+        || same && !of.is_empty() && crate::remap::is_loopback_endpoint(input)
 }
 /// Whether an output of the graph is reached by a source. The live graph can
 /// differ from the one on the board, which `Editor::routed` is about.
@@ -74,6 +94,8 @@ pub struct Report {
     token: String,
     output_endpoint_id: String,
     pub message: String,
+    /// Which refusal the message is about, where the app says it in its own words.
+    error_code: String,
     pub sample_rate: u32,
     pub buffer_size: u32,
     pub latency_ms: f64,
@@ -84,6 +106,8 @@ pub struct Monitor {
     pub selected: String,
     pub source: String,
     pub gain: f64,
+    /// The level at which it was last heard. It can be set higher while muted.
+    heard: f64,
     pub muted: bool,
     pub safe: bool,
     pub report: Report,
@@ -93,6 +117,9 @@ pub struct Monitor {
     token: u64,
     route: Option<Route>,
     deadline: Option<Instant>,
+    /// Takes every request, as the engine would, in a test that has none.
+    #[cfg(test)]
+    pub(crate) stand_in: bool,
 }
 impl Default for Monitor {
     fn default() -> Self {
@@ -100,6 +127,7 @@ impl Default for Monitor {
             selected: String::new(),
             source: String::new(),
             gain: -24.,
+            heard: -24.,
             muted: false,
             safe: false,
             report: Report::default(),
@@ -107,6 +135,8 @@ impl Default for Monitor {
             token: 0,
             route: None,
             deadline: None,
+            #[cfg(test)]
+            stand_in: false,
         }
     }
 }
@@ -127,6 +157,9 @@ impl Monitor {
         self.route = route;
         self.gain = gain;
         self.muted = muted;
+        if !muted {
+            self.heard = gain;
+        }
         if !update {
             self.report = Report {
                 status: if self.active() {
@@ -139,9 +172,12 @@ impl Monitor {
         }
     }
     fn receive(&mut self, msg: &str) -> bool {
-        let Ok(reply) = serde_json::from_str::<Report>(msg) else {
+        let Ok(mut reply) = serde_json::from_str::<Report>(msg) else {
             return false;
         };
+        if reply.error_code == controls::VIRTUAL_CABLE_LOOP {
+            reply.message = COPY_LOOP.into();
+        }
         if self.token == 0 || reply.token != self.token.to_string() {
             return false;
         }
@@ -167,15 +203,40 @@ impl Monitor {
 }
 
 impl State {
-    /// Secondary output is always Windows shared. A render-only device is
-    /// usable even when no Windows microphone is installed (e.g. ASIO mic).
-    pub fn headphone_choices(&self) -> Vec<&DeviceDescriptor> {
-        let main = if self.running() {
+    /// The main route that an extra output goes with.
+    fn main_route(&self) -> Option<&AudioDeviceConfig> {
+        if self.running() {
             self.session.device.as_ref()
         } else {
             self.settings.audio_device.as_ref()
         }
-        .and_then(|d| d.output_endpoint_id.as_deref());
+    }
+    /// Where the extra output plays, while it does.
+    pub fn copy_plays_to(&self) -> Option<&str> {
+        Some(self.headphones.route.as_ref()?.output.as_str())
+    }
+    /// What an extra output says about itself, if it is an end of a virtual cable. It
+    /// cannot be chosen while the main input records it.
+    pub fn copy_note(&self, row: &DeviceDescriptor) -> Option<virtual_cable::Note> {
+        let input = self
+            .main_route()
+            .and_then(|device| device.input_endpoint_id.as_deref());
+        virtual_cable::Note::extra(
+            &self.picker.catalog.descriptors,
+            row,
+            self.copy_howls(input, row.output_endpoint_id.as_deref()),
+        )
+    }
+    fn copy_howls(&self, input: Option<&str>, output: Option<&str>) -> bool {
+        crate::audio_config::is_virtual_cable_loop(&self.picker.catalog.descriptors, input, output)
+    }
+    /// Secondary output is always Windows shared. A render-only device is
+    /// usable even when no Windows microphone is installed (e.g. ASIO mic). One
+    /// that would howl is listed as well, to say that: see `copy_note`.
+    pub fn headphone_choices(&self) -> Vec<&DeviceDescriptor> {
+        let main = self
+            .main_route()
+            .and_then(|d| d.output_endpoint_id.as_deref());
         let mut seen = HashSet::new();
         self.picker
             .catalog
@@ -184,8 +245,12 @@ impl State {
             .filter(|row| {
                 row.backend == DeviceBackend::WasapiShared
                     && (row.duplex
-                        || row.unavailable_reason
-                            == Some(crate::audio_config::UnavailableReason::RenderOnly))
+                        || matches!(
+                            row.unavailable_reason,
+                            Some(
+                                UnavailableReason::RenderOnly | UnavailableReason::VirtualCableLoop
+                            )
+                        ))
                     && row.output_endpoint_id.as_deref().is_some_and(|id| {
                         !id.is_empty()
                             && main.is_none_or(|x| !x.eq_ignore_ascii_case(id))
@@ -230,6 +295,22 @@ impl State {
         let h = &self.headphones;
         self.copy_route(&h.selected, &h.source, h.safe)
     }
+    /// What the copy says about itself, if it does.
+    pub(crate) fn copy_trouble(&self) -> Option<&str> {
+        let report = &self.headphones.report;
+        let told = !report.message.is_empty() && report.status != Phase::Stopped;
+        told.then_some(&*report.message)
+    }
+    /// Whether this driver is one of the Inserts of VoiceMeeter: by its name, or by what
+    /// the check of the open one has found.
+    pub(super) fn is_insert(&self, device: &AudioDeviceConfig) -> bool {
+        let session = &self.session;
+        let open = session.device.as_ref();
+        let open = open.is_some_and(|open| open.display_name == device.display_name);
+        let found = session.caps.as_ref().filter(|_| open);
+        crate::insert_advice::is_insert_driver(&device.display_name)
+            || found.is_some_and(|caps| caps.vm_profile.is_some())
+    }
     /// The copy of one output of the live graph on the open stream. Edits that
     /// the engine does not have yet make no difference.
     fn copy_route(&self, output: &str, source: &str, safe: bool) -> Result<Route, &'static str> {
@@ -250,13 +331,7 @@ impl State {
                     .clone(),
             ),
             DeviceBackend::Asio => {
-                if crate::insert_advice::is_insert_driver(&device.display_name)
-                    || self
-                        .session
-                        .caps
-                        .as_ref()
-                        .is_some_and(|c| c.vm_profile.is_some())
-                {
+                if self.is_insert(device) {
                     return Err("Use VoiceMeeter to monitor an Insert route.");
                 }
                 Main::Asio(device.display_name.clone())
@@ -268,6 +343,9 @@ impl State {
         }
         if matches!(&main, Main::Windows(id) if id.eq_ignore_ascii_case(output)) {
             return Err("Choose a different device from the primary output.");
+        }
+        if self.copy_howls(device.input_endpoint_id.as_deref(), Some(output)) {
+            return Err(COPY_LOOP);
         }
         if !self
             .headphone_choices()
@@ -318,7 +396,45 @@ impl State {
     pub fn headphone_hint(&self) -> Option<&'static str> {
         self.headphone_route().err()
     }
+    /// Whether the main input records what the chosen device plays, so that a copy
+    /// would come back in. Only a warning: the names are all there is to go by. That is
+    /// for what the engine does not know as a virtual cable. A loop through one that it
+    /// does know cannot start: see `copy_howls`.
+    pub fn copy_feeds_back(&self) -> bool {
+        let Some(device) = &self.session.device else {
+            return false;
+        };
+        let Some(input) = device.input_endpoint_id.as_deref() else {
+            return false;
+        };
+        let output = &*self.headphones.selected;
+        let rows = &self.picker.catalog.descriptors;
+        // The names in the list of devices, and the identity where it is one.
+        let inputs = rows
+            .iter()
+            .filter(|row| row.input_endpoint_id.as_deref() == Some(input))
+            .map(|row| crate::devices::endpoint(row, true))
+            .chain([input]);
+        let outputs: Vec<_> = rows
+            .iter()
+            .filter(|row| row.output_endpoint_id.as_deref() == Some(output))
+            .map(|row| crate::devices::endpoint(row, false))
+            .chain([output])
+            .collect();
+        inputs
+            .into_iter()
+            .any(|input| outputs.iter().any(|output| records(input, output)))
+    }
+    /// The only way by which a level of the copy reaches the engine.
     fn send_headphones(&mut self, route: Option<Route>, gain: f64, muted: bool) -> bool {
+        #[cfg(test)]
+        if self.headphones.stand_in {
+            self.headphones.request(route, gain, muted);
+            self.log_levels();
+            // Nothing answers, however long the test takes.
+            self.headphones.deadline = None;
+            return true;
+        }
         let Some(host) = &self.host else {
             self.fail("The audio engine is unavailable in this view.");
             return false;
@@ -347,6 +463,7 @@ impl State {
             return;
         };
         self.clear_notice();
+        self.rises.climb(ui::Gain::Copy, None);
         self.send_headphones(Some(route), self.headphones.gain.min(-24.), false);
     }
     pub fn stop_headphones(&mut self) {
@@ -354,19 +471,41 @@ impl State {
             self.send_headphones(None, self.headphones.gain, false);
         }
     }
+    /// Down works at once. What can be heard goes up only as fast as `ui::Rises`
+    /// lets it, and that includes a copy that was turned up while it was muted: it
+    /// comes back as it was last heard and climbs from there.
     pub fn set_headphone_level(&mut self, delta: f64, toggle_mute: bool) {
         if !delta.is_finite() || !self.headphones.running() {
             return;
         }
-        let gain = ((self.headphones.gain + delta) * 10.)
-            .round()
-            .clamp(-600., 0.)
-            / 10.;
-        let muted = self.headphones.muted ^ toggle_mute;
-        if gain == self.headphones.gain && !toggle_mute {
+        let copy = ui::Gain::Copy;
+        let (now, was_muted) = (self.headphones.gain, self.headphones.muted);
+        let muted = was_muted ^ toggle_mute;
+        // Nobody hears a muted copy, so it is set to where it was going.
+        let from = if muted {
+            self.rises.heading(copy, now)
+        } else {
+            now
+        };
+        let set = ((from + delta) * 10.).round().clamp(-600., 0.) / 10.;
+        let mut gain = set;
+        if !muted && set > now {
+            gain = self.rises.rise(copy, now, set, self.time);
+        }
+        if was_muted && !muted {
+            gain = gain.min(self.headphones.heard);
+        }
+        if gain == now && !toggle_mute {
             return;
         }
-        self.send_headphones(self.headphones.route.clone(), gain, muted);
+        if muted || set < now {
+            self.rises.climb(copy, None);
+        }
+        if !self.send_headphones(self.headphones.route.clone(), gain, muted) {
+            self.rises.climb(copy, None);
+        } else if was_muted && !muted {
+            self.rises.climb(copy, (gain < set).then_some(set));
+        }
     }
     pub(super) fn receive_headphones(&mut self, msg: &str) -> bool {
         let was_running = self.headphones.running();
@@ -408,7 +547,9 @@ impl State {
         h.report = Report::default();
         h.stop_unconfirmed = false;
         h.gain = -24.;
+        h.heard = -24.;
         h.muted = false;
+        self.rises.climb(ui::Gain::Copy, None);
     }
     /// Whether the live route still is the one that the copy was started on.
     /// An edit that waits for its own apply is checked again after that.
@@ -450,14 +591,39 @@ impl State {
     }
 }
 
+#[cfg(test)]
+impl State {
+    /// What the engine says about the copy by itself.
+    pub(crate) fn copy_says(&mut self, status: &str, message: &str) {
+        let h = &self.headphones;
+        let words = json!({"status":status,"token":h.token.to_string(),"message":message,
+            "output_endpoint_id":h.selected});
+        assert!(self.receive_headphones(&words.to_string()));
+    }
+    /// The engine does not open the copy, and says why with a code.
+    pub(crate) fn copy_is_refused(&mut self, code: &str, message: &str) {
+        let h = &self.headphones;
+        let words = json!({"status":"Error","token":h.token.to_string(),"message":message,
+            "error_code":code,"output_endpoint_id":h.selected});
+        assert!(self.receive_headphones(&words.to_string()));
+    }
+    /// The main audio has stopped, and the copy with it.
+    pub(crate) fn main_ends(&mut self) {
+        self.primary_ended();
+        self.session.running = false;
+        self.session.status = Status::Stopped;
+    }
+}
+
 #[cfg(feature = "inspection")]
 impl State {
     pub(crate) fn simulate_headphones(&mut self) {
+        let first = self.headphone_choices()[0].output_endpoint_id.clone();
+        self.simulate_copy_to(&first.unwrap());
+    }
+    pub(crate) fn simulate_copy_to(&mut self, output: &str) {
         assert!(self.host.is_none());
-        self.headphones.selected = self.headphone_choices()[0]
-            .output_endpoint_id
-            .clone()
-            .unwrap();
+        self.headphones.selected = output.to_owned();
         let route = self.headphone_route().unwrap();
         let ack = json!({"status":"Running","output_endpoint_id":route.output,"token":"1",
             "sample_rate":48000,"buffer_size":480,"latency_ms":26.5,"xruns":0});
@@ -755,6 +921,46 @@ mod tests {
         device(&mut s, |d| d.auto_reconnect = !d.auto_reconnect);
         s.headphones.selected = "Speakers".into();
         assert!(s.copy_holds());
+    }
+    /// By their Windows names, as they are all there is to go by.
+    #[test]
+    fn an_input_that_records_the_other_end_is_known_by_its_name() {
+        for (input, output, expected) in [
+            ("CABLE Output", "CABLE Input", true),
+            (
+                "CABLE Output (VB-Audio Virtual Cable)",
+                "CABLE Input (VB-Audio Virtual Cable)",
+                true,
+            ),
+            (
+                "CABLE-A Output (VB-Audio Cable A)",
+                "CABLE-B Input (VB-Audio Cable B)",
+                false,
+            ),
+            (
+                "Line 1 (Virtual Audio Cable)",
+                "Line 1 (Virtual Audio Cable)",
+                true,
+            ),
+            (
+                "Line 1 (Virtual Audio Cable)",
+                "Line 2 (Virtual Audio Cable)",
+                false,
+            ),
+            (
+                "Stereo Mix (Realtek Audio)",
+                "Speakers (Realtek Audio)",
+                true,
+            ),
+            ("Stereo Mix (Realtek Audio)", "Headphones (USB DAC)", false),
+            (
+                "Microphone (USB Audio Device)",
+                "Speakers (USB Audio Device)",
+                false,
+            ),
+        ] {
+            assert_eq!(records(input, output), expected, "{input} and {output}");
+        }
     }
     #[test]
     fn late_status_cannot_reactivate_monitoring() {

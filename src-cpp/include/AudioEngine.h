@@ -189,8 +189,14 @@ struct DeviceDescriptor {
     std::string output_endpoint_name;
     std::string input_direct_sound_guid;   // PKEY_AudioEndpoint_GUID correlation
     std::string output_direct_sound_guid;
+    // That side is an end of a known virtual cable (kVirtualCableHardwareIds). The
+    // input is where other programs record; the output is what feeds it.
+    bool input_virtual_cable = false;
+    bool output_virtual_cable = false;
     bool duplex = false;
-    std::string unavailable_reason;  // "" | "capture_only" | "render_only"
+    // "" | "capture_only" | "render_only" | "virtual_cable_loop". The last one
+    // has both endpoints, but its input records what its output plays.
+    std::string unavailable_reason;
 };
 
 // Lazily probed capabilities for one catalog entry (spec section 5.1).
@@ -288,6 +294,10 @@ inline constexpr const char* kInputStreamStalled = "input_stream_stalled";
 // interrupted repeatedly. Emitted with status "Running".
 inline constexpr const char* kIndependentRouteUnstable =
     "independent_route_unstable";
+// The input is the recording end of the same virtual cable that the main output or
+// the extra output plays into. Refused before a device is opened. Also an
+// unavailable_reason in the catalog.
+inline constexpr const char* kVirtualCableLoop = "virtual_cable_loop";
 inline constexpr const char* kSampleRateMismatch = "sample_rate_mismatch";
 inline constexpr const char* kStaleCapabilityRevision = "stale_capability_revision";
 inline constexpr const char* kProbeFailed = "probe_failed";

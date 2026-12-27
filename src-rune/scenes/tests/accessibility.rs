@@ -15,7 +15,7 @@ fn opened(scene: fn(&mut State)) -> Runtime<State> {
     rt
 }
 fn change(rt: &mut Runtime<State>, f: impl FnOnce(&mut State)) {
-    rt.update(|s, _| f(s));
+    rt.update(|s, tx| s.comes(tx, f));
     rt.frame(0.016);
     rt.frame(0.016);
 }
@@ -27,10 +27,15 @@ fn assert_focus(rt: &Runtime<State>, key: &str) {
 #[test]
 fn dialogs_start_on_a_useful_control() {
     type FirstControl = (fn(&mut State), &'static str);
-    let first: [FirstControl; 12] = [
-        (setup, "mode-0"),
+    let first: [FirstControl; 15] = [
+        // The first step, with a device chosen or not, and as long as nobody knows the
+        // devices. Without any it is the way to look again.
+        (setup, "input-0"),
+        (welcome, "input-0"),
+        (routes::setup_scanning, "input-choices"),
+        (routes::setup_empty, "rescan-list"),
+        (devices, "mode-0"),
         (save, "field-name"),
-        (help, "dialog-scroll"),
         (about, "dialog-scroll"),
         (notices, "field-credits"),
         (account, "license-key"),
@@ -63,6 +68,91 @@ fn dialogs_start_on_a_useful_control() {
     assert_focus(&rt, &format!("page-slot-{}", rt.state.pages.slot));
     let key = focused(&opened(channels)).unwrap();
     assert!(key.starts_with("channel-"), "{key}");
+}
+
+/// The first run is there before the first scan is over. It waits on the first step, where
+/// a press does nothing, and goes on to what the scan has found: a row, or a way to look
+/// again that is in sight.
+#[test]
+fn the_first_run_waits_where_a_press_does_nothing() {
+    let windows = [(1280., 800.), (860., 560.), (533., 400.), (355.33, 266.67)];
+    for (w, h) in windows {
+        let scanning = || {
+            let mut rt = driver(routes::setup_scanning, w, h);
+            rt.frame(0.6);
+            assert_focus(&rt, "input-choices");
+            rt
+        };
+        let mut rt = scanning();
+        for key in [Key::Enter, Key::Text(" ".into())] {
+            stroke(&mut rt, key, false);
+            rt.frame(0.6);
+            assert_eq!(rt.state.dialog, Dialog::Devices, "{w}");
+            assert!(rt.state.picker.scanning && !rt.state.started(), "{w}");
+            assert_focus(&rt, "input-choices");
+        }
+        let issues = rt.a11y_audit();
+        assert!(issues.is_empty(), "{w} {:?}", issues.first());
+
+        let mut found = State::default();
+        setup(&mut found);
+        let (catalog, defaults) = (found.picker.catalog, found.picker.defaults);
+        // The key that somebody has pressed on the first step is no press on the row that
+        // comes to stand there, before the next frame and in the ones after it.
+        for press in [Key::Enter, Key::Text(" ".into())] {
+            for frames in 0..4 {
+                let mut rt = scanning();
+                let catalog = catalog.clone();
+                rt.update(|s, tx| s.comes(tx, |s| s.picker.set_catalog(catalog, None)));
+                for _ in 0..frames {
+                    rt.frame(0.016);
+                }
+                stroke(&mut rt, press.clone(), false);
+                rt.frame(0.6);
+                let case = format!("{w} {press:?} {frames}");
+                assert_focus(&rt, "input-0");
+                assert_eq!(rt.state.picker.input, None, "{case}");
+                // The next one is.
+                stroke(&mut rt, press.clone(), false);
+                assert!(rt.state.picker.input.is_some(), "{case}");
+            }
+        }
+        change(&mut rt, |s| s.picker.set_catalog(catalog, None));
+        assert_focus(&rt, "input-0");
+        change(&mut rt, |s| {
+            s.picker.defaults = defaults;
+            s.prefill_setup();
+        });
+        assert!(rt.state.picker.selected.is_some());
+        assert_focus(&rt, "input-0");
+
+        // Somebody who has gone on to something else in the meantime stays there.
+        let mut rt = scanning();
+        focus(&mut rt, "other-apps");
+        change(&mut rt, |s| s.picker.scanning = false);
+        assert_focus(&rt, "other-apps");
+
+        // Without any device, after the scan and where it was over before.
+        let mut after = scanning();
+        change(&mut after, |s| s.picker.scanning = false);
+        after.frame(0.6);
+        let mut before = driver(routes::setup_empty, w, h);
+        before.frame(0.6);
+        // The words that come up by themselves are scrolled to. A page that opens with them
+        // starts at its top.
+        for opens in [false, true] {
+            let rt = if opens { &before } else { &after };
+            let on = rt.elements().into_iter().find(|e| e.focused).unwrap();
+            let key = on.key.as_deref().unwrap();
+            assert!(["rescan-list", "rescan"].contains(&key), "{w}: {key}");
+            assert_eq!(key == "rescan-list", w > 400., "{w}");
+            let whole = (0..4).all(|i| (on.visible[i] - on.rect[i]).abs() < 1.);
+            assert!(whole, "{w}: {key} {:?} of {:?}", on.visible, on.rect);
+            let all = rt.elements();
+            let page = all.iter().find(|e| e.path.contains("dialog-scroll/"));
+            assert!(!opens || page.unwrap().scrolled[1] == 0., "{w}");
+        }
+    }
 }
 
 #[test]
@@ -108,6 +198,10 @@ fn a_question_starts_on_cancel_and_enter_changes_nothing() {
         assert_eq!(role, Some("alertdialog"), "{dialog:?}");
         let issues = rt.a11y_audit();
         assert!(issues.is_empty(), "{dialog:?} {:?}", issues.first());
+        // Nobody has asked for it here, and a key on its way answers nothing.
+        stroke(&mut rt, Key::Enter, false);
+        assert_eq!(rt.state.dialog, dialog);
+        rt.frame(0.6);
         stroke(&mut rt, Key::Enter, false);
         assert_eq!(rt.state.dialog, Dialog::None, "{dialog:?}");
         assert!(rt.state.running(), "{dialog:?}");
@@ -120,7 +214,8 @@ fn a_changed_file_is_explained_and_cancel_drops_what_would_follow() {
     let denied = "could not read preset Broadcast: Access is denied. (os error 5)";
     for (conflict, reason) in [
         (Conflict::Changed, "no longer the version you opened"),
-        (Conflict::Unreadable(denied.into()), denied),
+        // In the words of the system: the line above has the name of the preset.
+        (Conflict::Unreadable(denied.into()), "Access is denied."),
     ] {
         let mut rt = opened(editor);
         change(&mut rt, |s| {
@@ -138,6 +233,7 @@ fn a_changed_file_is_explained_and_cancel_drops_what_would_follow() {
         assert!(issues.is_empty(), "{reason}: {:?}", issues.first());
         let texts = rt.elements().into_iter().filter_map(|e| e.text);
         assert_eq!(texts.filter(|t| t.contains(reason)).count(), 1, "{reason}");
+        rt.frame(0.6);
         stroke(&mut rt, Key::Enter, false);
         assert_eq!(rt.state.dialog, Dialog::None);
         assert!(rt.state.files.after_save.is_none());
@@ -181,6 +277,8 @@ fn only_the_button_stops_audio_while_a_patch_opens() {
     rt.frame(0.016);
     stray_keys(&mut rt);
     assert!(!stopped(&rt) && rt.state.session.replacing);
+    // What has just come up takes no press before it can be read.
+    rt.frame(0.6);
     press(&mut rt, "cancel-load");
     assert!(stopped(&rt));
 }
@@ -234,8 +332,9 @@ fn a_control_keeps_focus_and_its_value_while_it_waits() {
 #[test]
 fn a_second_press_never_reaches_the_row_that_moved_up() {
     let mut rt = opened(|s| {
-        preferences(s);
+        editor(s);
         s.settings.plugin_directories = vec!["C:/Fx".into(), "D:/Fx".into()];
+        s.open(Dialog::Quarantine);
     });
     focus(&mut rt, "forget-0");
     stroke(&mut rt, Key::Enter, false);
@@ -276,7 +375,7 @@ fn checking_a_driver_moves_on_to_its_settings() {
         s.picker.set_mode(DeviceBackend::Asio);
         s.picker.choose(&id);
     });
-    assert_focus(&rt, "mode-1");
+    assert_focus(&rt, "output-0");
     focus(&mut rt, "check-driver");
     change(&mut rt, |s| s.picker.probing = true);
     assert_focus(&rt, "check-driver");

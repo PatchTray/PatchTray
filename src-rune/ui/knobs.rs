@@ -1,28 +1,38 @@
-//! The six controls on a plug-in's card: the current parameter page, drawn as
-//! rotary knobs, selectors, switches and meters.
+//! The six controls on a plug-in's card, in three rows of two: the current
+//! parameter page, drawn as the manual's knobs, segments, on/off boxes and
+//! meters. Orange is what the user sets, green is what the plug-in reports.
 //!
 //! The grid is an overlay on the card, not a part of its button. A control
 //! keeps its own presses, drags and keys. Blank slots, meters and controls
 //! that are off let the pointer through, so the card can still be selected
 //! and moved there. The wheel always belongs to the board: panning across a
 //! card must never change a sound.
-use super::*;
+use super::{board::type_at, *};
 use crate::{
     graph::Node,
     mapping::Target,
     pages::{View, SLOTS},
     parameters::{Param, Phase as ParamPhase, Taper, Widget},
 };
-use rune::{memo, Cursor, Drag, Key, KeyEvent, Orientation, Phase, PopupItem, PopupMenu};
+use rune::{
+    memo, Cursor, Drag, Key, KeyEvent, Orientation, Phase, PopupItem, PopupMenu, StrokeStyle,
+    TextCase,
+};
 use std::rc::Rc;
 
-const COLUMNS: usize = 3;
+const COLUMNS: usize = 2;
+/// The size of the grid and the space between two controls, at a zoom of one.
+const GRID: [f32; 2] = [308., 284.];
+const GAP: f32 = 16.;
 /// Pointer travel for the whole range, and with Shift held.
 const TRAVEL: f32 = 150.;
 const FINE_TRAVEL: f32 = 1500.;
 /// Travel that is still a click, as in Rune.
 const SLOP: f32 = 4.;
-/// Selectors with more positions than this are drawn as a plain knob.
+/// Selectors with more positions than this are drawn as a knob with a tick for
+/// each, because the segments of a strip would be too narrow to tell apart.
+const MAX_SEGMENTS: u32 = 6;
+/// And with more than this as a plain knob.
 const MAX_TICKS: u32 = 12;
 /// Longer lists only open from the control itself, not from its context menu.
 const MENU_OPTIONS: usize = 16;
@@ -33,10 +43,24 @@ fn key(node: &str, slot: usize, param: u32) -> String {
     format!("knob-{node}-{slot}-{param}")
 }
 
-/// 210 by 164 points at a zoom of one.
+/// How large one control is, at a zoom of one.
+fn cell() -> [f32; 2] {
+    let share = |size: f32, count: usize| (size - GAP * (count - 1) as f32) / count as f32;
+    [share(GRID[0], COLUMNS), share(GRID[1], SLOTS / COLUMNS)]
+}
+/// Where the grid has the control of a parameter at this zoom: its left, top,
+/// width and height. None if it is on another page, or not loaded yet.
+pub(super) fn place(s: &State, n: &Node, param: u32, z: f32) -> Option<[f32; 4]> {
+    let view = View::new(n, &s.params);
+    let slot = view.grid().iter().position(|id| *id == Some(param))?;
+    let ([w, h], known) = (cell(), waiting(s, n, &view).is_none());
+    let [column, line] = [slot % COLUMNS, slot / COLUMNS].map(|at| at as f32);
+    known.then(|| [column * (w + GAP), line * (h + GAP), w, h].map(|part| part * z))
+}
+
 pub(super) fn grid(s: &State, n: &Node, z: f32) -> El {
     let view = View::new(n, &s.params);
-    let (w, h, gap) = (210. * z, 164. * z, 4. * z);
+    let ([w, h], gap) = (GRID.map(|size| size * z), GAP * z);
     let mut root = col()
         .key(format!("knobs-{}", n.id))
         .size(w, h)
@@ -54,16 +78,25 @@ pub(super) fn grid(s: &State, n: &Node, z: f32) -> El {
         return root
             .center()
             .gap(8. * z)
-            .child(mono(message).font(font(z)).max_w(w).truncate())
+            .child(
+                // "plugin" is for the eye, like the lowercase.
+                mono(message.replace("lug-in", "lugin"))
+                    .a11y_value(message)
+                    .text_case(TextCase::Lowercase)
+                    .font(type_at(z))
+                    .max_w(w)
+                    .truncate(),
+            )
             .children(failed.then(|| {
                 button(format!("retry-knobs-{}", n.id), "retry", move |s| {
                     s.params.retry(&id)
                 })
                 .label(format!("Retry loading the controls of {}", n.name))
+                .focus_return("fit")
                 .off(!s.running() || s.busy())
             }));
     }
-    let (cw, ch) = ((w - gap * 2.) / COLUMNS as f32, (h - gap) * 0.5);
+    let [cw, ch] = cell().map(|size| size * z);
     for line in 0..SLOTS / COLUMNS {
         let cells = (0..COLUMNS).map(|column| {
             let slot = line * COLUMNS + column;
@@ -72,7 +105,7 @@ pub(super) fn grid(s: &State, n: &Node, z: f32) -> El {
                     .size(cw, ch)
                     .center()
                     .a11y_hidden()
-                    .child(el().size(12. * z, 1.).fill(LINE));
+                    .child(el().size(12. * z, 1.).fill(border_color(LINE)));
             };
             let Some(p) = s.params.param(&n.id, id) else {
                 return col()
@@ -83,7 +116,7 @@ pub(super) fn grid(s: &State, n: &Node, z: f32) -> El {
                     .label(format!("Slot {}, missing from the plug-in", slot + 1))
                     .child(
                         mono("missing")
-                            .font(font(z))
+                            .font(type_at(z))
                             .color(DANGER)
                             .max_w(cw)
                             .truncate()
@@ -97,11 +130,14 @@ pub(super) fn grid(s: &State, n: &Node, z: f32) -> El {
                         .and_then(|id| s.params.param(&n.id, id))
                         .is_some_and(|o| o.name == p.name)
             });
-            let name = if repeated {
-                format!("{}, slot {}", p.name, slot + 1)
-            } else {
-                p.name.clone()
-            };
+            // What is drawn is said too, so that one can ask for it by that.
+            let (mut name, short) = (p.name.clone(), p.short_name.trim());
+            if !name.to_lowercase().contains(&short.to_lowercase()) {
+                name = format!("{name}, {short}");
+            }
+            if repeated {
+                name = format!("{name}, slot {}", slot + 1);
+            }
             knob(s, n, p, key(&n.id, slot, id), name, (cw, ch, z))
         });
         root = root.child(row().w_full().h(ch).gap(gap).children(cells));
@@ -114,23 +150,44 @@ fn waiting(s: &State, n: &Node, view: &View) -> Option<&'static str> {
     let ready = s.params.phase(&n.id) == ParamPhase::Ready;
     if ready {
         let bare = !view.custom[view.page] && view.grid().iter().all(Option::is_none);
-        return bare.then_some("no exposed controls");
+        return bare.then_some("No exposed controls");
     }
-    Some(if s.blocked(&n.path).is_some() || s.fault(n).is_some() {
-        "plug-in not loaded"
+    Some(if !board::loads(s, n) {
+        // Above it are the state in red and what to do about it.
+        "Plug-in not loaded"
     } else if s.params.phase(&n.id) == ParamPhase::Failed {
-        "controls unavailable"
+        "Controls unavailable"
     } else if !s.running() {
-        "start audio to load"
+        "Start audio to load"
     } else if s.session.changed && !s.busy() {
-        "not live yet"
+        "Not live yet"
     } else {
-        "loading controls…"
+        "Loading controls…"
     })
 }
 
-fn font(z: f32) -> TextStyle {
-    TextStyle::new((11. * z).max(11.), 510.).mono()
+/// Whether a MIDI control turns this parameter. This reads the mappings as the
+/// document has them: a frame asks for a few controls, a patch has a few
+/// mappings, and nothing has to be kept up to date. A record that the list of
+/// mappings cannot read does not count. It is only read in full if it is this
+/// parameter's.
+pub(super) fn mapped(s: &State, node: &str, param: u32) -> bool {
+    let graph = &s.editor.graph;
+    let records = graph.metadata("midi_control_bindings");
+    records
+        .and_then(|records| records.as_array())
+        .into_iter()
+        .flatten()
+        .any(|record| {
+            let target = &record["target"];
+            record.get("enabled").is_none_or(|on| *on == true)
+                && target["type"] == "node_param"
+                && target["node_id"] == node
+                && target["param_id"] == param
+                && record["id"]
+                    .as_str()
+                    .is_some_and(|id| crate::mapping::target_of(graph, id).is_some())
+        })
 }
 
 fn knob(
@@ -141,14 +198,14 @@ fn knob(
     name: String,
     (w, h, z): (f32, f32, f32),
 ) -> El {
-    let live = s.running() && s.blocked(&n.path).is_none() && s.fault(n).is_none();
+    let live = s.running() && board::loads(s, n);
     // Short pauses keep the focus and swallow presses: a drag that begins while
     // the route is being applied must not move the card instead.
     let hold = s.busy() || s.session.changed;
     // A failed effect keeps its settings but no longer measures anything.
     let measuring = live && !s.dropped_out(n);
     let lit = measuring && !n.muted && !n.bypassed;
-    let (pid, size) = (p.id, 42. * z);
+    let (pid, size) = (p.id, 48. * z);
 
     let level = s
         .levels
@@ -173,13 +230,15 @@ fn knob(
         toggle,
         p.read_only(),
         known,
-        lit,
+        (lit, STRONG.get()),
     );
     let face = memo(format!("face-{key}"), version, || {
         let shape = if p.read_only() {
             column(if known { value } else { 0. }, lit)
         } else if toggle {
-            switch(value >= 0.5, lit)
+            return plaque(z).child(on_off(value >= 0.5, lit, z));
+        } else if (1..=MAX_SEGMENTS).contains(&stops) {
+            return plaque(z).child(positions(value as f32, stops, lit, z));
         } else {
             dial(value as f32, stops, bipolar, lit)
         };
@@ -192,30 +251,50 @@ fn knob(
     } else {
         &p.short_name
     };
-    let font = font(z);
+    // The box of a switch already says on or off. A plug-in's own word for it,
+    // such as "Slow", goes where the other controls have their value.
+    let said = toggle && ["on", "off"].contains(&text.to_lowercase().as_str());
+    let under = if said { String::new() } else { text.clone() };
+    let mapped = mapped(s, &n.id, pid);
+    let mark = mapped.then(|| midi::mark(s, &n.id, pid));
+    let room = if mapped { w - 8. * z } else { w };
     let mut cell = col()
         .key(key.clone())
         .size(w, h)
         .center()
-        .gap(1.5 * z)
+        .gap(2. * z)
         .label(name)
+        // Not the card: on that, a press of Delete that was meant for the knob
+        // would remove the effect.
+        .focus_return("fit")
         .child(face)
         .child(
-            mono(caption.to_lowercase())
-                .font(font)
+            row()
                 .max_w(w)
-                .truncate()
-                .a11y_hidden(),
+                .gap(4. * z)
+                .center_y()
+                .a11y_hidden()
+                .children(mark.map(|(ink, _)| led(4. * z, ink)))
+                .child(
+                    mono(caption.to_lowercase())
+                        .font(type_at(z))
+                        .max_w(room)
+                        .truncate(),
+                ),
         )
         .child(
-            mono(text.clone())
-                .font(font)
+            mono(under)
+                .font(type_at(z))
                 .color(INK)
                 .max_w(w)
                 .truncate()
                 .a11y_hidden(),
         )
-        .help(format!("{}  ·  {text}", p.name));
+        .help(format!(
+            "{}  ·  {text}{}",
+            p.name,
+            mark.map_or(String::new(), |(_, says)| format!("  ·  {says}"))
+        ));
 
     if p.read_only() {
         return cell
@@ -240,19 +319,20 @@ fn knob(
     }
 
     let id: Rc<str> = Rc::from(n.id.as_str());
-    let (keys, menu) = (id.clone(), id.clone());
+    let (keys, menu, knob) = (id.clone(), id.clone(), key.clone());
+    let source = mark.map_or(String::new(), |(_, says)| format!("{says}. "));
     cell = cell
         .focusable(true)
         .hover_fill(RAISED)
         .on_key(move |s: &mut State, event: &KeyEvent, _| stroke(s, &keys, pid, event))
         .on_secondary_press(move |s: &mut State, at, tx| {
             if let Some(items) = context(s, &menu, pid) {
-                tx.popup_menu(items, at, pick(menu.clone(), pid));
+                menu::offer(tx, items, at, pick(knob.clone(), menu.clone(), pid));
             }
         });
     cell = if toggle {
         cell.cursor(Cursor::Pointer)
-            .description("Press to switch. Delete resets.")
+            .description(format!("{source}Press to switch. Delete resets."))
             .on_press(move |s: &mut State| {
                 let on = s.params.param(&id, pid).is_some_and(|p| p.value >= 0.5);
                 set(s, &id, pid, if on { 0. } else { 1. });
@@ -266,10 +346,10 @@ fn knob(
         };
         let choices = p.options.len();
         let hint = if choices > 1 {
-            format!("Press to choose from {choices} options, or drag up or down. Delete resets.")
+            format!("{source}Press to choose from {choices} options, or drag up or down. Delete resets.")
         } else {
             format!(
-                "{range}Drag up or down, with Shift for fine steps. Double-click or Delete resets."
+                "{source}{range}Drag up or down, with Shift for fine steps. Double-click or Delete resets."
             )
         };
         cell = cell
@@ -284,7 +364,8 @@ fn knob(
         if choices > 1 {
             cell.on_press(move |s: &mut State, tx: &mut Tx| {
                 if let Some(p) = s.params.param(&id, pid) {
-                    tx.popup_menu(options(p), key.clone(), pick(id.clone(), pid));
+                    let pick = pick(key.clone(), id.clone(), pid);
+                    menu::offer(tx, options(p), key.clone(), pick);
                 }
             })
         } else {
@@ -454,7 +535,7 @@ fn options(p: &Param) -> PopupMenu {
     p.options
         .iter()
         .enumerate()
-        .fold(PopupMenu::new(), |menu, (i, option)| {
+        .fold(menu::titled(&*p.name), |menu, (i, option)| {
             let title = if option.trim().is_empty() {
                 format!("Option {}", i + 1)
             } else {
@@ -469,7 +550,7 @@ fn context(s: &State, id: &str, param: u32) -> Option<PopupMenu> {
     let menu = if (2..=MENU_OPTIONS).contains(&p.options.len()) {
         options(p).separator()
     } else {
-        PopupMenu::new()
+        menu::titled(&*p.name)
     };
     Some(
         menu.item(PopupItem::new("reset", "Reset to default"))
@@ -477,10 +558,18 @@ fn context(s: &State, id: &str, param: u32) -> Option<PopupMenu> {
     )
 }
 
-fn pick(id: Rc<str>, param: u32) -> impl FnOnce(&mut State, Option<&str>, &mut Tx) + 'static {
-    move |s: &mut State, choice: Option<&str>, _: &mut Tx| match choice {
+fn pick(
+    knob: String,
+    id: Rc<str>,
+    param: u32,
+) -> impl FnOnce(&mut State, Option<&str>, &mut Tx) + 'static {
+    move |s: &mut State, choice: Option<&str>, tx: &mut Tx| match choice {
         Some("reset") => reset(s, &id, param),
-        Some("learn") => s.learn_target(Target::param(id.to_string(), param)),
+        Some("learn") => {
+            // The bar gives focus back to what had it. A right click moves none.
+            tx.focus(knob, false);
+            s.learn_target(Target::param(id.to_string(), param));
+        }
         Some(index) => {
             let value = index
                 .parse::<usize>()
@@ -494,10 +583,32 @@ fn pick(id: Rc<str>, param: u32) -> impl FnOnce(&mut State, Option<&str>, &mut T
     }
 }
 
-/// The faces are drawn in a box of 48 by 48. A dial turns 270 degrees and
-/// leaves its gap at the bottom.
+/// The colour of a value the user has set. An effect that is bypassed, muted or
+/// not running keeps its settings, but they do nothing.
+pub(super) fn set_ink(lit: bool) -> Color {
+    if lit {
+        ORANGE
+    } else if STRONG.get() {
+        INK
+    } else {
+        MUTED
+    }
+}
+
+/// The part of a dial that is not set.
+const TRACK: Color = color(0x1a1a1a);
+fn track() -> Color {
+    if STRONG.get() {
+        EDGE
+    } else {
+        TRACK
+    }
+}
+
+/// The dials and meters are drawn in a box of 48 by 48. A dial turns 270
+/// degrees and leaves its gap at the bottom.
 fn dial(value: f32, stops: u32, bipolar: bool, lit: bool) -> Shape {
-    let ink = if lit { ORANGE } else { MUTED };
+    let ink = set_ink(lit);
     let angle = |v: f32| (135. + 270. * v).to_radians();
     let at = |v: f32, r: f32| [24. + r * angle(v).cos(), 24. + r * angle(v).sin()];
     let mut shape = Shape::new();
@@ -506,56 +617,95 @@ fn dial(value: f32, stops: u32, bipolar: bool, lit: bool) -> Shape {
         for i in 0..=stops {
             let (v, on) = (i as f32 / stops as f32, i == selected);
             shape = shape.line(
-                at(v, if on { 17. } else { 19. }),
-                at(v, 22.5),
+                at(v, if on { 17.5 } else { 19. }),
+                at(v, 21.75),
                 if on { 3.5 } else { 2. },
                 LineCap::Butt,
-                if on { ink } else { EDGE },
+                if on { ink } else { border_color(EDGE) },
             );
         }
     } else {
         let arc = |from: f32, to: f32| Path::arc([24., 24.], 20., angle(from), angle(to));
-        shape = shape.stroke_path(&arc(0., 1.), 3.5, LineCap::Butt, EDGE);
+        // As one filled outline. `stroke_path` draws a piece for each bit of the
+        // curve, and thin seams show between them.
+        let flat = StrokeStyle::new().with_cap(LineCap::Butt);
+        shape = shape.stroke_path_styled(&arc(0., 1.), 3.5, &flat, track());
         let from = if bipolar { 0.5 } else { 0. };
         if (value - from).abs() > 0.002 {
-            shape = shape.stroke_path(
-                &arc(from.min(value), from.max(value)),
-                3.5,
-                LineCap::Butt,
-                ink,
-            );
+            let set = arc(from.min(value), from.max(value));
+            shape = shape.stroke_path_styled(&set, 3.5, &flat, ink);
         }
     }
     shape
-        .rounded_rect([8., 8., 32., 32.], 16., LINE)
-        .rounded_rect([9., 9., 30., 30.], 15., BG)
-        .line(at(value, 3.), at(value, 13.), 2., LineCap::Round, INK)
-        .rounded_rect([22., 22., 4., 4.], 2., ink)
+        .rounded_rect([8., 8., 32., 32.], 16., border_color(LINE))
+        .rounded_rect([8.6, 8.6, 30.8, 30.8], 15.4, SURFACE)
+        .line([24., 24.], at(value, 16.), 1.75, LineCap::Round, INK)
+        .rounded_rect([22.5, 22.5, 3., 3.], 1.5, ink)
 }
 
-fn switch(on: bool, lit: bool) -> Shape {
-    let ink = if lit { ORANGE } else { MUTED };
-    let shape = Shape::new()
-        .rect([4., 13., 40., 22.], if on { ink } else { EDGE })
-        .rect([5.5, 14.5, 37., 19.], BG);
-    if on {
-        shape.rect([25., 17., 15., 14.], ink)
+/// The place of a box among dials, so that the names below stay in line.
+fn plaque(z: f32) -> El {
+    col().size(56. * z, 48. * z).center().a11y_hidden()
+}
+
+fn on_off(on: bool, lit: bool, z: f32) -> El {
+    let ink = set_ink(lit);
+    let (w, h) = (52. * z, 24. * z);
+    let tint = if on && lit {
+        ORANGE.alpha(0.07)
     } else {
-        shape.rect([8., 17., 15., 14.], MUTED)
-    }
+        Color::TRANSPARENT
+    };
+    // The tint lies on the box, not on the card, whose own fill varies.
+    el().size(w, h).fill(BG).child(
+        el().size(w, h)
+            .center()
+            .border(1., if on { ink } else { border_color(EDGE) })
+            .fill(tint)
+            .child(
+                mono(if on { "on" } else { "off" })
+                    .font(type_at(z))
+                    .color(if on { ink } else { MUTED }),
+            ),
+    )
 }
 
-fn column(value: f64, lit: bool) -> Shape {
-    (0..12_i32).fold(Shape::new(), |shape, i| {
-        let on = f64::from(i) < value * 12.;
-        let ink = if !on {
-            color(0x414047)
-        } else if lit {
-            GREEN
+/// One cell for each position, as in the manual's segmented control. The name
+/// of the chosen one is under it, where a dial has its value.
+fn positions(value: f32, stops: u32, lit: bool, z: f32) -> El {
+    let edge = border_color(EDGE);
+    let selected = (value * stops as f32).round() as u32;
+    let mut strip = row()
+        .size(52. * z, 18. * z)
+        .border(1., edge)
+        .padding(1.)
+        .fill(BG);
+    for i in 0..=stops {
+        if i > 0 {
+            strip = strip.child(el().w(1.).h_full().fill(edge));
+        }
+        let cell = el().h_full().grow(1.);
+        strip = strip.child(if i == selected {
+            cell.fill(set_ink(lit))
         } else {
-            MUTED
-        };
-        shape.rect([15., 42.5 - 3.5 * i as f32, 18., 2.5], ink)
+            cell
+        });
+    }
+    strip
+}
+
+/// A level the plug-in measures: a framed column with marks at the quarters.
+fn column(value: f64, lit: bool) -> Shape {
+    let h = 42. * value.clamp(0., 1.) as f32;
+    let shape = Shape::new()
+        .rect([17., 2., 14., 44.], border_color(EDGE))
+        .rect([18., 3., 12., 42.], BG)
+        .rect(
+            [19., 45. - h, 10., h],
+            if lit { GREEN } else { set_ink(false) },
+        );
+    [0.25, 0.5, 0.75].into_iter().fold(shape, |shape, at| {
+        shape.rect([18., 45. - 42. * at, 12., 1.], border_color(LINE))
     })
 }
 
@@ -579,7 +729,7 @@ mod tests {
         let n = s.paged_node().expect("a plug-in");
         let z = s.editor.camera.zoom;
         el().key("board")
-            .size(480., 480.)
+            .size(STAGE.0, STAGE.1)
             .fill(BG)
             .role("group")
             .label("Board")
@@ -590,7 +740,7 @@ mod tests {
             .child(
                 el().key("card")
                     .absolute(20., 20.)
-                    .size(214. * z, 220. * z)
+                    .size(340. * z, 384. * z)
                     .role("button")
                     .label("Card")
                     .focusable(true)
@@ -601,14 +751,19 @@ mod tests {
                         }
                     }),
             )
-            .child(el().absolute(22., 50.).child(grid(s, n, z)))
+            .child(
+                el().absolute(20. + 16. * z, 20. + 52. * z)
+                    .child(grid(s, n, z)),
+            )
     }
+    /// Room for a card at 200%.
+    const STAGE: (f32, f32) = (720., 810.);
 
     /// Ten controls at 50%, on a running engine that is not there.
     fn driver(scene: impl Fn(&mut State) + 'static) -> Runtime<State> {
         let app = App::new(AppSpec {
             on_key: Some(State::key_down),
-            ..AppSpec::new("PatchTray knob tests", (480., 480.), State::default, stage)
+            ..AppSpec::new("PatchTray knob tests", STAGE, State::default, stage)
         })
         .init(move || {
             let mut s = State::default();
@@ -620,7 +775,9 @@ mod tests {
             s.message.clear();
             s
         });
-        let mut rt = app.headless_runtime((480., 480.), Env::new(true, 1.));
+        let mut rt = app
+            .on_key_capture(State::key_first)
+            .headless_runtime(STAGE, Env::new(true, 1.));
         rt.frame(0.);
         rt
     }
@@ -695,6 +852,112 @@ mod tests {
             "meters":[{"param_id":6,"value_norm":0.25,"plain":"-6.020599913279624"}]})
             .to_string()
         ));
+    }
+
+    /// Maps a CC to control 0, as a preset stores it.
+    fn map(s: &mut State, enabled: bool) {
+        let id = s.pages.node.clone();
+        s.editor.graph.set_metadata(
+            "midi_control_bindings",
+            Some(serde_json::json!([{ "id": "mb-1", "enabled": enabled,
+                "source": { "device_identifier": "keys", "protocol": "midi1", "device_name": "Keys" },
+                "match": { "channel": null, "message": { "kind": "cc", "number": 7 } },
+                "transform": { "mode": "absolute" },
+                "target": { "type": "node_param", "node_id": id, "param_id": 0 } }])),
+        );
+    }
+    /// Gives control 0 this many positions.
+    fn stepped(s: &mut State, count: usize) {
+        let id = s.pages.node.clone();
+        let options: Vec<_> = (1..=count).map(|i| format!("Position {i}")).collect();
+        assert!(s.params.ingest(
+            24,
+            &serde_json::json!({"schema_version":1,"node_id":id,"plugin_generation":"5",
+            "catalog_revision":1,"patches":[
+                {"id":0,"widgetType":"Segmented","discreteOptions":options}]})
+            .to_string()
+        ));
+    }
+    fn texts(rt: &Runtime<State>) -> Vec<String> {
+        let all = rt.elements().into_iter();
+        all.filter_map(|e| e.text.map(|t| t.to_string())).collect()
+    }
+
+    #[test]
+    fn a_mapped_control_is_marked_and_says_so() {
+        let spoken = |rt: &Runtime<State>, slot, param| {
+            let key = at(&rt.state, slot, param);
+            let tree = rt.accessibility_tree();
+            let found = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.author_id() == Some(key.as_str()));
+            let node = &found.expect("a knob").1;
+            node.description()
+                .unwrap_or_default()
+                .contains("Mapped to MIDI")
+        };
+        let rt = driver(|s| map(s, true));
+        let id = rt.state.pages.node.clone();
+        // The reader here and the mapping list have to agree on the format.
+        assert_eq!(
+            crate::mapping::target_of(&rt.state.editor.graph, "mb-1"),
+            Some(Target::param(id.clone(), 0))
+        );
+        assert!(mapped(&rt.state, &id, 0));
+        assert!(!mapped(&rt.state, &id, 3) && !mapped(&rt.state, "other", 0));
+        assert!(spoken(&rt, 0, 0) && !spoken(&rt, 1, 3));
+
+        let rt = driver(|s| map(s, false));
+        assert!(!mapped(&rt.state, &id, 0) && !spoken(&rt, 0, 0));
+    }
+
+    /// `stroke_path` draws one piece for each bit of a curve, and the seams
+    /// between them show.
+    /// The whole dial can be seen, not only the part that is set.
+    #[test]
+    fn the_track_of_a_knob_can_be_told_from_the_card() {
+        let light = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        let contrast = |a: Color, b: Color| {
+            let (a, b) = (light(a), light(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        assert_eq!(track(), TRACK);
+        // As faint as it was in the old design, whose colour this is.
+        let faint = contrast(track(), SURFACE);
+        assert!((1.09..1.2).contains(&faint), "{faint}");
+        let _strong = ContrastScope::enter(true);
+        let plain = contrast(track(), SURFACE);
+        assert!(plain >= 3., "{plain}");
+    }
+
+    #[test]
+    fn the_arcs_of_a_knob_are_drawn_whole() {
+        for (value, bipolar, arcs) in [(0., false, 1), (0.7, false, 2), (0.2, true, 2)] {
+            let shape = dial(value, 0, bipolar, true);
+            let ops: Vec<_> = shape.ops.iter().map(|op| format!("{op:?}")).collect();
+            let of = |kind: &str| ops.iter().filter(|op| op.starts_with(kind)).count();
+            assert_eq!(of("StrokeStyled"), arcs, "{ops:?}");
+            // The pointer is the only other line.
+            assert!(ops.len() <= arcs + 4, "{} for {arcs} arcs", ops.len());
+        }
+    }
+
+    #[test]
+    fn a_switch_has_its_state_in_words_once() {
+        let mut rt = driver(mixed);
+        let count = |rt: &Runtime<State>, word| texts(rt).iter().filter(|t| *t == word).count();
+        assert_eq!((count(&rt, "on"), count(&rt, "off")), (1, 0));
+        let place = find(&rt, 0, 0);
+        click(&mut rt, place);
+        assert_eq!((count(&rt, "on"), count(&rt, "off")), (0, 1));
+
+        // The plug-in's own word is not lost.
+        let rt = driver(|s| {
+            mixed(s);
+            low_cut(s, 0., "Slow");
+        });
+        assert_eq!((count(&rt, "off"), count(&rt, "Slow")), (1, 1));
     }
 
     #[test]
@@ -790,9 +1053,11 @@ mod tests {
     fn blank_slots_belong_to_the_card() {
         let mut rt = driver(|s| s.clear_slot(1));
         assert!(rt.find(&at(&rt.state, 1, 3)).is_none());
-        // The other controls stay in their places.
-        let ((a, _), (b, y)) = (find(&rt, 0, 0), find(&rt, 2, 6));
-        click(&mut rt, ((a + b) * 0.5, y));
+        // The other controls stay in their places, two in a row.
+        let ((left, first), (right, second)) = (find(&rt, 0, 0), find(&rt, 3, 9));
+        let (x, y) = find(&rt, 2, 6);
+        assert!(x == left && y == second && right > left && second > first);
+        click(&mut rt, (right, first));
         assert_eq!(rt.state.message, "pressed");
     }
 
@@ -927,6 +1192,9 @@ mod tests {
         rt.secondary_down(x, y);
         rt.secondary_up(x, y);
         rt.frame(0.016);
+        let menu = rt.popup_menu().expect("its menu");
+        let head = menu.find("menu-head").expect("a head");
+        assert_eq!(head.title(), "Control 0");
         rt.resolve_popup(Some("reset")).unwrap();
         rt.frame(0.016);
         close(&rt, 0, 0.5);
@@ -944,9 +1212,17 @@ mod tests {
     #[test]
     fn every_state_is_named_and_fits() {
         type Setup = fn(&mut State);
-        let states: [(&str, Setup); 8] = [
+        let states: [(&str, Setup); 13] = [
             ("knobs", |_| {}),
             ("mixed", mixed),
+            ("mapped", |s| map(s, true)),
+            ("mapped switch", |s| {
+                mixed(s);
+                map(s, true);
+            }),
+            ("segments", |s| stepped(s, 7)),
+            ("ticks", |s| stepped(s, 8)),
+            ("long list", |s| stepped(s, 40)),
             ("stopped", |s| {
                 mixed(s);
                 s.session.running = false;
@@ -961,14 +1237,14 @@ mod tests {
         ];
         let mut issues = vec![];
         for (name, scene) in states {
-            for z in [0.85, 1., 2.] {
+            for z in [crate::graph::MIN_KNOB_ZOOM, 1., 2.] {
                 let rt = driver(move |s| {
                     scene(s);
                     s.dialog = Dialog::None;
                     s.editor.camera.zoom = z;
                 });
                 issues.extend(
-                    rt.a11y_audit()
+                    crate::ui::heard::audit(&rt)
                         .iter()
                         .map(|issue| format!("{name}/{z}: {issue:?}")),
                 );
@@ -980,7 +1256,7 @@ mod tests {
                     .expect("grid")
                     .rect;
                 assert!(
-                    (w - 210. * z).abs() < 0.6 && (h - 164. * z).abs() < 0.6,
+                    (w - 308. * z).abs() < 0.6 && (h - 284. * z).abs() < 0.6,
                     "{name}/{z}: {w} by {h}"
                 );
                 let inside = format!("{root}/");
@@ -993,5 +1269,38 @@ mod tests {
             }
         }
         assert!(issues.is_empty(), "{}", issues.join("\n"));
+    }
+
+    #[test]
+    fn a_mapping_that_cannot_be_read_leaves_no_mark() {
+        // The list of mappings shows these as problems. They turn nothing.
+        for (enabled, protocol, works) in [
+            (serde_json::json!(true), "midi1", true),
+            (serde_json::json!(false), "midi1", false),
+            (serde_json::json!(null), "midi1", false),
+            (serde_json::json!("yes"), "midi1", false),
+            (serde_json::json!(true), "midi2", false),
+        ] {
+            let case = format!("{enabled}, {protocol}");
+            let rt = driver(move |s| {
+                map(s, true);
+                let field = "midi_control_bindings";
+                let mut records = s.editor.graph.metadata(field).unwrap().clone();
+                records[0]["enabled"] = enabled.clone();
+                records[0]["source"]["protocol"] = protocol.into();
+                s.editor.graph.set_metadata(field, Some(records));
+            });
+            let id = rt.state.pages.node.clone();
+            assert_eq!(mapped(&rt.state, &id, 0), works, "{case}");
+        }
+        // Left out, it is on, as in the engine.
+        let rt = driver(|s| {
+            map(s, true);
+            let field = "midi_control_bindings";
+            let mut records = s.editor.graph.metadata(field).unwrap().clone();
+            records[0].as_object_mut().unwrap().remove("enabled");
+            s.editor.graph.set_metadata(field, Some(records));
+        });
+        assert!(mapped(&rt.state, &rt.state.pages.node, 0));
     }
 }

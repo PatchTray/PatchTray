@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::Result as ComResult,
+    core::{Result as ComResult, BSTR},
     Win32::{
         Foundation::RECT,
         System::{
@@ -23,16 +23,24 @@ use windows::{
             Threading::GetCurrentThreadId,
         },
         UI::Accessibility::{
-            CUIAutomation8, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
-            IUIAutomationElement, IUIAutomationRangeValuePattern, IUIAutomationValuePattern,
-            IUIAutomationWindowPattern, TreeScope_Descendants, UIA_AutomationIdPropertyId,
-            UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-            UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
-            UIA_FrameworkIdPropertyId, UIA_HyperlinkControlTypeId, UIA_IsEnabledPropertyId,
-            UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
-            UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId, UIA_SliderControlTypeId,
-            UIA_TabItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
-            UIA_WindowPatternId, UIA_CONTROLTYPE_ID,
+            CUIAutomation8, ExpandCollapseState_Collapsed, HeadingLevel_None, IUIAutomation2,
+            IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
+            IUIAutomationRangeValuePattern, IUIAutomationValuePattern, IUIAutomationWindowPattern,
+            ToggleState_On, TreeScope_Descendants, UIA_AcceleratorKeyPropertyId,
+            UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+            UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+            UIA_EditControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+            UIA_FrameworkIdPropertyId, UIA_FullDescriptionPropertyId,
+            UIA_HasKeyboardFocusPropertyId, UIA_HeadingLevelPropertyId, UIA_HelpTextPropertyId,
+            UIA_HyperlinkControlTypeId, UIA_IsEnabledPropertyId,
+            UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsKeyboardFocusablePropertyId,
+            UIA_IsOffscreenPropertyId, UIA_IsTogglePatternAvailablePropertyId,
+            UIA_IsValuePatternAvailablePropertyId, UIA_MenuControlTypeId,
+            UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_RadioButtonControlTypeId,
+            UIA_RangeValuePatternId, UIA_SliderControlTypeId, UIA_TabItemControlTypeId,
+            UIA_TextControlTypeId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+            UIA_ValueValuePropertyId, UIA_WindowControlTypeId, UIA_WindowPatternId,
+            UIA_CONTROLTYPE_ID, UIA_PROPERTY_ID,
         },
     },
 };
@@ -49,12 +57,13 @@ const RETRY: Duration = Duration::from_millis(50);
 const RUNE: &str = "Rune";
 
 /// Controls people operate, each of which needs a name.
-const CONTROLS: [UIA_CONTROLTYPE_ID; 8] = [
+const CONTROLS: [UIA_CONTROLTYPE_ID; 9] = [
     UIA_ButtonControlTypeId,
     UIA_CheckBoxControlTypeId,
     UIA_ComboBoxControlTypeId,
     UIA_EditControlTypeId,
     UIA_HyperlinkControlTypeId,
+    UIA_MenuItemControlTypeId,
     UIA_RadioButtonControlTypeId,
     UIA_SliderControlTypeId,
     UIA_TabItemControlTypeId,
@@ -62,7 +71,7 @@ const CONTROLS: [UIA_CONTROLTYPE_ID; 8] = [
 /// Buttons the main window shows at every size. A dialog has to hide them.
 const BUTTONS: [(&str, &str); 3] = [
     ("save", "Save preset"),
-    ("settings", "Preferences"),
+    ("settings", "Settings"),
     ("close", "Close window"),
 ];
 const GAIN: &str = "master-level";
@@ -250,14 +259,25 @@ fn connect() -> ComResult<(
         let nodes = automation.ControlViewCondition()?;
         let fields = automation.CreateCacheRequest()?;
         for property in [
+            UIA_AcceleratorKeyPropertyId,
             UIA_AutomationIdPropertyId,
             UIA_BoundingRectanglePropertyId,
             UIA_ControlTypePropertyId,
+            UIA_ExpandCollapseExpandCollapseStatePropertyId,
             UIA_FrameworkIdPropertyId,
+            UIA_FullDescriptionPropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_HeadingLevelPropertyId,
+            UIA_HelpTextPropertyId,
             UIA_IsEnabledPropertyId,
+            UIA_IsExpandCollapsePatternAvailablePropertyId,
             UIA_IsKeyboardFocusablePropertyId,
             UIA_IsOffscreenPropertyId,
+            UIA_IsTogglePatternAvailablePropertyId,
+            UIA_IsValuePatternAvailablePropertyId,
             UIA_NamePropertyId,
+            UIA_ToggleToggleStatePropertyId,
+            UIA_ValueValuePropertyId,
         ] {
             fields.AddProperty(property)?;
         }
@@ -279,11 +299,26 @@ pub(super) struct Node {
     /// The key of the Rune element.
     id: String,
     name: String,
+    /// `None` for an element without a value, such as a plain text.
+    value: Option<String>,
+    /// The placeholder of an empty field.
+    help: String,
+    /// What `El::help` and `El::description` add to a name.
+    description: String,
     kind: UIA_CONTROLTYPE_ID,
+    /// From 1. There is no control type for a heading: it is a text with a level.
+    heading: Option<i32>,
     enabled: bool,
     focusable: bool,
+    focused: bool,
     offscreen: bool,
     area: RECT,
+    /// The shortcut of a menu item.
+    shortcut: String,
+    /// Whether it is on, for what is on or off.
+    on: Option<bool>,
+    /// Whether what it opens is open, for what opens something.
+    open: Option<bool>,
     /// For sliders.
     range: Option<Range>,
     /// For dialogs.
@@ -319,18 +354,68 @@ impl Node {
             } else {
                 None
             };
+            let read = |property: UIA_PROPERTY_ID| element.GetCachedPropertyValue(property);
+            let words = |property| {
+                read(property).map(|v| BSTR::try_from(&v).unwrap_or_default().to_string())
+            };
+            let valued = bool::try_from(&read(UIA_IsValuePatternAvailablePropertyId)?)?;
+            let state = |available, property| -> ComResult<Option<i32>> {
+                if !bool::try_from(&read(available)?)? {
+                    return Ok(None);
+                }
+                i32::try_from(&read(property)?).map(Some)
+            };
+            let level = i32::try_from(&read(UIA_HeadingLevelPropertyId)?)? - HeadingLevel_None.0;
             Ok(Self {
                 id: element.CachedAutomationId()?.to_string(),
                 name: element.CachedName()?.to_string(),
+                value: valued
+                    .then(|| words(UIA_ValueValuePropertyId))
+                    .transpose()?,
+                help: words(UIA_HelpTextPropertyId)?,
+                description: words(UIA_FullDescriptionPropertyId)?,
                 kind,
+                heading: (level > 0).then_some(level),
                 enabled: element.CachedIsEnabled()?.as_bool(),
                 focusable: element.CachedIsKeyboardFocusable()?.as_bool(),
+                focused: element.CachedHasKeyboardFocus()?.as_bool(),
                 offscreen: element.CachedIsOffscreen()?.as_bool(),
                 area: element.CachedBoundingRectangle()?,
+                shortcut: words(UIA_AcceleratorKeyPropertyId)?,
+                on: state(
+                    UIA_IsTogglePatternAvailablePropertyId,
+                    UIA_ToggleToggleStatePropertyId,
+                )?
+                .map(|state| state == ToggleState_On.0),
+                open: state(
+                    UIA_IsExpandCollapsePatternAvailablePropertyId,
+                    UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                )?
+                .map(|state| state != ExpandCollapseState_Collapsed.0),
                 range,
                 modal,
             })
         }
+    }
+}
+
+impl Node {
+    /// All that a screen reader can ask it, for the report.
+    fn facts(&self) -> Value {
+        json!({
+            "id": self.id,
+            "type": self.kind.0,
+            "name": self.name,
+            "value": self.value,
+            "help": self.help,
+            "description": self.description,
+            "heading": self.heading,
+            "shortcut": self.shortcut,
+            "on": self.on,
+            "open": self.open,
+            "enabled": self.enabled,
+            "focused": self.focused,
+        })
     }
 }
 
@@ -373,6 +458,56 @@ pub(super) fn editor(nodes: &[Node]) -> Result<Value, String> {
         .ok_or("the card has no Threshold control")?;
     let range = slider(nodes, &knob.id, "Threshold", 0.34, (0., 1.))?;
     facts["threshold"] = json!([range.value, range.text]);
+    slider(nodes, "fader-in", "Input fader", 0., (-60., 12.))?;
+    // It is drawn as `[ folders ]`.
+    control(nodes, "folders", UIA_ButtonControlTypeId, "Folders")?;
+    let search = control(
+        nodes,
+        "field-plugins",
+        UIA_EditControlTypeId,
+        "Find a plug-in",
+    )?;
+    if search.value.as_deref() != Some("") || search.help.is_empty() {
+        return Err(format!("the empty search field is {}", search.facts()));
+    }
+    // The head of the section is the control that opens and closes it, and has
+    // the title for its name. A heading beside it would be read twice.
+    let title = control(
+        nodes,
+        "toggle-library",
+        UIA_ButtonControlTypeId,
+        "VST3 plug-ins",
+    )?;
+    if title.open != Some(true) {
+        return Err(format!("the open section is {}", title.facts()));
+    }
+    let ids = [
+        "run",
+        "library",
+        "folders",
+        "field-plugins",
+        "fader-in",
+        "meter-in",
+        "sidebar-Library",
+        "plugin-list",
+        "status-message",
+        "engine-state",
+    ];
+    facts["heard"] = heard(nodes, &ids, &[title]);
+    Ok(facts)
+}
+
+/// The `midi` scene, whose panel has titles and states and nothing in its lists.
+pub(super) fn midi_panel(nodes: &[Node]) -> Result<Value, String> {
+    let mut facts = main_window(nodes, 0.)?;
+    // `mappings ————`, `[ empty ]`, `[ no device ]` and `0 / 128`.
+    let texts = [
+        text(nodes, "Mappings", true)?,
+        text(nodes, "Empty", false)?,
+        text(nodes, "MIDI: No device", false)?,
+        text(nodes, "0 of 128 mappings", false)?,
+    ];
+    facts["heard"] = heard(nodes, &["midi-learn", "midi-panic"], &texts);
     Ok(facts)
 }
 
@@ -402,7 +537,7 @@ pub(super) fn devices_dialog(nodes: &[Node]) -> Result<Value, String> {
         nodes,
         "dialog-Devices",
         UIA_WindowControlTypeId,
-        "audio devices",
+        "Audio devices",
     )?;
     if dialog.modal != Some(true) {
         return Err("the dialog is not modal".into());
@@ -423,13 +558,145 @@ pub(super) fn devices_dialog(nodes: &[Node]) -> Result<Value, String> {
             return Err(format!("{id} can still be reached behind the dialog"));
         }
     }
+    // The frame of the settings has its own heading, and the page has one.
+    text(nodes, "Settings", true)?;
+    let title = text(nodes, "Audio device", true)?;
+    control(nodes, "rescan", UIA_ButtonControlTypeId, "Rescan")?;
+    // It can be below what a small window shows of the dialog.
+    let reconnect = "Reconnect these devices automatically";
+    let toggle = nodes.iter().find(|node| node.id == "reconnect");
+    if !toggle.is_some_and(|it| it.kind == UIA_CheckBoxControlTypeId && it.name == reconnect) {
+        return Err(format!("the toggle is {:?}", toggle.map(Node::facts)));
+    }
     let mut facts = described(nodes)?;
     facts["modal"] = json!(dialog.name);
+    let ids = [
+        "dialog-Devices",
+        "rescan",
+        "mode-0",
+        "reconnect",
+        "dialog-message",
+    ];
+    facts["heard"] = heard(nodes, &ids, &[title]);
     Ok(facts)
 }
 
-/// Every control says what it is, and every slider also where it stands.
+/// The `editor` scene with the minimap shown and the menu of its board open.
+pub(super) fn board_menu(nodes: &[Node]) -> Result<Value, String> {
+    let menu = shown(nodes, "menu", UIA_MenuControlTypeId, "Canvas controls")?.area;
+    let (item, check) = (UIA_MenuItemControlTypeId, UIA_CheckBoxControlTypeId);
+    // The name, the shortcut, whether it is available, on and open.
+    let lines = [
+        (
+            "menu-insert",
+            item,
+            "Find a plug-in…",
+            "Ctrl+F",
+            true,
+            None,
+            None,
+        ),
+        (
+            "menu-more-2",
+            item,
+            "Add plug-in",
+            "",
+            true,
+            None,
+            Some(false),
+        ),
+        (
+            "menu-paste",
+            item,
+            "Paste plug-ins",
+            "Ctrl+V",
+            false,
+            None,
+            None,
+        ),
+        (
+            "menu-minimap",
+            check,
+            "Minimap",
+            "Ctrl+M",
+            true,
+            Some(true),
+            None,
+        ),
+        (
+            "menu-clear",
+            item,
+            "Clear patch",
+            "Ctrl+Shift+N",
+            true,
+            None,
+            None,
+        ),
+    ];
+    for (id, kind, name, shortcut, enabled, on, open) in lines {
+        let node = nodes.iter().find(|node| node.id == id);
+        let node = node.ok_or_else(|| format!("{id} is not in the menu"))?;
+        let same = node.kind == kind
+            && node.name == name
+            && node.shortcut == shortcut
+            && (node.enabled, node.on, node.open) == (enabled, on, open);
+        if !same || !node.focusable || node.offscreen {
+            return Err(format!("{id} is {}", node.facts()));
+        }
+        let area = node.area;
+        let inside = area.left >= menu.left && area.right <= menu.right;
+        if !inside || area.top < menu.top || area.bottom > menu.bottom {
+            return Err(format!("{id} is outside the menu"));
+        }
+    }
+    if let Some((id, _)) = BUTTONS
+        .iter()
+        .find(|(id, _)| nodes.iter().any(|n| n.id == *id))
+    {
+        return Err(format!("{id} can still be reached behind the menu"));
+    }
+    // The window is never the active one here, and then Rune names no focus.
+    let stray = |node: &&Node| node.focused && node.id != "menu-insert";
+    if let Some(node) = nodes.iter().find(stray) {
+        return Err(format!("the focus is on {:?}", node.id));
+    }
+    let mut facts = described(nodes)?;
+    let mut ids = vec!["menu"];
+    ids.extend(lines.iter().map(|line| line.0));
+    facts["heard"] = heard(nodes, &ids, &[]);
+    Ok(facts)
+}
+
+/// What UI Automation says about these elements.
+fn heard(nodes: &[Node], ids: &[&str], texts: &[&Node]) -> Value {
+    let named = nodes.iter().filter(|node| ids.contains(&node.id.as_str()));
+    named
+        .chain(texts.iter().copied())
+        .map(Node::facts)
+        .collect()
+}
+
+/// A plain text with this name. A heading is one as well, with a level.
+fn text<'a>(nodes: &'a [Node], name: &str, heading: bool) -> Result<&'a Node, String> {
+    let mut texts = nodes.iter().filter(|it| it.kind == UIA_TextControlTypeId);
+    texts
+        .find(|it| it.name == name && it.heading.is_some() == heading)
+        .ok_or_else(|| format!("no text is {name:?}, a heading {heading}"))
+}
+
+/// Every control says what it is, and every slider also where it stands. Nothing has the brackets,
+/// slashes and dashes that are only drawn.
 fn described(nodes: &[Node]) -> Result<Value, String> {
+    for node in nodes {
+        for words in std::iter::once(&node.name).chain(&node.value) {
+            if ["[ ", " ]", "——", "//"]
+                .iter()
+                .any(|sign| words.contains(sign))
+            {
+                return Err(format!("{:?} is heard as {words:?}", node.id));
+            }
+        }
+    }
     let (mut controls, mut sliders) = (0, 0);
     for node in nodes.iter().filter(|node| CONTROLS.contains(&node.kind)) {
         if node.name.trim().is_empty() {
@@ -526,9 +793,14 @@ mod tests {
         Node {
             id: id.into(),
             name: name.into(),
+            value: None,
+            help: String::new(),
+            description: String::new(),
             kind,
+            heading: None,
             enabled: true,
             focusable: true,
+            focused: false,
             offscreen: false,
             area: RECT {
                 left: 10,
@@ -536,6 +808,9 @@ mod tests {
                 right: 40,
                 bottom: 40,
             },
+            shortcut: String::new(),
+            on: None,
+            open: None,
             range: None,
             modal: None,
         }
@@ -562,6 +837,33 @@ mod tests {
             .collect();
         nodes.push(at(GAIN, "Master output gain", (0., -60., 12.), "+0.0 dB"));
         nodes.push(at("knob-a-0-0", "Threshold", (0.34, 0., 1.), "−18 dB"));
+        nodes.push(at("fader-in", "Input fader", (0., -60., 12.), "+0.0 dB"));
+        nodes.push(node("folders", UIA_ButtonControlTypeId, "Folders"));
+        nodes.push(Node {
+            value: Some(String::new()),
+            help: "search...".into(),
+            ..node("field-plugins", UIA_EditControlTypeId, "Find a plug-in")
+        });
+        nodes.push(Node {
+            open: Some(true),
+            ..node("toggle-library", UIA_ButtonControlTypeId, "VST3 plug-ins")
+        });
+        nodes
+    }
+
+    fn words(name: &str, heading: Option<i32>) -> Node {
+        Node {
+            focusable: false,
+            heading,
+            ..node("", UIA_TextControlTypeId, name)
+        }
+    }
+
+    fn midi() -> Vec<Node> {
+        let mut nodes = window();
+        nodes.push(words("Mappings", Some(2)));
+        let texts = ["Empty", "MIDI: No device", "0 of 128 mappings"];
+        nodes.extend(texts.map(|name| words(name, None)));
         nodes
     }
 
@@ -570,9 +872,20 @@ mod tests {
             Node {
                 focusable: false,
                 modal: Some(true),
-                ..node("dialog-Devices", UIA_WindowControlTypeId, "audio devices")
+                ..node("dialog-Devices", UIA_WindowControlTypeId, "Audio devices")
             },
+            words("Settings", Some(1)),
+            words("Audio device", Some(2)),
+            node("rescan", UIA_ButtonControlTypeId, "Rescan"),
             node("dismiss", UIA_ButtonControlTypeId, "Close dialog"),
+            Node {
+                offscreen: true,
+                ..node(
+                    "reconnect",
+                    UIA_CheckBoxControlTypeId,
+                    "Reconnect these devices automatically",
+                )
+            },
         ]
     }
 
@@ -581,7 +894,7 @@ mod tests {
         assert!(editor(&window()).is_ok());
         assert!(editor(&[]).is_err());
         assert!(main_window(&window(), -6.).is_err(), "an old value");
-        let breaks: [fn(&mut Vec<Node>); 7] = [
+        let breaks: [fn(&mut Vec<Node>); 12] = [
             |nodes| nodes[0].name.clear(),
             |nodes| nodes[0].focusable = false,
             |nodes| nodes[1].offscreen = true,
@@ -589,6 +902,11 @@ mod tests {
             |nodes| nodes[3].kind = UIA_ButtonControlTypeId,
             |nodes| nodes[4].range.as_mut().unwrap().max = 2.,
             |nodes| nodes.push(node("other", UIA_ButtonControlTypeId, " ")),
+            |nodes| nodes[6].name = "folders".into(),
+            |nodes| nodes[7].help.clear(),
+            |nodes| nodes[8].open = None,
+            |nodes| nodes.push(words("[ idle ]", None)),
+            |nodes| nodes.push(words("system // error", None)),
         ];
         for (index, change) in breaks.iter().enumerate() {
             let mut nodes = window();
@@ -598,14 +916,85 @@ mod tests {
     }
 
     #[test]
+    fn titles_and_states_are_heard_without_their_signs() {
+        assert!(midi_panel(&midi()).is_ok());
+        for index in window().len()..midi().len() {
+            let mut nodes = midi();
+            let name = nodes[index].name.to_lowercase();
+            nodes[index].name = format!("[ {name} ]");
+            assert!(midi_panel(&nodes).is_err(), "{name}");
+            if name != midi()[index].name {
+                nodes[index].name = name.clone();
+                assert!(midi_panel(&nodes).is_err(), "{name} in lowercase");
+            }
+        }
+        let mut plain = midi();
+        plain[window().len()].heading = None;
+        assert!(midi_panel(&plain).is_err(), "a title without a level");
+    }
+
+    #[test]
     fn a_dialog_is_modal_and_hides_the_window_behind_it() {
         assert!(devices_dialog(&dialog()).is_ok());
         let mut open = dialog();
         open[0].modal = Some(false);
         assert!(devices_dialog(&open).is_err());
+        let lowercase = [
+            (1, "settings"),
+            (2, "audio device"),
+            (3, "rescan"),
+            (5, "reconnect"),
+        ];
+        for (index, name) in lowercase {
+            let mut nodes = dialog();
+            nodes[index].name = name.into();
+            assert!(devices_dialog(&nodes).is_err(), "{name}");
+        }
         let mut behind = window();
         behind.extend(dialog());
         assert!(devices_dialog(&behind).is_err());
         assert!(editor(&behind).is_err());
+    }
+
+    fn board() -> Vec<Node> {
+        let line = |id: &str, kind, name: &str, shortcut: &str| Node {
+            shortcut: shortcut.into(),
+            ..node(id, kind, name)
+        };
+        let (item, check) = (UIA_MenuItemControlTypeId, UIA_CheckBoxControlTypeId);
+        let mut nodes = vec![
+            node("menu", UIA_MenuControlTypeId, "Canvas controls"),
+            line("menu-insert", item, "Find a plug-in…", "Ctrl+F"),
+            line("menu-more-2", item, "Add plug-in", ""),
+            line("menu-paste", item, "Paste plug-ins", "Ctrl+V"),
+            line("menu-minimap", check, "Minimap", "Ctrl+M"),
+            line("menu-clear", item, "Clear patch", "Ctrl+Shift+N"),
+        ];
+        nodes[2].open = Some(false);
+        nodes[3].enabled = false;
+        nodes[4].on = Some(true);
+        nodes
+    }
+
+    #[test]
+    fn a_menu_needs_its_items_and_their_states() {
+        assert!(board_menu(&board()).is_ok());
+        assert!(board_menu(&window()).is_err());
+        let breaks: [fn(&mut Vec<Node>); 9] = [
+            |nodes| nodes[0].kind = UIA_WindowControlTypeId,
+            |nodes| nodes[5].focused = true,
+            |nodes| nodes[2].open = None,
+            |nodes| nodes[3].enabled = true,
+            |nodes| nodes[4].on = Some(false),
+            |nodes| nodes[5].shortcut.clear(),
+            |nodes| nodes[5].name = "clear patch".into(),
+            |nodes| nodes[5].area.bottom = 60,
+            |nodes| nodes.extend(window()),
+        ];
+        for (index, change) in breaks.iter().enumerate() {
+            let mut nodes = board();
+            change(&mut nodes);
+            assert!(board_menu(&nodes).is_err(), "change {index}");
+        }
     }
 }

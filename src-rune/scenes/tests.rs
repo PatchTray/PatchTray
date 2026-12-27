@@ -23,7 +23,7 @@ fn driver(scene: fn(&mut State), w: f32, h: f32) -> Runtime<State> {
         scene(&mut s);
         s
     })
-    .on_key_capture(|s, e, tx| s.recording.is_some() && crate::ui::shortcuts::record(s, e, tx));
+    .on_key_capture(State::key_first);
     let mut rt = app.headless_runtime((w, h), Env::new(true, 1.));
     rt.frame(0.);
     rt
@@ -264,9 +264,13 @@ fn adding_live_controls_preserves_tightly_packed_presets() {
         s.editor.graph.nodes[0].y = y - 190.;
         s.editor.camera.zoom = 1.;
     });
+    let before = rt.state.editor.graph.clone();
     rt.frame(0.016);
     assert!(rt.find(&format!("node-{id}")).is_some());
-    assert!(rt.find(&format!("knobs-{id}")).is_none());
+    // They are on the card, and move neither it nor what it lies on. Only
+    // opening the file makes room.
+    assert!(rt.find(&format!("knobs-{id}")).is_some());
+    assert_eq!(rt.state.editor.graph, before);
 }
 
 #[test]
@@ -315,6 +319,8 @@ fn master_gain_owns_its_arrows_and_respects_limits() {
     assert_eq!(rt.state.session.output_gain, 1.);
     for _ in 0..15 {
         stroke(&mut rt, Key::Up, false);
+        // A level rises by 3 dB in a tenth of a second at most.
+        rt.frame(0.1);
     }
     assert_eq!(rt.state.session.output_gain, 12.);
     stroke(&mut rt, Key::Down, false);
@@ -385,7 +391,7 @@ fn focused(rt: &Runtime<State>) -> Option<String> {
         .and_then(|e| e.key)
 }
 fn focus(rt: &mut Runtime<State>, key: &str) {
-    rt.update(|_, tx| tx.focus(key, true));
+    rt.update(|s, tx| s.steady.tab_to(tx, key, true));
     rt.frame(0.016);
     assert_eq!(focused(rt).as_deref(), Some(key));
 }
@@ -415,7 +421,11 @@ fn a_board_edit_targets_the_focused_node_or_wire() {
     let a = rt.state.editor.graph.nodes[0].id.clone();
     let b = rt.state.editor.graph.nodes[1].id.clone();
     press(&mut rt, &format!("node-{a}"));
-    focus(&mut rt, &format!("node-{b}"));
+    // The inspector now covers the second card. What stands for that brings it in.
+    rt.update(|s, tx| s.steady.tab_to(tx, format!("away-{b}"), true));
+    rt.frame(0.016);
+    rt.frame(0.016);
+    assert_eq!(focused(&rt), Some(format!("node-{b}")));
     assert_eq!(rt.state.editor.current().unwrap().id, a);
     let (left, right) = (
         rt.state.editor.graph.nodes[0].x,
@@ -483,6 +493,7 @@ fn rescan_retains_focus_and_arrow_navigation_does_not_choose_a_driver() {
     rt.frame(0.016);
     assert_eq!(focused(&rt).as_deref(), Some("rescan"));
     let backend = rt.state.picker.backend;
+    press(&mut rt, "setup-details");
     focus(&mut rt, "mode-0");
     stroke(&mut rt, Key::Right, false);
     assert_eq!(focused(&rt).as_deref(), Some("mode-1"));
@@ -569,6 +580,8 @@ fn matching_devices_is_a_single_undoable_change_and_cancel_preserves_the_patch()
     assert_eq!(rt.state.dialog, Dialog::MatchChannels);
     let original = rt.state.editor.graph.clone();
     assert!(rt.state.settings.audio_device.is_none());
+    // A question takes no click before it can have been read.
+    rt.frame(0.6);
     press(&mut rt, "channels-cancel");
     assert_eq!(rt.state.dialog, Dialog::Devices);
     assert!(rt.state.settings.audio_device.is_none());
@@ -576,6 +589,7 @@ fn matching_devices_is_a_single_undoable_change_and_cancel_preserves_the_patch()
     assert!(!rt.state.editor.dirty);
     press(&mut rt, "choose");
     assert_eq!(rt.state.dialog, Dialog::MatchChannels);
+    rt.frame(0.6);
     press(&mut rt, "channels-apply");
     assert_eq!(rt.state.dialog, Dialog::None);
     assert!(!rt.state.running());
@@ -597,8 +611,11 @@ fn matching_devices_is_a_single_undoable_change_and_cancel_preserves_the_patch()
 fn backing_out_of_monitoring_never_commits_a_remap() {
     let mut rt = driver(channels, 860., 560.);
     let original = rt.state.editor.graph.clone();
+    // A question takes no click before it can have been read.
+    rt.frame(0.6);
     press(&mut rt, "channels-cancel");
     press(&mut rt, "choose-start");
+    rt.frame(0.6);
     press(&mut rt, "channels-apply");
     assert_eq!(rt.state.dialog, Dialog::Start);
     assert_eq!(rt.state.editor.graph, original);
@@ -668,7 +685,8 @@ fn library_drag_to_the_canvas_uses_local_coordinates_and_never_rewires_audio() {
     let camera = rt.state.editor.resolved();
     let (mid_x, mid_y) = rt.find("board").unwrap();
     let (width, height) = rt.state.editor.viewport.get();
-    let point = (mid_x - 100., mid_y - 321.);
+    // Clear of the other cards, which are as high as this one will be.
+    let point = (mid_x - 100., mid_y - 440.);
     drag_item(&mut rt, "plugin-2", point);
     let g = &rt.state.editor.graph;
     assert_eq!(g.connections, before.connections);
@@ -679,7 +697,7 @@ fn library_drag_to_the_canvas_uses_local_coordinates_and_never_rewires_audio() {
         new.y + crate::graph::NODE_HEIGHT / 2.,
     );
     assert!((x - (width / 2. - 100.)).abs() < 2.0, "x={x}");
-    assert!((y - (height / 2. - 321.)).abs() < 2.0, "y={y}");
+    assert!((y - (height / 2. - 440.)).abs() < 2.0, "y={y}");
     assert!(!rt.state.editor.routed(&new.id));
 }
 

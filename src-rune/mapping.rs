@@ -31,8 +31,7 @@
 //! // Every engine event, on the UI thread.
 //! match learn.event(kind, message) {
 //!     Reaction::Send(command) => send(&mut learn, command),
-//!     Reaction::Ended => show_mapping_list(), // cancelled or timed out
-//!     Reaction::Changed => redraw(),
+//!     Reaction::Changed => redraw(), // also when it timed out: `Phase::Failed`
 //!     Reaction::Ignored => {}
 //! }
 //! monitor.event(kind, message, Instant::now());
@@ -887,6 +886,11 @@ impl Change {
         self.focus.as_deref()
     }
 
+    /// Whether it maps a control that was learned.
+    pub fn is_learned(&self) -> bool {
+        self.learned.is_some()
+    }
+
     /// Writes the new list to the graph. Fails, changing nothing, if the
     /// mappings are no longer the ones the change was prepared for.
     pub fn apply(&self, graph: &mut Graph) -> Result<(), String> {
@@ -1195,9 +1199,6 @@ pub enum Reaction {
     Ignored,
     /// Redraw the session.
     Changed,
-    /// The session was cancelled or timed out and nothing was changed. Return
-    /// to the mapping list.
-    Ended,
     Send(Command),
 }
 
@@ -1246,6 +1247,12 @@ pub struct View {
     pub retargeting: bool,
     /// Id of the plug-in whose controls the target picker lists.
     pub node: Option<String>,
+    /// What is open was opened from the lists in the settings, and leads back
+    /// to them.
+    pub listed: bool,
+    /// The control in the settings that started learning. It gets the keyboard
+    /// when they are open again.
+    pub from: Option<&'static str>,
 }
 
 /// The learn session. One instance lives as long as the engine does.
@@ -1262,6 +1269,8 @@ pub struct Learn {
     candidate: Option<Candidate>,
     error: Option<String>,
     announcement: String,
+    /// It listened, and then ended by itself.
+    interrupted: bool,
     /// The engine ran out of device slots, so the user has to pick devices.
     choosing_sources: bool,
     sources: Option<Vec<String>>,
@@ -1309,9 +1318,15 @@ impl Learn {
             Phase::Idle => String::new(),
             Phase::ChoosingTarget => "Choose a parameter, bypass or mute to control.".into(),
             Phase::Listening => format!("Move a MIDI control to use for {}.", self.label),
+            Phase::Confirming if self.error.is_some() => {
+                format!("Could not use this control for {}.", self.label)
+            }
             Phase::Confirming => format!("Use this control for {}?", self.label),
             Phase::Failed if self.choosing_sources => {
                 "Too many MIDI devices are connected. Choose which ones to listen to.".into()
+            }
+            Phase::Failed if self.interrupted => {
+                format!("Stopped listening for a control for {}.", self.label)
             }
             Phase::Failed => format!("Could not listen for a control for {}.", self.label),
         }
@@ -1438,6 +1453,21 @@ impl Learn {
         self.error = Some(error);
     }
 
+    /// Stops listening for a reason that is not the user's. The session stays,
+    /// with the reason as its [`Learn::error`], so that they can read it and
+    /// retry.
+    #[must_use]
+    pub fn interrupt(&mut self, reason: &str) -> Option<Command> {
+        if !matches!(self.phase, Phase::Listening | Phase::Confirming) {
+            return None;
+        }
+        let token = self.token.take();
+        self.interrupted = true;
+        self.fail(reason.into(), false);
+        self.announcement = reason.into();
+        token.map(|token| Command::Cancel { token })
+    }
+
     /// Reports that a command could not be sent.
     pub fn command_failed(&mut self, command: &Command, error: &str) {
         match command {
@@ -1508,15 +1538,15 @@ impl Learn {
                 self.candidate = None;
                 Reaction::Changed
             }
+            // Nobody asked for either. The engine session is over, so there is
+            // nothing to cancel.
             "cancelled" | "expired" => {
-                let announcement = if event.state == "expired" {
+                let _ = self.interrupt(if event.state == "expired" {
                     "MIDI learn timed out. Nothing was changed."
                 } else {
-                    "MIDI learn cancelled."
-                };
-                // The engine session is over, so there is nothing to cancel.
-                let _ = self.finish(announcement);
-                Reaction::Ended
+                    "The audio engine stopped listening. Nothing was changed."
+                });
+                Reaction::Changed
             }
             "error" => {
                 self.token = None;
@@ -1678,7 +1708,7 @@ impl Learn {
     /// nothing for changes that were not learned.
     pub fn apply_failed(&mut self, change: &Change, error: &str) {
         if self.owns(change) {
-            self.error = Some(format!("The mapping could not be applied: {error}"));
+            self.error = Some(error.into());
         }
     }
 
@@ -1940,9 +1970,11 @@ impl Pickup {
         } else {
             "up"
         };
-        format!("Waiting for pickup. Turn the control {direction} toward {target}.")
+        format!("{PICKUP}{direction} toward {target}.")
     }
 }
+/// How a [`Row::pickup_hint`] starts.
+const PICKUP: &str = "Waiting for pickup. Turn the control ";
 
 /// Applies a bypass or mute that was switched by a MIDI control to the graph,
 /// so the UI matches the engine. Returns whether anything changed.
@@ -2035,6 +2067,14 @@ impl Row {
         }
     }
 
+    /// The [`Row::pickup_hint`] in as few words as a row has room for, for
+    /// example "turn down to -6 dB".
+    pub fn pickup_in_short(&self) -> Option<String> {
+        let way = self.pickup_hint.as_deref()?.strip_prefix(PICKUP)?;
+        let way = way.strip_suffix('.').unwrap_or(way);
+        Some(format!("turn {}", way.replacen(" toward ", " to ", 1)))
+    }
+
     /// The whole row as one sentence for assistive technology.
     pub fn accessible_label(&self) -> String {
         let mut label = self.title();
@@ -2110,10 +2150,7 @@ pub fn rows(
         if let Some(problem) = device.and_then(SourceState::problem) {
             push_problem(&mut problems, problem);
         }
-        let is_offline = !inputs
-            .iter()
-            .any(|input| input.available && input.identifier == binding.device_identifier)
-            || device.is_some_and(SourceState::is_offline);
+        let is_offline = is_offline(&binding.device_identifier, inputs, monitor);
         let status = if !problems.is_empty() {
             Status::Problem
         } else if is_offline {
@@ -2157,6 +2194,39 @@ pub fn rows(
         }
     };
     records(graph).iter().enumerate().map(row).collect()
+}
+
+/// Whether a MIDI device is not there, so that its mappings wait for it.
+fn is_offline(identifier: &str, inputs: &[MidiInputDescriptor], monitor: &Monitor) -> bool {
+    let mut inputs = inputs.iter();
+    let device = monitor.devices.get(identifier);
+    !inputs.any(|input| input.available && input.identifier == identifier)
+        || device.is_some_and(SourceState::is_offline)
+}
+
+/// Whether nothing turns this parameter now, although it is mapped: no device of
+/// its mappings is there. It reads the records as they are, for a card asks with
+/// every frame.
+pub fn is_waiting(
+    graph: &Graph,
+    inputs: &[MidiInputDescriptor],
+    monitor: &Monitor,
+    node: &str,
+    param: u32,
+) -> bool {
+    let its_own = |record: &&Value| {
+        let target = &record["target"];
+        record.get("enabled").is_none_or(|on| *on == true)
+            && target["type"] == "node_param"
+            && target["node_id"] == node
+            && target["param_id"] == param
+    };
+    let mut own = records(graph).iter().filter(its_own).peekable();
+    own.peek().is_some()
+        && own.all(|record| {
+            let device = record["source"]["device_identifier"].as_str();
+            is_offline(device.unwrap_or_default(), inputs, monitor)
+        })
 }
 
 /// Whether MIDI from a device reaches a node through the graph's cables.
@@ -2617,9 +2687,13 @@ mod tests {
         let graph = graph_with(json!([]));
         let message = json!({ "kind": "cc", "number": 7 });
         let mut learn = found(&graph, Target::param("amp", 1), message);
-        assert_eq!(session(&mut learn, 1, "expired"), Reaction::Ended);
-        assert!(!learn.is_active());
+        assert_eq!(session(&mut learn, 1, "expired"), Reaction::Changed);
+        // The reason stays, and nothing can be accepted any more.
+        assert_eq!((learn.phase(), learn.candidate()), (Phase::Failed, None));
+        assert!(learn.error().unwrap().contains("timed out"));
+        assert!(learn.accept(&graph, &params()).is_err());
         assert!(learn.announcement().contains("timed out"));
+        assert_eq!(session(&mut learn, 1, "cancelled"), Reaction::Ignored);
         for message in ["", "[]", r#"{"token":"1","state":"expired"}"#] {
             assert_eq!(learn.event(EVENT_LEARN_SESSION, message), Reaction::Ignored);
         }

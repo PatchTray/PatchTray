@@ -123,7 +123,7 @@ impl State {
             return;
         }
         self.support.notices = None;
-        let Some(handle) = self.handle.clone() else {
+        let Some(handle) = self.reply() else {
             return;
         };
         self.support.reading = true;

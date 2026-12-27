@@ -648,6 +648,21 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
     // it directly. Runtime cadence observation may warn, but never blocks this
     // transaction or substitutes another buffer.
 
+    // Refused here and not only by the open below, which closes the session that
+    // is playing before it looks at the devices.
+    if (!layout_unchanged && route_is_virtual_cable_loop(params)) {
+        dbg_log("apply_audio_session: refused a loop through a virtual cable");
+        publish_split_open_state();
+        if (currently_open) resume_open_session(generation);
+        ApplyResult result;
+        result.status = ApplyResultStatus::failed;
+        result.active_session_available = currently_open;
+        result.error_code = device_error_code::kVirtualCableLoop;
+        result.error_message = kVirtualCableLoopMessage;
+        complete_apply_once(transaction, std::move(result));
+        return;
+    }
+
     audio_callback.set_session_ready(false);
     ApplyWork work{std::move(transaction), std::move(snapshot),
                    std::move(params),      std::move(graph_json),

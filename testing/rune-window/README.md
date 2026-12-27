@@ -45,16 +45,26 @@ there on a machine without a usable one. Without `-RequireGpu` that still passes
    desktop.
 2. The title bar, workspace, board and status bar fit the window size that Windows reports.
 3. A GPU frame with at least one draw call is presented, or the CPU fallback is reported.
-4. The `devices` scene shows the Devices dialog, centered over its backdrop.
+4. The `devices` scene shows the settings with the **Audio device** tab, centered over their backdrop.
 5. Resizing to 860 x 560 lays the dialog out again.
 6. Hiding keeps the window, and showing it draws the editor again.
 7. Closing runs `on_close` once and removes the editor from view. With the event loop still running, the editor can be reopened. Rune may keep the window and its GPU resources cached.
 8. Quit runs `on_quit` and asynchronous cleanup once each, then returns from Rune.
 
 With `-RequireUia`, a read-only client on the private desktop checks named buttons, sliders,
-numeric ranges and live value changes, the Devices dialog and its modal scope, then the
-editor after the window is reopened. The result must contain `"checked":true` under `uia`.
+numeric ranges and live value changes, the titles and states of the MIDI panel, the settings
+dialog and its modal scope, then the editor after the window is reopened. Nothing may be named
+with the brackets, slashes and dashes that are only drawn. The result must contain
+`"checked":true` under `uia`, and lists under `heard` what UI Automation says about some elements.
 The client never sets a value or moves focus. This check does not run Narrator.
+
+It also opens the menu of the canvas and checks its name, its place and five of its commands with
+their shortcuts and states, and that the buttons behind it cannot be reached. Then it closes the
+menu and checks the editor again.
+
+The probe shows three [scenes](../../docs/rune.md#scenes) by name: `editor`, `midi` and `devices`. It
+does not open the others. The tests of `cargo test --features inspection` go over every scene,
+without a window.
 
 ## How it stays out of the way
 

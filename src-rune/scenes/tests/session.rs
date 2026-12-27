@@ -71,8 +71,13 @@ impl TestApp {
             let _ = self.signal.recv_timeout(Duration::from_millis(15));
         }
     }
+    /// A click of a hand that has read what it clicks. What a press or the
+    /// application brought up takes no press of the pointer for as long as a
+    /// double click, so this lets that time go by on the window's clock first.
     fn click(&mut self, key: &str) {
-        self.until(key, |_| true);
+        for _ in 0..40 {
+            self.until(key, |_| true);
+        }
         press(&mut self.ui, key);
     }
     /// Ends the audio session with the Run button, and waits for its last save.
@@ -484,7 +489,7 @@ fn start_session() -> (TestApp, String) {
         .init(move || {
             let mut s = State {
                 host: Some(host),
-                handle: Some(handle),
+                handle: Some(handle.into()),
                 ready: true,
                 ..State::default()
             };
@@ -498,6 +503,7 @@ fn start_session() -> (TestApp, String) {
             s.open(Dialog::Devices);
             s
         })
+        .on_key_capture(State::key_first)
         .headless_runtime(SIZE, Env::new(true, 1.));
     let mut rig = TestApp {
         ui,
@@ -610,7 +616,7 @@ fn native_signal_roundtrip() {
     rig.click("headphones");
     assert_eq!(rig.ui.state.headphone_choices().len(), 1);
     rig.click("phones-0");
-    rig.click("phones-toggle");
+    rig.click("phones-start");
     rig.play_copy(false);
     assert_eq!(rig.ui.state.headphones.gain, -24.);
     rig.click("phones-mute");
@@ -620,10 +626,12 @@ fn native_signal_roundtrip() {
     focus(&mut rig.ui, "phones-level");
     for _ in 0..4 {
         stroke(&mut rig.ui, Key::PageUp, false);
+        // A level rises by 3 dB in a tenth of a second at most.
+        rig.ui.frame(0.1);
     }
     assert_eq!(rig.ui.state.headphones.gain, -12.);
     rig.play_copy(false);
-    rig.click("phones-toggle");
+    rig.click("phones-stop");
     rig.until("stop monitor", |s| {
         !s.headphones.active() && !s.headphones.pending()
     });

@@ -1,16 +1,18 @@
 //! Document edits are transactional. View changes never enqueue audio work.
-use crate::graph::{
-    Connection, Graph, Kind, Node, EXPANSION, MIN_KNOB_ZOOM, NODE_HEIGHT, NODE_WIDTH,
-};
+use crate::graph::{Connection, Graph, Kind, Node, MIN_KNOB_ZOOM};
 use crate::mapping::Action;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Two walks find every node that lies on a path from an audio or MIDI
 /// source to at least one output. Rebuild on edits, never on meter ticks.
 fn routed_nodes(graph: &Graph) -> HashSet<String> {
+    on_paths(graph, |_| true)
+}
+/// The same over some of the cables.
+fn on_paths(graph: &Graph, takes: impl Fn(&Connection) -> bool) -> HashSet<String> {
     let mut forward: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
-    for c in &graph.connections {
+    for c in graph.connections.iter().filter(|c| takes(c)) {
         forward.entry(&c.source).or_default().push(&c.target);
         reverse.entry(&c.target).or_default().push(&c.source);
     }
@@ -43,6 +45,89 @@ fn routed_nodes(graph: &Graph) -> HashSet<String> {
         .collect()
 }
 
+/// What a fitted patch leaves free at each side, for the jacks and a little
+/// air, and above and below it. The dock can need more than that below.
+pub const FIT_SIDE: f32 = 21.5;
+pub const FIT_END: f32 = 58.;
+/// The same on a board of this width. The narrowest have more use for the room.
+fn fit_side(w: f32) -> f32 {
+    FIT_SIDE.min(w / 8.)
+}
+/// The smallest view that one can zoom out to, and the smallest that shows a
+/// whole patch: a dozen cards on the strip of a board that is left beside the
+/// panel in the smallest window at 150 %.
+const LEAST_ZOOM: f32 = 0.1;
+const LEAST_FIT: f32 = 0.01;
+
+/// What lies over a board, for a fitted patch to stay clear of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cover {
+    /// The height taken along the whole upper edge.
+    pub head: f32,
+    /// The height taken along the whole lower edge.
+    pub foot: f32,
+    /// The top left of what is taken in the lower right corner, if anything.
+    pub corner: Option<(f32, f32)>,
+}
+impl Default for Cover {
+    fn default() -> Self {
+        Self {
+            head: FIT_END,
+            foot: FIT_END,
+            corner: None,
+        }
+    }
+}
+/// The largest view of `cards`, each `[left, top, right, bottom]`, that stays
+/// clear of `cover`. It is in the middle, or as near to that as `cover` lets it.
+fn fitted(cards: &[[f32; 4]], w: f32, h: f32, cover: Cover, most: f32) -> Camera {
+    // How much smaller than 100% something must be to have this room.
+    let need = |size: f32, room: f32| size / room.max(1.);
+    let least = |i: usize| cards.iter().map(|c| c[i]).fold(f32::INFINITY, f32::min);
+    let end = |i: usize, which: &dyn Fn(&[f32; 4]) -> bool| {
+        let ends = cards.iter().filter(|c| which(c)).map(|c| c[i]);
+        ends.fold(f32::NEG_INFINITY, f32::max)
+    };
+    let (left, top) = (least(0), least(1));
+    let (right, bottom) = (end(2, &|_| true), end(3, &|_| true));
+    let whole = (1. / most)
+        .max(need(right - left, w - 2. * fit_side(w)))
+        .max(need(bottom - top, h - cover.head - cover.foot));
+    let (x, y) = cover.corner.unwrap_or((w, h));
+    // Every card is left of the corner or above it. The ones further right are
+    // above it, and each card can be the last that is not.
+    let splits = cards.iter().map(|c| c[2]).chain([f32::NEG_INFINITY]);
+    let views = splits.map(|split| {
+        let beside = end(2, &|c| c[2] <= split);
+        let above = end(3, &|c| c[2] > split);
+        let need = whole
+            .max(need(beside - left, x - fit_side(w)))
+            .max(need(above - top, y - cover.head));
+        let zoom = (1. / need).max(LEAST_FIT);
+        let middle_x = (w - (right + left) * zoom) * 0.5;
+        let middle_y = (h - (bottom + top) * zoom) * 0.5;
+        let view = Camera {
+            zoom,
+            x: middle_x.min(x - beside * zoom),
+            y: middle_y
+                .max(cover.head - top * zoom)
+                .min(h - cover.foot - bottom * zoom)
+                .min(y - above * zoom),
+        };
+        (view, (middle_x - view.x).hypot(middle_y - view.y))
+    });
+    let best = views.max_by(|(a, a_off), (b, b_off)| {
+        let size = a.zoom.total_cmp(&b.zoom);
+        size.then(b_off.total_cmp(a_off))
+    });
+    best.unwrap_or_default().0
+}
+
+/// The edges of the cards at this zoom.
+fn cards(graph: &Graph, zoom: f32) -> Vec<[f32; 4]> {
+    graph.nodes.iter().map(|n| n.rect(zoom)).collect()
+}
+
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub zoom: f32, // zero means fit, including after a window resize
@@ -50,59 +135,74 @@ pub struct Camera {
     pub y: f32,
 }
 impl Camera {
-    pub fn resolve(self, graph: &Graph, w: f32, h: f32) -> Self {
+    pub fn resolve(self, graph: &Graph, w: f32, h: f32, cover: Cover) -> Self {
         if self.zoom > 0.0 {
             return self;
         }
-        let mut left = f32::INFINITY;
-        let mut top = f32::INFINITY;
-        let mut right = f32::NEG_INFINITY;
-        let mut bottom = f32::NEG_INFINITY;
-        let mut expanded_top = f32::INFINITY;
-        let mut expanded_bottom = f32::NEG_INFINITY;
-        for n in &graph.nodes {
-            left = left.min(n.x);
-            top = top.min(n.y);
-            right = right.max(n.x + NODE_WIDTH);
-            bottom = bottom.max(n.y + NODE_HEIGHT);
-            let extra = if n.kind == Kind::Plugin {
-                EXPANSION
-            } else {
-                0.
-            };
-            expanded_top = expanded_top.min(n.y - extra);
-            expanded_bottom = expanded_bottom.max(n.y + NODE_HEIGHT + extra);
-        }
-        if !left.is_finite() {
+        if graph.nodes.is_empty() {
             return Self {
                 zoom: 1.,
                 ..Default::default()
             };
         }
-        let horizontal = (w - 96.) / (right - left);
-        let expanded = horizontal.min((h - 116.) / (expanded_bottom - expanded_top));
-        let zoom = if expanded >= MIN_KNOB_ZOOM {
-            (top, bottom) = (expanded_top, expanded_bottom);
-            expanded.min(1.05)
-        } else {
-            horizontal
-                .min((h - 116.) / (bottom - top))
-                .clamp(0.10, MIN_KNOB_ZOOM - 0.001)
-        };
-        Self {
-            zoom,
-            x: (w - (right + left) * zoom) * 0.5,
-            y: (h - (bottom + top) * zoom) * 0.5,
+        // A plug-in's card is lower without its knobs, so that can fit larger.
+        let below = MIN_KNOB_ZOOM - 0.001;
+        let full = fitted(&cards(graph, 1.), w, h, cover, 1.05);
+        if full.zoom >= MIN_KNOB_ZOOM {
+            return full;
         }
+        fitted(&cards(graph, below), w, h, cover, below)
+    }
+    /// The view of the whole patch in this much room, with the cards as they are
+    /// at `zoom`.
+    pub fn around(graph: &Graph, zoom: f32, w: f32, h: f32) -> Self {
+        if graph.nodes.is_empty() {
+            return Self {
+                zoom: 1.,
+                ..Default::default()
+            };
+        }
+        fitted(&cards(graph, zoom), w, h, Cover::default(), 1.05)
     }
     pub fn scale_at(&mut self, x: f32, y: f32, factor: f32) {
-        let next = (self.zoom * factor).clamp(0.10, 2.0);
+        let next = (self.zoom * factor).clamp(LEAST_ZOOM.min(self.zoom), 2.0);
         self.x = x - (x - self.x) * next / self.zoom;
         self.y = y - (y - self.y) * next / self.zoom;
         self.zoom = next;
     }
     pub fn project(self, x: f32, y: f32) -> (f32, f32) {
         (x * self.zoom + self.x, y * self.zoom + self.y)
+    }
+}
+
+/// The latest press on the window, for a command that must not run by the second
+/// half of a double one. Rune only pairs presses on the same element, so it does
+/// not know when that half ends on a neighbour, or on what has come up there.
+#[derive(Default)]
+pub struct Presses {
+    /// When and where, on the window's clock and in its points.
+    last: Option<(f64, [f32; 2])>,
+    /// When something that lay over the board went.
+    uncovered: Option<f64>,
+    second: bool,
+}
+impl Presses {
+    /// Call this for every press, before what it is on hears of it. `interval`
+    /// and `stray` are how long and how far apart the halves can be.
+    pub fn down(&mut self, now: f64, interval: f64, at: [f32; 2], stray: f32) {
+        let soon = |then: f64| (0. ..interval).contains(&(now - then));
+        let near = |then: [f32; 2]| (0..2).all(|i| (at[i] - then[i]).abs() < stray);
+        self.second =
+            self.last.is_some_and(|(t, p)| soon(t) && near(p)) || self.uncovered.is_some_and(soon);
+        self.last = Some((now, at));
+    }
+    /// The board does not hear a press on a dialog or a menu that lies over it.
+    pub fn uncovered(&mut self, now: f64) {
+        self.uncovered = Some(now);
+    }
+    /// Whether the latest press can be the second half of a double one.
+    pub fn second(&self) -> bool {
+        self.second
     }
 }
 
@@ -322,6 +422,34 @@ impl Late {
     }
 }
 
+/// What a board has its room from: the size of the window, and the widths of the
+/// panels at its left and at its right.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Room {
+    pub window: (f32, f32),
+    pub panels: [Option<f32>; 2],
+}
+impl Room {
+    /// What each panel takes, with the hairline beside it.
+    fn taken(self) -> [f32; 2] {
+        self.panels.map(|panel| panel.map_or(0., |w| w + 1.))
+    }
+}
+/// The least that something from `start` to `end` has to move to be whole in this
+/// much room, with some air. What is whole already stays. What is too large for
+/// that comes to the nearest edge, unless it fills the room.
+pub(crate) fn nearest(start: f32, end: f32, room: f32, air: f32) -> f32 {
+    let air = air.min((room - (end - start)).max(0.) / 2.);
+    let [to_start, to_end] = [air - start, room - air - end];
+    if start >= 0. && end <= room || start <= 0. && end >= room {
+        0.
+    } else if start < 0. || to_start.abs() < to_end.abs() {
+        to_start
+    } else {
+        to_end
+    }
+}
+
 pub struct Editor {
     pub graph: Graph,
     pub selected: Vec<String>,
@@ -330,9 +458,26 @@ pub struct Editor {
     pub cursor: Option<(f32, f32)>,
     pub camera: Camera,
     pub viewport: std::cell::Cell<(f32, f32)>,
+    /// What the dock and the overview take of the viewport.
+    pub cover: std::cell::Cell<Cover>,
+    pub presses: Presses,
+    /// The view as `reveal_selection` left it, and the board's width then.
+    revealed: Option<(Camera, f32)>,
+    /// The window and its panels, as they were last drawn.
+    pub room: std::cell::Cell<Room>,
+    /// The fitted view as it was when a selection opened or closed the inspector,
+    /// for as long as the room is the one that this left.
+    kept: Option<(Camera, Room)>,
+    /// The view and the room before the inspector came up.
+    opened: Option<(Camera, Room)>,
+    /// The view as `show` left it. Any other is somebody's own.
+    shown: Option<Camera>,
     pub dirty: bool,
     pub revision: u64,
     pub plugin_revision: u64,
+    /// The number of this document. Another one has another number, also if it was made
+    /// from the same file.
+    pub patch: u64,
     pub initial: bool,
     saved: Graph,
     routed: HashSet<String>,
@@ -367,9 +512,17 @@ impl Default for Editor {
             cursor: None,
             camera: Camera::default(),
             viewport: (900., 600.).into(),
+            cover: Default::default(),
+            presses: Default::default(),
+            revealed: None,
+            room: Default::default(),
+            kept: None,
+            opened: None,
+            shown: None,
             dirty: false,
             revision: 0,
             plugin_revision: 0,
+            patch: 0,
             initial: true,
             plugin_changed: false,
             undo: VecDeque::new(),
@@ -392,7 +545,9 @@ impl Editor {
             saved: graph.clone(),
             graph,
             revision,
+            patch: self.patch + 1,
             initial: false,
+            presses: std::mem::take(&mut self.presses),
             ..Default::default()
         };
     }
@@ -448,25 +603,104 @@ impl Editor {
     }
     pub fn fit(&mut self) {
         self.camera = Camera::default();
+        self.kept = None;
+    }
+    /// Fits a view again that nobody has moved.
+    pub fn refit(&mut self) {
+        self.kept = None;
     }
     pub fn resolved(&self) -> Camera {
-        let (w, h) = self.viewport.get();
-        self.camera.resolve(&self.graph, w, h)
-    }
-    /// Routing lists include nodes outside the rendered viewport. Bring one
-    /// back into reach without disrupting the user's zoom or a visible patch.
-    pub fn reveal_selection(&mut self) {
-        let Some(node) = self.current() else { return };
-        let (w, h) = self.viewport.get();
-        let mut c = self.resolved();
-        let (cx, cy) = c.project(node.x + NODE_WIDTH / 2., node.y + NODE_HEIGHT / 2.);
-        let pad_x = (NODE_WIDTH * c.zoom / 2. + 16.).min(w * 0.45);
-        let pad_y = (NODE_HEIGHT * c.zoom / 2. + 16.).min(h * 0.45);
-        if cx < pad_x || cy < pad_y || cx > w - pad_x || cy > h - pad_y {
-            c.x += w / 2. - cx;
-            c.y += h / 2. - cy;
-            self.camera = c;
+        if let Some((view, room)) = self.kept.filter(|_| self.camera.zoom <= 0.) {
+            if room == self.room.get() {
+                return view;
+            }
         }
+        let (w, h) = self.viewport.get();
+        self.camera.resolve(&self.graph, w, h, self.cover.get())
+    }
+    /// Shows this view without making it one that somebody has moved.
+    fn show(&mut self, view: Camera) {
+        if self.camera.zoom > 0. {
+            self.camera = view;
+        } else {
+            self.kept = Some((view, self.room.get()));
+        }
+        self.shown = Some(view);
+    }
+    /// Keeps `view` where it is in the window while the inspector comes or goes
+    /// and leaves the board these panels at its sides.
+    ///
+    /// In a window without room for both, the sidebar goes with it, and comes
+    /// back over what had moved into its place. So then the view does as well.
+    pub fn keep(&mut self, view: Camera, panels: [Option<f32>; 2]) {
+        let before = self.room.get();
+        let room = Room { panels, ..before };
+        self.room.set(room);
+        let ([left, right], [new_left, new_right]) = (before.taken(), room.taken());
+        let (w, h) = self.viewport.get();
+        let w = (w + left + right - new_left - new_right).max(0.);
+        self.viewport.set((w, h));
+        if new_left <= left {
+            if before.panels[1].is_none() {
+                self.opened = Some((view, before));
+            }
+            self.show(Camera {
+                x: view.x + left - new_left,
+                ..view
+            });
+        } else if self.camera.zoom <= 0. {
+            self.refit();
+        } else {
+            let untouched = self.shown == Some(view);
+            let back = self.opened.filter(|(_, then)| untouched && *then == room);
+            self.show(back.map_or(view, |(view, _)| view));
+        }
+    }
+    /// Brings a card into view, by the least that shows it whole.
+    pub fn reveal_card(&mut self, id: &str) {
+        let Some(node) = self.graph.node(id) else {
+            return;
+        };
+        let c = self.resolved();
+        let [left, top, right, bottom] = node.rect(c.zoom);
+        let (from, to) = (c.project(left, top), c.project(right, bottom));
+        self.reveal([from.0, from.1, to.0, to.1]);
+    }
+    /// A selection can be anywhere, and the inspector comes up over the board.
+    pub fn reveal_selection(&mut self) {
+        let Some(id) = self.current().map(|n| n.id.clone()) else {
+            return;
+        };
+        self.reveal_card(&id);
+        self.revealed = Some((self.camera, self.viewport.get().0));
+    }
+    /// The same for what is at `[left, top, right, bottom]` on the board.
+    pub fn reveal(&mut self, [left, top, right, bottom]: [f32; 4]) {
+        let ((w, h), c) = (self.viewport.get(), self.resolved());
+        let x = nearest(left, right, w, fit_side(w));
+        let y = nearest(top, bottom, h, 16.);
+        if x != 0. || y != 0. {
+            self.show(Camera {
+                x: c.x + x,
+                y: c.y + y,
+                ..c
+            });
+        }
+    }
+    /// The board has another size. If nothing has moved the view since a card was
+    /// selected, that is brought back into it. Returns whether the view has moved.
+    /// A message only takes height, and must not move the board when it arrives.
+    pub fn board_resized(&mut self) -> bool {
+        // A view that was kept for other room does not come back with that.
+        self.kept = self.kept.filter(|(_, room)| *room == self.room.get());
+        let (before, now) = (self.camera, self.viewport.get().0);
+        if self
+            .revealed
+            .is_some_and(|(view, w)| view == before && w != now)
+        {
+            self.reveal_selection();
+        }
+        self.camera != before
     }
     pub fn zoom(&mut self, factor: f32) {
         let (w, h) = self.viewport.get();
@@ -828,6 +1062,40 @@ impl Editor {
     pub fn routed(&self, id: &str) -> bool {
         self.routed.contains(id)
     }
+    /// All that sound goes through on its way from an input to an output. A cable
+    /// without any channels has none.
+    pub fn sounding(&self) -> HashSet<String> {
+        on_paths(&self.graph, |c| self.sounds(c))
+    }
+    fn sounds(&self, cable: &Connection) -> bool {
+        !cable.midi && !self.graph.channel_pairs(cable).is_empty()
+    }
+    /// The cables that it goes through, by their ends.
+    pub fn way(&self) -> Vec<(String, String)> {
+        let all = self.sounding();
+        let cables = self.graph.connections.iter();
+        let cables = cables.filter(|c| self.sounds(c));
+        let cables = cables.filter(|c| all.contains(&c.source) && all.contains(&c.target));
+        cables
+            .map(|c| (c.source.clone(), c.target.clone()))
+            .collect()
+    }
+    /// The effects among them. One that only makes its own sound, from notes, is none.
+    pub fn treating(&self) -> HashSet<String> {
+        self.effects(self.sounding())
+    }
+    /// Those that can be heard: neither they nor what comes before and after them is
+    /// muted.
+    pub fn heard(&self) -> HashSet<String> {
+        let muted = |id: &str| self.graph.node(id).is_some_and(|n| n.muted);
+        self.effects(on_paths(&self.graph, |c| {
+            self.sounds(c) && !muted(&c.source) && !muted(&c.target)
+        }))
+    }
+    fn effects(&self, mut all: HashSet<String>) -> HashSet<String> {
+        all.retain(|id| self.graph.node(id).is_some_and(|n| n.kind == Kind::Plugin));
+        all
+    }
 }
 
 #[cfg(test)]
@@ -848,6 +1116,58 @@ mod tests {
         assert!(e.routed(&id));
         e.history(false);
         assert!(!e.routed(&id));
+    }
+    #[test]
+    fn an_effect_is_heard_on_a_path_that_nothing_mutes() {
+        let mut e = Editor::default();
+        let mut graph = e.graph.clone();
+        let (from, to) = {
+            let cable = &graph.connections[0];
+            (cable.source.clone(), cable.target.clone())
+        };
+        graph.disconnect(&from, &to);
+        let add = |g: &mut Graph, name: &str| g.add_plugin("D:/fx.vst3", name).unwrap();
+        let [one, two, fed, feeds] = ["one", "two", "fed", "feeds"].map(|n| add(&mut graph, n));
+        for (a, b) in [
+            (&from, &one),
+            (&one, &two),
+            (&two, &to),
+            (&from, &fed),
+            (&feeds, &to),
+        ] {
+            graph.connect(a, b).unwrap();
+        }
+        e.commit(graph.clone(), true);
+        let ends = |a: &String, b: &String| (a.clone(), b.clone());
+        let way = [ends(&from, &one), ends(&one, &two), ends(&two, &to)];
+        assert_eq!(e.way(), way);
+        let both = HashSet::from([one.clone(), two.clone()]);
+        assert_eq!((e.treating(), e.heard()), (both.clone(), both.clone()));
+        // Whichever of them is muted, the other has nothing to be heard with either.
+        for id in [&from, &one, &two, &to] {
+            let mut muted = graph.clone();
+            muted.node_mut(id).unwrap().muted = true;
+            e.commit(muted, true);
+            assert_eq!(
+                (e.treating(), e.heard()),
+                (both.clone(), HashSet::new()),
+                "{id}"
+            );
+            assert_eq!(e.way(), way);
+        }
+        // Beside the path it makes no difference, and on another path one is heard.
+        let mut muted = graph.clone();
+        muted.node_mut(&fed).unwrap().muted = true;
+        e.commit(muted, true);
+        assert_eq!(e.heard(), both);
+        graph.connect(&one, &to).unwrap();
+        graph.node_mut(&two).unwrap().muted = true;
+        e.commit(graph.clone(), true);
+        assert_eq!(e.heard(), HashSet::from([one.clone()]));
+        // Apart, there is no way at all.
+        graph.disconnect(&from, &one);
+        e.commit(graph, true);
+        assert!(e.way().is_empty() && e.treating().is_empty() && e.heard().is_empty());
     }
     #[test]
     fn a_drag_is_one_undo_and_no_audio_transaction() {
@@ -1729,6 +2049,40 @@ mod tests {
         // A blank patch never had a file and has nothing to lose.
         s.request_document(None);
         assert_eq!(s.dialog, Dialog::None);
+    }
+
+    #[test]
+    fn a_view_below_the_least_zoom_does_not_jump_up_to_it() {
+        let mut camera = Camera {
+            zoom: 0.07,
+            ..Default::default()
+        };
+        camera.scale_at(0., 0., 0.9);
+        assert_eq!(camera.zoom, 0.07);
+        camera.scale_at(0., 0., 1.5);
+        assert!((camera.zoom - 0.105).abs() < 1e-5);
+        camera.scale_at(0., 0., 0.5);
+        assert_eq!(camera.zoom, LEAST_ZOOM);
+    }
+
+    #[test]
+    fn a_press_is_the_second_of_a_double_one_only_soon_and_near() {
+        let mut presses = Presses::default();
+        let mut down = |now: f64, x: f32| {
+            presses.down(now, 0.5, [x, 0.], 8.);
+            presses.second()
+        };
+        assert!(!down(1., 0.));
+        assert!(down(1.4, 5.) && down(1.8, 0.));
+        assert!(!down(2., 9.), "too far");
+        assert!(!down(2.6, 9.), "too late");
+        presses.uncovered(3.);
+        // Wherever it is, as nobody knows where the first one was.
+        for (now, second) in [(3.4, true), (3.6, true), (4.2, false)] {
+            let at = [now as f32 * 100. % 7., 0.];
+            presses.down(now, 0.5, at, 8.);
+            assert_eq!(presses.second(), second, "{now}");
+        }
     }
 
     #[test]

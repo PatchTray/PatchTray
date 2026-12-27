@@ -1,5 +1,6 @@
 //! Offered in Preferences while Windows opens another copy of PatchTray at
 //! sign-in. Nothing changes that until the user chooses it here.
+use super::account::answers;
 use super::*;
 use crate::shell::startup::Login;
 
@@ -18,11 +19,8 @@ pub(super) fn offer(s: &State) -> Option<El> {
             tx.focus("startup", tx.by_keys());
         });
     Some(
-        col()
+        card()
             .key("login-offer")
-            .w_full()
-            .gap(8.)
-            .padding(12.)
             .border(1., border_color(EDGE))
             .child(
                 label("Windows opens another copy of PatchTray when you sign in.")
@@ -32,7 +30,7 @@ pub(super) fn offer(s: &State) -> Option<El> {
             .child(para(
                 "Only one copy can run at a time, and each version keeps its own settings.",
             ))
-            .child(row().w_full().child(switch)),
+            .child(answers().child(switch)),
     )
 }
 
@@ -57,6 +55,7 @@ mod tests {
                 s.open(Dialog::Preferences);
                 s
             })
+            .on_key_capture(State::key_first)
             .headless_runtime(size, Env::new(true, 1.));
         rt.frame(0.);
         rt
@@ -72,7 +71,7 @@ mod tests {
         }
         for (scale, size) in [(100, (1280., 800.)), (150, (860., 560.))] {
             let rt = show(Login::OtherCopy, scale, size);
-            let issues = rt.a11y_audit();
+            let issues = crate::ui::heard::audit(&rt);
             assert!(issues.is_empty(), "{scale}: {issues:?}");
             assert!(has(&rt, MOVE) && has(&rt, "startup"));
         }
@@ -81,6 +80,9 @@ mod tests {
     #[test]
     fn choosing_it_moves_on_to_the_setting_that_stays() {
         let mut rt = show(Login::OtherCopy, 100, (1280., 800.));
+        rt.update(|_, tx| tx.scroll_into_view(MOVE));
+        rt.frame(0.016);
+        rt.frame(0.016);
         let (x, y) = rt.find(MOVE).unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);

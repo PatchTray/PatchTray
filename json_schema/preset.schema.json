@@ -17,6 +17,11 @@
       "enum": [1, 2, 3, 4],
       "description": "Graph persistence format version. Absent = v1. Version 2 adds device affinity/bindings, v3 adds MIDI nodes and typed connections, and v4 adds host-control bindings. Explicit saves always write 4."
     },
+    "layout_version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Card sizes that node positions were chosen for. Absent = 1, the narrow cards of the application before the Rune one; such a document is spread in memory when its cards lie on each other. The Rune application writes 2 and opens those documents exactly as they were saved."
+    },
     "device_affinity": {
       "$ref": "#/$defs/deviceAffinity",
       "description": "Audio device affinity for this preset. Warns about semantic reuse; does NOT override the global selected device. Required when schema_version is 2, 3, or 4."

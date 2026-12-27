@@ -38,13 +38,16 @@
 //
 // Event 30, sent only on changes. `token` is that of the newest applied command:
 //   {"status":"Running","token":"17","output_endpoint_id":"...","message":"",
-//    "sample_rate":48000,"buffer_size":480,"latency_ms":37.5,"xruns":0}
+//    "error_code":"","sample_rate":48000,"buffer_size":480,"latency_ms":37.5,
+//    "xruns":0}
 //  - Running: the headphone device has started.
 //  - Stopped: disabled, or the main route was stopped or replaced.
 //  - Disconnected: the headphones are not connected, or they or the main stream
 //    went away while running. A main driver that resets counts as gone, even if
 //    it returns by itself in the same format.
 //  - Error: the request was invalid or the headphones could not be used.
+//  - error_code: a device_error_code when the headphone device was refused before
+//    it was opened, such as "virtual_cable_loop". Otherwise empty.
 //  - sample_rate, buffer_size, and latency_ms are 0 unless Running. latency_ms
 //    estimates the delay after the main callback. xruns counts gaps in the copy.
 //  - output_endpoint_id is empty after a disable command. No event is sent while
@@ -119,6 +122,7 @@ struct HeadphoneMonitorState {
     std::string token;
     std::string output_endpoint_id;
     std::string message;
+    std::string error_code;
     int sample_rate{};
     int buffer_size{};
     double latency_ms{};

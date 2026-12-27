@@ -91,7 +91,16 @@ impl Profile {
     pub fn load(&self) -> settings::SettingsLoadReport {
         let source = self.settings_source();
         let own = source == self.settings_path();
+        // Whoever has no settings at all is new here, and is offered the guide with the
+        // first sound. Nobody else is.
+        let new = matches!(source.try_exists(), Ok(false));
         let mut report = settings::load_settings_report(&source);
+        if new && report.issues.is_empty() {
+            report.settings.tutorial.guide = Some(settings::GuideState {
+                offer: true,
+                step: 0,
+            });
+        }
         // Only another version's file needs the adjustments made for those.
         report.pre_rune &= !own;
         self.imported.store(

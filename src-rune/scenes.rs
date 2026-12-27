@@ -6,17 +6,27 @@ use crate::{
     library::Plugin,
     state::DeviceCatalogCache,
 };
+mod guide;
+mod menus;
+mod midi;
+mod questions;
+mod routes;
+mod settings;
+mod virtual_cable;
+mod window;
+
 type Scene = (&'static str, fn(&mut State));
+/// Each is described in `docs/rune.md`.
 pub const SCENES: &[Scene] = &[
     ("setup", setup),
     ("welcome", welcome),
     ("empty", empty),
     ("first-use", first_use),
+    ("presets", no_presets),
     ("editor", editor),
     ("inspect", inspect),
     ("routing", routing),
     ("preferences", preferences),
-    ("help", help),
     ("save", save),
     ("file-changed", file_changed),
     ("file-unreadable", file_unreadable),
@@ -28,6 +38,7 @@ pub const SCENES: &[Scene] = &[
     ("updates", updates),
     ("pages", pages),
     ("effect", effect),
+    ("selected", selected),
     ("headphones", headphones),
     ("monitoring", monitoring),
     ("asio-copy", asio_copy),
@@ -35,7 +46,164 @@ pub const SCENES: &[Scene] = &[
     ("channels", channels),
     ("about", about),
     ("notices", notices),
+    // The main window.
+    ("clipped", window::clipped),
+    ("clipped-sidebar", window::clipped_sidebar),
+    ("long-error", window::long_error),
+    ("midi-error", window::midi_error),
+    ("settings-offer", window::settings_offer),
+    ("stop-unconfirmed", window::stop_unconfirmed),
+    ("collapsed", window::collapsed),
+    ("scan", window::scan),
+    ("library-blocked", window::library_blocked),
+    ("cards", window::cards),
+    ("latency", window::latency),
+    ("editor-open", window::editor_open),
+    ("failed-live", window::failed_live),
+    ("blocked-live", window::blocked_live),
+    ("failed", window::failed),
+    ("blocked", window::blocked),
+    ("stopped-plugin", window::stopped_plugin),
+    ("lost", window::lost),
+    ("knobs", window::knobs),
+    ("long-names", window::long_names),
+    ("dozen", window::dozen),
+    ("cable", window::cable),
+    // The quick guide on the window.
+    ("coach-offer", guide::offer),
+    ("coach-offer-full", guide::offer_full),
+    ("coach-start", guide::start),
+    ("coach-add", guide::add),
+    ("coach-add-search", guide::add_search),
+    ("coach-add-below", guide::add_below),
+    ("coach-add-page", guide::add_page),
+    ("coach-add-beside", guide::add_beside),
+    ("coach-add-apart", guide::add_apart),
+    ("coach-add-error", guide::add_error),
+    ("coach-compare", guide::compare),
+    ("coach-compare-off", guide::compare_off),
+    ("coach-compare-muted", guide::compare_muted),
+    ("coach-compare-lost", guide::compare_lost),
+    ("coach-compare-stopped", guide::compare_stopped),
+    ("coach-save", guide::save),
+    ("coach-save-named", guide::save_named),
+    ("coach-save-insert", guide::save_insert),
+    ("coach-share", guide::share),
+    ("coach-share-list", guide::share_list),
+    ("coach-share-asio", guide::share_asio),
+    ("coach-missing", guide::missing),
+    ("coach-dialog", guide::dialog),
+    ("coach-complete", guide::complete),
+    ("coach-left", guide::left),
+    // Menus.
+    ("menu-preset", menus::preset),
+    ("menu-save", menus::save),
+    ("menu-card", menus::card),
+    ("menu-card-long", menus::card_long),
+    ("menu-canvas", menus::canvas),
+    ("menu-plugins", menus::plugins),
+    ("menu-review", menus::review),
+    ("menu-guide", menus::guide),
+    ("menu-library", menus::library),
+    ("menu-cable", menus::cable),
+    // MIDI controls.
+    ("mappings", midi::mappings),
+    ("midi-idle", midi::idle),
+    ("midi-page", midi::page),
+    ("learn-picker", midi::picker),
+    ("learn-listening", midi::listening),
+    ("learn-ended", midi::ended),
+    ("learn-sources", midi::sources),
+    ("learn-found", midi::found),
+    ("learn-refused", midi::refused),
+    ("learn-taken", midi::taken),
+    ("mapping", midi::mapping),
+    ("mapping-retarget", midi::retarget),
+    ("mapping-remove", midi::remove),
+    // The other pages of the settings.
+    ("folders", settings::folders),
+    ("blocked-files", settings::blocked_files),
+    ("blocked-none", settings::blocked_none),
+    ("account-pro", settings::pro),
+    ("account-lapsed", settings::lapsed),
+    ("account-managed", settings::managed),
+    ("account-managed-pro", settings::managed_pro),
+    ("account-working", settings::activating),
+    ("account-error", settings::account_error),
+    ("account-recover", settings::recover),
+    ("account-code", settings::recovery_code),
+    ("account-deactivate", settings::deactivate),
+    ("update-idle", settings::update_idle),
+    ("update-checking", settings::update_checking),
+    ("update-none", settings::update_none),
+    ("update-current", settings::update_current),
+    ("update-downloading", settings::update_downloading),
+    ("update-ready", settings::update_ready),
+    ("update-saving", settings::update_saving),
+    ("update-saved", settings::update_saved),
+    ("update-failed", settings::update_failed),
+    ("shortcuts-changed", settings::shortcuts_changed),
+    ("shortcut-recording", settings::shortcut_recording),
+    ("shortcut-conflict", settings::shortcut_conflict),
+    ("shortcuts-reset", settings::shortcuts_reset),
+    ("pages-live", settings::pages_live),
+    // Devices, channels and the extra output.
+    ("setup-details", routes::setup_details),
+    ("setup-error", routes::setup_error),
+    ("setup-scanning", routes::setup_scanning),
+    ("setup-empty", routes::setup_empty),
+    ("setup-no-match", routes::setup_no_match),
+    ("setup-asio", routes::setup_asio),
+    ("devices-error", routes::devices_error),
+    ("devices-scanning", routes::devices_scanning),
+    ("devices-empty", routes::devices_empty),
+    ("devices-no-match", routes::devices_no_match),
+    ("devices-asio", routes::devices_asio),
+    ("devices-inserts", routes::devices_inserts),
+    ("channels-blocked", routes::channels_blocked),
+    ("copy-error", routes::copy_error),
+    ("copy-unconfirmed", routes::copy_unconfirmed),
+    // The same with a virtual cable among the devices.
+    ("virtual-cable-setup", virtual_cable::first_setup),
+    ("virtual-cable-output", virtual_cable::output),
+    ("virtual-cable-refused", virtual_cable::refused),
+    ("virtual-cable-failed", virtual_cable::failed),
+    ("virtual-cable-input", virtual_cable::input),
+    ("virtual-cable-alone", virtual_cable::alone),
+    ("virtual-cable-loop", virtual_cable::in_a_loop),
+    ("virtual-cable-copy", virtual_cable::copy),
+    ("virtual-cable-copy-loop", virtual_cable::copy_in_a_loop),
+    ("virtual-cable-copy-refused", virtual_cable::copy_refused),
+    ("virtual-cable-copied", virtual_cable::copied),
+    // The steps to send to other apps.
+    ("other-apps-no-cable", virtual_cable::steps_without),
+    ("other-apps", virtual_cable::steps),
+    ("other-apps-chosen", virtual_cable::steps_done),
+    ("other-apps-running", virtual_cable::steps_running),
+    ("other-apps-heard", virtual_cable::steps_heard),
+    ("other-apps-muted", virtual_cable::steps_muted),
+    ("other-apps-end-missing", virtual_cable::steps_half),
+    // The start, and questions.
+    ("boot", questions::boot),
+    ("first-start", questions::first_start),
+    ("opening-patch", questions::opening_patch),
+    ("rename", questions::rename),
+    ("rename-node", questions::rename_node),
+    ("delete", questions::delete),
+    ("block", questions::block),
+    ("replace", questions::replace),
+    ("quit", questions::quit),
+    ("discard", questions::discard),
+    ("partial-save", questions::partial_save),
+    ("open-offline", questions::open_offline),
+    ("start", questions::start),
 ];
+/// The plug-in of the scene `editor`.
+fn plugin(s: &State) -> String {
+    let mut nodes = s.editor.graph.nodes.iter();
+    let first = nodes.find(|n| n.kind == crate::graph::Kind::Plugin);
+    first.unwrap().id.clone()
+}
 fn empty(s: &mut State) {
     s.ready = true;
     let descriptors = ["USB microphone", "Line in (USB Audio)", "Microphone array"]
@@ -69,6 +237,7 @@ fn welcome(s: &mut State) {
 }
 fn devices(s: &mut State) {
     setup(s);
+    s.settings.setup.completed = true;
     let row = s.picker.catalog.descriptors[0].clone();
     s.picker.choose(&row.catalog_id);
     s.picker.accept(caps(&row));
@@ -128,6 +297,8 @@ fn editor(s: &mut State) {
     devices(s);
     s.set_device(false);
     s.message.clear();
+    // Or the notice's end, five seconds away by the real clock, would outlive it.
+    s.notice_expiry = None;
     s.files.plugins = [
         "Compressor",
         "De-esser",
@@ -157,6 +328,10 @@ fn editor(s: &mut State) {
     s.sync_graph();
     crate::pages::fixture::compressor(s, &id);
     s.warm_pages();
+    sound(s);
+}
+/// The route on the board runs.
+fn sound(s: &mut State) {
     s.session.running = true;
     s.session.status = Status::Live;
     s.session.rate = 48000;
@@ -176,6 +351,10 @@ fn first_use(s: &mut State) {
     s.files.plugins = vec![crate::library::voice::fixture()];
     s.files.found = 1;
 }
+fn no_presets(s: &mut State) {
+    first_use(s);
+    s.panel(Panel::Presets);
+}
 fn inspect(s: &mut State) {
     editor(s);
     let id = s.editor.graph.nodes[0].id.clone();
@@ -188,10 +367,6 @@ fn routing(s: &mut State) {
 fn preferences(s: &mut State) {
     editor(s);
     s.open(Dialog::Preferences);
-}
-fn help(s: &mut State) {
-    editor(s);
-    s.open(Dialog::Help);
 }
 fn about(s: &mut State) {
     editor(s);
@@ -309,16 +484,13 @@ fn pages(s: &mut State) {
 }
 fn effect(s: &mut State) {
     editor(s);
-    let id = s
-        .editor
-        .graph
-        .nodes
-        .iter()
-        .find(|n| n.kind == crate::graph::Kind::Plugin)
-        .unwrap()
-        .id
-        .clone();
+    let id = plugin(s);
     s.select(&id, false);
+}
+/// The same with the preference that a selection leaves the inspector closed.
+fn selected(s: &mut State) {
+    s.settings.preferences.native.quiet_selection = true;
+    effect(s);
 }
 
 #[cfg(test)]
@@ -343,8 +515,8 @@ pub fn measure() {
         // A compact grid keeps the complete patch in view, including the
         // long cables at the end of each row.
         for (i, n) in graph.nodes.iter_mut().enumerate() {
-            n.x = (i % 6) as f32 * 290.;
-            n.y = (i / 6) as f32 * 190.;
+            n.x = (i % 6) as f32 * 404.;
+            n.y = (i / 6) as f32 * 408.;
         }
         s.editor.load(graph);
         s.sync_graph();
@@ -385,7 +557,9 @@ pub fn measure() {
             scene(&mut s);
             s
         });
-        let mut rt = app.headless_runtime(size, Env::new(true, 1.));
+        let mut rt = app
+            .on_key_capture(State::key_first)
+            .headless_runtime(size, Env::new(true, 1.));
         rt.frame(0.);
         let mut frames = Vec::with_capacity(240);
         for tick in 0..260 {

@@ -25,6 +25,17 @@ export const V1_MESSAGE =
 export const V3_MESSAGE =
   "PatchTray requires both input and output. This endpoint is capture-only or render-only.";
 
+/** Both ends of one virtual cable; visible but disabled. */
+export const VIRTUAL_CABLE_LOOP_MESSAGE =
+  "Input and output are both ends of one virtual cable, which would howl.";
+
+/** Why a row that is not full-duplex cannot be chosen. */
+export function unavailableMessage(descriptor: DeviceDescriptor): string {
+  return descriptor.unavailable_reason === "virtual_cable_loop"
+    ? VIRTUAL_CABLE_LOOP_MESSAGE
+    : V3_MESSAGE;
+}
+
 /** V21 — Remote edition and the Insert driver's fixed width disagree. */
 export function voiceMeeterLayoutMismatchMessage(
   edition: string,

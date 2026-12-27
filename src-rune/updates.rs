@@ -3,7 +3,7 @@
 //! publisher's signature matches every byte of it. If the user opts in, a quiet
 //! check reads the same feed in the background. It can offer a release and
 //! nothing more: it never announces, moves focus, reports an error or downloads.
-use crate::app::{Dialog, State};
+use crate::app::{door::Reply, Dialog, State};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use minisign_verify::{PublicKey, Signature};
 use reqwest::{
@@ -11,7 +11,7 @@ use reqwest::{
     redirect::Policy,
     StatusCode, Url,
 };
-use rune::{AppHandle, LiveRegion, Tx};
+use rune::{LiveRegion, Tx};
 use semver::Version;
 use serde::Deserialize;
 use serde_json::Value;
@@ -191,7 +191,7 @@ pub struct Release {
 /// temporary file and removes it when the handle closes.
 pub struct Package {
     pub release: Arc<Release>,
-    file: Mutex<File>,
+    pub(crate) file: Mutex<File>,
 }
 
 enum Offer {
@@ -326,7 +326,7 @@ impl Updates {
 }
 
 struct Job {
-    handle: AppHandle<State>,
+    handle: Reply,
     attempt: u64,
     cancel: Arc<AtomicBool>,
 }
@@ -391,7 +391,7 @@ impl State {
         &mut self,
         look: impl FnOnce() -> Result<Offer, String> + Send + 'static,
     ) -> bool {
-        let Some(handle) = self.handle.clone() else {
+        let Some(handle) = self.reply() else {
             return false;
         };
         let ticket = self.updates.quiet.start();
@@ -484,7 +484,7 @@ impl State {
         done: impl FnOnce(&mut Updates, Result<T, String>) + Send + 'static,
     ) {
         let ring = tx.by_keys();
-        let Some(handle) = self.handle.clone().filter(|_| !rune::is_headless()) else {
+        let Some(handle) = self.reply().filter(|_| !rune::is_headless()) else {
             self.updates.problem = Some("Updates are unavailable in this view.".into());
             self.update_settled(ring, tx);
             return;
@@ -995,6 +995,7 @@ pub mod fixture {
 #[cfg(test)]
 mod tests {
     use super::{fixture::*, *};
+    use rune::AppHandle;
     use rune::{App, AppSpec, Env, Runtime};
     use std::{cell::Cell, fs, net::TcpListener, sync::mpsc};
 
@@ -1622,10 +1623,11 @@ mod tests {
         let held = handle.clone();
         let mut rt = app
             .init(move || State {
-                handle: Some(held),
+                handle: Some(held.into()),
                 dialog: Dialog::Updates,
                 ..State::default()
             })
+            .on_key_capture(State::key_first)
             .headless_runtime((900., 700.), Env::new(true, 1.));
         rt.frame(0.);
         (rt, handle)

@@ -7,6 +7,17 @@ pub(super) fn same_stream(current: Option<&AudioDeviceConfig>, next: &AudioDevic
     current.is_some_and(|device| controls::same_stream(device, next))
 }
 
+/// Why a route was not opened. The engine says of a loop only what it is, and the
+/// app also what to change.
+fn refusal(error: &str) -> String {
+    let coded = serde_json::from_str::<Value>(error).ok();
+    if coded.is_some_and(|error| error["code"] == controls::VIRTUAL_CABLE_LOOP) {
+        controls::messages::VIRTUAL_CABLE_LOOP.into()
+    } else {
+        graph::error_message(error)
+    }
+}
+
 enum Commit {
     Current,
     Document(Option<String>),
@@ -16,6 +27,7 @@ enum Commit {
 
 impl State {
     pub fn rescan(&mut self) {
+        self.forget_refusal();
         let Some(host) = &self.host else { return };
         match controls::enumerate_devices(&host.state) {
             Ok(()) => {
@@ -32,6 +44,7 @@ impl State {
         let Some(row) = self.picker.device().cloned() else {
             return;
         };
+        self.keep_details();
         let Some(host) = &self.host else {
             #[cfg(any(feature = "inspection", test))]
             if self.ready {
@@ -53,13 +66,14 @@ impl State {
         self.probe();
     }
     pub fn clear_device_filters(&mut self) {
+        self.forget_refusal();
         self.input_search = TextEdit::new("");
         self.output_search = TextEdit::new("");
     }
     /// A suggestion never persists a device or starts a stream. Reopening the
     /// picker, rescanning or changing Windows defaults cannot change a draft.
     pub(crate) fn prefill_setup(&mut self) {
-        if self.dialog == Dialog::Devices
+        if self.choosing()
             && self.session.status == Status::Stopped
             && self.settings.audio_device.is_none()
             && !self.settings.setup.completed
@@ -92,6 +106,35 @@ impl State {
         self.clear_device_filters();
         self.choose_device(&id);
     }
+    /// Whether this route would record what it plays, through a virtual cable. The
+    /// engine refuses it as well.
+    pub(super) fn howls(&self, device: &AudioDeviceConfig) -> bool {
+        crate::audio_config::is_virtual_cable_loop(
+            &self.picker.catalog.descriptors,
+            device.input_endpoint_id.as_deref(),
+            device.output_endpoint_id.as_deref(),
+        )
+    }
+    /// Makes a virtual cable the output, for other programs to hear. It only fills in
+    /// the draft, as the Windows defaults do: no stream starts, and Windows itself is
+    /// not changed.
+    pub fn send_to_virtual_cable(&mut self) {
+        if self.busy() || self.picker.scanning {
+            return;
+        }
+        let Some(offer) = self.picker.virtual_cable_offer(self.copy_plays_to()) else {
+            return;
+        };
+        let id = offer.route.catalog_id.clone();
+        self.clear_device_filters();
+        self.choose_device(&id);
+    }
+    /// The input and the output that this would choose. Two cables can have the same name.
+    pub(crate) fn virtual_cable_ends(&self) -> Option<[Option<String>; 2]> {
+        let offer = self.picker.virtual_cable_offer(self.copy_plays_to())?;
+        let route = offer.route;
+        Some([&route.input_endpoint_id, &route.output_endpoint_id].map(Clone::clone))
+    }
     /// Dismissing a draft must not silently select it. Going from the picker
     /// to its confirmation is deliberately not a cancellation.
     pub fn cancel_dialog(&mut self) {
@@ -112,6 +155,7 @@ impl State {
                 self.dismiss();
                 self.open(Dialog::Devices);
             }
+            Dialog::OtherApps => self.close_other_apps(),
             Dialog::Devices => {
                 self.dismiss();
                 self.restore_picker();
@@ -127,6 +171,8 @@ impl State {
                 // for a preset that can still be loading.
                 self.files.staged = None;
             }
+            // Its bar leads back to where it was started, as its own button does.
+            Dialog::Learn if self.learning() => self.cancel_learn(),
             _ => self.dismiss(),
         }
     }
@@ -172,7 +218,10 @@ impl State {
             caps.output_channel_names.len(),
         );
         if graph != self.editor.graph {
+            // It is still the same one, with as many channels as the device has.
+            let patch = self.editor.patch;
             self.editor.load(graph);
+            self.editor.patch = patch;
             self.editor.initial = true;
             self.sync_graph();
         }
@@ -192,21 +241,42 @@ impl State {
         self.adapt_starter();
         self.request_route(device, caps, true, start || self.running());
     }
-    pub fn toggle_audio(&mut self) {
-        if self.session.queued.take().is_some() {
-            self.notice("Audio start cancelled.");
-            return;
-        }
-        if self.running()
+    /// Whether the audio goes on or comes: there is something to stop or to take back. The
+    /// button for the audio and its key end that then, and start the audio otherwise. This
+    /// alone says which.
+    pub fn started(&self) -> bool {
+        self.session.status != Status::Stopped
+            || self.running()
             || self.session.pending
-            || matches!(self.session.status, Status::Lost | Status::Stopping)
-        {
-            self.stop();
-            return;
+            || self.waiting_to_start()
+    }
+    /// Only for the key, which has no name on screen. A button does what it reads, also
+    /// if the audio has changed since it was drawn: `start_audio` or `stop_audio`.
+    pub fn toggle_audio(&mut self) {
+        if self.started() {
+            self.stop_audio();
+        } else {
+            self.start_audio();
         }
-        if !self.busy() && self.dialog == Dialog::None {
+    }
+    /// Never stops the audio, and never takes a start back.
+    pub fn start_audio(&mut self) {
+        if !self.started() && !self.busy() && self.dialog == Dialog::None {
             self.queue_start(false);
         }
+    }
+    /// Stops the audio or takes its start back. Never starts it.
+    pub fn stop_audio(&mut self) {
+        if self.session.queued.take().is_some() {
+            self.notice("Audio start cancelled.");
+        } else if self.started() {
+            self.stop();
+        }
+    }
+    /// Whether the audio device is gone, and if it is, whether the engine looks for it.
+    pub fn lost(&self) -> Option<bool> {
+        let device = self.session.device.as_ref();
+        (self.session.status == Status::Lost).then(|| device.is_some_and(|d| d.auto_reconnect))
     }
     pub(super) fn channel_plan(
         &self,
@@ -315,6 +385,10 @@ impl State {
                 "Your patch changed. Choose the device again to update the channel list.".into(),
             );
         }
+        // The devices are all there, so to look for them again would not help.
+        if self.howls(device) {
+            return Err(controls::messages::VIRTUAL_CABLE_LOOP.into());
+        }
         if self.picker.scanning
             || self.picker.probing
             || caps.capability_revision != self.picker.catalog.revision
@@ -353,7 +427,7 @@ impl State {
         let mapped = match self.proposed_graph(&request) {
             Ok(graph) => graph,
             Err(e) => {
-                if self.dialog == Dialog::Devices {
+                if self.choosing() {
                     self.picker.error = Some(e);
                 } else {
                     self.fail(e);
@@ -428,10 +502,11 @@ impl State {
                 self.fail("Audio is unavailable in this view.");
                 return;
             }
-            let previous = (self.session.input_gain, self.session.output_gain);
+            let previous = self.levels_set();
             if !self.apply_levels(self.initial_levels()) {
                 return;
             }
+            self.rises.switching();
             self.session.restore_level = Some(previous);
         }
         if let Some((name, original)) = incoming {
@@ -463,16 +538,12 @@ impl State {
             self.session.output_gain.min(-24.),
         )
     }
+    /// Back to the levels from before a switch that came to nothing. While the
+    /// old route plays on they climb there. A level that a person has turned down
+    /// meanwhile stays where they put it.
     pub(super) fn undo_start_gain(&mut self) {
-        if let Some((i, o)) = self.session.restore_level.take() {
-            if let Some(host) = &self.host {
-                if let Err(e) = controls::set_gain(i, o, &host.state) {
-                    self.fail(e);
-                    return;
-                }
-            }
-            self.session.input_gain = i;
-            self.session.output_gain = o;
+        if let Some(levels) = self.session.restore_level.take() {
+            self.apply_levels(self.rises.within(levels));
         }
     }
     pub fn stop(&mut self) {
@@ -480,6 +551,9 @@ impl State {
         self.session.queued = None;
         self.session.switch_after_stop = None;
         if self.session.status == Status::Stopping && self.session.stop_deadline.is_some() {
+            return;
+        }
+        if self.ending_start() {
             return;
         }
         self.cancel_learn();
@@ -500,6 +574,12 @@ impl State {
         self.session.pending_state = None;
         self.session.changed = false;
         self.notice("Stopping audio…");
+    }
+    /// The audio has ended, and the start that was taken back has not returned yet.
+    pub fn ending_start(&self) -> bool {
+        self.session.status == Status::Stopped
+            && self.session.pending
+            && self.session.cancelling.load(Ordering::Acquire)
     }
     pub fn update_live(&mut self) {
         self.sync_graph();
@@ -633,7 +713,7 @@ impl State {
             );
             return;
         };
-        let (Some(host), Some(handle)) = (&self.host, self.handle.clone()) else {
+        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
             self.fail("The native audio engine is unavailable in this view.");
             return;
         };
@@ -642,6 +722,8 @@ impl State {
         let previous = self.running();
         let same_live = previous && same_stream(self.session.device.as_ref(), &device);
         let changing_device = !same_stream(self.settings.audio_device.as_ref(), &device);
+        // The strip of a VoiceMeeter Insert has its normal level already.
+        let insert = caps.vm_profile.is_some() && !self.confirmed(&device);
         let levels_after_switch = if !same_live
             && (changing_device || !self.confirmed(&device))
             && self.session.restore_level.is_none()
@@ -740,7 +822,8 @@ impl State {
                         s.session.status = Status::Live;
                         s.session.committed = Some(graph);
                         s.session.parked.clear();
-                        let level_ok = levels_after_switch.is_none_or(|v| s.apply_levels(v));
+                        let level_ok =
+                            levels_after_switch.is_none_or(|v| s.finish_switch(v, insert));
                         let first = s.remember_route(&device);
                         s.session.startup_format = false;
                         s.session.reviewed_layout = true;
@@ -762,9 +845,9 @@ impl State {
                         if let Some(shell) = &s.shell {
                             shell.set_audio_running(true);
                         }
-                        if level_ok && !s.explains_late_mute() {
-                            s.notice(running_notice(remapped, outdated));
-                        }
+                        // What is wrong with the levels stays on screen, and goes on.
+                        let well = level_ok && !s.explains_late_mute();
+                        s.announce_start(well.then(|| running_notice(remapped, outdated)));
                         // After the notice, which would hide what these report.
                         s.recheck_headphones();
                         s.keep_new_mappings();
@@ -789,7 +872,6 @@ impl State {
                         // While the live patch is still known, and even if its
                         // session is gone: the next start takes the board.
                         let late = s.hold_late_mute(&e);
-                        s.undo_start_gain();
                         if !retained {
                             s.session.device = None;
                             s.session.end_live();
@@ -804,6 +886,8 @@ impl State {
                         } else {
                             Status::Stopped
                         };
+                        // Now that it is known whether anything can be heard.
+                        s.undo_start_gain();
                         if let Some(latest) = latest
                             .as_ref()
                             .filter(|v| retained || v["status"] == "Stopped")
@@ -837,19 +921,25 @@ impl State {
                                 s.told_late_mute(&late);
                                 late.refusal(previous)
                             }
-                            None => graph::error_message(&e),
+                            None => refusal(&e),
                         };
                         let offender = serde_json::from_str::<Value>(&e).ok().and_then(|data| {
                             graph
                                 .node(data["node_id"].as_str()?)
                                 .filter(|n| n.kind == Kind::Plugin)
                         });
+                        let ends = error.trim_end_matches('”').ends_with(['.', '!', '?']);
+                        let stop = if explanation.is_empty() || ends {
+                            ""
+                        } else {
+                            "."
+                        };
                         if let Some(node) = offender {
                             s.session.failed_plugin =
                                 Some((node.id.clone(), node.path.clone(), error.clone()));
-                            s.fail(format!("{} — {error}{explanation}", node.name));
+                            s.fail(format!("{} — {error}{stop}{explanation}", node.name));
                         } else {
-                            s.fail(format!("{error}{explanation}"));
+                            s.fail(format!("{error}{stop}{explanation}"));
                         }
                         s.refresh_blocked();
                         if let Commit::Document(Some(name)) | Commit::MappedDocument(name, _) =
@@ -859,7 +949,7 @@ impl State {
                             s.open(Dialog::OpenOffline);
                         } else if changing_device && s.dialog == Dialog::None {
                             let error = s.message.clone();
-                            s.open(Dialog::Devices);
+                            s.open_unasked(Dialog::Devices);
                             s.picker.error = Some(error);
                         }
                         // The failure comes first, on screen and in importance.
@@ -874,36 +964,104 @@ impl State {
             });
         });
     }
+    /// Turns a master level up or down. Down works at once, whatever the audio is
+    /// busy with. Up waits until a switch is over, and what can be heard goes up
+    /// only as fast as `ui::Rises` lets it.
     pub fn gain(&mut self, input: bool, delta: f64) {
-        if !delta.is_finite()
-            || self.session.status == Status::Stopping
-            || self.session.restore_level.is_some()
-        {
+        let gain = ui::Gain::master(input);
+        let switching =
+            self.session.status == Status::Stopping || self.session.restore_level.is_some();
+        if !delta.is_finite() || (delta > 0. && switching) {
             return;
         }
-        let mut i = self.session.input_gain;
-        let mut o = self.session.output_gain;
-        let target = if input { &mut i } else { &mut o };
-        let next = (((*target + delta) * 10.).round() / 10.).clamp(-60., 12.);
-        if *target == next {
+        let now = gain.current(self);
+        let mut next = (((now + delta) * 10.).round() / 10.).clamp(-60., 12.);
+        if next > now && self.audible() {
+            next = self.rises.rise(gain, now, next, self.time);
+        }
+        if now == next {
             return;
         }
-        *target = next;
+        let levels = if input {
+            (next, self.session.output_gain)
+        } else {
+            (self.session.input_gain, next)
+        };
+        if let Err(e) = self.send_levels(levels) {
+            self.rises.climb(gain, None);
+            self.fail(e);
+            return;
+        }
+        if next < now {
+            self.hold_level(gain);
+        } else {
+            self.keep_levels();
+        }
+    }
+    /// A person has turned a level down to where it is, or holds it there. It does
+    /// not go up from here by itself, not even at the end of a switch.
+    pub(crate) fn hold_level(&mut self, gain: ui::Gain) {
+        self.rises.climb(gain, None);
+        if self.session.restore_level.is_some() {
+            self.rises.hold(gain, gain.current(self));
+        }
+        self.keep_levels();
+    }
+    /// Whether sound can come out of a device. A driver that reconnects, or one
+    /// that has not confirmed Stop, may still play.
+    pub(super) fn audible(&self) -> bool {
+        self.running() || self.session.status != Status::Stopped
+    }
+    /// The master levels as they are set. One that is still climbing, or that was
+    /// lowered for a switch, is not there yet.
+    pub(super) fn levels_set(&self) -> (f64, f64) {
+        if let Some(levels) = self.session.restore_level {
+            return self.rises.within(levels);
+        }
+        let set = |gain: ui::Gain| self.rises.heading(gain, gain.current(self));
+        (set(ui::Gain::Input), set(ui::Gain::Output))
+    }
+    /// The only way by which the master levels reach the engine.
+    fn send_levels(&mut self, (i, o): (f64, f64)) -> Result<(), String> {
         if let Some(host) = &self.host {
-            if let Err(e) = controls::set_gain(i, o, &host.state) {
-                self.fail(e);
-                return;
-            }
+            controls::set_gain(i, o, &host.state)?;
         }
         self.session.input_gain = i;
         self.session.output_gain = o;
+        #[cfg(test)]
+        self.log_levels();
+        Ok(())
+    }
+    /// What the tests of the levels go by.
+    #[cfg(test)]
+    pub(super) fn log_levels(&mut self) {
+        let all = [ui::Gain::Input, ui::Gain::Output, ui::Gain::Copy];
+        let copy = self.headphones.running() && !self.headphones.muted;
+        let heard = [self.audible(), self.audible(), copy];
+        let levels = all.map(|gain| gain.current(self));
+        self.rises.told.push((self.time, levels, heard));
+    }
+    /// Sets both master levels at once, however far up that is. This is for
+    /// silence, and for the first start of a VoiceMeeter Insert.
+    pub(super) fn set_levels(&mut self, levels: (f64, f64)) -> bool {
+        self.rises.climb(ui::Gain::Input, None);
+        self.rises.climb(ui::Gain::Output, None);
+        if let Err(e) = self.send_levels(levels) {
+            self.session.queued = None;
+            self.fail(e);
+            return false;
+        }
+        true
+    }
+    /// Remembers the levels with the route, once it is known.
+    fn keep_levels(&mut self) {
         if self
             .settings
             .audio_device
             .as_ref()
             .is_some_and(|d| self.confirmed(d))
+            && self.remember_gain()
         {
-            self.remember_gain();
             self.files.save_version += 1;
             if let Some(host) = self.host.as_mut() {
                 let (snapshot, version) = host
@@ -919,11 +1077,13 @@ impl State {
         }
     }
     pub fn panic_midi(&mut self) {
-        if let Some(host) = &self.host {
-            match controls::midi_panic(controls::MidiPanicTarget::All, &host.state) {
-                Ok(()) => self.notice("Sent MIDI all notes off."),
-                Err(e) => self.fail(e),
-            }
+        let Some(host) = &self.host else {
+            // Silence would read as sent, while a note may still sound.
+            return self.fail("The audio engine is unavailable in this view.");
+        };
+        match controls::midi_panic(controls::MidiPanicTarget::All, &host.state) {
+            Ok(()) => self.notice("Sent MIDI all notes off."),
+            Err(e) => self.fail(e),
         }
     }
 }
@@ -1011,8 +1171,10 @@ impl State {
         }
         match self.dialog {
             // Keep the format that is being chosen.
-            Dialog::Devices if self.picked(device) => {}
-            Dialog::Devices | Dialog::Start | Dialog::MatchChannels => return known,
+            _ if self.choosing() && self.picked(device) => {}
+            Dialog::Devices | Dialog::OtherApps | Dialog::Start | Dialog::MatchChannels => {
+                return known
+            }
             _ => self.picker.restore(device),
         }
         self.probe();
@@ -1037,14 +1199,14 @@ impl State {
 
     fn review_layout(&mut self, reason: &str) {
         if self.dialog == Dialog::None {
-            self.open(Dialog::Devices);
+            self.open_unasked(Dialog::Devices);
         }
         self.explain(reason);
     }
 
     /// The device picker only shows its own error.
     fn explain(&mut self, reason: &str) {
-        if self.dialog == Dialog::Devices {
+        if self.choosing() {
             self.picker.error = Some(reason.into());
         } else {
             self.fail(reason);
@@ -1144,11 +1306,12 @@ impl State {
 
     /// Ends a check without an answer. The status bar of a live route does
     /// not show the picker's error, so say it if something depends on it.
-    pub(super) fn check_failed(&mut self, reason: &str) {
+    pub(crate) fn check_failed(&mut self, reason: &str) {
         self.picker.probing = false;
         self.picker.error = Some(reason.into());
+        self.forget_refusal();
         self.probe_deadline = None;
-        if self.awaits_check() && self.dialog != Dialog::Devices {
+        if self.awaits_check() && !self.choosing() {
             let reason = self.check_failure(reason);
             self.fail(reason);
         }
@@ -1238,7 +1401,7 @@ fn advisory(report: &Value) -> Option<String> {
         // messages that mention devices.
         "V34" => (
             "The audio stream is unstable. Try a larger buffer.",
-            " Open devices to change it.",
+            " Open the audio device settings to change it.",
         ),
         "independent_route_unstable" => ("The input stream is unstable. Try a larger buffer.", ""),
         _ => return None,
@@ -1533,7 +1696,17 @@ impl State {
     fn explains_late_mute(&self) -> bool {
         self.error && self.message.ends_with(LATE_MUTE)
     }
+    /// Audio has started. The offer of the guide comes with that whatever else there is
+    /// to say, because it waits for the first sound and not for a good one.
+    pub(crate) fn announce_start(&mut self, words: Option<String>) {
+        if let Some(words) = words {
+            self.notice(words);
+        }
+        self.offer_guide();
+    }
 }
 
 #[cfg(test)]
 pub(super) mod live_apply_tests;
+#[cfg(test)]
+mod virtual_cable_tests;

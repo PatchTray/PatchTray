@@ -33,7 +33,13 @@ pub(crate) mod messages {
         "The selected device does not expose a supported 1–64 channel full-duplex layout.";
     pub const V27: &str =
         "The device layout changed while configuring it. Review the refreshed channel list and try again.";
+    pub const VIRTUAL_CABLE_LOOP: &str =
+        "Input and output are both ends of one virtual cable, which would howl. Change one.";
 }
+
+/// The code under which the engine, and this module before it, refuse a route
+/// from a virtual cable back into it.
+pub(crate) const VIRTUAL_CABLE_LOOP: &str = "virtual_cable_loop";
 
 fn voicemeeter_rate_mismatch_message(vm_rate_hz: u32, device_rate_hz: u32) -> String {
     format!(
@@ -564,6 +570,19 @@ pub(crate) fn validate_session_request(
         }
     }
 
+    // Before V28 and V3, whatever group these endpoints were saved with: they are
+    // there, and to look for them again would not help.
+    if audio_config::is_virtual_cable_loop(
+        &catalog.descriptors,
+        device.input_endpoint_id.as_deref(),
+        device.output_endpoint_id.as_deref(),
+    ) {
+        return Err(structured_error(
+            VIRTUAL_CABLE_LOOP,
+            messages::VIRTUAL_CABLE_LOOP,
+        ));
+    }
+
     // V28: the identity must still resolve in the cached catalog.
     let resolved = resolve_descriptor(&catalog.descriptors, &device).ok_or_else(|| {
         structured_error(
@@ -900,6 +919,8 @@ pub(crate) mod tests {
             output_endpoint_name: Some(name.to_string()),
             input_direct_sound_guid: None,
             output_direct_sound_guid: None,
+            input_virtual_cable: false,
+            output_virtual_cable: false,
             duplex: true,
             unavailable_reason: None,
         }
@@ -927,6 +948,8 @@ pub(crate) mod tests {
             output_endpoint_name: Some("Speakers (USB Audio Device)".to_string()),
             input_direct_sound_guid: None,
             output_direct_sound_guid: None,
+            input_virtual_cable: false,
+            output_virtual_cable: false,
             duplex: true,
             unavailable_reason: None,
         }
@@ -1274,6 +1297,44 @@ pub(crate) mod tests {
         let (code, message) = error_parts(&error);
         assert_eq!(code, "V3");
         assert_eq!(message, messages::V3);
+    }
+
+    /// Settings from before the two ends were known to be one device hold them as
+    /// a matched pair, and later ones as two devices, in any Windows system.
+    #[test]
+    fn apply_rejects_a_loop_through_a_virtual_cable_however_it_was_saved() {
+        let paired = split_descriptor(DeviceBackend::WasapiShared);
+        let [input, output] = [&paired.input_endpoint_id, &paired.output_endpoint_id]
+            .map(|id| id.as_deref().unwrap());
+        let mut row = paired.clone();
+        row.container_id = Some(audio_config::independent_route_container_id(input, output));
+        row.catalog_id = audio_config::descriptor_catalog_id(&row);
+        row.duplex = false;
+        row.unavailable_reason = Some(audio_config::UnavailableReason::VirtualCableLoop);
+        row.input_virtual_cable = true;
+        row.output_virtual_cable = true;
+        let request = |device: AudioDeviceConfig| ApplyAudioSessionRequest {
+            device,
+            capability_revision: None,
+            graph: serde_json::json!({}),
+        };
+        let refusal = |rows: &[&DeviceDescriptor], device: AudioDeviceConfig| {
+            let catalog = catalog_with(rows.iter().map(|row| (*row).clone()).collect());
+            let error = validate_session_request(&catalog, None, &request(device), None);
+            error.map(|_| ()).map_err(|e| error_parts(&e))
+        };
+        let exclusive = split_descriptor(DeviceBackend::WasapiExclusive);
+        for saved in [&paired, &row, &exclusive] {
+            let expected = (
+                VIRTUAL_CABLE_LOOP.into(),
+                messages::VIRTUAL_CABLE_LOOP.into(),
+            );
+            assert_eq!(refusal(&[&row], config_from(saved)), Err(expected));
+        }
+        // The same endpoints without that row are a pair like any other.
+        assert_eq!(refusal(&[&paired], config_from(&paired)), Ok(()));
+        // The row itself can be neither checked nor opened.
+        assert!(validate_probe_request(&catalog_with(vec![row.clone()]), &row).is_err());
     }
 
     #[test]

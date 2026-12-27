@@ -30,17 +30,39 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Node size in world units. `Node::x`/`Node::y` are the top-left corner.
+/// The box that a saved position belongs to, in world units. `Node::x` and
+/// `Node::y` are its top-left corner, and its middle is the middle of the card,
+/// however large that is drawn. No card has this size any more, but with any
+/// other box the cards of every saved preset would move.
 pub const NODE_WIDTH: f32 = 214.0;
 pub const NODE_HEIGHT: f32 = 136.0;
-/// Live controls expand above and below the saved card centre. Saved positions
-/// and the wire anchors stay valid with or without a loaded plug-in.
-pub const PLUGIN_HEIGHT: f32 = 282.0;
-pub const EXPANSION: f32 = (PLUGIN_HEIGHT - NODE_HEIGHT) / 2.0;
-pub const MIN_KNOB_ZOOM: f32 = 0.85;
-/// Distance between the origins of neighbouring columns and rows.
-pub const COLUMN_SPACING: f32 = 290.0;
-pub const ROW_SPACING: f32 = PLUGIN_HEIGHT + 24.0;
+/// The cards, as wide as the manual has them.
+pub const IO_WIDTH: f32 = 192.0;
+pub const PLUGIN_WIDTH: f32 = 340.0;
+/// The height of every card but that of a plug-in with its knobs.
+pub const CARD_HEIGHT: f32 = 184.0;
+/// A head of 36, three rows of 84 with 16 around and between them, and a foot
+/// of 32.
+pub const PLUGIN_HEIGHT: f32 = 384.0;
+/// The least zoom that shows a plug-in's knobs. The text on a card is never
+/// below 10 points, and two lines of that need this much room under a knob.
+pub const MIN_KNOB_ZOOM: f32 = 0.75;
+/// Marks a document whose cards were placed at the sizes above. The application
+/// before this one drew them narrower and writes no such field, also not when it
+/// saves a document that had it.
+const LAYOUT_KEY: &str = "layout_version";
+const LAYOUT_VERSION: u64 = 2;
+/// The room between neighbouring columns and rows. Two jacks and the handle of a
+/// short cable fit side by side between plug-ins that show their knobs.
+pub const COLUMN_GAP: f32 = 64.0;
+const ROW_GAP: f32 = 24.0;
+/// From one plug-in to the one below it.
+pub const ROW_SPACING: f32 = PLUGIN_HEIGHT + ROW_GAP;
+/// Nodes that are at most this far out of line still stand in one line.
+const LINE: f32 = 24.0;
+
+/// From an input to a plug-in, or from that to an output.
+const BESIDE_PLUGIN: f32 = (IO_WIDTH + PLUGIN_WIDTH) / 2.0 + COLUMN_GAP;
 
 const ORIGIN_X: f32 = 80.0;
 const ORIGIN_Y: f32 = 180.0;
@@ -80,6 +102,40 @@ impl Kind {
             Kind::Midi => "MIDI Input",
         }
     }
+
+    pub fn width(self) -> f32 {
+        match self {
+            Kind::Plugin => PLUGIN_WIDTH,
+            _ => IO_WIDTH,
+        }
+    }
+
+    /// The height at 100%.
+    fn height(self) -> f32 {
+        match self {
+            Kind::Plugin => PLUGIN_HEIGHT,
+            _ => CARD_HEIGHT,
+        }
+    }
+}
+
+/// How far apart the middles of two cards are, across and down, when the cards
+/// touch. Their positions are as far apart, as each belongs to the same box.
+fn touching(a: Kind, b: Kind) -> (f32, f32) {
+    (
+        (a.width() + b.width()) / 2.0,
+        (a.height() + b.height()) / 2.0,
+    )
+}
+
+/// From one column to the next.
+fn column_step(left: Kind, right: Kind) -> f32 {
+    touching(left, right).0 + COLUMN_GAP
+}
+
+/// From one row to the next.
+fn row_step(upper: Kind, lower: Kind) -> f32 {
+    touching(upper, lower).1 + ROW_GAP
 }
 
 /// The MIDI port a [`Kind::Midi`] node listens to. `identifier` is the
@@ -135,6 +191,29 @@ impl Node {
             plugin_channels: if kind == Kind::Plugin { (2, 2) } else { (0, 0) },
             extra: Arc::default(),
         }
+    }
+
+    /// The left, top, right and bottom edge of the card at this zoom. Below
+    /// `MIN_KNOB_ZOOM` a plug-in's card is lower, around the same middle.
+    pub fn rect(&self, zoom: f32) -> [f32; 4] {
+        let (x, y) = (self.x + NODE_WIDTH / 2.0, self.y + NODE_HEIGHT / 2.0);
+        let height = if zoom < MIN_KNOB_ZOOM {
+            CARD_HEIGHT
+        } else {
+            self.kind.height()
+        };
+        let (w, h) = (self.kind.width() / 2.0, height / 2.0);
+        [x - w, y - h, x + w, y + h]
+    }
+
+    /// The room between this card and another at 100%, across and down. They
+    /// lie on each other if both are negative.
+    fn room(&self, other: &Self) -> (f32, f32) {
+        let (across, down) = touching(self.kind, other.kind);
+        (
+            (self.x - other.x).abs() - across,
+            (self.y - other.y).abs() - down,
+        )
     }
 
     /// Audio channels this node receives: 1 is mono, 2 is stereo.
@@ -371,6 +450,7 @@ impl Graph {
         let nodes = take_array(&mut extra, "nodes")?;
         let connections = take_array(&mut extra, "connections")?;
         extra.remove("schema_version");
+        extra.remove(LAYOUT_KEY);
         if nodes.len() > graph_policy::NATIVE_GRAPH_NODE_LIMIT as usize {
             return Err(node_limit_message());
         }
@@ -407,6 +487,14 @@ impl Graph {
             graph.auto_layout();
         }
         Ok(graph)
+    }
+
+    /// Whether the cards of a preset document are where somebody put them in
+    /// this application. Any other document was arranged for narrower cards,
+    /// and wants [`Graph::spread`].
+    pub fn has_own_places(document: &Value) -> bool {
+        let version = document.get(LAYOUT_KEY).and_then(Value::as_u64);
+        version.is_some_and(|version| version >= LAYOUT_VERSION)
     }
 
     /// Serializes a complete schema v4 document, ready for
@@ -446,6 +534,7 @@ impl Graph {
             "schema_version".into(),
             presets::PRESET_SCHEMA_VERSION.into(),
         );
+        root.insert(LAYOUT_KEY.into(), LAYOUT_VERSION.into());
         root.insert("nodes".into(), nodes.collect());
         root.insert("connections".into(), Value::Array(connections));
         Value::Object(root)
@@ -472,7 +561,7 @@ impl Graph {
         }
         if outputs > 0 {
             // Two columns away, leaving room for the first plug-in.
-            let position = (ORIGIN_X + 2.0 * COLUMN_SPACING, ORIGIN_Y);
+            let position = (ORIGIN_X + 2.0 * BESIDE_PLUGIN, ORIGIN_Y);
             let mut output = Node::new(
                 "device-output-1".into(),
                 "Main Output".into(),
@@ -848,14 +937,17 @@ impl Graph {
             return;
         }
         let (x, y) = (x - NODE_WIDTH / 2., y - NODE_HEIGHT / 2.);
-        // Direct placement uses the compact card footprint. The board hides
-        // the extra controls when cards are close. Keep the nearest clear
-        // position instead of moving the card through all rows below it.
-        let (w, h) = (NODE_WIDTH + PLACEMENT_GAP, NODE_HEIGHT + PLACEMENT_GAP);
+        // Keep the nearest clear position instead of moving the card through
+        // all rows below it.
+        let reach = |n: &Node| {
+            let (w, h) = touching(Kind::Plugin, n.kind);
+            (w + PLACEMENT_GAP, h + PLACEMENT_GAP)
+        };
         let clear = |px: f32, py: f32| {
-            self.nodes
-                .iter()
-                .all(|n| n.id == id || (px - n.x).abs() >= w || (py - n.y).abs() >= h)
+            self.nodes.iter().all(|n| {
+                let (w, h) = reach(n);
+                n.id == id || (px - n.x).abs() >= w || (py - n.y).abs() >= h
+            })
         };
         let position = if clear(x, y) {
             (x, y)
@@ -864,6 +956,7 @@ impl Graph {
                 .iter()
                 .filter(|n| n.id != id)
                 .flat_map(|n| {
+                    let (w, h) = reach(n);
                     [
                         (x, n.y - h - 1.),
                         (x, n.y + h + 1.),
@@ -876,7 +969,7 @@ impl Graph {
                     let distance = |p: &(f32, f32)| (p.0 - x).abs() + (p.1 - y).abs();
                     distance(a).total_cmp(&distance(b))
                 })
-                .unwrap_or_else(|| self.free_slot(x, y, id))
+                .unwrap_or_else(|| self.free_slot(Kind::Plugin, x, y, id))
         };
         if let Some(node) = self.node_mut(id) {
             (node.x, node.y) = position;
@@ -1039,10 +1132,19 @@ impl Graph {
 
         // Order each column by the average height of what feeds it, so that
         // cables mostly run straight, then by where the user had the nodes.
-        let tallest = columns.iter().map(Vec::len).max().unwrap_or(0).max(1);
-        let centre = ORIGIN_Y + (tallest - 1) as f32 * ROW_SPACING / 2.0;
+        let heights: Vec<f32> = columns
+            .iter()
+            .map(|members| {
+                let cards = members.iter().map(|&i| self.nodes[i].kind.height());
+                cards.map(|h| h + ROW_GAP).sum::<f32>() - ROW_GAP
+            })
+            .collect();
+        let tallest = heights.iter().copied().fold(PLUGIN_HEIGHT, f32::max);
+        // A single row stands at the origin.
+        let centre = ORIGIN_Y + (tallest - PLUGIN_HEIGHT) / 2.0;
         let mut placed: Vec<Option<f32>> = vec![None; self.nodes.len()];
-        for (depth, mut members) in columns.into_iter().enumerate() {
+        let (mut x, mut last_kind) = (ORIGIN_X, None);
+        for (mut members, height) in columns.into_iter().zip(heights) {
             let rank = |index: usize| {
                 let feeders: Vec<f32> = fed_by[index].iter().filter_map(|&f| placed[f]).collect();
                 if feeders.is_empty() {
@@ -1058,13 +1160,63 @@ impl Graph {
                     .then(left.y.total_cmp(&right.y))
                     .then(a.cmp(&b))
             });
-            let top = centre - (members.len().max(1) - 1) as f32 * ROW_SPACING / 2.0;
-            for (row, index) in members.into_iter().enumerate() {
-                let y = top + row as f32 * ROW_SPACING;
-                placed[index] = Some(y);
-                self.nodes[index].x = ORIGIN_X + depth as f32 * COLUMN_SPACING;
-                self.nodes[index].y = y;
+            // The widest card decides how far the next column is.
+            let kinds = members.iter().map(|&i| self.nodes[i].kind);
+            let Some(widest) = kinds.max_by(|a, b| a.width().total_cmp(&b.width())) else {
+                continue;
+            };
+            x += last_kind.map_or(0.0, |last| column_step(last, widest));
+            last_kind = Some(widest);
+            let mut top = centre - height / 2.0;
+            for index in members {
+                let node = &mut self.nodes[index];
+                let height = node.kind.height();
+                (node.x, node.y) = (x, top + height / 2.0);
+                placed[index] = Some(node.y);
+                top += height + ROW_GAP;
             }
+        }
+    }
+
+    /// Moves the cards of a preset apart if any of them lie on each other, as
+    /// they do in one that was arranged for the narrow cards of an earlier
+    /// version. Otherwise nothing moves at all. Not for a document that
+    /// [`Graph::has_own_places`]: there a pile is what somebody made.
+    ///
+    /// Lines of cards move as one, to the right and down, so columns and rows
+    /// stay what they are, no card passes another and none gets closer.
+    pub fn spread(&mut self) {
+        let lie = |(across, down): (f32, f32)| across < 0.0 && down < 0.0;
+        let mut pairs = (0..self.nodes.len()).flat_map(|a| (0..a).map(move |b| (a, b)));
+        if !pairs.any(|(a, b)| lie(self.nodes[a].room(&self.nodes[b]))) {
+            return;
+        }
+        let columns = Lines::new(self.nodes.iter().map(|n| n.x).collect(), |_, _| false);
+        // Two cards of one column never share a row, so that one can move.
+        let rows = Lines::new(self.nodes.iter().map(|n| n.y).collect(), |a, b| {
+            columns.of[a] == columns.of[b]
+        });
+        // Cards that are beside each other, or that are quicker to put there.
+        let across = columns.spread(|a, b| {
+            let (a_node, b_node) = (&self.nodes[a], &self.nodes[b]);
+            let (across, down) = a_node.room(b_node);
+            let nearer = COLUMN_GAP - across <= ROW_GAP - down;
+            let beside = across >= 0.0 || rows.of[a] == rows.of[b] || nearer;
+            let close = down < 0.0 && across < COLUMN_GAP && columns.of[a] != columns.of[b];
+            (close && beside).then(|| column_step(a_node.kind, b_node.kind))
+        });
+        for (node, x) in self.nodes.iter_mut().zip(across) {
+            node.x = x;
+        }
+        // The others are over each other.
+        let down = rows.spread(|a, b| {
+            let (a_node, b_node) = (&self.nodes[a], &self.nodes[b]);
+            let (across, down) = a_node.room(b_node);
+            let close = across < 0.0 && down < ROW_GAP;
+            close.then(|| row_step(a_node.kind, b_node.kind))
+        });
+        for (node, y) in self.nodes.iter_mut().zip(down) {
+            node.y = y;
         }
     }
 
@@ -1446,44 +1598,52 @@ impl Graph {
                 .filter(|n| n.kind == kind)
                 .max_by(|a, b| a.y.total_cmp(&b.y))
         };
-        let left = self.nodes.iter().map(|n| n.x).min_by(f32::total_cmp);
-        let right = self.nodes.iter().map(|n| n.x).max_by(f32::total_cmp);
+        let beside = |n: &Node| column_step(n.kind, kind);
+        let left = self.nodes.iter().map(|n| n.x - beside(n));
+        let right = self.nodes.iter().map(|n| n.x + beside(n));
         let sibling = match kind {
             Kind::Input => lowest(Kind::Input).or_else(|| lowest(Kind::Midi)),
             Kind::Midi => lowest(Kind::Midi).or_else(|| lowest(Kind::Input)),
             _ => lowest(kind),
         };
         let (x, y) = match (sibling, kind) {
-            (Some(node), _) => (node.x, node.y + ROW_SPACING),
+            (Some(node), _) => (node.x, node.y + row_step(node.kind, kind)),
             (None, Kind::Input | Kind::Midi) => {
-                (left.map_or(ORIGIN_X, |x| x - COLUMN_SPACING), ORIGIN_Y)
+                (left.min_by(f32::total_cmp).unwrap_or(ORIGIN_X), ORIGIN_Y)
             }
             (None, Kind::Output) => (
-                right.map_or(ORIGIN_X + 2.0 * COLUMN_SPACING, |x| x + COLUMN_SPACING),
+                right
+                    .max_by(f32::total_cmp)
+                    .unwrap_or(ORIGIN_X + 2.0 * BESIDE_PLUGIN),
                 ORIGIN_Y,
             ),
             // One row down, so it does not look patched into a cable.
             (None, Kind::Plugin) => match lowest(Kind::Input) {
-                Some(input) => (input.x + COLUMN_SPACING, input.y + ROW_SPACING),
-                None => (ORIGIN_X + COLUMN_SPACING, ORIGIN_Y),
+                Some(input) => (
+                    input.x + BESIDE_PLUGIN,
+                    input.y + row_step(Kind::Input, kind),
+                ),
+                None => (ORIGIN_X + BESIDE_PLUGIN, ORIGIN_Y),
             },
         };
-        self.free_slot(x, y, "")
+        self.free_slot(kind, x, y, "")
     }
 
     /// Moves down from the given position until no other node is in the way.
-    fn free_slot(&self, x: f32, mut y: f32, ignore: &str) -> (f32, f32) {
-        // Each node can block at most two rows, which bounds the search.
-        for _ in 0..=self.nodes.len() * 2 {
-            let blocked = self.nodes.iter().any(|node| {
+    fn free_slot(&self, kind: Kind, x: f32, mut y: f32, ignore: &str) -> (f32, f32) {
+        // Below each node that is in the way in turn, so none is met twice.
+        for _ in 0..=self.nodes.len() {
+            let blocking = self.nodes.iter().filter(|node| {
+                let (across, down) = touching(kind, node.kind);
                 node.id != ignore
-                    && (node.x - x).abs() < NODE_WIDTH + PLACEMENT_GAP
-                    && (node.y - y).abs() < PLUGIN_HEIGHT + PLACEMENT_GAP
+                    && (node.x - x).abs() < across + PLACEMENT_GAP
+                    && (node.y - y).abs() < down + PLACEMENT_GAP
             });
-            if !blocked {
+            let below = blocking.map(|node| node.y + row_step(node.kind, kind));
+            let Some(below) = below.max_by(f32::total_cmp) else {
                 break;
-            }
-            y += ROW_SPACING;
+            };
+            y = below;
         }
         (x, y)
     }
@@ -1492,31 +1652,99 @@ impl Graph {
     /// together, everything from the next node rightwards shifts as one block,
     /// which keeps the user's arrangement and cannot cause new overlaps.
     fn place_in_path(&mut self, id: &str, y: f32) {
-        let x_of = |id: &str| self.node(id).map(|node| node.x);
+        let kind = Kind::Plugin;
+        // Where each neighbour is, and the nearest place for a card beside it.
+        let after = |id: &str| {
+            let node = self.node(id)?;
+            Some((node.x, node.x + column_step(node.kind, kind)))
+        };
+        let before = |id: &str| {
+            let node = self.node(id)?;
+            Some((node.x, node.x - column_step(kind, node.kind)))
+        };
         let feeders = self.connections.iter().filter(|c| c.target == id);
         let previous = feeders
-            .filter_map(|c| x_of(&c.source))
-            .max_by(f32::total_cmp);
+            .filter_map(|c| after(&c.source))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
         let fed = self.connections.iter().filter(|c| c.source == id);
-        let following = fed.filter_map(|c| x_of(&c.target)).min_by(f32::total_cmp);
+        let following = fed
+            .filter_map(|c| before(&c.target))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
         let x = match (previous, following) {
-            (Some(left), Some(right)) if right > left => {
-                let shift = (left + 2.0 * COLUMN_SPACING - right).max(0.0);
+            (Some((left, first)), Some((right, last))) if right > left => {
+                let shift = (first - last).max(0.0);
                 for node in self.nodes.iter_mut().filter(|n| n.id != id) {
                     if node.x >= right {
                         node.x += shift;
                     }
                 }
-                (left + right + shift) / 2.0
+                (first + last + shift) / 2.0
             }
-            (Some(left), _) => left + COLUMN_SPACING,
-            (None, Some(right)) => right - COLUMN_SPACING,
+            (Some((_, first)), _) => first,
+            (None, Some((_, last))) => last,
             (None, None) => return,
         };
-        let (x, y) = self.free_slot(x, y, id);
+        let (x, y) = self.free_slot(kind, x, y, id);
         if let Some(node) = self.node_mut(id) {
             (node.x, node.y) = (x, y);
         }
+    }
+}
+
+/// The columns or the rows of a patch, for [`Graph::spread`].
+struct Lines {
+    /// The place of each node, across or down.
+    at: Vec<f32>,
+    /// The nodes in the order of their places.
+    order: Vec<usize>,
+    /// The number of the line that each node is in, in the same order.
+    of: Vec<usize>,
+}
+
+impl Lines {
+    /// Nodes `apart` are never in the same line.
+    fn new(at: Vec<f32>, apart: impl Fn(usize, usize) -> bool) -> Self {
+        let mut order: Vec<usize> = (0..at.len()).collect();
+        order.sort_by(|&a, &b| at[a].total_cmp(&at[b]).then(a.cmp(&b)));
+        let (mut of, mut line, mut members) = (vec![0; at.len()], 0, Vec::<usize>::new());
+        for &node in &order {
+            let first = members.first().map_or(at[node], |&first| at[first]);
+            if at[node] - first > LINE || members.iter().any(|&other| apart(node, other)) {
+                line += 1;
+                members.clear();
+            }
+            of[node] = line;
+            members.push(node);
+        }
+        Self { at, order, of }
+    }
+
+    /// The places of the nodes once every pair is at least `step` apart, where
+    /// that asks for something. A line only moves on, and takes all that
+    /// follow it along.
+    fn spread(&self, step: impl Fn(usize, usize) -> Option<f32>) -> Vec<f32> {
+        let mut at = self.at.clone();
+        let mut shift = 0.0_f32;
+        let mut start = 0;
+        while start < self.order.len() {
+            let line = self.of[self.order[start]];
+            let rest = &self.order[start..];
+            let count = rest.iter().take_while(|&&n| self.of[n] == line).count();
+            let mut more = 0.0_f32;
+            for &node in &rest[..count] {
+                for &other in &self.order[..start] {
+                    if let Some(step) = step(other, node) {
+                        more = more.max(at[other] + step - self.at[node] - shift);
+                    }
+                }
+            }
+            shift += more;
+            for &node in &rest[..count] {
+                at[node] = self.at[node] + shift;
+            }
+            start += count;
+        }
+        at
     }
 }
 
@@ -1771,8 +1999,9 @@ mod tests {
     fn assert_no_overlap(graph: &Graph) {
         for (index, a) in graph.nodes.iter().enumerate() {
             for b in &graph.nodes[index + 1..] {
+                let (across, down) = a.room(b);
                 assert!(
-                    (a.x - b.x).abs() >= NODE_WIDTH || (a.y - b.y).abs() >= NODE_HEIGHT,
+                    across >= 0.0 || down >= 0.0,
                     "“{}” overlaps “{}”",
                     a.name,
                     b.name
@@ -1803,6 +2032,7 @@ mod tests {
         json!({
             "$schema": presets::PRESET_SCHEMA_URL,
             "schema_version": 4,
+            "layout_version": 2,
             "latency_samples": 64,
             "device_affinity": { "backend": "asio", "layout_fingerprint": "abc" },
             "future_root_field": { "keep": true },
@@ -1839,10 +2069,35 @@ mod tests {
         assert!(empty.nodes.is_empty() && empty.connections.is_empty());
         assert_eq!(
             empty.to_json(),
-            json!({ "schema_version": 4, "midi_control_bindings": [], "nodes": [], "connections": [] })
+            json!({ "schema_version": 4, "layout_version": 2, "midi_control_bindings": [],
+                    "nodes": [], "connections": [] })
         );
         presets::format_preset_json(empty.to_json()).expect("saveable");
         assert_eq!(Graph::from_json(&empty.to_json()).unwrap(), empty);
+    }
+
+    #[test]
+    fn every_document_that_is_written_says_that_its_places_are_kept() {
+        let mut old = rich_preset();
+        old.as_object_mut().unwrap().remove("layout_version");
+        assert!(!Graph::has_own_places(&old));
+        let not_own = [json!(1), json!("2")].map(|version| (version, false));
+        let own = [json!(2), json!(3)].map(|version| (version, true));
+        for (version, own) in not_own.into_iter().chain(own) {
+            old["layout_version"] = version;
+            assert_eq!(
+                Graph::has_own_places(&old),
+                own,
+                "{}",
+                old["layout_version"]
+            );
+            // The mark is the file's. The patch is the same one either way.
+            let graph = Graph::from_json(&old).unwrap();
+            assert!(graph.same_document(&Graph::from_json(&rich_preset()).unwrap()));
+            assert!(Graph::has_own_places(&graph.to_json()));
+            assert!(Graph::has_own_places(&graph.encode(true)));
+        }
+        assert!(Graph::has_own_places(&Graph::starter(1, 2).to_json()));
     }
 
     #[test]
@@ -2015,9 +2270,10 @@ mod tests {
             "still on both sides"
         );
         assert_eq!(pairs(&graph, &second, OUT), [(0, 0), (1, 1)]);
-        let x = |id: &str| graph.node(id).unwrap().x;
+        let node = |id: &str| graph.node(id).unwrap();
         for (left, right) in [(IN, first.as_str()), (&first, &second), (&second, OUT)] {
-            assert!(x(right) - x(left) >= COLUMN_SPACING);
+            let (left, right) = (node(left), node(right));
+            assert!(right.x > left.x && left.room(right).0 >= COLUMN_GAP - 0.01);
         }
         assert_no_overlap(&graph);
         graph.validate(false, None).expect("valid");
@@ -2220,10 +2476,11 @@ mod tests {
         graph.auto_layout();
         assert_no_overlap(&graph);
         let x = |id: &str| graph.node(id).unwrap().x;
-        assert!(graph
-            .connections
-            .iter()
-            .all(|c| x(&c.target) - x(&c.source) >= COLUMN_SPACING));
+        for link in &graph.connections {
+            let ends = [&link.source, &link.target].map(|id| graph.node(id).unwrap());
+            let [from, to] = ends;
+            assert!(to.x > from.x && from.room(to).0 >= COLUMN_GAP - 0.01);
+        }
         assert_eq!(x(IN), x(&keys));
         assert!(graph
             .nodes
@@ -2233,6 +2490,188 @@ mod tests {
         graph.auto_layout();
         assert_eq!(graph, once, "stable");
         Graph::default().auto_layout();
+    }
+
+    /// Cards at these places, in a chain of cables.
+    fn laid(places: &[(Kind, f32, f32)]) -> Graph {
+        let mut graph = Graph::default();
+        for (index, &(kind, x, y)) in places.iter().enumerate() {
+            let name = format!("{index}");
+            graph
+                .nodes
+                .push(Node::new(name.clone(), name, kind, (x, y)));
+        }
+        for (a, b) in graph.nodes.iter().zip(graph.nodes.iter().skip(1)) {
+            let link = Connection::new(&a.id, &b.id, a.kind == Kind::Midi);
+            graph.connections.push(link);
+        }
+        graph
+    }
+    fn places(graph: &Graph) -> Vec<(f32, f32)> {
+        graph.nodes.iter().map(|n| (n.x, n.y)).collect()
+    }
+    fn unmoved(places: &[(Kind, f32, f32)]) {
+        let graph = laid(places);
+        assert_no_overlap(&graph);
+        let mut spread = graph.clone();
+        spread.spread();
+        assert_eq!(spread, graph);
+    }
+
+    #[test]
+    fn a_layout_that_does_not_overlap_is_not_moved() {
+        use Kind::{Input, Midi, Output, Plugin};
+        // What the old application gave a patch, with one and two effects.
+        unmoved(&[
+            (Input, 50., 180.),
+            (Plugin, 380., 180.),
+            (Output, 820., 180.),
+        ]);
+        unmoved(&[
+            (Input, 50., 180.),
+            (Plugin, 380., 180.),
+            (Plugin, 800., 180.),
+            (Output, 1220., 180.),
+        ]);
+        // What this one gave a patch with narrow cards, before they were wide.
+        unmoved(&[
+            (Input, 80., 180.),
+            (Plugin, 370., 180.),
+            (Output, 660., 180.),
+        ]);
+        // Edge to edge, across and down, is still no overlap.
+        unmoved(&[
+            (Input, 0., 0.),
+            (Plugin, 266., 0.),
+            (Plugin, 266., PLUGIN_HEIGHT),
+            (Midi, 0., CARD_HEIGHT),
+        ]);
+        unmoved(&[]);
+        for graph in [Graph::starter(2, 2), Graph::starter(1, 1)] {
+            let mut graph = graph;
+            for effects in 0..4 {
+                let mut spread = graph.clone();
+                spread.spread();
+                assert_eq!(spread, graph, "{effects} effects");
+                graph.insert_plugin(EQ, "EQ", None).unwrap();
+            }
+            graph.auto_layout();
+            let mut spread = graph.clone();
+            spread.spread();
+            assert_eq!(spread, graph);
+        }
+    }
+
+    #[test]
+    fn a_layout_for_narrow_cards_is_spread_in_its_own_order() {
+        use Kind::{Input, Midi, Output, Plugin};
+        // One row, as it was laid out 290 apart.
+        let row = |count: usize| {
+            let mut row = vec![(Input, 80., 180.)];
+            row.extend((1..=count).map(|i| (Plugin, 80. + 290. * i as f32, 180.)));
+            row.push((Output, 80. + 290. * (count + 1) as f32, 180.));
+            row
+        };
+        // Two effects over each other, 306 apart, and inputs 160 apart.
+        let branch = vec![
+            (Input, 80., 180.),
+            (Input, 80., 340.),
+            (Midi, 80., 500.),
+            (Plugin, 370., 180.),
+            (Plugin, 370., 486.),
+            (Plugin, 660., 333.),
+            (Output, 950., 333.),
+        ];
+        for places_before in [row(2), row(3), row(8), branch] {
+            let before = laid(&places_before);
+            let mut after = before.clone();
+            after.spread();
+            assert_no_overlap(&after);
+            assert_ne!(after, before);
+            // Nothing but the places.
+            let mut same = after.clone();
+            for (node, old) in same.nodes.iter_mut().zip(&before.nodes) {
+                (node.x, node.y) = (old.x, old.y);
+            }
+            assert_eq!(same, before);
+            // What was at the left of a card, above it or level with it still is.
+            let pairs = places(&before).into_iter().zip(places(&after));
+            let pairs: Vec<_> = pairs.collect();
+            for &((ax, ay), (bx, by)) in &pairs {
+                for &((cx, cy), (dx, dy)) in &pairs {
+                    assert_eq!(ax.total_cmp(&cx), bx.total_cmp(&dx));
+                    assert_eq!(ay.total_cmp(&cy), by.total_cmp(&dy));
+                }
+            }
+            // The first card stays, and once is enough.
+            assert_eq!(pairs[0].0, pairs[0].1);
+            let once = after.clone();
+            after.spread();
+            assert_eq!(after, once);
+        }
+        // Neighbours that need no more room than they have keep their distance.
+        let mut graph = laid(&row(2));
+        graph.spread();
+        let x: Vec<_> = graph.nodes.iter().map(|n| n.x).collect();
+        assert!(x[2] - x[1] >= PLUGIN_WIDTH + COLUMN_GAP - 0.01, "{x:?}");
+    }
+
+    #[test]
+    fn no_layout_is_left_with_cards_on_each_other() {
+        // A small generator, so that a failure comes back.
+        let mut seed = 7_u32;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % below
+        };
+        for case in 0..2000 {
+            let kinds = [Kind::Input, Kind::Plugin, Kind::Plugin, Kind::Output];
+            let count = 2 + next(12);
+            // From cards all over each other to cards that are far apart.
+            let area = 1 + [1, 300, 1200, 4000][next(4) as usize];
+            let nodes: Vec<_> = (0..count)
+                .map(|_| {
+                    let kind = kinds[next(4) as usize];
+                    (kind, next(area) as f32, next(area) as f32)
+                })
+                .collect();
+            let before = laid(&nodes);
+            let mut after = before.clone();
+            after.spread();
+            for (index, a) in after.nodes.iter().enumerate() {
+                for b in &after.nodes[index + 1..] {
+                    let (across, down) = a.room(b);
+                    assert!(
+                        across > -0.1 || down > -0.1,
+                        "{case}: {:?}",
+                        places(&before)
+                    );
+                }
+            }
+            let mut again = after.clone();
+            again.spread();
+            assert!(
+                places(&again)
+                    .iter()
+                    .zip(places(&after))
+                    .all(|(a, b)| { (a.0 - b.0).abs() < 1. && (a.1 - b.1).abs() < 1. }),
+                "{case}"
+            );
+            assert_eq!(after.connections, before.connections);
+        }
+    }
+
+    #[test]
+    fn a_card_keeps_its_middle_when_its_knobs_go() {
+        let graph = laid(&[(Kind::Input, 80., 180.), (Kind::Plugin, 410., 180.)]);
+        let middle = |[l, t, r, b]: [f32; 4]| ((l + r) / 2., (t + b) / 2.);
+        for (node, size) in graph.nodes.iter().zip([[192., 184.], [340., 384.]]) {
+            let [full, small] = [MIN_KNOB_ZOOM, MIN_KNOB_ZOOM - 0.001].map(|z| node.rect(z));
+            assert_eq!([full[2] - full[0], full[3] - full[1]], size);
+            assert_eq!([small[2] - small[0], small[3] - small[1]], [size[0], 184.]);
+            assert_eq!(middle(full), middle(small));
+            assert_eq!(middle(full), (node.x + 107., node.y + 68.));
+        }
     }
 
     #[test]
