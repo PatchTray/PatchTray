@@ -26,7 +26,7 @@ double from_db(double value) { return std::pow(10.0, value / 20.0); }
 
 // Every control set so that it does nothing.
 Values neutral() {
-    Values values = default_values();
+    Values values = legacy_values();
     values[kLowCut] = values[kGate] = values[kCompress] = 0.0;
     return values;
 }
@@ -112,6 +112,7 @@ void test_parameters(Checks& checks) {
         {kCompress, 25.0, "25", "0", "100"},  {kPresence, 0.0, "0.0", "-6.0", "6.0"},
         {kMix, 100.0, "100", "0", "100"},     {kOutputLevel, 0.0, "0.0", "-24.0", "6.0"},
         {kBypass, 0.0, "Off", "Off", "On"},
+        {kNoiseReduction, 1.0, "On", "Off", "On"}, {kNoiseAmount, 75.0, "75", "0", "100"},
     };
     for (const auto& e : expected) {
         const double normalized = kSpecs[e.param].default_normalized;
@@ -131,11 +132,20 @@ void test_parameters(Checks& checks) {
                           int(e.param), i);
         }
     }
+    const auto minimum = from_text(kLowCut, "20 Hz");
+    checks.expect(minimum && *minimum > 0 && to_text(kLowCut, *minimum) == "20" &&
+                  to_plain(kLowCut, static_cast<float>(*minimum)) == 20.0 &&
+                  to_normalized(kLowCut, 0) == 0, "20 Hz selects the lowest cutoff and Off remains distinct");
+    for (const auto control : {kBypass, kNoiseReduction}) {
+        checks.expect(to_plain(control, 0.4999) == 0 && to_plain(control, 0.5) == 1 &&
+                      to_normalized(control, 0.49) == 0 && to_normalized(control, 0.51) == 1,
+                      "host, text and DSP agree at switch %d's midpoint", int(control));
+    }
     checks.expect(from_text(kLowCut, " 120 hz ") == to_normalized(kLowCut, 120.0), "unit is accepted");
     checks.expect(from_text(kOutputLevel, "+3dB") == to_normalized(kOutputLevel, 3.0), "plus sign is accepted");
     checks.expect(from_text(kOutputLevel, "900") == 1.0, "text is limited to the range");
     checks.expect(from_text(kGate, "OFF") == 0.0, "Off is accepted");
-    for (const char* bad : {"", "abc", "3 Hz", "nan", "inf", "off"})
+    for (const char* bad : {"", "abc", "3 Hz", "nan", "inf", "off", "+-2", "++1"})
         checks.expect(!from_text(kOutputLevel, bad), "'%s' is refused", bad);
     checks.expect(clamp_normalized(std::nan("")) == 0.0 && clamp_normalized(7.0) == 1.0, "clamping");
 }
@@ -151,7 +161,7 @@ void test_neutral(Checks& checks) {
                   "0%% mix returns the input");
 
     const Audio silence(4800, 0.0f);
-    for (const auto& values : {default_values(), extreme}) {
+    for (const auto& values : {legacy_values(), extreme}) {
         VoiceDsp dsp;
         dsp.prepare(48000.0, values);
         Audio output(silence.size(), 1.0f);
@@ -214,7 +224,7 @@ void test_gate(Checks& checks) {
         const double opened = level(word, rate, 500.0, 0.25, 0.02, 0.02);
         checks.expect(opened > -0.5, "opens quickly at rate %.0f: %.2f dB", rate, opened);
     }
-    checks.expect(near(tone_gain(48000.0, default_values(), 500.0, from_db(-50.0)), 0.0, 0.1),
+    checks.expect(near(tone_gain(48000.0, legacy_values(), 500.0, from_db(-50.0)), 0.0, 0.1),
                   "the default leaves quiet speech alone");
 }
 
@@ -276,7 +286,7 @@ void test_levels(Checks& checks) {
     const double half = tone_gain(48000.0, with(with(neutral(), kCompress, 100.0), kMix, 50.0), 500.0, from_db(-8.0));
     checks.expect(near(half, db(0.5 + 0.5 * from_db(-15.0)), 0.3), "50%% mix: %.2f dB", half);
 
-    const double start = peak(run(48000.0, default_values(), tone(48000.0, 200.0, 0.5, 0.5)));
+    const double start = peak(run(48000.0, legacy_values(), tone(48000.0, 200.0, 0.5, 0.5)));
     checks.expect(start <= 0.5, "the default never starts louder than the input: %.3f", start);
     Values loudest = neutral();
     loudest[kLowCut] = loudest[kPresence] = loudest[kOutputLevel] = 1.0;
@@ -293,7 +303,8 @@ void test_bypass_exact(Checks& checks) {
     std::mt19937 random(3);
     for (int i = 0; i < 5000; ++i) input.push_back(Sample(random()) / Sample(2147483648.0) - 1);
     Values values{};
-    values.fill(1.0);  // everything at maximum, including bypass
+    values.fill(1.0);  // original controls at maximum, including bypass
+    values[kNoiseReduction] = 0.0;
     VoiceDsp dsp;
     dsp.prepare(48000.0, values);
     std::vector<Sample> output(input.size());
@@ -310,7 +321,7 @@ void test_bypass(Checks& checks) {
     test_bypass_exact<double>(checks);
 
     VoiceDsp dsp;
-    Values values = with(default_values(), kOutputLevel, -24.0);
+    Values values = with(legacy_values(), kOutputLevel, -24.0);
     dsp.prepare(48000.0, values);
     const auto input = tone(48000.0, 100.0, 0.5, 0.5);
     const auto processed = run(dsp, input);
@@ -331,8 +342,8 @@ void test_smooth(Checks& checks) {
     for (const double amplitude : {0.25, 0.01}) {
         for (std::size_t p = 0; p < kParamCount; ++p) {
             VoiceDsp dsp;
-            Values values = with(with(default_values(), kOutputLevel, -12.0), kGate, -30.0);
-            if (p == kOutputLevel) values = default_values();
+            Values values = with(with(legacy_values(), kOutputLevel, -12.0), kGate, -30.0);
+            if (p == kOutputLevel) values = legacy_values();
             values[p] = 0.0;
             dsp.prepare(48000.0, values);
             const auto input = tone(48000.0, 100.0, amplitude, 2.0);
@@ -361,11 +372,11 @@ void test_blocks_and_channels(Checks& checks) {
     // Moves a control every 1000 samples, whatever the block size.
     const auto render = [&](int block, bool in_place) {
         VoiceDsp dsp;
-        dsp.prepare(48000.0, default_values());
+        dsp.prepare(48000.0, legacy_values());
         std::mt19937 random(6), sizes(static_cast<unsigned>(block) + 7);
         std::array<Audio, 2> output{in_place ? left : Audio(frames), in_place ? right : Audio(frames)};
         for (std::size_t position = 0; position < frames;) {
-            if (position % 1000 == 0) dsp.set(static_cast<Param>(random() % kParamCount), (random() % 1001) / 1000.0);
+            if (position % 1000 == 0) dsp.set(static_cast<Param>(random() % kVersion1Count), (random() % 1001) / 1000.0);
             std::size_t count = block > 0 ? static_cast<std::size_t>(block) : 1 + sizes() % 700;
             count = std::min({count, frames - position, 1000 - position % 1000});
             const float* in[] = {in_place ? output[0].data() + position : left.data() + position,
@@ -385,7 +396,7 @@ void test_blocks_and_channels(Checks& checks) {
     const auto shared = render(64, true);
     checks.expect(same_bits(reference[0], shared[0]) && same_bits(reference[1], shared[1]), "works in place");
 
-    Values values = default_values();
+    Values values = legacy_values();
     values[kCompress] = 1.0;
     const auto mono = run(48000.0, values, left);
     const auto stereo = [&](const Audio& second, int ins) {
@@ -412,6 +423,21 @@ void test_blocks_and_channels(Checks& checks) {
 
 void test_broken_input(Checks& checks) {
     checks.section("Broken and extreme input");
+    // A partially faded path is still processed audio. Only complete bypass is raw.
+    for (const double start : {0.0, 1.0}) {
+        VoiceDsp fade;
+        auto values = neutral();
+        values[kBypass] = start;
+        fade.prepare(48000.0, values);
+        fade.set(kBypass, 1.0 - start);
+        const Audio broken(961, std::numeric_limits<float>::max());
+        const auto y = run(fade, broken);
+        checks.expect(std::all_of(y.begin(), y.begin() + 959,
+                                  [](float s) { return std::isfinite(s) && std::abs(s) <= kLimit; }),
+                      "the bypass ramp from %.0f stays within the processed guard", start);
+        checks.expect(start == 1.0 ? y[959] == kLimit : y[959] == broken[959],
+                      "the guard ends at the exact bypass endpoint");
+    }
     std::mt19937 random(8);
     for (const double rate : kRates) {
         Audio garbage(20000);
@@ -423,6 +449,7 @@ void test_broken_input(Checks& checks) {
         for (const double bypass : {0.0, 1.0}) {
             Values values{};
             values.fill(1.0);
+            values[kNoiseReduction] = 0.0;
             values[kBypass] = bypass;
             VoiceDsp dsp;
             dsp.prepare(rate, values);

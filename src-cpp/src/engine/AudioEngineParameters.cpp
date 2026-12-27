@@ -1559,12 +1559,18 @@ void AudioEngine::Impl::poll_plugin_parameters() {
 
             const int latency = std::max(
                 0, entry.plugin->instance->getLatencySamples());
+            const bool voice_fault = entry.plugin->voice_routing && entry.plugin->voice_routing->noiseFault();
             {
                 std::lock_guard<std::mutex> lock(plugin_mutex);
                 const auto current = plugin_cache.find(entry.node_id);
                 if (current != plugin_cache.end() &&
                     current->second.plugin == entry.plugin &&
                     param_poll_generation.load(std::memory_order_acquire) == poll_generation) {
+                    if (voice_fault && !entry.plugin->voice_fault_reported) {
+                        push_event(Event{EVENT_ERROR, 1,
+                            "Voice AI stopped. The aligned signal is still playing. Reload Voice to retry."});
+                    }
+                    entry.plugin->voice_fault_reported = voice_fault;
                     const int previous = entry.plugin->latency_samples.exchange(
                         latency, std::memory_order_acq_rel);
                     if (previous != latency) {

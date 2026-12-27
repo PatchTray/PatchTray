@@ -1,8 +1,10 @@
 #include "VoiceDsp.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <numbers>
+#include <type_traits>
 
 #include <xmmintrin.h>
 
@@ -101,7 +103,41 @@ void VoiceDsp::Filter::run(int channel, double input, double& band, double& low)
     s2[c] = 2.0 * low - s2[c];
 }
 
-void VoiceDsp::prepare(double sample_rate, const Values& values) noexcept {
+bool VoiceDsp::prepare(double sample_rate, const Values& values) noexcept {
+#if PATCHTRAY_VOICE_AI
+    const int delay = values[kNoiseReduction] >= 0.5 ? NoiseReduction::latency(sample_rate) : 0;
+    if (delay != latency()) {
+        if (delay != 0) {
+            auto prepared = NoiseReduction::create(sample_rate);
+            if (!prepared) return false;
+            noise_ = std::move(prepared);
+        } else {
+            noise_.reset();
+        }
+    }
+#endif
+    reset(sample_rate, values);
+    return true;
+}
+
+int VoiceDsp::latency() const noexcept {
+#if PATCHTRAY_VOICE_AI
+    if (noise_) return noise_->delay();
+#endif
+    return 0;
+}
+
+bool VoiceDsp::faulted() const noexcept {
+#if PATCHTRAY_VOICE_AI
+    if (noise_) return noise_->faulted();
+#endif
+    return false;
+}
+
+void VoiceDsp::reset(double sample_rate, const Values& values) noexcept {
+#if PATCHTRAY_VOICE_AI
+    if (noise_) noise_->reset();
+#endif
     sample_rate_ = sample_rate;
     ramp_samples_ = std::max(1, static_cast<int>(kRampSeconds * sample_rate));
     envelope_decay_ = smoothing(kEnvelopeSeconds, sample_rate);
@@ -123,7 +159,16 @@ void VoiceDsp::prepare(double sample_rate, const Values& values) noexcept {
     output_gain_ = db_to_gain(output_db_.value());
 }
 
-void VoiceDsp::set(Param param, double normalized) noexcept { apply(param, normalized, false); }
+void VoiceDsp::set(Param param, double normalized) noexcept {
+    if (param == kNoiseReduction) return; // fixed until the next prepare
+#if PATCHTRAY_VOICE_AI
+    if (noise_ && param != kLowCut) {
+        noise_->schedule(param, normalized);
+        return;
+    }
+#endif
+    apply(param, normalized, false);
+}
 
 void VoiceDsp::apply(Param param, double normalized, bool jump) noexcept {
     const auto move = [&](Ramp& ramp, double target) {
@@ -152,6 +197,12 @@ void VoiceDsp::apply(Param param, double normalized, bool jump) noexcept {
         case kMix: move(mix_, plain / 100.0); break;
         case kOutputLevel: move(output_db_, plain); break;
         case kBypass: move(bypass_, plain >= 0.5 ? 1.0 : 0.0); break;
+        case kNoiseAmount:
+#if PATCHTRAY_VOICE_AI
+            move(noise_amount_, plain / 100.0);
+#endif
+            break;
+        case kNoiseReduction:
         case kParamCount: break;
     }
 }
@@ -203,26 +254,48 @@ std::uint32_t VoiceDsp::process(const Sample* const* in, int in_channels, Sample
     for (int i = 0; i < frames; ++i) {
         if (low_cut_hz_.advance()) tune_low_cut();
         low_cut_amount_.advance();
-        if (presence_db_.advance()) tune_presence();
-        mix_.advance();
-        if (output_db_.advance()) output_gain_ = db_to_gain(output_db_.value());
-        bypass_.advance();
 
         // Read the whole frame before writing any of it: the buffers may be shared.
         std::array<Sample, kMaxChannels> original{};
         std::array<double, kMaxChannels> dry{}, wet{};
-        double peak = 0.0;
         for (int c = 0; c < channels; ++c) {
             const auto n = static_cast<std::size_t>(c);
-            const Sample sample = in[c][i];
+            const Sample sample = in[c] ? in[c][i] : Sample{0};
             original[n] = std::isfinite(sample) ? sample : Sample{0};
             dry[n] = std::clamp(static_cast<double>(original[n]), -kLimit, kLimit);
             double band = 0.0, low = 0.0;
             low_cut_.run(c, dry[n], band, low);
             const double cut = dry[n] - low_cut_.k * band - low;
             wet[n] = dry[n] + low_cut_amount_.value() * (cut - dry[n]);
-            peak = std::max(peak, std::abs(wet[n]));
         }
+
+#if PATCHTRAY_VOICE_AI
+        if (noise_) {
+            if (channels == 1) {
+                original[1] = original[0];
+                wet[1] = wet[0];
+            }
+            NoiseReduction::Pair clean{};
+            const bool ready = noise_->tick(original, wet, clean,
+                [this](Param p, double value) { apply(p, value, false); });
+            if (!ready) {
+                for (int c = 0; c < outputs; ++c) out[c][i] = Sample{0};
+                continue; // do not age the gate, compressor or ramps during priming
+            }
+            noise_amount_.advance();
+            for (int c = 0; c < channels; ++c) {
+                const auto n = static_cast<std::size_t>(c);
+                dry[n] = std::clamp(static_cast<double>(original[n]), -kLimit, kLimit);
+                wet[n] += noise_amount_.value() * (clean[n] - wet[n]);
+            }
+        }
+#endif
+        if (presence_db_.advance()) tune_presence();
+        mix_.advance();
+        if (output_db_.advance()) output_gain_ = db_to_gain(output_db_.value());
+        bypass_.advance();
+        const double peak = channels == 1 ? std::abs(wet[0])
+                                          : std::max(std::abs(wet[0]), std::abs(wet[1]));
 
         // Everything keeps running while bypassed, so switching back does not start cold.
         const double gain = dynamics_gain(peak);
@@ -239,12 +312,15 @@ std::uint32_t VoiceDsp::process(const Sample* const* in, int in_channels, Sample
             // Fully bypassed audio is the host's own sample, never a computed one.
             result[n] = bypass == 1.0
                 ? original[n]
-                : static_cast<Sample>(mixed + bypass * (static_cast<double>(original[n]) - mixed));
+                : static_cast<Sample>(mixed + bypass * (dry[n] - mixed));
         }
         for (int c = 0; c < outputs; ++c) {
             const Sample sample = result[static_cast<std::size_t>(std::min(c, channels - 1))];
             out[c][i] = sample;
-            if (sample != Sample{0}) audible |= 1u << c;
+            // Ignore the sign of zero. A floating comparison under DAZ would
+            // mark a bit-exact bypassed subnormal as silence.
+            using Bits = std::conditional_t<sizeof(Sample) == 4, std::uint32_t, std::uint64_t>;
+            if ((std::bit_cast<Bits>(sample) << 1) != 0) audible |= 1u << c;
         }
     }
     return audible;

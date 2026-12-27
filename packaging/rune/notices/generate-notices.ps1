@@ -346,7 +346,7 @@ function Read-CompiledJuceFiles([string]$Log) {
 
     $used = @{ Host = New-Object Collections.Generic.HashSet[int]; Voice = New-Object Collections.Generic.HashSet[int] }
     foreach ($object in $inputs.Keys) {
-        $part = if ($paths[$object] -cmatch '(^|/)CMakeFiles/PatchTrayVoice(Sdk)?\.dir/') { 'Voice' } else { 'Host' }
+        $part = if ($paths[$object] -cmatch '(^|/)CMakeFiles/PatchTrayVoice(Sdk|RNNoise)?\.dir/') { 'Voice' } else { 'Host' }
         [void]$used[$part].Add($object)
         $used[$part].UnionWith([int[]]$inputs[$object])
     }
@@ -354,6 +354,13 @@ function Read-CompiledJuceFiles([string]$Log) {
     foreach ($part in 'Host', 'Voice') {
         $files[$part] = @(foreach ($id in $used[$part]) {
             if ($paths[$id] -cmatch '/modules/(juce_.+)$') { $Matches[1] }
+            # CMake can hash the path through modules/ or through the module itself.
+            elseif ($part -ceq 'Host' -and $paths[$id] -cmatch '/patchtray_engine\.dir/[0-9a-f]{32}/(juce_[a-z_]+/juce_[a-zA-Z0-9_]+\.cpp\.obj)$') {
+                $Matches[1]
+            }
+            elseif ($part -ceq 'Host' -and $paths[$id] -cmatch '/patchtray_engine\.dir/[0-9a-f]{32}/(juce_[a-z_]+)\.cpp\.obj$') {
+                "$($Matches[1])/$($Matches[1]).cpp.obj"
+            }
             # CMake shortens the start of long object paths.
             elseif ($part -ceq 'Voice' -and $paths[$id] -cmatch '/VST3_SDK/(.+)$') { "$sdkFolder/$($Matches[1])" }
         })
@@ -368,6 +375,11 @@ function Read-CompiledJuceFiles([string]$Log) {
         Log = $Log; Files = $files.Host; Patched = $patched
         Voice = @($objects -clike '*CMakeFiles/PatchTrayVoice.dir/src/VoicePlugin.cpp.obj').Count -gt 0
         VoiceFiles = $files.Voice
+        NoiseFiles = @(
+            foreach ($id in $used.Voice) {
+                if ($paths[$id] -cmatch '(?:^|/)rnn/((?:src|include)/.+\.[ch])(?:\.obj)?$') { $Matches[1] }
+            }
+        ) | Sort-Object -Unique
     }
 }
 # Prefers a build that has the same parts as the sources do now.
@@ -400,7 +412,7 @@ function Find-CompiledJuceFiles([bool]$Patched, [bool]$Voice) {
 function Test-JuceChange {
     $folder = Join-Path $repo 'src-cpp'
     if ((Read-TextFile (Join-Path $folder 'CMakeLists.txt')) -cnotmatch '(?m)^\s*patchtray_patch_juce_wasapi\(patchtray_engine\)') { return $false }
-    foreach ($file in 'PatchJuceWasapi.cmake', 'WasapiCaptureWait.inl') {
+    foreach ($file in 'PatchJuceWasapi.cmake', 'WasapiCaptureWait.inl', 'DirectSoundWait.h', 'DirectSoundWait.cpp', 'DirectSoundRing.h') {
         if (-not [IO.File]::Exists((Join-Path $folder "src\juce\$file"))) { throw "src-cpp\src\juce\$file is missing." }
     }
     return $true
@@ -450,11 +462,13 @@ function Write-JuceSection {
     $changed = Test-JuceChange
     if ($changed) {
         foreach ($line in @(
-            'PatchTray changes one part of JUCE. On Windows it compiles the juce_audio_devices'
-            'module from a private copy, made in the build folder, whose capture-only WASAPI loop'
-            '(native/juce_WASAPI_windows.cpp) waits for new input only when less than one block of'
-            'input is left. PatchTray''s src-cpp/src/juce/WasapiCaptureWait.inl replaces that wait'
-            "and PatchJuceWasapi.cmake applies it. The JUCE $version sources themselves are not changed."
+            "PatchTray builds a private copy of JUCE $version's juce_audio_devices module."
+            'On Windows, src-cpp/src/juce/PatchJuceWasapi.cmake adjusts WASAPI device names,'
+            'endpoint lookup and capture waits (native/juce_WASAPI_windows.cpp). It also uses'
+            'DirectSoundWait for 64-sample buffer notifications and timed cursor checks,'
+            'and DirectSoundRing to resume at safe positions, limit queued playback,'
+            'clear unused playback space and reserve a silent block when needed'
+            '(native/juce_DirectSound_windows.cpp). The JUCE checkout stays unchanged.'
             ''
         )) { $out.Add($line) }
     }
@@ -509,6 +523,11 @@ function Write-JuceSection {
     if ($hasVoice) {
         $license = $listed | Where-Object { $_.Groups['name'].Value -ceq 'VST3' } | ForEach-Object { $_.Groups['license'].Value }
         Write-VoiceEntry $version $license $(if ($compiled -and $compiled.Voice) { $compiled.VoiceFiles })
+        if ($compiled -and $compiled.Voice) {
+            Write-VoiceNoiseEntry $compiled
+        } else {
+            $review.Add('The native build log is missing Voice inputs. RNNoise notices are omitted because the AI setting is unknown.')
+        }
     }
     if ($names -ccontains 'ASIO' -and -not $asioStatement) {
         $review.Add('Project decision: ASIO is compiled in. Its license offers the Steinberg ASIO License, which asks for a signed agreement before publishing, or the GPLv3. The repository does not say which one PatchTray uses.')
@@ -532,7 +551,7 @@ function Write-VoiceEntry([string]$JuceVersion, [string]$License, [string[]]$Fil
     $out.Add('PatchTray Voice.vst3, the effect that comes with PatchTray.exe, is PatchTray''s own work.')
     $out.Add("It is a separate file, built with the VST3 SDK that is bundled with JUCE $JuceVersion.")
     if ($other.Count -eq 0) {
-        $out.Add('It contains no JUCE code and none of the other software listed in this file.')
+        $out.Add('The effect uses the SDK without JUCE code.')
     }
     else {
         $review.Add("PatchTray Voice.vst3 was also compiled from files that the VST3 SDK's license may not cover: $($other -join ', '). The notices do not list them.")
@@ -551,6 +570,62 @@ function Write-VoiceEntry([string]$JuceVersion, [string]$License, [string[]]$Fil
         Source = "https://github.com/juce-framework/JUCE/tree/$JuceVersion/modules/$sdkFolder"
         Texts = Join-References $references
         Note = "Only code from its folders $($parts -join ', ') is used." })
+}
+
+# Include the exact opening per-file terms, not just the names in the top-level COPYING.
+# The Ninja log can also contain stale dependencies after switching an existing tree to OFF.
+function Write-VoiceNoiseEntry($Compiled) {
+    $build = [IO.Path]::GetDirectoryName($Compiled.Log)
+    $cache = Read-TextFile (Join-Path $build 'CMakeCache.txt')
+    if ($cache -cmatch '(?m)^PATCHTRAY_VOICE_AI:BOOL=OFF\s*$') { return }
+    if ($cache -cnotmatch '(?m)^PATCHTRAY_VOICE_AI:BOOL=ON\s*$') {
+        throw "Unknown Voice AI configuration in $build. Rebuild the host first."
+    }
+    $source = Join-Path $build 'voice/rnn'
+    $manifest = Join-Path $repo 'src-voice/cmake/RNNoise.sha256'
+    $pins = [ordered]@{}
+    foreach ($line in [IO.File]::ReadAllLines($manifest)) {
+        if ($line -cnotmatch '^([a-f0-9]{64})  ((?:src|include)/[A-Za-z0-9_./]+)$') {
+            throw "Invalid RNNoise inventory line in $manifest."
+        }
+        $pins.Add($Matches[2], $Matches[1])
+    }
+    if (-not $Compiled.NoiseFiles -or (Compare-Object @($pins.Keys) @($Compiled.NoiseFiles) -CaseSensitive)) {
+        throw "Ninja's RNNoise inputs do not match $manifest."
+    }
+    $textsForVoice = @(Add-UpstreamFiles 'rnnoise' @('COPYING'))
+    foreach ($file in $pins.Keys) {
+        $path = Join-Path $source $file
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $pins[$file]) {
+            throw "RNNoise input $file differs from its SHA-256 in $manifest."
+        }
+        # Generated inputs and the common macros carry no separate license header.
+        if ($file -cin 'src/common.h','src/rnnoise_data.h','src/rnnoise_data_little.c','src/rnnoise_tables.c') {
+            continue
+        }
+        $header = Get-OpeningComment $path '(?s)\A\s*(?:/\*.*?\*/\s*)+'
+        $textsForVoice += Add-Text $header "RNNoise $file"
+    }
+    $model = (Read-TextFile (Join-Path $source 'model_version')).Trim()
+    if ($model -cne '0a8755f8e2d834eff6a54714ecc7d75f9932e845df35f8b59bc52a7cfe6e8b37') {
+        throw 'The embedded RNNoise model identifier differs from the one pinned in the notices.'
+    }
+    $project = $upstream.rnnoise
+    $credits = (Read-TextFile (Join-Path $PSScriptRoot 'upstream/rnnoise/COPYING')) -split '\r?\n' |
+        Where-Object { $_ -clike 'Copyright *' }
+    Write-Entry 'Xiph RNNoise Little in PatchTray Voice.vst3' ([ordered]@{
+        Copyright = ($credits -creplace '^Copyright ', '') -join ' / '
+        Note = 'PatchTray Voice uses the RNNoise library and Little model weights for local AI noise reduction.'
+        License = 'BSD-3-Clause (library and weights), with the individual source notices below'
+        Source = "$($project.repository) at $($project.commit)"
+        Model = "https://media.xiph.org/rnnoise/models/rnnoise_data-$model.tar.gz"
+        SHA256 = $pins['src/rnnoise_data_little.c']
+        Weights = 'https://github.com/xiph/rnnoise/issues/284#issuecomment-7873150126'
+        Speech = "OpenSLR datasets cited by RNNoise (CC BY-SA 4.0 and CC BY 4.0) $($project.repository)/blob/$($project.commit)/datasets.txt"
+        Noise = 'RNNoise recording contributors (CC0 1.0) https://media.xiph.org/rnnoise/README.txt'
+        Changes = 'PatchTray adds Windows CPU selection, streaming conversion and linked stereo filtering.'
+        Texts = Join-References ($textsForVoice | Select-Object -Unique)
+    })
 }
 
 # --- Rune ---------------------------------------------------------------------

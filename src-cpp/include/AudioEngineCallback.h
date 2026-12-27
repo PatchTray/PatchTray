@@ -103,14 +103,9 @@ public:
     std::int64_t arrival_max_gap_us() const noexcept;
     std::uint64_t arrival_late_count() const noexcept;
 
-    // --- Opt-in MMCSS experiment (default off) -----------------------------
-    // rt_boost_requested reflects the last audioDeviceAboutToStart decision
-    // (env PATCHTRAY_RT_MMCSS affirmative AND ASIO device). The status is the
-    // latched per-OS-thread one-shot registration outcome; error is the
-    // latched GetLastError (0 when none). While the experiment is not
-    // requested, status/error are reset to disabled/0 at every device start
-    // and the callback never touches the thread-local gate. Advisory
-    // telemetry only.
+    // Callback scheduling diagnostics. The request is chosen at device
+    // start and the result is published by the callback thread. This is
+    // advisory and never feeds health, reconnect or cadence decisions.
     bool rt_boost_requested() const noexcept;
     RtBoostStatus rt_boost_status() const noexcept;
     unsigned long rt_boost_error() const noexcept;
@@ -214,11 +209,8 @@ private:
 
     // --- Advisory callback-arrival diagnostics (relaxed atomics only) ------
     CallbackArrivalTracker arrival_;
-    // --- Opt-in MMCSS experiment (default off; telemetry only) -------------
-    // requested is decided in audioDeviceAboutToStart (non-RT) and status/
-    // error are reset to disabled/0 there; the status is latched by the first
-    // requested callback on each OS thread, and default-off sessions never
-    // touch the gate (see WindowsRtBoost.h).
+    // Reset on each device start. Only requested sessions enter the
+    // per-thread registration gate in WindowsRtBoost.h.
     std::atomic<bool> rt_boost_requested_{false};
     std::atomic<RtBoostStatus> rt_boost_status_{RtBoostStatus::disabled};
     std::atomic<unsigned long> rt_boost_error_{0};

@@ -901,6 +901,18 @@ impl State {
             }
         });
     }
+    pub fn apply_voice_timing(&mut self) {
+        if !self.running() || self.busy() || self.session.changed {
+            return;
+        }
+        // An immediate click can precede the regular parameter poll. Preserve command order.
+        if let Err(error) = self.flush_commands() {
+            self.fail(error);
+            return;
+        }
+        self.update_live();
+    }
+
     pub fn adjust(&mut self, id: &str, param: u32, value: f64) {
         if self.running()
             && !self.busy()
@@ -908,6 +920,25 @@ impl State {
             && self.params.set(id, param, value.clamp(0., 1.))
         {
             self.plugin_edited();
+            if param == crate::library::voice::NOISE_REDUCTION
+                && self
+                    .editor
+                    .graph
+                    .node(id)
+                    .is_some_and(|n| crate::library::voice::is_companion(&n.path))
+            {
+                if let (Some(delay), Some(&live)) = (
+                    crate::library::voice::ai_delay(self.session.rate),
+                    self.session.latencies.get(id),
+                ) {
+                    let target = if value >= 0.5 { delay } else { 0 };
+                    if live != target {
+                        self.notice(
+                            "AI change pending. Apply it in the inspector or restart audio.",
+                        );
+                    }
+                }
+            }
         }
     }
     pub fn param_ids(&self, id: &str) -> Arc<[u32]> {

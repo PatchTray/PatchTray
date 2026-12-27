@@ -2,15 +2,18 @@
 
 // PatchTray Voice signal path, for one or two channels:
 //
-//   input -> low cut -> gate and compressor -> presence -> mix with input -> output -> bypass
+//   input -> low cut -> optional AI -> gate and compressor -> presence -> mix with input -> output -> bypass
 //
-// REAL-TIME CONTRACT: nothing here allocates, locks, waits, logs or calls the OS. set() and
+// REAL-TIME CONTRACT: nothing in set(), reset() or process() allocates, locks, waits, logs or calls the OS. set() and
 // process() have one caller, the audio thread; prepare() must not run at the same time.
 //
 // The result depends only on the samples and on when set() was called, never on how the host
 // divides the audio into blocks.
 
 #include "VoiceParameters.h"
+#if PATCHTRAY_VOICE_AI
+#include "NoiseReduction.h"
+#endif
 
 #include <array>
 #include <cstdint>
@@ -25,16 +28,21 @@ inline constexpr double kLimit = 16.0;
 
 class VoiceDsp {
 public:
-    VoiceDsp() noexcept { prepare(48000.0, default_values()); }
+    VoiceDsp() noexcept { reset(48000.0, legacy_values()); }
 
     // Clears all history and starts at `values` without a fade.
-    void prepare(double sample_rate, const Values& values) noexcept;
+    // Setup thread only. A failed allocation leaves the previous activation intact.
+    bool prepare(double sample_rate, const Values& values) noexcept;
+    void reset(double sample_rate, const Values& values) noexcept;
+    int latency() const noexcept;
+    bool faulted() const noexcept;
 
     // Moves one control. The sound follows smoothly from the next sample.
     void set(Param param, double normalized) noexcept;
 
     // Processes `frames` samples. `in` and `out` may be the same buffers. Mono input can feed
-    // stereo output. Samples that are not finite count as silence. Returns one bit per output
+    // stereo output. Null input channels (host silence flags) and non-finite samples count
+    // as silence. Silent channels still advance the filters and delay. Returns one bit per output
     // channel that carries anything other than silence.
     template <class Sample>
     std::uint32_t process(const Sample* const* in, int in_channels, Sample* const* out,
@@ -74,6 +82,10 @@ private:
     double sample_rate_ = 0.0;
     int ramp_samples_ = 1;
 
+#if PATCHTRAY_VOICE_AI
+    std::unique_ptr<NoiseReduction> noise_;
+    Ramp noise_amount_;
+#endif
     Ramp low_cut_hz_, low_cut_amount_, presence_db_, mix_, output_db_, bypass_;
     double output_gain_ = 1.0;
     Filter low_cut_, presence_;

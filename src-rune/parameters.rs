@@ -350,6 +350,13 @@ impl Param {
         self.live = true;
         self.queued = Some(value);
         self.label_step();
+        // Two-position controls can give their words only as end labels. Remember the
+        // displayed word now so an identical echo after Save is not a second edit.
+        if self.steps == 1 && self.display_stale() && self.options.is_empty() {
+            if let Some(label) = self.end_label() {
+                self.describe(label.to_owned());
+            }
+        }
     }
 
     /// Adopts a live value from the plug-in.
@@ -1600,6 +1607,22 @@ mod tests {
         params.ingest(14, &live(GENERATION, 1, 0.0, "Off"));
         params.ingest(24, &sampled);
         assert_eq!(text(&params).as_deref(), Some("Off"), "late sample");
+    }
+
+    #[test]
+    fn confirming_a_switch_with_end_words_is_not_a_second_edit() {
+        let mut params = ready(&[entry(8, "AI noise reduction", 1.0, "Toggle", false)]);
+        params.ingest(
+            24,
+            &patch(8, r#""plainMinimum":"Off","plainMaximum":"On","#, 1.0, "On"),
+        );
+        for (value, word) in [(0.0, "Off"), (1.0, "On")] {
+            assert!(params.set(NODE, 8, value));
+            assert_eq!(params.param(NODE, 8).unwrap().text().as_deref(), Some(word));
+            params.take_commands();
+            assert!(!params.ingest(14, &live(GENERATION, 8, value, word)));
+        }
+        assert!(params.ingest(14, &live(GENERATION, 8, 0.0, "Off")));
     }
 
     #[test]

@@ -11,13 +11,18 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "")
 endif()
 
-project(PatchTrayVoice LANGUAGES CXX)
+project(PatchTrayVoice LANGUAGES C CXX)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "PatchTray Voice targets Windows x64 with MSVC, like PatchTray.")
 endif()
 
 option(PATCHTRAY_VOICE_TESTS "Build the PatchTray Voice tests" OFF)
+
+option(PATCHTRAY_VOICE_AI "Include RNNoise Little for local AI noise reduction" ON)
+if(PATCHTRAY_VOICE_AI)
+  include(cmake/RNNoise.cmake)
+endif()
 
 if(NOT PATCHTRAY_JUCE_DIR)
   set(PATCHTRAY_JUCE_DIR "$ENV{PATCHTRAY_JUCE_DIR}")
@@ -75,6 +80,14 @@ if(PATCHTRAY_VOICE_TESTS)
   add_executable(patchtray_voice_dsp_tests tests/DspTests.cpp src/VoiceDsp.cpp)
   add_test(NAME patchtray_voice_dsp_tests COMMAND patchtray_voice_dsp_tests)
 
+  if(PATCHTRAY_VOICE_AI)
+    add_executable(patchtray_voice_noise_tests tests/NoiseTests.cpp src/VoiceDsp.cpp)
+    target_include_directories(patchtray_voice_noise_tests PRIVATE src "${_rnn}/include")
+    list(APPEND _voice_targets patchtray_voice_noise_tests)
+    add_test(NAME patchtray_voice_noise_tests COMMAND patchtray_voice_noise_tests)
+    set_tests_properties(patchtray_voice_noise_tests PROPERTIES TIMEOUT 90)
+  endif()
+
   # Runs every check twice: on the plug-in compiled into the test, where allocations can be
   # counted, and on the built .vst3 file.
   add_executable(patchtray_voice_plugin_tests tests/PluginTests.cpp src/VoiceDsp.cpp src/VoicePlugin.cpp
@@ -98,6 +111,15 @@ foreach(_voice_target IN LISTS _voice_targets)
     CXX_EXTENSIONS OFF
     MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
   if(NOT _voice_target STREQUAL "PatchTrayVoiceSdk")
+    target_compile_definitions(${_voice_target} PRIVATE PATCHTRAY_VOICE_AI=$<BOOL:${PATCHTRAY_VOICE_AI}>)
+    if(PATCHTRAY_VOICE_AI)
+      target_sources(${_voice_target} PRIVATE src/NoiseReduction.cpp)
+      if(_voice_target STREQUAL "patchtray_voice_noise_tests")
+        target_link_libraries(${_voice_target} PRIVATE PatchTrayVoiceRNNoiseChecked)
+      else()
+        target_link_libraries(${_voice_target} PRIVATE PatchTrayVoiceRNNoise)
+      endif()
+    endif()
     # Strict floating point: the checks for broken samples depend on it.
     target_compile_options(${_voice_target} PRIVATE
       $<$<COMPILE_LANGUAGE:CXX>:/W4> $<$<COMPILE_LANGUAGE:CXX>:/fp:precise> $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)

@@ -3,6 +3,7 @@
 #include "JsonUtils.h"
 #include "MessageThreadHelpers.h"
 #include "QueuedParameters.h"
+#include <pluginterfaces/vst/ivstcomponent.h>
 
 #include <algorithm>
 #include <chrono>
@@ -496,6 +497,7 @@ public:
             case Step::configure: return "configure_plugin";
             case Step::prepare: return "prepare_plugin";
             case Step::activate: return "activate_plugin";
+            case Step::voice: return "voice_routing";
             case Step::finished: return "plugin_created";
         }
         return "unknown";
@@ -566,6 +568,21 @@ public:
                 break;
             case Step::activate:
                 hosted_->instance->suspendProcessing(false);
+                step_ = hosted_->description->name == "PatchTray Voice" ? Step::voice : Step::finished;
+                break;
+            case Step::voice:
+                // The name only limits probing. An effect must implement the private
+                // interface to opt into delayed bypass and setup-only mode changes.
+                if (auto* client = hosted_->instance->getVST3Client()) {
+                    if (auto* component = client->getIComponentPtr()) {
+                        void* routing = nullptr;
+                        if (component->queryInterface(voice::IVoiceRouting::iid, &routing) == Steinberg::kResultOk) {
+                            hosted_->voice_routing = static_cast<voice::IVoiceRouting*>(routing);
+                            hosted_->latency_samples.store(hosted_->instance->getLatencySamples(),
+                                                           std::memory_order_release);
+                        }
+                    }
+                }
                 step_ = Step::finished;
                 break;
             case Step::finished:
@@ -589,7 +606,7 @@ public:
 private:
     enum class Step {
         describe, create, accepts_midi, produces_midi, midi_effect, mpe,
-        configure, prepare, activate, finished,
+        configure, prepare, activate, voice, finished,
     };
     juce::AudioPluginFormatManager& formats_;
     std::mutex& factory_mutex_;
@@ -812,6 +829,9 @@ private:
             case RestoreStep::prepare:
                 checked_vendor_call(
                     [&] { instance->prepareToPlay(sample_rate, block_size); });
+                if (current_handle_->voice_routing)
+                    current_handle_->latency_samples.store(instance->getLatencySamples(),
+                                                           std::memory_order_release);
                 current_handle_->prepared_sample_rate.store(
                     sample_rate, std::memory_order_release);
                 current_handle_->prepared_block_size.store(
@@ -872,7 +892,8 @@ private:
                     current_reset_required_ =
                         old_node != engine_->active_graph->node_index.end() &&
                         old_node->second < engine_->active_graph->nodes.size() &&
-                        engine_->active_graph->nodes[old_node->second].bypassed;
+                        engine_->active_graph->nodes[old_node->second].bypassed &&
+                        !engine_->active_graph->nodes[old_node->second].delayed_voice();
                 }
             }
         }
@@ -1974,7 +1995,8 @@ void AudioEngine::Impl::set_graph_internal(
                             reset_after_bypass =
                                 old_node != active_graph->node_index.end() &&
                                 old_node->second < active_graph->nodes.size() &&
-                                active_graph->nodes[old_node->second].bypassed;
+                                active_graph->nodes[old_node->second].bypassed &&
+                                !active_graph->nodes[old_node->second].delayed_voice();
                         }
                     }
                 }
@@ -2013,6 +2035,7 @@ void AudioEngine::Impl::set_graph_internal(
                 }
 
                 node.plugin = handle->instance.get();
+                node.voice_routing = handle->voice_routing.get();
                 // A suspended instance could not be prepared for the stream. The
                 // callback skips it in this graph too, so this graph says so.
                 node.failed.store(handle->instance->isSuspended(),
@@ -2757,7 +2780,7 @@ void AudioEngine::Impl::midi_panic(const std::string& payload) {
                 auto& node = active_graph->nodes[index];
                 if (node.kind != NodeKind::Plugin) continue;
                 if (node.id.toStdString() == node_id) {
-                    if ((node.bypassed || node.muted ||
+                    if (((node.bypassed && !node.delayed_voice()) || node.muted ||
                          node.failed.load(std::memory_order_acquire)) &&
                         node.plugin != nullptr) {
                         node.plugin->reset();

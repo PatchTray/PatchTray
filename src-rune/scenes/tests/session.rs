@@ -241,6 +241,61 @@ impl TestApp {
             );
         });
     }
+    fn check_voice_timing(&mut self, id: &str) {
+        if env!("PATCHTRAY_VOICE_AI") == "OFF" {
+            assert!(control(&self.ui.state, id, "AI noise reduction").is_none());
+            return;
+        }
+        let delay = |s: &State| s.session.latencies.get(id).copied();
+        self.until("Voice AI by default", |s| {
+            delay(s) == Some(1440) && s.session.plugin_latency == 1440
+        });
+        let switch = control(&self.ui.state, id, "AI noise reduction").unwrap();
+        assert_eq!((switch.id, switch.value), (8, 1.));
+        assert!(!switch.automatable() && !switch.read_only());
+        let amount = control(&self.ui.state, id, "AI amount").unwrap();
+        assert_eq!((amount.id, amount.value), (9, 0.75));
+        assert!(amount.automatable());
+
+        self.ui.update(|s, _| {
+            s.select_in_place(id);
+            s.set_inspector(true);
+        });
+        // The base catalog and its first six labels may arrive before the inspector
+        // has requested the extra controls. Both requests must settle.
+        self.until("Voice AI control labels", |s| {
+            ["AI noise reduction", "AI amount"].iter().all(|name| {
+                control(s, id, name)
+                    .is_some_and(|p| p.detail == Detail::Ready && p.text().is_some())
+            })
+        });
+        if let Some(out) = std::env::var_os("PATCHTRAY_TEST_DOCUMENTS") {
+            self.picture(id, SIZE, &PathBuf::from(out).join("voice-ai.png"));
+        }
+        self.parameter(id, "AI amount", 0.35);
+        for (from, to, value) in [(1440, 0, 0.), (0, 1440, 1.)] {
+            self.click("voice-ai");
+            self.until("Voice request", |s| {
+                control(s, id, "AI noise reduction").is_some_and(|p| p.value == value)
+            });
+            assert_eq!(delay(&self.ui.state), Some(from));
+            if from == 1440 {
+                if let Some(out) = std::env::var_os("PATCHTRAY_TEST_DOCUMENTS") {
+                    self.picture(id, SIZE, &PathBuf::from(out).join("voice-ai-pending.png"));
+                }
+            }
+            self.click("apply-voice-timing");
+            self.until("Voice latency applied", |s| {
+                !s.busy() && delay(s) == Some(to) && s.session.plugin_latency == to
+            });
+            self.until("Voice keeps amount", |s| {
+                control(s, id, "AI amount").is_some_and(|p| (p.value - 0.35).abs() < 1e-5)
+            });
+        }
+        self.parameter(id, "AI amount", 0.75);
+        self.ui.update(|s, _| s.set_inspector(false));
+    }
+
     /// Asks the native engine, not the document, which file a live plug-in came
     /// from.
     fn loaded_from(&self, node: &str, path: &str) -> bool {
@@ -674,6 +729,7 @@ fn native_signal_roundtrip() {
                 .iter()
                 .all(|name| s.params.for_node(&id).iter().any(|p| p.name == *name))
     });
+    rig.check_voice_timing(&id);
     rig.master_unity();
     if let Some(out) = std::env::var_os("PATCHTRAY_TEST_DOCUMENTS") {
         // The factory settings, before the checks below change them.
@@ -690,10 +746,20 @@ fn native_signal_roundtrip() {
     rig.click(&key);
     rig.ratio("Voice resumes", gain);
 
+    // A request belongs in the preset even when saved before applying the live change.
+    if env!("PATCHTRAY_VOICE_AI") == "ON" {
+        rig.parameter(&id, "AI noise reduction", 0.);
+        assert_eq!(rig.ui.state.session.plugin_latency, 1440);
+    }
     rig.ui.update(|s, _| s.save_as(NAME.into(), true));
     rig.until("save Voice", |s| {
-        !s.files.pending && !s.editor.dirty && s.files.current.as_deref() == Some(NAME)
+        !s.files.pending && s.files.current.as_deref() == Some(NAME)
     });
+    rig.settle("Voice switch confirmation");
+    assert!(
+        !rig.ui.state.editor.dirty,
+        "a saved opt-out must stay saved"
+    );
     let saved = Graph::from_json(&storage::load(&presets, NAME).unwrap()).unwrap();
     let voice = saved.node(&id).unwrap();
     assert_eq!(voice.metadata("patchtray_effect").unwrap(), "voice-v1");
@@ -712,6 +778,13 @@ fn native_signal_roundtrip() {
         !s.files.pending && !s.busy() && s.files.current.as_deref() == Some(NAME)
     });
     rig.ratio("Voice restored settings", gain);
+    if env!("PATCHTRAY_VOICE_AI") == "ON" {
+        rig.until("Voice remembers opt-out", |s| {
+            s.session.plugin_latency == 0
+                && s.session.latencies.get(&id) == Some(&0)
+                && control(s, &id, "AI noise reduction").is_some_and(|p| p.value == 0.)
+        });
+    }
 
     // The same preset after the app has moved. Unity without the effect first,
     // so that an old meter reading cannot pass for the restored trim.

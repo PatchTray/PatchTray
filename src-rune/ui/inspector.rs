@@ -649,6 +649,70 @@ fn wire(s: &State, c: &Connection, mut list: El, width: f32) -> El {
     list
 }
 
+/// Keep the timing switch in view even when a preset has customized all six card slots.
+/// A request changes the saved setting. The engine switches clocks on a quiescent apply.
+fn voice_timing(s: &State, n: &Node, width: f32, [held, lit]: [bool; 2]) -> Option<El> {
+    use crate::library::voice::{ai_delay, is_companion, NOISE_REDUCTION};
+    let id = &n.id;
+    let switch = s.params.param(id, NOISE_REDUCTION)?;
+    if !is_companion(&n.path) || switch.name != "AI noise reduction" {
+        return None;
+    }
+    let requested = switch.value >= 0.5;
+    let rate = s.session.rate;
+    let live = s.session.latencies.get(id).copied();
+    let delay = ai_delay(rate);
+    let target = if requested { delay.unwrap_or(0) } else { 0 };
+    let pending = live.is_some_and(|actual| actual != target);
+    let node = id.clone();
+    let mut panel = col().key("voice-timing").w_full().gap(6.).child(
+        toggle(
+            "voice-ai",
+            "AI noise reduction",
+            "Reduce background noise on this computer.",
+            requested,
+            move |s| s.adjust(&node, NOISE_REDUCTION, if requested { 0. } else { 1. }),
+        )
+        .pending(held),
+    );
+    let note = match (delay, live) {
+        (None, _) => "AI is available at 44.1, 48 and 96 kHz. Voice adds no delay here.".into(),
+        (_, None) => "Checking Voice latency…".into(),
+        (_, Some(actual)) if pending => format!(
+            "Voice adds {actual} samples now. Applying the change switches to {target} samples and briefly interrupts audio."
+        ),
+        (Some(d), Some(0)) => format!(
+            "No added delay. AI adds {:.1} ms ({d} samples).",
+            1000. * d as f64 / rate as f64
+        ),
+        (_, Some(d)) => format!(
+            "{:.1} ms ({d} samples). Monitor before Voice. Keep dry and delayed paths on separate outputs.",
+            1000. * d as f64 / rate as f64
+        ),
+    };
+    panel = panel.child(
+        label(note)
+            .w_full()
+            .wrap()
+            .color(if pending { ORANGE } else { MUTED }),
+    );
+    if pending {
+        panel = panel.child(
+            button(
+                "apply-voice-timing",
+                "Apply AI change",
+                State::apply_voice_timing,
+            )
+            .w_full()
+            .pending(held),
+        );
+    }
+    if let Some(amount) = s.params.param(id, crate::library::voice::NOISE_AMOUNT) {
+        panel = panel.child(param_row(s, id, amount, width, [held, lit]));
+    }
+    Some(panel)
+}
+
 fn plugin(s: &State, n: &Node, mut body: El, width: f32) -> El {
     let id = &n.id;
     let (a, b, c, d) = (id.clone(), id.clone(), id.clone(), id.clone());
@@ -813,6 +877,12 @@ fn plugin(s: &State, n: &Node, mut body: El, width: f32) -> El {
                     .pending(s.busy() || s.started()),
             );
     }
+    let lit = !n.bypassed && !n.muted && !s.dropped_out(n);
+    let timing = voice_timing(s, n, width, [held, lit]);
+    let has_timing = timing.is_some();
+    if let Some(panel) = timing {
+        body = body.child(panel).child(rule());
+    }
     let ids = s.param_ids(id);
     let page = s.param_page.min(ids.len().saturating_sub(1) / PAGE);
     let pages = ids.len().div_ceil(PAGE);
@@ -878,25 +948,32 @@ fn plugin(s: &State, n: &Node, mut body: El, width: f32) -> El {
     } else {
         let start = page * PAGE;
         let end = (start + PAGE).min(ids.len());
-        let lit = !n.bypassed && !n.muted && !s.dropped_out(n);
         let mut list = col().key("parameter-list").w_full();
         for &key in &ids[start..end] {
+            use crate::library::voice::{NOISE_AMOUNT, NOISE_REDUCTION};
+            if has_timing && matches!(key, NOISE_REDUCTION | NOISE_AMOUNT) {
+                continue;
+            }
             if let Some(p) = s.params.param(id, key) {
-                let meter = s
-                    .levels
-                    .plugin_meters(id)
-                    .iter()
-                    .find(|m| m.param_id == p.id);
-                let mapped = knobs::mapped(s, id, p.id);
-                let mark = mapped.then(|| midi::mark(s, id, p.id));
-                let row = param(id, p, width, [held, lit], mark, meter);
-                let target = Target::param(id.clone(), p.id);
-                list = list.child(rule()).child(midi::bar::marked(s, row, &target));
+                list = list
+                    .child(rule())
+                    .child(param_row(s, id, p, width, [held, lit]));
             }
         }
         body = body.child(list);
     }
     body
+}
+
+fn param_row(s: &State, id: &str, p: &Param, width: f32, flags: [bool; 2]) -> El {
+    let meter = s
+        .levels
+        .plugin_meters(id)
+        .iter()
+        .find(|m| m.param_id == p.id);
+    let mark = knobs::mapped(s, id, p.id).then(|| midi::mark(s, id, p.id));
+    let row = param(id, p, width, flags, mark, meter);
+    midi::bar::marked(s, row, &Target::param(id.to_owned(), p.id))
 }
 
 fn param(

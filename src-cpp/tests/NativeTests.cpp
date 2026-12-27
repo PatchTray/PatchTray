@@ -4290,7 +4290,8 @@ struct DetailPipeline {
         juce::var metadata;
     };
 
-    Result run(const PluginHandle& plugin, std::vector<std::uint32_t> ids) {
+    Result run(const PluginHandle& plugin, std::vector<std::uint32_t> ids,
+               std::vector<std::uint32_t> late = {}) {
         using Job = patchtray::ParameterDiscoveryJob;
         Result result;
         bool finished = false;
@@ -4303,6 +4304,15 @@ struct DetailPipeline {
                 [] { return true; },
                 [&](Job* self, const juce::Array<ParamDescriptor>& descriptors,
                     const std::vector<std::uint32_t>&, bool) {
+                    if (!late.empty()) {
+                        // Another request between worker completion and delivery. The
+                        // JSON above the commit barrier still covers only the first IDs.
+                        self->appendHydrateIds(late);
+                        late.clear();
+                        return Job::CommitResult{Job::CommitOutcome::RetryDelivery, {}};
+                    }
+                    if (self->deferCommitForPendingIds())
+                        return Job::CommitResult{Job::CommitOutcome::DeferredWork, {}};
                     result.descriptors = descriptors;
                     result.metadata = juce::JSON::parse(juce::String::fromUTF8(
                         self->metadata_delta_json().c_str()));
@@ -4436,6 +4446,29 @@ void test_parameter_text_is_the_plugins_own_with_numbers_standing_in() {
 
     DetailPipeline pipeline;
     verify(pipeline.run(plugin, ids).descriptors, "sliced");
+}
+
+void test_late_controls_rebuild_the_parameter_metadata() {
+    using namespace patchtray::vst3_param_flags;
+    FakeCatalogController controller;
+    controller.add_parameter({1, kCanAutomate, 0, 1, "Low cut", "Low cut", "Hz"});
+    controller.add_parameter({8, 0, 1, 1, "AI noise reduction", "AI", ""});
+    controller.add_parameter({9, kCanAutomate, 0, 1, "AI amount", "Amount", "%"});
+    FakeComponent component(controller);
+    FakeVST3Client client(component);
+    TestPlugin* raw = nullptr;
+    const auto plugin = make_vst3_handle(client, raw);
+    raw->add_test_parameter(1, 0.3f);
+    raw->add_test_parameter(8, 1.f);
+    raw->add_test_parameter(9, 0.75f);
+
+    DetailPipeline pipeline;
+    const auto result = pipeline.run(plugin, {1}, {8, 9});
+    const auto* patches = result.metadata["patches"].getArray();
+    PT_REQUIRE(patches != nullptr && patches->size() == 3);
+    std::unordered_set<int> ids;
+    for (const auto& patch : *patches) ids.insert(static_cast<int>(patch["id"]));
+    PT_REQUIRE(ids == std::unordered_set<int>({1, 8, 9}));
 }
 
 void test_first_metadata_after_a_restore_reads_off() {
@@ -9348,7 +9381,9 @@ void test_a_new_format_leaves_plugins_alone_that_the_graph_does_not_reuse() {
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 82> tests{{
+    const std::array<NamedTest, 83> tests{{
+        {"parameter metadata includes late inspector requests",
+         test_late_controls_rebuild_the_parameter_metadata},
         {"01 graph-build failure preserves old graph and reusable owners",
          test_01_transactional_graph_failure},
         {"02 graph and standalone state restoration use fresh unpublished instances",

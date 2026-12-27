@@ -162,7 +162,7 @@ function LicenseCard({ entry, expandSignal }: { entry: LicenseEntry; expandSigna
           {entry.license}
         </span>
       </div>
-      <p className="font-mono text-label tracking-normal text-[#b2b2b2] normal-case select-text">
+      <p className="font-mono text-label tracking-normal text-[#b2b2b2] normal-case whitespace-pre-line select-text">
         {entry.copyright}
       </p>
       {entry.note && (

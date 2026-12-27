@@ -18,7 +18,17 @@
 
 namespace patchtray::voice {
 
-enum Param : std::size_t { kLowCut, kGate, kCompress, kPresence, kMix, kOutputLevel, kBypass, kParamCount };
+enum Param : std::size_t {
+    kLowCut, kGate, kCompress, kPresence, kMix, kOutputLevel, kBypass,
+    kNoiseReduction, kNoiseAmount, kParamCount
+};
+
+inline constexpr std::size_t kVersion1Count = 7;
+#if PATCHTRAY_VOICE_AI
+inline constexpr std::size_t kExposedCount = kParamCount;
+#else
+inline constexpr std::size_t kExposedCount = kVersion1Count;
+#endif
 
 // Normalized 0..1 values, indexed by Param.
 using Values = std::array<double, kParamCount>;
@@ -43,16 +53,29 @@ inline constexpr std::array<ParamSpec, kParamCount> kSpecs{{
     {5, u"Mix", u"%", 0.0, 100.0, 1.0, 0, {}},             // 100 % processed
     {6, u"Output", u"dB", -24.0, 6.0, 0.8, 1, {}},         // 0 dB
     {7, u"Bypass", u"", 0.0, 1.0, 0.0, 0, {}},             // off
+    {8, u"AI noise reduction", u"", 0.0, 1.0, 1.0, 0, {}}, // on for new instances
+    {9, u"AI amount", u"%", 0.0, 100.0, 0.75, 0, {}},     // 75 %
 }};
 
 inline Values default_values() noexcept {
     Values values{};
     for (std::size_t i = 0; i < kParamCount; ++i) values[i] = kSpecs[i].default_normalized;
+    if constexpr (kExposedCount == kVersion1Count) values[kNoiseReduction] = 0.0;
     return values;
 }
 
+inline Values legacy_values() noexcept {
+    auto values = default_values();
+    values[kNoiseReduction] = 0.0;
+    return values;
+}
+
+inline constexpr bool is_switch(Param param) noexcept {
+    return param == kBypass || param == kNoiseReduction;
+}
+
 inline std::optional<Param> param_for_id(std::uint32_t id) noexcept {
-    if (id < 1 || id > kParamCount) return std::nullopt;
+    if (id < 1 || id > kExposedCount) return std::nullopt;
     return static_cast<Param>(id - 1);
 }
 
@@ -68,6 +91,7 @@ inline bool is_off(Param param, double normalized) noexcept {
 // Rounds to 0.01 Hz, dB or %. Hosts often keep normalized values as float, and 0.8f must still
 // mean exactly 0 dB.
 inline double to_plain(Param param, double normalized) noexcept {
+    if (is_switch(param)) return normalized >= 0.5 ? 1.0 : 0.0;
     const auto& spec = kSpecs[param];
     if (is_off(param, normalized)) return *spec.off_plain;
     const double plain = spec.minimum + clamp_normalized(normalized) * (spec.maximum - spec.minimum);
@@ -75,13 +99,17 @@ inline double to_plain(Param param, double normalized) noexcept {
 }
 
 inline double to_normalized(Param param, double plain) noexcept {
+    if (is_switch(param)) return plain >= 0.5 ? 1.0 : 0.0;
+    // Zero is Off. A small *normal* float survives host storage and rounds to
+    // precisely 20 Hz at the DSP's 0.01 Hz resolution.
+    if (param == kLowCut && plain == kSpecs[kLowCut].minimum) return 1.0e-6;
     const auto& spec = kSpecs[param];
     return clamp_normalized((plain - spec.minimum) / (spec.maximum - spec.minimum));
 }
 
 // Text without the unit, as VST3 hosts expect: they add ParameterInfo::units themselves.
 inline std::string to_text(Param param, double normalized) {
-    if (param == kBypass) return normalized >= 0.5 ? "On" : "Off";
+    if (is_switch(param)) return normalized >= 0.5 ? "On" : "Off";
     if (is_off(param, normalized)) return "Off";
     const auto& spec = kSpecs[param];
     const double scale = spec.decimals == 0 ? 1.0 : 10.0;
@@ -107,9 +135,13 @@ inline std::optional<double> from_text(Param param, std::string_view text) {
     };
     const auto& spec = kSpecs[param];
     trim();
-    if (matches("off") && (param == kBypass || spec.off_plain)) return 0.0;
-    if (matches("on") && param == kBypass) return 1.0;
-    if (!text.empty() && text.front() == '+') text.remove_prefix(1);
+    if (matches("off") && (is_switch(param) || spec.off_plain)) return 0.0;
+    if (matches("on") && is_switch(param)) return 1.0;
+    if (!text.empty() && text.front() == '+') {
+        text.remove_prefix(1);
+        if (!text.empty() && text.front() == '-') return std::nullopt;
+    }
+    if (text.empty()) return std::nullopt;
     double plain = 0.0;
     const auto parsed = std::from_chars(text.data(), text.data() + text.size(), plain);
     if (parsed.ec != std::errc{} || !std::isfinite(plain)) return std::nullopt;

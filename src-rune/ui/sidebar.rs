@@ -687,17 +687,17 @@ fn library(s: &State, pane: El, fit: Fit) -> El {
         let included = !blocked && voice::is_included(p);
         let show = match (whole, included) {
             (true, false) => show,
-            (true, true) => beside(show.help(voice::PURPOSE), format!("details-{i}")),
+            (true, true) => beside(show.help(voice::purpose()), format!("details-{i}")),
             (false, _) => {
                 let mut all = format!("{} · {extra}", p.name).to_lowercase();
                 if included {
-                    all = format!("{all}. {}", voice::PURPOSE);
+                    all = format!("{all}. {}", voice::purpose());
                 }
                 beside(show.help(all), format!("details-{i}"))
             }
         };
         let show = if included {
-            show.description(voice::PURPOSE)
+            show.description(voice::purpose())
         } else {
             show
         };

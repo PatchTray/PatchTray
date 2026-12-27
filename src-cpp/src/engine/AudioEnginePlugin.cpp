@@ -194,6 +194,8 @@ void AudioEngine::Impl::restore_unpublished_plugin_state(
             std::max(1, plugin->num_inputs),
             std::max(1, plugin->num_outputs), sample_rate, block_size);
         instance->prepareToPlay(sample_rate, block_size);
+        if (plugin->voice_routing)
+            plugin->latency_samples.store(instance->getLatencySamples(), std::memory_order_release);
         instance->reset();
         instance->suspendProcessing(false);
     };
@@ -796,6 +798,7 @@ void AudioEngine::Impl::reload_plugin(const juce::String& node_id,
                 retired = std::move(active_graph->plugin_handles[node_index]);
                 active_graph->plugin_handles[node_index] = replacement;
                 active_graph->nodes[node_index].plugin = replacement->instance.get();
+                active_graph->nodes[node_index].voice_routing = replacement->voice_routing.get();
                 active_graph->nodes[node_index].accepts_midi =
                     replacement->accepts_midi;
                 active_graph->nodes[node_index].produces_midi =

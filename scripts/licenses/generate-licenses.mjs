@@ -708,6 +708,9 @@ export function writeNotices(noticesPath, curatedEntries, npmGroups, rustNotices
     if (entry.note) {
       lines.push(entry.note);
     }
+    if (entry.text) {
+      lines.push("", entry.text);
+    }
   }
   lines.push("", DIVIDER, "NPM PACKAGES", DIVIDER);
   for (const group of npmGroups) {

@@ -1121,10 +1121,10 @@ fn what_a_sentence_said_is_a_tooltip_of_its_control() {
         let row = get(&rt, "plugin-0");
         assert!(row
             .help
-            .is_some_and(|help| help.ends_with("Reduces rumble and evens out speech.")));
+            .is_some_and(|help| help.ends_with(crate::library::voice::purpose())));
         let heard = crate::ui::heard::hear(&rt, "plugin-0");
         assert_eq!(heard.name, "Insert PatchTray Voice, included · voice tools");
-        assert_eq!(heard.description, "Reduces rumble and evens out speech.");
+        assert_eq!(heard.description, crate::library::voice::purpose());
         change(&mut rt, |s| s.panel(Panel::Presets));
         assert_eq!(
             told(&rt, "save-patch"),

@@ -189,11 +189,15 @@ function Test-Native {
     if (-not $fixtureReady) { Invoke-Fixture }
     $build = Join-Path $WorkDir 'native'
     $trace = Join-Path $WorkDir 'native-trace.log'
-    Invoke-Tool cmake @('-S', $engineSource, '-B', $build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+    $configure = @('-S', $engineSource, '-B', $build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
         '-DPATCHTRAY_BUILD_TESTS=ON', '-DPATCHTRAY_BUILD_VOICE=ON', '-DPATCHTRAY_VOICE_TESTS=ON',
         "-DFETCHCONTENT_SOURCE_DIR_JUCE:PATH=$juce")
-    Invoke-Tool cmake @('--build', $build, '--target', 'patchtray_engine_tests',
-        'patchtray_voice_dsp_tests', 'patchtray_voice_plugin_tests')
+    if ($env:PATCHTRAY_RNNOISE_CACHE) {
+        $configure += "-DPATCHTRAY_RNNOISE_CACHE:PATH=$env:PATCHTRAY_RNNOISE_CACHE"
+    }
+    Invoke-Tool cmake $configure
+    # Build every suite registered with CTest, including DirectSound and the optional Voice network.
+    Invoke-Tool cmake @('--build', $build)
 
     $log = Join-Path $build 'Testing/Temporary/LastTest.log'
     if (-not $DryRun) { Remove-Item -LiteralPath $trace, $log -ErrorAction Ignore }

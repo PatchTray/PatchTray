@@ -732,7 +732,7 @@ void AudioEngine::Impl::publish_telemetry() {
     const auto aggregate_xruns = dsp_xruns + supported_device_xruns;
     const bool device_xrun_edge = cadence.device_xrun_delta > 0;
     const auto cb_count = audio_callback.callback_count();
-    // --- Advisory callback-arrival + MMCSS experiment snapshots. -----------
+    // --- Advisory callback arrival and scheduling snapshots. --------------
     // Purely additive telemetry: these values feed no health/reconnect/
     // cadence decision and have no effect on the session state machine.
     const auto arrival_latest_gap_us = audio_callback.arrival_latest_gap_us();
@@ -811,7 +811,7 @@ void AudioEngine::Impl::publish_telemetry() {
         out += std::to_string(arrival_max_gap_us);
         out += ",\"arrival_late_count\":";
         out += std::to_string(arrival_late_count);
-        // --- Opt-in MMCSS experiment status (additive keys, default off). --
+        // --- MMCSS scheduling status. -------------------------------------
         // rt_boost_status is the latched one-shot per-thread registration
         // outcome; rt_boost_error is the latched GetLastError (0 = none).
         out += ",\"rt_boost_requested\":";

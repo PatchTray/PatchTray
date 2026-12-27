@@ -71,7 +71,9 @@ inline void deliver_queued_parameters(const AudioEngineCallback& callback,
                 !node.mute_pending.load(std::memory_order_acquire));
     };
     for (auto& node : nodes) {
-        if (!can_process(node) || (live && !skipped_by_callback(node))) continue;
+        // Delayed Voice still processes bypassed blocks. When muted it receives a
+        // callback-side reset request. Its controller already owns stopped edits.
+        if (!can_process(node) || (live && (node.delayed_voice() || !skipped_by_callback(node)))) continue;
         try {
             juce::AudioBuffer<float> audio(
                 std::max({1, node.plugin->getTotalNumInputChannels(),

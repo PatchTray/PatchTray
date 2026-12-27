@@ -50,6 +50,28 @@ fn main() {
     let mut config = cmake::Config::new(&cpp);
     config.define("PATCHTRAY_BUILD_VOICE", "ON");
     println!("cargo:rerun-if-changed=src-voice");
+    // An explicit directory is strictly offline. Pass both settings on every configure
+    // so an old CMake cache cannot silently change the contents of the companion.
+    println!("cargo:rerun-if-env-changed=PATCHTRAY_VOICE_AI");
+    println!("cargo:rerun-if-env-changed=PATCHTRAY_RNNOISE_CACHE");
+    let ai = match env::var("PATCHTRAY_VOICE_AI").as_deref() {
+        Ok("OFF") => false,
+        Ok("ON") | Err(env::VarError::NotPresent) => true,
+        _ => panic!("PATCHTRAY_VOICE_AI must be ON or OFF"),
+    };
+    let mode = if ai { "ON" } else { "OFF" };
+    println!("cargo:rustc-env=PATCHTRAY_VOICE_AI={mode}");
+    config.define("PATCHTRAY_VOICE_AI", mode);
+    let cache = env::var_os("PATCHTRAY_RNNOISE_CACHE")
+        .filter(|_| ai)
+        .filter(|value| !value.is_empty())
+        .map(|value| root.join(value));
+    if let Some(path) = &cache {
+        for input in ["rnnoise.tar.gz", "rnweights.tar.gz"] {
+            println!("cargo:rerun-if-changed={}", path.join(input).display());
+        }
+    }
+    config.define("PATCHTRAY_RNNOISE_CACHE", cache.unwrap_or_default());
     let fixture = cfg!(feature = "session-fixture");
     config.define(
         "PATCHTRAY_SESSION_FIXTURE",

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -17,6 +17,7 @@ import {
   mergeRustNotices,
   parseCargoAboutOutput,
   parseCargoTreeOutput,
+  writeNotices,
 } from "./generate-licenses.mjs";
 
 function writeFixture(root, relativePath, content) {
@@ -24,6 +25,30 @@ function writeFixture(root, relativePath, content) {
   mkdirSync(path.dirname(filePath), { recursive: true });
   writeFileSync(filePath, content);
 }
+
+test("Voice credits retain the pinned RNNoise copyright and terms in the dialog and text notices", () => {
+  const curated = JSON.parse(readFileSync(new URL("../../src/data/licenses.curated.json", import.meta.url), "utf8"));
+  const copying = readFileSync(new URL("../../packaging/rune/notices/upstream/rnnoise/COPYING", import.meta.url), "utf8")
+    .replace(/\r\n/g, "\n").trimEnd();
+  const entries = curated.filter((entry) => entry.name.includes("RNNoise"));
+  assert.equal(entries.length, 1);
+  const [voice] = entries;
+  assert.equal(voice.license, "BSD-3-Clause");
+  assert.match(voice.note, /RNNoise library and Little model weights/);
+  assert.equal([voice.copyright, voice.text].join("\n\n"), copying);
+
+  const root = mkdtempSync(path.join(os.tmpdir(), "voice-notices-"));
+  try {
+    const output = path.join(root, "THIRD_PARTY_NOTICES.txt");
+    writeNotices(output, curated, [], "");
+    const notices = readFileSync(output, "utf8");
+    for (const value of [voice.name, voice.copyright, voice.license, voice.note, voice.text]) {
+      assert.ok(notices.includes(value));
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("parseCargoAboutOutput accurately parses cargo-about output blocks", () => {
   const sample = `================================================================================

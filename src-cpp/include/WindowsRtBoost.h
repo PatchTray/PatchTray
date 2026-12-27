@@ -1,30 +1,14 @@
 #pragma once
 
-// Opt-in Windows real-time thread boost experiment (MMCSS "Pro Audio" task).
+// Windows MMCSS scheduling for device callback threads. JUCE registers its
+// WASAPI threads. For ASIO and DirectSound the host requests Pro Audio by
+// default. PATCHTRAY_RT_MMCSS=0 opts out before launch.
 //
-// DEFAULT OFF. Enabled only when the environment variable PATCHTRAY_RT_MMCSS
-// is set to an affirmative value ("1", "true", or "on", case-insensitive) AND
-// the active device is an ASIO device (JUCE type name "ASIO"). WASAPI and
-// DirectSound paths are never altered; neither is thread priority, priority
-// class, MMCSS task priority, or process power policy.
-//
-// The environment is parsed ONLY at a non-RT lifecycle point
-// (audioDeviceAboutToStart); the audio callback never calls getenv. On the
-// actual callback thread, registration happens at most once per OS thread via
-// a thread_local owner whose destructor reverts on the SAME thread. Failures
-// latch a status and are never retried or logged from the callback.
-//
-// Behavior-neutral DEFAULT-OFF contract: while the per-session requested flag
-// is false, the production callback never touches the thread_local gate at
-// all — no TLS initialization, no latching, no helper work — and the
-// published status/error stay disabled/0 (reset at every device start). The
-// gate is entered only after a device start requested the experiment, which
-// also allows a later start in the same process to enable it on a reused
-// thread.
-//
-// All values here are advisory telemetry: they feed no health, reconnect, or
-// cadence decision. The class compiles on non-Windows (stubs return
-// disabled), so the engine and test runner remain portable.
+// Device setup reads the environment and selects the backend. On the first
+// eligible callback per OS thread we register once, leaving any existing
+// driver registration alone. Only a handle we acquired is reverted, on its
+// owning thread at exit. The VST3 has no scheduling code. No application
+// priority, thread affinity, timer resolution or power setting changes here.
 
 #include <cstddef>
 #include <cstdint>
@@ -35,7 +19,7 @@ namespace patchtray {
 // string form (rt_boost_status_string) is part of the additive telemetry
 // contract and must not change.
 enum class RtBoostStatus {
-    disabled = 0,   // not requested: env off, or the device is not ASIO
+    disabled = 0,   // opted out, ineligible backend or device-start thread
     active,         // this thread registered the MMCSS task (revert armed)
     already_active, // thread was already MMCSS-registered; nothing to do
     unavailable,    // MMCSS registration could not be performed at all
@@ -50,12 +34,14 @@ const char* rt_boost_status_string(RtBoostStatus status) noexcept;
 // without touching the machine's scheduler service.
 RtBoostStatus rt_boost_classify_register_failure(unsigned long error) noexcept;
 
-// Parses the PATCHTRAY_RT_MMCSS value. Affirmative (case-insensitive):
-// "1", "true", "on". Unset/null/empty and every other value are disabled.
+// An unset variable enables scheduling. Explicit values retain their old
+// interpretation. Only 1, true or on (case-insensitive) enable the request.
 bool rt_boost_env_enabled(const char* value) noexcept;
-
-// The experiment applies only to ASIO devices ("ASIO", case-insensitive).
 bool rt_boost_applies_to_type(const char* type_name) noexcept;
+
+// Called on the device-start thread, never during processing. A driver that
+// calls back synchronously must not register this control thread.
+bool rt_boost_prepare(const char* type_name, const char* setting) noexcept;
 
 // Outcome of one registration attempt. `handle` transfers ownership to the
 // caller on success and must be reverted on the same thread.
@@ -73,15 +59,7 @@ using RtBoostRevertFn = void (*)(void* handle) noexcept;
 // instance in a thread_local so the handle is reverted on the same thread
 // when it exits; tests inject fake registrar/revert function pointers to
 // prove one-shot/latch semantics without a machine's MMCSS service.
-// The first entry() performs at most one registration; every later entry
-// returns the latched status. No allocation, no logging, no retry.
-//
-// Production contract: AudioEngineCallback calls entry() ONLY with
-// wanted==true and ONLY after the per-session requested flag was set at
-// device start. The wanted==false one-shot path (latch disabled without
-// touching the registrar) exists for unit-testing the latch and is never
-// used by the production callback, which skips the gate entirely while the
-// experiment is off.
+// Failures are latched too. No retries or logging on the callback thread.
 class RtBoostGate {
 public:
     RtBoostGate(RtBoostRegistrar registrar, RtBoostRevertFn revert) noexcept
@@ -134,11 +112,8 @@ RtBoostAttempt rt_boost_register_avrt() noexcept;
 void rt_boost_revert_avrt(void* handle) noexcept;
 #endif
 
-// Called from the audio callback ONLY when the session requests the boost
-// (default-off sessions never enter the gate; see AudioEngineCallback). The
-// thread_local gate performs at most one registration per OS thread and
-// returns the latched status. On non-Windows this is a stub returning
-// disabled.
+// The callback skips this entirely when the session did not request MMCSS.
+// The platform stub returns disabled on non-Windows builds.
 RtBoostStatus rt_boost_callback_entry(bool wanted) noexcept;
 
 // Latched GetLastError from the one-shot registration attempt (0 when none).

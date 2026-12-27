@@ -15,7 +15,13 @@ You can start without an account. Free includes one saved preset, one input node
 
 ### Try PatchTray Voice
 
-Select **PatchTray Voice** at the top of the plug-in library. It has no separate installer or editor. Start audio to adjust its controls on the card. Start with **Low cut** for rumble. If quiet syllables disappear, turn **Gate** down. Use **Compress** to reduce peaks, **Presence** to change clarity, **Mix** to blend the result with your input and **Output** to match the original level. To compare, bypass the effect with `on` at the top of its card.
+Select **PatchTray Voice** at the top of the plug-in library. It has no separate installer or editor. Start audio to adjust its controls on the card or in the inspector.
+
+**AI noise reduction is on by default** in new instances of the AI build. It runs locally and starts at 75%. Try it for fans and typing. Lower **AI amount** if speech sounds too processed. Presets from before this feature keep their original sound with AI off. Keep a copy before saving new AI settings if you also use an older version of Voice.
+
+**To opt out**, select Voice, turn off **AI noise reduction** in the inspector, then press **Apply AI change** or restart audio. Applying briefly interrupts audio. Save your preset to keep that choice. AI adds 30 ms at 48 kHz and about 33 ms at 44.1 or 96 kHz. At other rates Voice runs without AI. Bypass and Mix preserve the current delay. For immediate monitoring, listen before Voice and keep the two paths on separate outputs.
+
+Start with **Low cut** for rumble. If quiet syllables disappear, turn **Gate** down. Use **Compress** to reduce peaks, **Presence** to change clarity, **Mix** to blend the result with your input and **Output** to match the original level. To compare, bypass the effect with `on` at the top of its card.
 
 The starter patch passes audio through unchanged until you add an effect. Voice counts as one plug-in and goes through the same isolated checks as other VST3s. Keep `PatchTray Voice.vst3` and `PatchTray.exe` from the same build together. Presets saved with the included effect follow it when you move or update the package. Your other plug-ins stay at their original paths.
 
@@ -107,7 +113,7 @@ A new profile is offered the guide with the first start of audio, also if the se
 
 **Send ASIO audio to a call.** Keep your ASIO interface as the main route. Open Extra output, select a separate Windows playback device such as CABLE Input and start the copy. Raise its level gradually. Use the cable’s recording end in your call. VoiceMeeter Insert routes use VoiceMeeter’s own monitor controls.
 
-**Try an effect.** Select PatchTray Voice in the library. Low cut reduces rumble. Gate quiets gaps in speech. Compress evens out loud syllables. Use Mix to blend, or bypass to compare.
+**Try an effect.** Select PatchTray Voice in the library. The [Voice controls](#try-patchtray-voice) include the AI opt-out in builds with noise reduction. Low cut reduces rumble. Gate quiets gaps in speech. Compress evens out loud syllables. Use Mix to blend, or bypass to compare.
 
 **Edit the route.** Choose a plug-in to insert it in the path. Select a node to insert after it, or a cable to change only that branch. You can also drag a plug-in to the middle of a cable or place it on empty canvas.
 

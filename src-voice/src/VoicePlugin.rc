@@ -15,6 +15,9 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", VOICE_VENDOR
+#if PATCHTRAY_VOICE_AI
+            VALUE "Comments", "Local noise reduction with Xiph RNNoise Little"
+#endif
             VALUE "FileDescription", VOICE_NAME " VST3 effect"
             VALUE "FileVersion", VOICE_VERSION
             VALUE "OriginalFilename", VOICE_NAME ".vst3"

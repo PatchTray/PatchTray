@@ -15,6 +15,7 @@
 #include "TelemetryFIFO.h"
 #include "WindowsEndpointIdentity.h"
 #include "../ParameterDiscovery.h"
+#include "../../../src-voice/src/VoiceRouting.h"
 #include "MessageThreadWorkQueue.h"
 
 #include <algorithm>
@@ -428,6 +429,9 @@ struct HostedPlugin {
     int num_inputs{};
     int num_outputs{};
     std::unique_ptr<juce::AudioPluginInstance> instance;
+    // Release the optional interface before the module that implements it.
+    Steinberg::OPtr<voice::IVoiceRouting> voice_routing;
+    bool voice_fault_reported{};
     // Immutable description of this live module/class; never retained after
     // its processor owners disappear (not a path/mtime cache).
     std::optional<juce::PluginDescription> description;

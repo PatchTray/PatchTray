@@ -131,9 +131,7 @@ endif()
 # parent-devnode walk in WindowsEndpointIdentity.cpp (device_parent). Linked
 # PUBLIC so the test runner, which links only this static archive, inherits it
 # as well; the source also carries a #pragma comment(lib) for standalone TUs.
-# avrt resolves the MMCSS AvSetMmThreadCharacteristicsW / AvRevertMmThread-
-# Characteristics calls in WindowsRtBoost.cpp (opt-in real-time boost
-# experiment, default off). Same PUBLIC inheritance for the test runner.
+# The device callback uses avrt for per-thread MMCSS scheduling.
 if(WIN32)
   target_link_libraries(patchtray_engine PUBLIC cfgmgr32 avrt)
 endif()
@@ -241,6 +239,10 @@ if(PATCHTRAY_BUILD_TESTS)
   endif()
 
   include(CTest)
+  if(WIN32)
+    add_executable(patchtray_directsound_wait_tests tests/DirectSoundWaitTests.cpp)
+    add_test(NAME patchtray_directsound_wait_tests COMMAND patchtray_directsound_wait_tests)
+  endif()
   add_test(NAME patchtray_engine_tests COMMAND patchtray_engine_tests)
   set_tests_properties(patchtray_engine_tests PROPERTIES
     RUN_SERIAL TRUE

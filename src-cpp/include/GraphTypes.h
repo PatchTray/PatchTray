@@ -18,6 +18,7 @@
 
 namespace patchtray {
 
+namespace voice { struct IVoiceRouting; }
 struct HostedPlugin;
 using PluginHandle = std::shared_ptr<HostedPlugin>;
 
@@ -115,6 +116,11 @@ struct NodeState {
     std::atomic<bool> failed{false};
     std::atomic<bool> midi_panic_required{false};
     juce::AudioPluginInstance* plugin{};
+    // Same lifetime as plugin. Its owning reference lives in the graph's HostedPlugin.
+    voice::IVoiceRouting* voice_routing{};
+    bool delayed_voice() const noexcept {
+        return voice_routing != nullptr && plugin != nullptr && plugin->getLatencySamples() > 0;
+    }
     std::shared_ptr<MidiSourceHandle> midi_source;
 
     NodeState() = default;
@@ -155,6 +161,7 @@ struct NodeState {
             other.midi_panic_required.load(std::memory_order_acquire),
             std::memory_order_release);
         plugin = other.plugin;
+        voice_routing = other.voice_routing;
         midi_source = other.midi_source;
     }
     NodeState& operator=(const NodeState& other) {
@@ -197,6 +204,7 @@ struct NodeState {
                 other.midi_panic_required.load(std::memory_order_acquire),
                 std::memory_order_release);
             plugin = other.plugin;
+            voice_routing = other.voice_routing;
             midi_source = other.midi_source;
         }
         return *this;
@@ -238,6 +246,7 @@ struct NodeState {
             other.midi_panic_required.load(std::memory_order_acquire),
             std::memory_order_release);
         plugin = other.plugin;
+        voice_routing = other.voice_routing;
         midi_source = std::move(other.midi_source);
     }
     NodeState& operator=(NodeState&& other) noexcept {
@@ -280,6 +289,7 @@ struct NodeState {
                 other.midi_panic_required.load(std::memory_order_acquire),
                 std::memory_order_release);
             plugin = other.plugin;
+            voice_routing = other.voice_routing;
             midi_source = std::move(other.midi_source);
         }
         return *this;

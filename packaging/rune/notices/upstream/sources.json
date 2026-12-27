@@ -1,7 +1,25 @@
 {
-  "description": "License files copied without changes from upstream projects whose code or data is in PatchTray.exe, where Rune or JUCE ships no copy of them.",
+  "description": "License files copied without changes from upstream projects whose code or data is in PatchTray.exe or its bundled Voice effect, where Rune or JUCE ships no copy of them.",
   "retrieved": "2026-12-22",
   "projects": [
+    {
+      "id": "rnnoise",
+      "name": "Xiph RNNoise",
+      "repository": "https://github.com/xiph/rnnoise",
+      "commit": "70f1d256acd4b34a572f999a05c87bf00b67730d",
+      "version": "Little, model 0a8755f8",
+      "retrieved": "2026-12-25",
+      "basis": "Source revision in src-voice/cmake/RNNoise.cmake. The per-file notices are read from the verified build inputs in RNNoise.sha256.",
+      "files": [
+        {
+          "path": "COPYING",
+          "url": "https://raw.githubusercontent.com/xiph/rnnoise/70f1d256acd4b34a572f999a05c87bf00b67730d/COPYING",
+          "gitBlob": "59d7d09c80c17e60a972bf730caf6a3e005b17b1",
+          "sha256": "45d37ca1cdb278c088e1aa85e0e65ca3a534ed86a28dcc96ca16810248a61d35",
+          "bytes": 1612
+        }
+      ]
+    },
     {
       "id": "accesskit",
       "name": "AccessKit",

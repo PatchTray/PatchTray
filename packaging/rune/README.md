@@ -2,6 +2,18 @@
 
 `package.ps1` turns the Rune build of PatchTray into a portable zip and a per-user installer for Windows x64. It runs in Windows PowerShell 5.1 and PowerShell 7. It downloads, signs, installs and publishes nothing.
 
+## Voice builds
+
+The default package includes RNNoise Little. New Voice instances start with local AI on.
+Turning off AI in a preset keeps the weights in the plug-in. The packager checks that
+the staged plug-in matches the executable, including when using `-SkipBuild`.
+
+For a build without the model, set `$env:PATCHTRAY_VOICE_AI = 'OFF'` in the
+build shell before building both files. Regenerate notices for that exact build. Remove that
+variable for the default AI build. See [Voice build inputs and compatibility](../../src-voice/README.md).
+A clean AI build may fetch two pinned archives during CMake configuration. An explicit
+`PATCHTRAY_RNNOISE_CACHE` supplies both offline.
+
 ## Make the packages
 
 Run the following commands from the repository root. The Cargo build writes `PatchTray.exe` and `PatchTray Voice.vst3` together in the release folder. Keep the pair together when using `-SkipBuild`. The app records the effect's SHA-256 at build time and hides an effect that differs, so `package.ps1` refuses a mismatched pair. If the effect is signed separately, sign it before the host records that digest.

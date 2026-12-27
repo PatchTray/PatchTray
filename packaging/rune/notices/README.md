@@ -22,12 +22,18 @@ Run it after `cargo build --release --locked`, with the same `CARGO_HOME`, `CARG
 | Rust crates | `cargo tree` for `x86_64-pc-windows-msvc` with default features; license files from the cargo cache |
 | Rune | Its `LICENSE`, `THIRD_PARTY_NOTICES.md` and the license files in its crates |
 | JUCE libraries | The list in JUCE's `LICENSE.md`, reduced to what the build's dependency log shows was compiled |
-| `PatchTray Voice.vst3` | The files its objects were compiled from, in the same log, when `src-rune/build.rs` builds it; the license files of the VST3 SDK inside JUCE |
+| `PatchTray Voice.vst3` | Voice objects in the same log, the MIT VST3 SDK inside JUCE and, when built in, the RNNoise sources and Little arrays |
 | PatchTray's change to JUCE | `src-cpp/src/juce`, when `src-cpp/CMakeLists.txt` applies it |
 | AccessKit, kurbo, Chromium, Unicode, CLDR and Microsoft shaping data | `upstream`, because Rune or JUCE ships no copy of these license files |
 | Rust standard library | `COPYRIGHT-library.html` in the toolchain |
 
-Where a component offers several licenses, all the texts it ships are included. The script does not choose one.
+Where a component offers several licenses, all the texts it ships are included. For RNNoise, we use BSD-3-Clause for the library and weights together under the [upstream clarification](https://github.com/xiph/rnnoise/issues/284#issuecomment-7873150126).
+
+## Voice AI
+
+Generate notices from the native build used for the release. The script compares the RNNoise files in the Ninja log with [the checked inventory](../../../src-voice/cmake/RNNoise.sha256), verifies each digest and includes the upstream license, file notices and model identity. It rejects files that differ from the inventory. The model-free build has no RNNoise entry. An SDK checkout alone cannot identify the built effect.
+
+The RNNoise entry credits the data sources identified upstream. The [training data discussion](https://github.com/xiph/rnnoise/issues/287) does not identify every input used for this checkpoint.
 
 ## Upstream license files
 
@@ -42,7 +48,7 @@ The script repeats these from the project and does not check or change them:
 - JUCE is used under the commercial JUCE 8 license, according to `src/data/licenses.curated.json`. The notices show this on a line that starts with `PatchTray:`.
 - No decision is recorded for ASIO. Its license offers the Steinberg ASIO License or the GPLv3. To record one, add an entry with `ASIO` in its name and the statement in `note` to `src/data/licenses.curated.json`; the notices then quote it.
 
-Neither one concerns `PatchTray Voice.vst3`: it is compiled from PatchTray's own code and the MIT-licensed VST3 SDK, without JUCE or ASIO code. The script warns if the build log shows anything else from the JUCE checkout.
+Voice uses only the MIT-licensed VST3 SDK from the JUCE checkout. The script warns if the build log shows anything else from that checkout in Voice.
 
 ## Warnings
 

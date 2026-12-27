@@ -1007,7 +1007,10 @@ void ParameterDiscoveryJob::run_slice() noexcept {
                 run_hydration_slice(slice_started);
                 break;
             case Phase::Done:
-                if (drain_pending_ids()) phase_ = Phase::Hydrate;
+                // After submission the worker's JSON describes an earlier set of IDs.
+                // Leave late requests for deferCommitForPendingIds() under plugin_mutex.
+                // It discards that JSON and queues a new result including the late IDs.
+                if (!metadata_work_submitted_ && drain_pending_ids()) phase_ = Phase::Hydrate;
                 break;
         }
         if (finished_.load(std::memory_order_acquire)) return;

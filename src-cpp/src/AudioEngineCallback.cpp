@@ -1,4 +1,5 @@
 #include "AudioEngineCallback.h"
+#include "../../src-voice/src/VoiceRouting.h"
 
 #include <algorithm>
 #include <array>
@@ -464,25 +465,15 @@ void AudioEngineCallback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
     arrival_.set_expected_period(expected_period_ticks);
     arrival_.reset();
 
-    // --- Opt-in MMCSS experiment (DEFAULT OFF). ----------------------------
-    // The environment is parsed HERE — a non-RT lifecycle point, never in the
-    // callback — exactly once, and gated to ASIO devices only. The published
-    // status/error are reset coherently so the session reports disabled/0
-    // until the first requested callback latches a real outcome. The callback
-    // consumes only the latched requested flag and touches the thread_local
-    // gate only when it is true.
-    const char* const rt_boost_env = std::getenv("PATCHTRAY_RT_MMCSS");
-    const bool rt_boost_env_on = rt_boost_env_enabled(rt_boost_env);
-    const bool rt_boost_asio =
-        device != nullptr &&
-        rt_boost_applies_to_type(device->getTypeName().toRawUTF8());
-    const bool rt_boost_wanted = rt_boost_env_on && rt_boost_asio;
+    // Select scheduling outside processing. A WASAPI driver uses JUCE's
+    // own registration. Never change the scheduler from inside a plug-in.
+    const bool rt_boost_wanted = accepted && device != nullptr &&
+        rt_boost_prepare(device->getTypeName().toRawUTF8(),
+                         std::getenv("PATCHTRAY_RT_MMCSS"));
     rt_boost_requested_.store(rt_boost_wanted, std::memory_order_release);
     rt_boost_status_.store(RtBoostStatus::disabled, std::memory_order_release);
     rt_boost_error_.store(0, std::memory_order_release);
-    dbg_logf("rt_boost: requested=%d (env affirmative=%d asio_type=%d)",
-             rt_boost_wanted ? 1 : 0, rt_boost_env_on ? 1 : 0,
-             rt_boost_asio ? 1 : 0);
+    dbg_logf("rt_boost: requested=%d", rt_boost_wanted ? 1 : 0);
 }
 
 void AudioEngineCallback::audioDeviceStopped() {
@@ -557,13 +548,8 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     // health/reconnect/cadence decision.
     arrival_.observe_entry(static_cast<CallbackArrivalTracker::Tick>(start));
 
-    // --- Opt-in MMCSS registration (experiment, DEFAULT OFF). --------------
-    // Baseline (default-off) sessions never touch the thread_local gate:
-    // this is a single relaxed load of the requested flag and nothing else —
-    // no TLS initialization, no latching. When requested, the first callback
-    // on this OS thread performs at most one registration via the thread_local
-    // RtBoostGate; failures latch a status and never retry or log.
-    // Bit-identical audio behavior either way.
+    // Register once on the actual driver thread, including the muted
+    // startup period. Subsequent callbacks read the latched result.
     if (rt_boost_requested_.load(std::memory_order_relaxed)) {
         const auto rt_boost_status = rt_boost_callback_entry(true);
         if (rt_boost_status_.load(std::memory_order_relaxed) != rt_boost_status) {
@@ -917,7 +903,7 @@ std::uint64_t AudioEngineCallback::arrival_late_count() const noexcept {
     return arrival_.late_count();
 }
 
-// --- Opt-in MMCSS experiment (default off; telemetry only) ----------------
+// --- Callback scheduling diagnostics -------------------------------------
 bool AudioEngineCallback::rt_boost_requested() const noexcept {
     return rt_boost_requested_.load(std::memory_order_acquire);
 }
@@ -1237,16 +1223,19 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                 node.mute_pending.load(std::memory_order_acquire);
             const bool bypass_pending =
                 node.bypass_pending.load(std::memory_order_acquire);
-            if (!node.mute_active.load(std::memory_order_acquire) ||
-                mute_pending) {
+            const bool muted = node.mute_active.load(std::memory_order_acquire) && !mute_pending;
+            const bool bypassed = node.bypass_active.load(std::memory_order_acquire) && !bypass_pending;
+            const bool available = !node.failed.load(std::memory_order_acquire) && node.plugin != nullptr;
+            // Voice's delay line must advance through canvas bypass. Its own ID 7 and
+            // the canvas switch remain independent. Mute discards pending microphone audio.
+            const bool delayed_voice = available && node.voice_routing != nullptr &&
+                node.voice_routing->routeBlock(bypassed, muted, start_generation());
+            if (!muted) {
                 const int copy_channels = std::min(in_buf.getNumChannels(), out_buf.getNumChannels());
                 for (int ch = 0; ch < copy_channels; ++ch) {
                     out_buf.copyFrom(ch, 0, in_buf, ch, 0, workSamples);
                 }
-                if ((!node.bypass_active.load(std::memory_order_acquire) ||
-                     bypass_pending) &&
-                    !node.failed.load(std::memory_order_acquire) &&
-                    node.plugin != nullptr && !node.plugin->isSuspended()) {
+                if ((!bypassed || delayed_voice) && available && !node.plugin->isSuspended()) {
                     try {
                         if (node.midi_panic_required.exchange(
                                 false, std::memory_order_acq_rel)) {

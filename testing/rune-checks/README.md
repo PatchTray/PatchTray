@@ -53,13 +53,13 @@ The `session-fixture` feature builds a test-only engine with WASAPI, ASIO, Direc
 
 The test host runs as a Rust test binary. Its probe child runs as the corresponding `debug/PatchTray.exe`. Both must load the plug-in. That debug build deliberately refuses normal startup. Rebuild with `cargo build --locked --features inspection` before using the desktop tests. The release executable is unaffected.
 
-The session also inserts the included PatchTray Voice through the library, checks its six controls, measures a −6 dB trim and bypass, and verifies that the stored gain survives a reloaded preset. It then changes the effect's path in the saved preset to a folder that does not exist, as if the app had moved. Voice must load from its current folder with the same settings, loading must not change the file, and the next save must record the current path.
+The session also inserts the included PatchTray Voice through the library, checks the six original card controls, measures a −6 dB trim and bypass, and verifies that the stored gain survives a reloaded preset. In the default build it checks AI on at 75%, applies both timing changes through the inspector, verifies 1,440 and zero samples at 48 kHz and reopens a saved opt-out. The model-free build checks that the AI switch is absent. It then changes the effect's path in the saved preset to a folder that does not exist, as if the app had moved. Voice must load from its current folder with the same settings, loading must not change the file, and the next save must record the current path.
 
 The session changes a plug-in setting without notifying the editor, both after Stop and during channel review. It checks that the user gets a save offer and that the saved file contains the change. It also replaces the preset file from outside the editor and checks Cancel and Replace. The Free profile allows one saved preset, so loading a different preset with the reviewed channels is a separate test path.
 
 The script checks the generated `session-documents/settings.json`, `preset.json`, `voice.json` and schema examples against the checked-in JSON schemas. `settings.json` is a copy of the settings file that Rune wrote, whatever its name in the profile. The sink traces contain only measurements from simulated audio.
 
-`session-documents/voice.png` shows the editor with the Voice controls at their defaults while the simulated signal plays, so its meters do not show real audio. Rune draws it on the CPU, without a window. The test fails if a control on the card is missing, but nothing compares the picture: look at it yourself.
+`session-documents/voice.png` shows the editor with the Voice controls at their defaults while the simulated signal plays, so its meters do not show real audio. Rune draws it on the CPU, without a window. The test fails if a control on the card is missing. The AI build also writes `voice-ai.png` and `voice-ai-pending.png` for visual review of the active and pending inspector states.
 
 ## Packaging checks
 

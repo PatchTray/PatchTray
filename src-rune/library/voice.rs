@@ -12,7 +12,13 @@ use std::path::{Path, PathBuf};
 const FILE: &str = "PatchTray Voice.vst3";
 const NAME: &str = "PatchTray Voice";
 /// What it is for, for somebody who has not added it yet.
-pub const PURPOSE: &str = "Reduces rumble and evens out speech.";
+pub fn purpose() -> &'static str {
+    if env!("PATCHTRAY_VOICE_AI") == "ON" {
+        "Reduces background noise locally and evens out speech. AI is on by default and adds about 30 ms."
+    } else {
+        "Reduces rumble and evens out speech."
+    }
+}
 const KEY: &str = "patchtray_effect";
 const TAG: &str = "voice-v1";
 
@@ -77,15 +83,32 @@ fn entry(path: &str) -> Plugin {
 /// Whether this library row is the included effect. The scan lists the local
 /// path only after checking the file, so compare paths and ignore the name.
 pub fn is_included(plugin: &Plugin) -> bool {
+    is_companion(&plugin.path)
+}
+
+pub fn is_companion(path: &str) -> bool {
     // Most rows end here, and nobody has to ask Windows where the program is for them.
-    let named = Path::new(&plugin.path).file_name();
+    let named = Path::new(path).file_name();
     if !named.is_some_and(|name| name.eq_ignore_ascii_case(FILE)) {
         return false;
     }
     companion().is_some_and(|file| {
         file.to_str()
-            .is_some_and(|path| path.eq_ignore_ascii_case(&plugin.path))
+            .is_some_and(|file| file.eq_ignore_ascii_case(path))
     })
+}
+
+pub const NOISE_REDUCTION: u32 = 8;
+pub const NOISE_AMOUNT: u32 = 9;
+
+/// Activation latency of the bundled model. The live latency report stays authoritative.
+pub fn ai_delay(rate: u32) -> Option<u32> {
+    match rate {
+        44_100 => Some(1457),
+        48_000 => Some(1440),
+        96_000 => Some(3168),
+        _ => None,
+    }
 }
 
 /// The row a clean install shows. Scenes never read or load the file.

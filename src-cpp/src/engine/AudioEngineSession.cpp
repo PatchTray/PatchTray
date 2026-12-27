@@ -82,6 +82,9 @@ bool AudioEngine::Impl::needs_preparing(const HostedPlugin& plugin,
         return plugin.refused_sample_rate != format.sample_rate ||
                plugin.refused_block_size != format.block_size;
     }
+    // A setup-only Voice edit is applied at the next quiescent session apply,
+    // even if the user starts again with the very same driver format.
+    if (plugin.voice_routing && plugin.voice_routing->needsRestart()) return true;
     return plugin.prepared_sample_rate.load(std::memory_order_acquire) !=
                format.sample_rate ||
            plugin.prepared_block_size.load(std::memory_order_acquire) !=
@@ -128,6 +131,11 @@ void AudioEngine::Impl::prepare_plugin_locked(const PluginHandle& handle,
             std::max(1, handle->num_inputs),
             std::max(1, handle->num_outputs), sample_rate, block_size);
         handle->instance->prepareToPlay(sample_rate, block_size);
+        if (handle->voice_routing) {
+            const int delay = handle->instance->getLatencySamples();
+            handle->latency_samples.store(delay, std::memory_order_release);
+            latency_dirty.store(true, std::memory_order_release);
+        }
         handle->instance->reset();
         handle->instance->suspendProcessing(false);
         handle->prepared_sample_rate.store(sample_rate, std::memory_order_release);
