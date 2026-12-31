@@ -20,6 +20,17 @@ fn across([x, y, w, h]: [f32; 4]) -> impl Iterator<Item = (f32, f32)> {
 fn focus(rt: &Runtime<State>) -> Option<String> {
     rt.elements().into_iter().find(|e| e.focused)?.key
 }
+/// How far it goes past what can be seen, on the side where that is the most. What hangs
+/// out of the dialog counts as well, although nothing cuts it off.
+fn hidden(rt: &Runtime<State>, e: &rune::ElementInfo) -> f32 {
+    let sides = |[x, y, w, h]: [f32; 4]| [-x, -y, x + w, y + h];
+    let all = rt.elements();
+    let is_dialog = |role: &str| matches!(role, "dialog" | "alertdialog");
+    let pane = all.iter().find(|e| !e.exiting && is_dialog(e.role));
+    let (pane, seen) = (sides(pane.expect("no dialog").rect), sides(e.visible));
+    let past = |side: usize| sides(e.rect)[side] - seen[side].min(pane[side]);
+    (0..4).map(past).fold(0., f32::max)
+}
 /// Opens a scene in the same window, and waits until all of it can be pressed.
 fn scene(rt: &mut Runtime<State>, open: fn(&mut State)) {
     ask(rt, open);
@@ -32,6 +43,7 @@ fn scene(rt: &mut Runtime<State>, open: fn(&mut State)) {
 /// A plug-in can report an edit at any time, also while its window is closed.
 #[test]
 fn b1_the_answers_about_quitting_stay_where_they_are() {
+    const ANSWERS: [&str; 4] = ["cancel", "keep-tray", "exit", "save-quit"];
     let mut wrong = vec![];
     for view in VIEWS {
         let mut rt = window(view, |_| ());
@@ -39,15 +51,22 @@ fn b1_the_answers_about_quitting_stay_where_they_are() {
             s.open(Dialog::Quit);
             s.editor.dirty = false;
         });
-        let keep = rect(&rt, "keep-tray");
+        let before = ANSWERS.map(|key| rect(&rt, key));
         rt.update(|s, _| s.editor.touch_plugin());
         rt.frame(0.016);
-        let quit = across(keep).filter(|at| under(&rt, *at).as_deref() == Some("exit"));
-        let quit = quit.count();
-        if quit > 0 {
-            wrong.push(format!(
-                "{view:?}: {quit} of 20 points of 'keep in tray' quit"
-            ));
+        assert!(rt.state.editor.dirty);
+        for (key, place) in ANSWERS.into_iter().zip(before) {
+            let now = rect(&rt, key);
+            if now != place {
+                wrong.push(format!("{view:?}: {key} went from {place:?} to {now:?}"));
+            }
+            let points = across(place).filter(|at| under(&rt, *at).as_deref() == Some(key));
+            let points = points.count();
+            if points < 20 {
+                wrong.push(format!(
+                    "{view:?}: {points} of 20 points of {key} are its own"
+                ));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -70,6 +89,8 @@ fn b1_a_click_on_keep_in_tray_does_not_reach_quit() {
 
 #[test]
 fn b2_a_double_click_on_reset_leaves_the_default_shortcut() {
+    let of = |s: &State| shortcuts::bindings(&s.settings, Command::Undo);
+    let default = of(&State::default());
     let mut wrong = vec![];
     for view in VIEWS {
         let mut rt = window(view, |_| ());
@@ -88,16 +109,18 @@ fn b2_a_double_click_on_reset_leaves_the_default_shortcut() {
         rt.update(|_, tx| tx.scroll_into_view("shortcut-undo-reset"));
         rt.frame(0.6);
         rt.frame(0.6);
+        assert_ne!(of(&rt.state), default, "{view:?}");
         let at = middle(rect(&rt, "shortcut-undo-reset"));
-        click(&mut rt, at);
-        let once = shortcuts::bindings(&rt.state.settings, Command::Undo);
-        assert_eq!(once.len(), 1, "{view:?}");
-        click(&mut rt, at);
-        if shortcuts::bindings(&rt.state.settings, Command::Undo).is_empty() {
-            wrong.push(format!("{view:?}: {}", rt.state.message));
+        for clicks in 1..=2 {
+            click(&mut rt, at);
+            let now = of(&rt.state);
+            if now != default {
+                let said = &rt.state.message;
+                wrong.push(format!("{view:?}, {clicks} clicks: {now:?}, {said}"));
+            }
         }
     }
-    assert!(wrong.is_empty(), "undo has no shortcut now: {wrong:#?}");
+    assert!(wrong.is_empty(), "undo has another shortcut: {wrong:#?}");
 }
 
 // ---- The extra output ----
@@ -195,11 +218,11 @@ fn b5_the_warning_about_feedback_is_in_sight_when_a_copy_can_start() {
                 .is_some_and(|t| t.contains("Avoid speakers"))
         });
         let text = text.unwrap();
-        if text.visible[3] < text.rect[3] - 0.6 {
-            wrong.push(format!("{view:?}: {} of {}", text.visible[3], text.rect[3]));
+        if hidden(&rt, text) > 0.6 {
+            wrong.push(format!("{view:?}: {:?} of {:?}", text.visible, text.rect));
         }
     }
-    assert!(wrong.is_empty(), "height in sight: {wrong:#?}");
+    assert!(wrong.is_empty(), "in sight: {wrong:#?}");
 }
 
 // ---- Learning a control ----
@@ -243,13 +266,13 @@ fn b6_the_control_that_was_found_is_in_sight_with_the_answer_that_takes_it() {
                 .iter()
                 .find(|e| !e.exiting && e.text.as_deref() == Some(source.as_str()));
             let text = text.unwrap_or_else(|| panic!("no {source:?}"));
-            if text.visible[3] < text.rect[3] - 0.6 {
-                let (seen, high) = (text.visible[3], text.rect[3]);
-                wrong.push(format!("{view:?}, {name} name: {seen} of {high}"));
+            if hidden(&rt, text) > 0.6 || text.text_cut {
+                let (seen, whole) = (text.visible, text.rect);
+                wrong.push(format!("{view:?}, {name} name: {seen:?} of {whole:?}"));
             }
         }
     }
-    assert!(wrong.is_empty(), "height in sight: {wrong:#?}");
+    assert!(wrong.is_empty(), "in sight: {wrong:#?}");
 }
 
 /// Learning can end with nobody at it, and its dialog goes. A click that was on
@@ -394,16 +417,28 @@ fn b10_a_double_click_on_check_downloads_nothing() {
 #[test]
 fn b11_backspace_after_a_press_beside_the_slots_changes_no_page() {
     let mut wrong = vec![];
-    for key in ["page-reset", "slot-forward", "page-add", "pages-apply"] {
+    let stopped: fn(&mut State) = |s| {
+        open_scene(s, "pages");
+        s.pages.slot = 0;
+    };
+    // Only a page that the route does not have yet has a button for that.
+    let live: fn(&mut State) = |s| {
+        crate::pages::fixture::open(s, 40);
+        s.session.running = true;
+        s.session.committed = Some(s.editor.graph.clone());
+        s.assign_slot(0, 38);
+        s.pages.slot = 0;
+    };
+    for (key, open) in [
+        ("page-reset", stopped),
+        ("slot-forward", stopped),
+        ("page-add", stopped),
+        ("pages-apply", live),
+    ] {
         let mut rt = window(VIEWS[0], |_| ());
-        scene(&mut rt, |s| {
-            open_scene(s, "pages");
-            s.pages.slot = 0;
-        });
-        let Some(e) = element(&rt, key).filter(|e| e.focusable) else {
-            println!("no {key}");
-            continue;
-        };
+        scene(&mut rt, open);
+        let e = element(&rt, key).filter(|e| e.focusable);
+        let e = e.unwrap_or_else(|| panic!("no {key}"));
         click(&mut rt, middle(e.rect));
         let on = focus(&rt);
         let before = rt.state.editor.revision;
@@ -523,17 +558,19 @@ fn ok_a_key_that_is_recorded_does_nothing_else() {
         ..Mods::default()
     };
     let nodes = rt.state.editor.graph.nodes.len();
-    for (key, mods) in [
-        (Key::Delete, Mods::default()),
-        (Key::Backspace, Mods::default()),
-        (Key::Enter, Mods::default()),
-        (Key::Up, Mods::default()),
-        (Key::Command('n'), ctrl),
-        (Key::Command('s'), ctrl),
-        (Key::Command('.'), ctrl),
-        (Key::Command('j'), ctrl),
-        (Key::Tab, Mods::default()),
-        (Key::Escape, Mods::default()),
+    // What it says, and whether it waits for other keys after that.
+    let used = ("already uses that shortcut", true);
+    for (key, mods, (said, waits)) in [
+        (Key::Delete, Mods::default(), used),
+        (Key::Backspace, Mods::default(), used),
+        (Key::Enter, Mods::default(), ("cannot be used", true)),
+        (Key::Up, Mods::default(), used),
+        (Key::Command('n'), ctrl, used),
+        (Key::Command('s'), ctrl, used),
+        (Key::Command('.'), ctrl, used),
+        (Key::Command('j'), ctrl, ("Undo is now Ctrl+J.", false)),
+        (Key::Tab, Mods::default(), ("Shortcut unchanged.", false)),
+        (Key::Escape, Mods::default(), ("Shortcut unchanged.", false)),
     ] {
         rt.update(|s, _| {
             s.settings.keybindings.clear();
@@ -548,9 +585,16 @@ fn ok_a_key_that_is_recorded_does_nothing_else() {
         });
         rt.frame(0.6);
         let s = &rt.state;
-        println!(
-            "RECORD {key:?}: recording {:?}, bindings {:?}, error {}, {:?}",
-            s.recording, s.settings.keybindings, s.error, s.message
+        assert!(s.message.contains(said), "{key:?}: {}", s.message);
+        // Every refusal is an error, and nothing else is one.
+        assert_eq!((s.error, s.recording.is_some()), (waits, waits), "{key:?}");
+        let own = s.settings.keybindings.get(Command::Undo.id());
+        let taken = own.is_some() && s.settings.keybindings.len() == 1;
+        let changed = taken || !s.settings.keybindings.is_empty();
+        assert_eq!(
+            (taken, changed),
+            (key == Key::Command('j'), taken),
+            "{key:?}"
         );
         assert_eq!(s.dialog, Dialog::Shortcuts, "{key:?}");
         assert_eq!(s.editor.graph.nodes.len(), nodes, "{key:?}");
@@ -1020,12 +1064,12 @@ fn in_sight_at_first(views: &[View], few: bool) {
                 rt.frame(0.6);
                 rt.frame(0.6);
                 let on = rt.elements().into_iter().find(|e| e.focused).unwrap();
-                let (seen, high) = (on.visible[3], on.rect[3]);
-                let key = on.key.unwrap_or_default();
+                let key = on.key.as_deref().unwrap_or_default();
                 // A page that is scrolled by a part of a pixel cuts off one of the screen.
                 let pixel = 100. / view.1 as f32;
-                if key != "dialog-scroll" && high - seen > pixel.min(0.7) {
-                    let line = format!("{view:?} {name}: {seen:.0} of {high:.0} of {key}");
+                if key != "dialog-scroll" && hidden(&rt, &on) > pixel.min(0.7) {
+                    let (seen, whole) = (on.visible, on.rect);
+                    let line = format!("{view:?} {name}: {seen:.0?} of {whole:.0?} of {key}");
                     wrong.lock().unwrap().push(line);
                 }
             }
@@ -1399,22 +1443,30 @@ fn b15_tab_reaches_the_choice_that_is_on() {
         let last = s.picker.rows().last().unwrap().catalog_id.clone();
         s.picker.choose(&last);
     });
-    let mut on = vec![];
+    let (mut on, mut off) = (vec![], vec![]);
     for (_, node) in &rt.accessibility_tree().nodes {
-        let radio = format!("{:?}", node.role()) == "RadioButton";
-        if radio && format!("{:?}", node.toggled()).contains("True") {
-            on.extend(node.author_id().map(str::to_owned));
+        if format!("{:?}", node.role()) == "RadioButton" {
+            let chosen = format!("{:?}", node.toggled()).contains("True");
+            let list = if chosen { &mut on } else { &mut off };
+            list.extend(node.author_id().map(str::to_owned));
         }
     }
+    // One of the systems, one input and one output, and not the first of each.
+    let lists = ["mode-", "input-", "output-"];
+    let chosen = lists.map(|list| on.iter().filter(|key| key.starts_with(list)).count());
+    assert_eq!((chosen, on.len()), ([1; 3], 3), "{on:?}");
+    assert!(off.contains(&"input-0".to_owned()) && off.contains(&"output-0".to_owned()));
     let mut stops = vec![];
     for _ in 0..30 {
         stroke(&mut rt, Key::Tab);
         rt.frame(0.3);
         stops.extend(focus(&rt));
     }
-    println!("RADIO on {on:?} stops {stops:?}");
     for key in &on {
         assert!(stops.contains(key), "{key} is on, Tab stops at {stops:?}");
+    }
+    for key in &off {
+        assert!(!stops.contains(key), "{key} is off, Tab stops at {stops:?}");
     }
 }
 
@@ -1526,25 +1578,30 @@ fn ok_the_midi_view_can_be_left_and_all_notes_stopped_in_every_window() {
                 continue;
             };
             let hits = across(e.rect).filter(|at| under(&rt, *at).as_deref() == Some(key));
-            println!("SIDE {view:?} {key} {:?} hits {}", e.rect, hits.count());
-            if under(&rt, middle(e.rect)).as_deref() != Some(key) {
-                wrong.push(format!("{view:?}: {key} is covered at {:?}", e.rect));
+            let hits = hits.count();
+            if hits < 20 {
+                let at = e.rect;
+                wrong.push(format!("{view:?}: {hits} of 20 points of {key} at {at:?}"));
             }
         }
         let tab = rect(&rt, "hide-side");
+        let mut beside = 0;
         for e in rt.elements() {
             let Some(key) = e.key.filter(|key| key.starts_with("midi-") && e.focusable) else {
                 continue;
             };
             let [x, y, w, h] = e.rect;
             let apart = x + w <= tab[0] || y + h <= tab[1] || y >= tab[1] + tab[3];
-            if !apart && e.visible[3] > 0. && key != "midi-panel" {
-                println!(
-                    "SIDE {view:?} {key} {:?} lies under the tab {tab:?}",
-                    e.rect
-                );
+            // The list itself goes on below it.
+            if e.visible[3] > 0. && key != "midi-panel" {
+                beside += 1;
+                if !apart {
+                    let at = e.rect;
+                    wrong.push(format!("{view:?}: {key} {at:?} is under the tab {tab:?}"));
+                }
             }
         }
+        assert!(beside > 0, "{view:?}");
         let at = middle(tab);
         click(&mut rt, at);
         assert!(!rt.state.sidebar, "{view:?}");

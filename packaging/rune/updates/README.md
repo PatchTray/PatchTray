@@ -48,7 +48,7 @@ The app writes the documented `Zone.Identifier` stream ([MS-FSCC] 5.6.1) with `Z
 
 ## Limitations
 
-- There is no automatic check, resume or automatic install.
+- A download that was interrupted starts again from the beginning. Nothing is downloaded or installed by itself, also not after an automatic check.
 - A connection that stalls for 20 seconds, or a download that takes over 30 minutes, fails and can be retried.
 - Proxies configured only in Windows settings are not used. The `HTTPS_PROXY` environment variable is.
 - If GitHub moves downloads to another host, or the signing key changes, installed copies cannot update themselves until a new build is installed by hand.

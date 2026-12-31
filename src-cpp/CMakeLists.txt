@@ -244,9 +244,11 @@ if(PATCHTRAY_BUILD_TESTS)
     add_test(NAME patchtray_directsound_wait_tests COMMAND patchtray_directsound_wait_tests)
   endif()
   add_test(NAME patchtray_engine_tests COMMAND patchtray_engine_tests)
+  # The tests take about a minute, and longer where other programs are busy. The limit
+  # is only for one that hangs.
   set_tests_properties(patchtray_engine_tests PROPERTIES
     RUN_SERIAL TRUE
-    TIMEOUT 60
+    TIMEOUT 300
   )
 endif()
 

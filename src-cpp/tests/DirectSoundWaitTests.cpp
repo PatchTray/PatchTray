@@ -451,17 +451,27 @@ void test_silence() {
         CHECK(f.ring.silence_tail(bytes, block, bytes, lead) == 0);
     }
 
-    int sentinel = old;
-    int* x = &sentinel;
-    int* y = nullptr;
-    DWORD nx = block, ny = block;
-    CHECK(!Ring::audio_span(x, nx, y, ny, block, 0)); // missing second span
-    y = &sentinel;
-    --nx;
-    CHECK(!Ring::audio_span(x, nx, y, ny, block, 0)); // short
-    ++ny;
-    CHECK(!Ring::audio_span(x, nx, y, ny, block, 0)); // split inside a sample
-    CHECK(x == &sentinel && y == &sentinel && sentinel == old);
+    // A lock with other lengths is refused before anything is moved or written.
+    int a[pairs], b[pairs];
+    const auto accepts = [&](DWORD nx, int* second, DWORD ny) {
+        for (auto& v : a) v = old;
+        for (auto& v : b) v = old;
+        int* x = a;
+        int* y = second;
+        const auto n1 = nx, n2 = ny;
+        if (Ring::audio_span(x, nx, y, ny, block, 0)) return true;
+        CHECK(x == a && y == second && nx == n1 && ny == n2);
+        for (auto v : a) CHECK(v == old);
+        for (auto v : b) CHECK(v == old);
+        return false;
+    };
+    constexpr unsigned pair = sizeof(int);
+    CHECK(accepts(block, b, block));
+    CHECK(!accepts(block, nullptr, block)); // missing second span
+    CHECK(!accepts(block - pair, b, block)); // short, by one whole pair of samples
+    CHECK(!accepts(block, b, block - pair));
+    CHECK(!accepts(block, b, block + pair)); // long
+    CHECK(!accepts(block - 1, b, block + 1)); // split inside a sample
 }
 
 void test_deadlines() {
@@ -558,7 +568,6 @@ void test_playback_progress() {
         for (unsigned start : {0u, 60u, bytes - 4, bytes - 2 * block}) {
             for (unsigned advance : {0u, 4u, 2 * block - 4, 2 * block, 2 * block + 4, 11 * block}) {
                 Fixture f(96000);
-                unsigned last = start;
                 const auto end = (start + 2 * block) % bytes;
                 auto offset = end;
                 const auto play = (start + advance) % bytes;
@@ -566,24 +575,24 @@ void test_playback_progress() {
                 // A stationary cursor, or one short of the end, cannot by
                 // itself prove an underrun. Touching the tail counts too.
                 const bool crossed = advance >= 2 * block;
-                CHECK(f.ring.prepare_playback(play, write, offset, last, bytes));
-                CHECK(last == start && offset == (crossed ? write : end));
+                CHECK(f.ring.prepare_playback(play, write, offset, start, bytes));
+                CHECK(offset == (crossed ? write : end));
                 CHECK(f.next() && f.output.item.xruns == int(crossed));
                 CHECK(f.next() && f.output.item.xruns == int(crossed));
             }
 
             Fixture f(96000);
-            unsigned last = start, offset = start; // full at the previous cursor
+            unsigned offset = start; // full at the previous cursor
             auto play = (start + block) % bytes;
             auto write = (play + 2 * block) % bytes;
-            CHECK(f.ring.prepare_playback(play, write, offset, last, bytes));
-            CHECK(offset == start && last == start && f.next() && f.output.item.xruns == 0);
-            CHECK(!f.ring.prepare_playback(bytes, write, offset, last, bytes));
-            CHECK(!f.ring.prepare_playback(play, bytes, offset, last, bytes));
-            CHECK(offset == start && last == start);
-            last = ~0u;
-            CHECK(f.ring.prepare_playback(play, write, offset, last, bytes));
-            CHECK(last == ~0u && offset == start);
+            CHECK(f.ring.prepare_playback(play, write, offset, start, bytes));
+            CHECK(offset == start && f.next() && f.output.item.xruns == 0);
+            CHECK(!f.ring.prepare_playback(bytes, write, offset, start, bytes));
+            CHECK(!f.ring.prepare_playback(play, bytes, offset, start, bytes));
+            CHECK(offset == start);
+            // Nothing written yet, so there is no last cursor.
+            CHECK(f.ring.prepare_playback(play, write, offset, ~0u, bytes));
+            CHECK(offset == start && f.next() && f.output.item.xruns == 0);
         }
     }
     constexpr unsigned bytes = Ring::playback_blocks * block;
@@ -632,7 +641,7 @@ void test_safe_ranges() {
     // A padded lock failed. The next query still proves motion even if
     // neither cursor has moved again in those few microseconds.
     ring.write_failed(0, block);
-    CHECK(last == 256 && ring.prepare_playback(512u, 1024u, write, last, bytes));
+    CHECK(ring.prepare_playback(512u, 1024u, write, last, bytes) && write == 1024);
     last = 512;
     CHECK(!ring.prepare_playback(512u, 1024u, write, last, bytes));
     CHECK(ring.prepare_playback(768u, 768u, write, last, bytes) && write == 1024);

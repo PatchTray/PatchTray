@@ -6,7 +6,7 @@ use crate::{
     graph::{Connection, Node, MIN_KNOB_ZOOM, PLUGIN_WIDTH},
     mapping::{Action, Target},
 };
-use rune::{memo, rich, Align, Drag, Phase, Pixels, Span, StrokeStyle};
+use rune::{memo, rich, Align, Drag, Phase, Pick, Picked, Pixels, Span, StrokeStyle};
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, SystemTime};
@@ -216,11 +216,13 @@ fn sounding(s: &State) -> HashSet<&str> {
     }
     found
 }
-/// Whether a signal goes through this cable. The canvas, the inspector and the
-/// clock of the dashes all ask here. A bypassed plug-in still passes it on. So
+/// Whether a signal goes through a cable. The canvas, the inspector and the
+/// clock of the dashes all go by this. A bypassed plug-in still passes it on. So
 /// does one that stopped while audio was running: the engine goes round it.
-pub(super) fn flows(s: &State, link: &Connection) -> bool {
-    s.running() && applied(s, link) && sounding(s).contains(link.source.as_str())
+/// Whoever asks for all the cables of a frame asks here once.
+pub(super) fn flowing(s: &State) -> impl Fn(&Connection) -> bool + '_ {
+    let sounding = sounding(s);
+    move |link| s.running() && applied(s, link) && sounding.contains(link.source.as_str())
 }
 /// What this cable does, in a word and its colour.
 pub(super) fn passage(s: &State, link: &Connection, from: &Node) -> (&'static str, Color) {
@@ -962,10 +964,19 @@ fn open(s: &mut State, id: &str) {
         s.plugin_window(id, false);
     }
 }
+/// Whether a press has gone too far to be a click.
+fn slid(d: &Drag) -> bool {
+    let way = if d.touch() {
+        d.dx.hypot(d.dy)
+    } else {
+        d.dx.abs().max(d.dy.abs())
+    };
+    way > slip(d)
+}
 fn drag_card(s: &mut State, id: &str, d: &mut Drag) {
     match d.phase {
         Phase::Down => d.data = 0.,
-        Phase::Move if d.data != 0. || d.dx.abs() + d.dy.abs() > 4. => {
+        Phase::Move if d.data != 0. || slid(d) => {
             if d.data == 0. {
                 s.editor.start_drag(id);
                 d.data = 1.;
@@ -1600,15 +1611,17 @@ fn jack(s: &State, n: &Node, c: Camera, out: bool) -> El {
             wire.target == n.id
         }
     });
-    let name = format!(
-        "{} {}",
-        if out {
-            "Start cable from"
-        } else {
-            "Connect to"
-        },
-        n.name
-    );
+    // What a press does. That is something else while a cable is in hand, and then the two
+    // jacks of a card do the same. Each has its own words, as in a list they are neighbours.
+    let does = match s.editor.patching.as_deref() {
+        None if out => "Start cable from",
+        None => "Open routing for",
+        Some(from) if from == n.id && out => "Cancel cable from",
+        Some(from) if from == n.id => "Cancel connection",
+        Some(_) if out => "Connect cable to",
+        Some(_) => "Connect to",
+    };
+    let name = format!("{does} {}", n.name);
     let key = format!("{}-{}", if out { "source" } else { "target" }, id);
     let color = if active {
         ORANGE
@@ -1650,13 +1663,13 @@ fn jack(s: &State, n: &Node, c: Camera, out: bool) -> El {
     if !out {
         return jack;
     }
-    jack.on_drag(move |s: &mut State, d: &mut Drag, _| match d.phase {
+    jack.on_drag(move |s: &mut State, d: &mut Drag, tx| match d.phase {
         Phase::Down => {
             // The cable ends under the pointer, wherever on the jack that is.
             d.data_xy = [x - r + d.x, y - r + d.y];
             d.data = 0.;
         }
-        Phase::Move if d.data != 0. || d.dx.abs() + d.dy.abs() > 4. => {
+        Phase::Move if d.data != 0. || slid(d) => {
             d.data = 1.;
             s.editor.patching = Some(drag.clone());
             s.editor.cursor = Some((d.data_xy[0] + d.dx, d.data_xy[1] + d.dy));
@@ -1667,32 +1680,41 @@ fn jack(s: &State, n: &Node, c: Camera, out: bool) -> El {
             if d.cancelled() {
                 return;
             }
-            let (x, y) = (d.data_xy[0] + d.dx, d.data_xy[1] + d.dy);
-            let c = s.editor.resolved();
-            let target = s
-                .editor
-                .graph
-                .nodes
-                .iter()
-                .rev()
-                .find(|node| {
-                    let [left, top, w, h] = place(node, c);
-                    node.id != drag
-                        && matches!(node.kind, Kind::Output | Kind::Plugin)
-                        && x > left - 20.
-                        && x < left + w
-                        && y > top - 6.
-                        && y < top + h + 6.
-                })
-                .map(|n| n.id.clone());
-            if let Some(target) = target {
-                s.connect(&drag, &target);
-            } else {
-                s.notice("Drop the cable on a plug-in or output.");
-            }
+            let (from, at) = (drag.clone(), [d.data_xy[0] + d.dx, d.data_xy[1] + d.dy]);
+            let ([x, y], pick) = (d.window_point(), Pick::new().interactive(true));
+            tx.element_at_with(x, y, pick, move |s: &mut State, hit, _| {
+                let target = hit.filter(on_board).and_then(|_| dropped_on(s, &from, at));
+                if let Some(target) = target {
+                    s.connect(&from, &target);
+                } else {
+                    s.notice("Drop the cable on a plug-in or output.");
+                }
+            });
         }
         _ => {}
     })
+}
+/// Whether this belongs to the patch. A panel, a message, the dock and the overview hide
+/// the cards behind them, and nobody lets go of a cable there to connect one of those.
+fn on_board(hit: &Picked) -> bool {
+    const OVER: [&str; 3] = ["board-notes", "zoom-controls", "map"];
+    let mut parts = hit.path().split('/');
+    parts.any(|part| part == "board") && !parts.any(|part| OVER.contains(&part))
+}
+/// The card that a cable from this one ends at, when it is let go at this point of the board.
+fn dropped_on(s: &State, from: &str, [x, y]: [f32; 2]) -> Option<String> {
+    let c = s.editor.resolved();
+    let mut nodes = s.editor.graph.nodes.iter().rev();
+    let target = nodes.find(|node| {
+        let [left, top, w, h] = place(node, c);
+        node.id != from
+            && matches!(node.kind, Kind::Output | Kind::Plugin)
+            && x > left - 20.
+            && x < left + w
+            && y > top - 6.
+            && y < top + h + 6.
+    });
+    target.map(|n| n.id.clone())
 }
 
 /// How far the dock, the overview and the messages stay from the board's edges,
@@ -2130,16 +2152,16 @@ pub(super) fn patch(s: &State, w: f32, h: f32) -> El {
             Phase::Down => {
                 let c = s.editor.resolved();
                 d.data_xy = [c.x, c.y];
+                d.data = 0.;
             }
-            Phase::Move => {
-                if d.dx.abs() + d.dy.abs() >= 3. {
-                    let c = s.editor.resolved();
-                    s.editor.camera = Camera {
-                        zoom: c.zoom,
-                        x: d.data_xy[0] + d.dx,
-                        y: d.data_xy[1] + d.dy,
-                    };
-                }
+            Phase::Move if d.data != 0. || slid(d) => {
+                d.data = 1.;
+                let c = s.editor.resolved();
+                s.editor.camera = Camera {
+                    zoom: c.zoom,
+                    x: d.data_xy[0] + d.dx,
+                    y: d.data_xy[1] + d.dy,
+                };
             }
             Phase::Up if d.cancelled() => {
                 s.editor.camera.x = d.data_xy[0];
@@ -2315,7 +2337,9 @@ mod tests {
     use super::*;
     // The box whose middle is the middle of every card.
     use crate::graph::{NODE_HEIGHT as NH, NODE_WIDTH as NW};
-    use rune::{App, AppSpec, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+    use rune::{
+        App, AppSpec, ElementInfo, Env, Key, KeyEvent, Mods, PhysicalInput, Runtime, TouchPhase,
+    };
     use std::slice::from_ref;
 
     /// Room for the whole default patch at every zoom below.
@@ -3177,6 +3201,259 @@ mod tests {
         rt.frame(0.016);
         assert_eq!(rt.state.editor.graph.connections.len(), 2);
         assert!(rt.state.editor.has_path() && rt.state.editor.patching.is_none());
+    }
+
+    /// A press, a move by so much, and a release.
+    fn slide(rt: &mut Runtime<State>, (x, y): (f32, f32), by: [f32; 2], finger: bool) {
+        let to = (x + by[0], y + by[1]);
+        if finger {
+            let phases = [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended];
+            for (i, (phase, (x, y))) in phases.into_iter().zip([(x, y), to, to]).enumerate() {
+                rt.touch(1, phase, x, y, 0.02 * i as f64);
+                rt.frame(0.016);
+            }
+        } else {
+            rt.pointer_down(x, y);
+            rt.frame(0.016);
+            rt.pointer_move(to.0, to.1);
+            rt.frame(0.016);
+            rt.pointer_up(to.0, to.1);
+        }
+        rt.frame(0.016);
+        rt.frame(0.016);
+    }
+
+    /// Rune still takes it for a click when the hand slips a little. Then it is only that.
+    #[test]
+    fn a_click_that_slips_drags_nothing() {
+        const FINGER: [([f32; 2], bool); 2] = [([5., 5.], true), ([0., -7.5], true)];
+        let slips = [[4., 0.], [-3., 3.], [4., 4.], [0., -4.]].map(|by| (by, false));
+        for (by, finger) in slips.into_iter().chain(FINGER) {
+            let case = format!("{by:?}, finger: {finger}");
+            let fresh = || {
+                let mut rt = open(VIEW, 1., live);
+                change(&mut rt, |s| s.editor.camera = AT_ONE);
+                rt
+            };
+            // Each kind of place on a card that takes hold of it, with Ctrl and without.
+            let mut rt = fresh();
+            let id = effect(&rt);
+            let before = rt.state.editor.graph.clone();
+            for held in [false, true].into_iter().filter(|held| !(finger && *held)) {
+                change(&mut rt, |s| {
+                    s.editor.select("device-output-1", false);
+                    s.editor.camera = AT_ONE;
+                });
+                let ctrl = held && !finger;
+                rt.physical_input(PhysicalInput::Modifiers(Mods {
+                    ctrl,
+                    cmd: ctrl,
+                    ..Mods::default()
+                }));
+                let [x, y, ..] = rect(&rt, &format!("node-{id}"));
+                slide(&mut rt, (x + 60., y + 18.), by, finger);
+                rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+                let s = &rt.state.editor;
+                let chosen: &[String] = &["device-output-1".into(), id.clone()];
+                let chosen = if ctrl { chosen } else { from_ref(&id) };
+                assert_eq!(s.selected, chosen, "{case}, ctrl: {ctrl}");
+                assert_eq!(s.graph, before, "{case}, ctrl: {ctrl}");
+                assert!(!s.dirty && !s.can_undo(), "{case}, ctrl: {ctrl}");
+                rt.frame(1.);
+            }
+            // A jack starts a cable, which stays in hand after the release.
+            let mut rt = fresh();
+            let at = rt.find("source-device-input-1").unwrap();
+            slide(&mut rt, at, by, finger);
+            let s = &rt.state;
+            assert_eq!(s.editor.patching.as_deref(), Some("device-input-1"));
+            assert!(s.message.starts_with("Choose a destination"), "{case}");
+            // The floor gives up the selection and stays where it is.
+            let mut rt = fresh();
+            change(&mut rt, |s| s.editor.select("device-output-1", false));
+            slide(&mut rt, (700., 700.), by, finger);
+            let c = rt.state.editor.resolved();
+            assert!(rt.state.editor.selected.is_empty(), "{case}");
+            assert_eq!([c.x, c.y], [AT_ONE.x, AT_ONE.y], "{case}");
+        }
+        // One step further, all of these drag, and none is a click as well.
+        for (by, finger) in [([5., 0.], false), ([0., -5.], false), ([9., 0.], true)] {
+            let case = format!("{by:?}, finger: {finger}");
+            let mut rt = open(VIEW, 1., live);
+            change(&mut rt, |s| {
+                s.editor.camera = AT_ONE;
+                s.editor.select("device-output-1", false);
+            });
+            slide(&mut rt, (700., 700.), by, finger);
+            let c = rt.state.editor.resolved();
+            assert_eq!(rt.state.editor.selected, ["device-output-1"], "{case}");
+            assert_eq!([c.x - AT_ONE.x, c.y - AT_ONE.y], by, "{case}");
+            let id = effect(&rt);
+            let at = |rt: &Runtime<State>| rt.state.editor.graph.node(&id).map(|n| [n.x, n.y]);
+            let (from, [x, y, ..]) = (at(&rt).unwrap(), rect(&rt, &format!("node-{id}")));
+            slide(&mut rt, (x + 60., y + 18.), by, finger);
+            let to = at(&rt).unwrap();
+            let way = [to[0] - from[0] - by[0], to[1] - from[1] - by[1]];
+            assert!(way.iter().all(|way| way.abs() < 0.1), "{case}: {way:?}");
+            assert!(rt.state.editor.can_undo(), "{case}");
+        }
+    }
+
+    /// A panel, the dock or the overview can lie over a card. A cable that is let go there does
+    /// not connect a card that nobody sees at that point.
+    #[test]
+    fn a_cable_that_is_dropped_on_what_covers_a_card_connects_nothing() {
+        // Which way the board is from there.
+        for (over, out) in [
+            ("sidebar-Library", [1., 0.]),
+            ("inspector", [-1., 0.]),
+            ("map", [-1., 0.]),
+            ("zoom-controls", [0., -1.]),
+        ] {
+            for covered in [true, false] {
+                let case = format!("{over}, covered: {covered}");
+                let mut rt = window(VIEW, |s| {
+                    live(s);
+                    s.session.running = false;
+                    s.session.committed = None;
+                    let id = effect_of(s);
+                    s.unpatch("device-input-1", &id);
+                    s.dismiss();
+                    s.minimap = true;
+                    s.sidebar = true;
+                    s.panel = Panel::Library;
+                    s.editor.select("device-output-1", false);
+                    s.inspector = true;
+                });
+                let id = effect(&rt);
+                let camera = Camera {
+                    zoom: 1.,
+                    x: 0.,
+                    y: 0.,
+                };
+                // The dock names the zoom, and is as wide as that.
+                change(&mut rt, |s| s.editor.camera = camera);
+                let ([left, top, ..], [x, y, w, h]) = (rect(&rt, "board"), rect(&rt, over));
+                // The middle of its edge, which half of the card is beyond.
+                let edge = [x + w / 2. + out[0] * w / 2., y + h / 2. + out[1] * h / 2.];
+                let side = if covered { -12. } else { 12. };
+                let to = [edge[0] + side * out[0], edge[1] + side * out[1]];
+                change(&mut rt, |s| {
+                    let input = s.editor.graph.node_mut("device-input-1").unwrap();
+                    (input.x, input.y) = (200., 20.);
+                    let card = s.editor.graph.node_mut(&id).unwrap();
+                    let [.., w, h] = place(card, camera);
+                    (card.x, card.y) = (edge[0] - left - w / 2., edge[1] - top - h / 2.);
+                });
+                assert_eq!(rect(&rt, over), [x, y, w, h], "{case}");
+                let card = place(rt.state.editor.graph.node(&id).unwrap(), camera);
+                let point = [to[0] - left, to[1] - top, 0., 0.];
+                assert!(overlap(card, point), "{case}: there is no card");
+                let from = rt.find("source-device-input-1").unwrap();
+                rt.pointer_down(from.0, from.1);
+                rt.frame(0.016);
+                rt.pointer_move((from.0 + to[0]) / 2., (from.1 + to[1]) / 2.);
+                rt.frame(0.016);
+                rt.pointer_move(to[0], to[1]);
+                rt.frame(0.016);
+                assert!(rt.state.editor.cursor.is_some(), "{case}");
+                rt.pointer_up(to[0], to[1]);
+                rt.frame(0.016);
+                let s = &rt.state;
+                let cables = s.editor.graph.connections.iter();
+                let found = cables.filter(|c| c.source == "device-input-1").count();
+                assert_eq!(found, usize::from(!covered), "{case}");
+                assert!(s.editor.patching.is_none() && !s.error, "{case}");
+                let told = s.message == "Drop the cable on a plug-in or output.";
+                assert_eq!(told, covered, "{case}: {}", s.message);
+            }
+        }
+    }
+
+    /// With a cable in hand a press on a jack is about that cable.
+    #[test]
+    fn a_jack_says_what_a_press_on_it_does() {
+        #[derive(Clone, Copy, Debug)]
+        enum Hand {
+            Empty,
+            Input,
+            Effect,
+        }
+        // The jacks of the effect, then those of the input and the output.
+        for (hand, names) in [
+            (
+                Hand::Empty,
+                [
+                    "Start cable from Amp",
+                    "Open routing for Amp",
+                    "Start cable from Mic 1",
+                    "Open routing for Main Output",
+                ],
+            ),
+            (
+                Hand::Input,
+                [
+                    "Connect cable to Amp",
+                    "Connect to Amp",
+                    "Cancel cable from Mic 1",
+                    "Connect to Main Output",
+                ],
+            ),
+            (
+                Hand::Effect,
+                [
+                    "Cancel cable from Amp",
+                    "Cancel connection Amp",
+                    "Connect cable to Mic 1",
+                    "Connect to Main Output",
+                ],
+            ),
+        ] {
+            for (i, name) in names.into_iter().enumerate() {
+                let mut rt = open(VIEW, 1., |s| {
+                    live(s);
+                    s.session.running = false;
+                    s.session.committed = None;
+                    let id = effect_of(s);
+                    s.unpatch("device-input-1", &id);
+                    s.unpatch(&id, "device-output-1");
+                    s.editor.clear_selection();
+                    s.dismiss();
+                });
+                let id = effect(&rt);
+                change(&mut rt, |s| {
+                    s.editor.camera = AT_ONE;
+                    s.editor.patching = match hand {
+                        Hand::Empty => None,
+                        Hand::Input => Some("device-input-1".into()),
+                        Hand::Effect => Some(id.clone()),
+                    };
+                });
+                let key = match i {
+                    0 => format!("source-{id}"),
+                    1 => format!("target-{id}"),
+                    2 => "source-device-input-1".into(),
+                    _ => "target-device-output-1".into(),
+                };
+                assert_eq!(by_key(&rt, &key).unwrap().label.as_deref(), Some(name));
+                let issues = crate::ui::heard::audit(&rt);
+                assert!(issues.is_empty(), "{hand:?}: {issues:?}");
+                press(&mut rt, &key);
+                let s = &rt.state;
+                let case = format!("{name}, in hand: {hand:?}: {}", s.message);
+                let started = s.editor.patching.is_some();
+                assert_eq!(started, name.starts_with("Start"), "{case}");
+                let cancelled = s.message == "Connection cancelled.";
+                assert_eq!(cancelled, name.starts_with("Cancel"), "{case}");
+                // An input takes no cable, and says so.
+                let refused = s.error && s.message.contains("cannot receive a cable");
+                assert_eq!(refused, name == "Connect cable to Mic 1", "{case}");
+                let joined = !s.editor.graph.connections.is_empty();
+                assert_eq!(joined || refused, name.starts_with("Connect"), "{case}");
+                let routing = s.sidebar && s.panel == Panel::Routing && !started;
+                assert_eq!(routing, name.starts_with("Open routing"), "{case}");
+            }
+        }
     }
 
     #[test]

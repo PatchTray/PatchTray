@@ -140,7 +140,7 @@ impl State {
         if let Some((_, helps)) = self.resume_waits() {
             Some(helps)
         } else if self.settings.preferences.native.resume_audio {
-            Some("Only the saved preset and confirmed device layout can start automatically. Extra output stays off.")
+            Some("Only the saved preset and confirmed device layout can start automatically, with any changes that were live when Windows closed PatchTray. Extra output stays off.")
         } else {
             None
         }

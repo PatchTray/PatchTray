@@ -24,7 +24,7 @@ Use Windows x64, PowerShell 7.4 or later for the JSON Schema checks, Git, Rust, 
 | Check | What it does |
 | --- | --- |
 | `Rust` | Runs `cargo test --locked --features inspection`. |
-| `Session` | Drives the Rune device picker and graph with a simulated signal. Checks a real VST3, bypass, gain, save, reload and restart, then separate cable and monitor signals and the saved JSON documents. Three more tests check that removing a muted effect stays silent, that Discard keeps an edit made after it, and that stopping during a preset change never saves old plug-in settings without a warning. |
+| `Session` | Drives the Rune device picker and graph with a simulated signal. Checks a real VST3, bypass, gain, save, reload and restart, then separate cable and monitor signals and the saved JSON documents. Six more tests check that removing a muted effect stays silent, that a new patch is silent until it is connected, that a mute is heard after an edit that failed, that Discard keeps an edit made after it, that stopping during a preset change never saves old plug-in settings without a warning, and that a Windows shutdown keeps settings that only the plug-ins had. |
 | `Release` | Runs `cargo build --release --locked`, then loads the [test VST3](../rune-vst3/README.md) through the plug-in probe in that `PatchTray.exe`. Uses `-RequireVoice`, so it also fails unless the `PatchTray Voice.vst3` next to the program matches the SHA-256 recorded in it and passes the probe at 44.1, 48 and 96 kHz. |
 | `Native` | Builds and runs three CTest tests: the audio engine, the [PatchTray Voice](../../src-voice/README.md) signal processing, and the Voice plug-in, both compiled into its test and as the built `.vst3`. Fails if the engine tests did not load the test VST3, because CTest reports skipped cases as passed. |
 
@@ -44,12 +44,15 @@ never opens normally.
 
 The `session-fixture` feature builds a test-only engine with WASAPI, ASIO, DirectSound and MIDI devices disabled. It registers a simulated microphone, speakers and a playback endpoint on a separate clock. The fixture uses the production catalog, probe, graph, meter, device bridge and plug-in code. A 750 Hz tone at 0.25 peak is processed through an isolated preflight then a live instance of the [gain plug-in](../rune-vst3/README.md). `native_signal_roundtrip` checks left and right peaks at the cable and monitor while muting and adjusting the copy.
 
-`Session` runs four tests from [session.rs](../../src-rune/scenes/tests/session.rs), each in its own process with its own app profile, `session-trace-<test>.log` and `session-documents/sinks-<test>.json`:
+`Session` runs seven tests from [session.rs](../../src-rune/scenes/tests/session.rs), each in its own process with its own app profile, `session-trace-<test>.log` and `session-documents/sinks-<test>.json`:
 
 - `native_signal_roundtrip`: everything described below, and all the other files in `session-documents`.
 - `review_mute_then_remove`: removes a muted effect, then undoes that. Every sample at the speakers must stay silent. Removing the effect once it is unmuted must reconnect the cables around it.
+- `a_blank_patch_is_silent_until_it_is_connected`: chooses **New patch**, then **Clear patch**, while an effect is playing. No sample may reach the speakers before a cable is made by hand.
+- `a_mute_is_heard_after_a_refused_edit`: adds a plug-in whose file does not exist, so that the edit fails and the route from before it plays on. Mute must still silence its effect, also if it was pressed while the edit was being applied.
 - `review_disk_discard_race`: turns a plug-in control after Discard, while the preset is being read. PatchTray must ask again, and Cancel must keep the new setting. Discarding it as well must restore the unchanged file.
 - `cancelled_swap_never_saves_old_settings`: stops audio while a preset replaces a patch that has an unsaved plug-in edit. If the engine has not been told of the preset, Save must write the edit, and the file must play it after a restart. If the engine has loaded the preset, Save may ask instead. The file must not change then.
+- `windows_closing_keeps_what_only_the_plugins_have`: turns a plug-in control and ends the Windows session before the setting has been read. The copy that PatchTray leaves must have the setting, and the audio must go on if the shutdown is cancelled.
 
 The test host runs as a Rust test binary. Its probe child runs as the corresponding `debug/PatchTray.exe`. Both must load the plug-in. That debug build deliberately refuses normal startup. Rebuild with `cargo build --locked --features inspection` before using the desktop tests. The release executable is unaffected.
 

@@ -8,6 +8,9 @@ pub(super) struct SavedStart {
     revision: u64,
     preset: Option<String>,
     automatic: bool,
+    /// The patch has changes that are not saved, and was live with them when Windows ended
+    /// the last session. Otherwise only a saved one starts by itself.
+    unsaved: bool,
     deadline: Instant,
     checked: Option<u64>,
     retry: Option<(Instant, u64)>,
@@ -29,6 +32,7 @@ impl State {
             revision: self.editor.revision,
             preset: self.files.current.clone(),
             automatic,
+            unsaved: self.editor.dirty,
             deadline: Instant::now() + Duration::from_secs(if automatic { 45 } else { 25 }),
             checked: None,
             retry: None,
@@ -103,7 +107,8 @@ impl State {
             || self.files.current != q.preset
             || self.settings.audio_device.as_ref() != Some(&q.device)
             || (q.automatic
-                && (!self.settings.preferences.native.resume_audio || self.editor.dirty))
+                && (!self.settings.preferences.native.resume_audio
+                    || (self.editor.dirty && !q.unsaved)))
         {
             return true;
         }

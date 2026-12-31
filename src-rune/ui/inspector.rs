@@ -947,8 +947,8 @@ fn plugin(s: &State, n: &Node, mut body: El, width: f32) -> El {
                 ),
         )
         .child(
+            // `filter_params` goes back to the first page with a new text.
             field("field-params", "Find a parameter", &s.param_search, |s| {
-                s.param_page = 0;
                 &mut s.param_search
             })
             .w_full(),

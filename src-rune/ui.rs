@@ -131,12 +131,13 @@ fn march(s: &State, cx: &Cx<State>) -> f32 {
 /// selected are solid, and those of a muted source hold still.
 fn dashes_move(s: &State) -> bool {
     let (graph, chosen) = (&s.editor.graph, &s.editor.selected);
+    let flows = board::flowing(s);
     graph.connections.iter().any(|link| {
         let selected = |(a, b): &(String, String)| *a == link.source && *b == link.target;
         !chosen.contains(&link.source)
             && !chosen.contains(&link.target)
             && !s.editor.cable.as_ref().is_some_and(selected)
-            && board::flows(s, link)
+            && flows(link)
             && graph.node(&link.target).is_some()
     })
 }
@@ -722,6 +723,8 @@ fn toggle_with(
 fn under(words: &str) -> El {
     label(words).font(CAPTION).color(MUTED).w_full().wrap()
 }
+/// `edit` only finds the text. Rune also calls it when focus comes and goes, so what
+/// else a new text changes belongs in `on_input_change`.
 fn field(key: &str, title: &str, model: &TextEdit, edit: fn(&mut State) -> &mut TextEdit) -> El {
     text_input(model, CODE)
         .key(key.to_owned())
@@ -798,6 +801,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let open = s.dialog != Dialog::None;
         (!open).then(|| dialogs::shield(s, w, h)).flatten()
     })
+}
+/// How far a press can slip and still be a click for Rune: along either axis with a mouse,
+/// and in all with a finger. What can be pressed as well as dragged is not dragged before
+/// that, or one press would do both.
+fn slip(d: &rune::Drag) -> f32 {
+    if d.touch() {
+        8.
+    } else {
+        4.
+    }
 }
 /// Square and flat, on the popover fill with a hairline. One look has one face
 /// for every tooltip, and most of them are the names of signs, so it is the

@@ -69,6 +69,14 @@ pub(super) fn partial_save(s: &mut State) {
     s.open(Dialog::PartialSave);
     s.files.retry = Some(("Broadcast".into(), crate::app::Overwrite::OwnVersion));
 }
+/// The same before an effect is removed.
+pub(super) fn partial_edit(s: &mut State) {
+    effect(s);
+    s.session.hosted = true;
+    s.remove();
+    let edit = s.uncaptured.as_mut();
+    edit.unwrap().reason = crate::engine::NO_SETTINGS.into();
+}
 /// Another preset could not start. The live one goes on.
 pub(super) fn open_offline(s: &mut State) {
     editor(s);

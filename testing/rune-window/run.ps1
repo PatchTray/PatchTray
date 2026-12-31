@@ -12,6 +12,8 @@ Read the actual Windows UI Automation tree for the isolated test window.
 Ask Rune to stay on the CPU renderer and verify the result.
 .PARAMETER StartHidden
 Verify background setup and wake handling before opening the editor.
+.PARAMETER EndSession
+Leave as Windows ends a session, with the window open, instead of by quitting.
 #>
 [CmdletBinding()]
 param(
@@ -19,7 +21,8 @@ param(
     [switch]$RequireGpu,
     [switch]$RequireUia,
     [switch]$CpuOnly,
-    [switch]$StartHidden
+    [switch]$StartHidden,
+    [switch]$EndSession
 )
 
 Set-StrictMode -Version Latest
@@ -40,6 +43,7 @@ if ($CpuOnly) { $start.ArgumentList.Add('--cpu-only') }
 if ($RequireGpu) { $start.ArgumentList.Add('--require-gpu') }
 if ($RequireUia) { $start.ArgumentList.Add('--require-uia') }
 if ($StartHidden) { $start.ArgumentList.Add('--start-hidden') }
+if ($EndSession) { $start.ArgumentList.Add('--end-session') }
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
 $start.RedirectStandardOutput = $true

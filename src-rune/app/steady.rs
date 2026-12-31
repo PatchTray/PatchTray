@@ -2606,11 +2606,13 @@ mod tests {
 
     #[test]
     fn a_press_that_did_nothing_is_not_the_first_of_a_pair() {
-        let mut rt = open(&[]);
-        tap(&mut rt, mid(0.));
-        change(&mut rt, |s| s.has = vec![("late", "late", 200.)]);
-        tap(&mut rt, mid(200.));
-        did(&mut rt, &["late"]);
+        // On both sides of its edge, and near enough for a pair.
+        let mut rt = open(&[("near", "a", 100.)]);
+        let (edge, y) = (100., TOP + 20.);
+        tap(&mut rt, (edge - 3., y));
+        did(&mut rt, &[]);
+        tap(&mut rt, (edge + 3., y));
+        did(&mut rt, &["near"]);
     }
 
     /// Something comes up at the pointer, which rests there and has never pressed.

@@ -235,9 +235,10 @@ pub fn midi_panic(target: MidiPanicTarget, state: &EngineState) -> Result<(), St
 /// (kind 17) → `audio-device-capabilities`.
 ///
 /// The descriptor must be an exact row of the cached catalog: directional
-/// rows (capture-only/render-only) are rejected (V3), malformed identities
-/// are rejected (V2/V4), and rows from before a rescan are rejected (V27) so
-/// the frontend re-reads the refreshed `audio-device-catalog` and retries.
+/// rows (capture-only/render-only) are rejected (V3), as are both ends of one
+/// virtual cable ([`VIRTUAL_CABLE_LOOP`]), malformed identities (V2/V4), and
+/// rows from before a rescan (V27), so that the frontend re-reads the refreshed
+/// `audio-device-catalog` and retries.
 pub fn probe_device(descriptor: DeviceDescriptor, state: &EngineState) -> Result<(), String> {
     {
         let catalog = state.device_catalog.read().map_err(|e| e.to_string())?;
@@ -338,11 +339,17 @@ pub async fn apply_scoped_session(
     // its channels itself. A Windows route still has to pass the other checks.
     let keeps_format = mark_scope(&mut request, scope) == Some(ApplyScope::Graph);
     let engine_checks = keeps_format && request.device.backend == DeviceBackend::Asio;
+    // After a stop nothing is open that could go on, so the device is checked
+    // like any other that is about to be opened.
+    let stopped = state
+        .stream_stopped
+        .load(std::sync::atomic::Ordering::Acquire);
     let live = state
         .session_request
         .read()
         .map_err(|e| e.to_string())?
         .as_ref()
+        .filter(|_| !stopped)
         .map(|request| request.device.clone());
     let (normalized, matching_capabilities) = {
         let catalog = state.device_catalog.read().map_err(|e| e.to_string())?;
@@ -444,6 +451,13 @@ pub(crate) fn validate_probe_request(
     catalog: &DeviceCatalogCache,
     descriptor: &DeviceDescriptor,
 ) -> Result<(), String> {
+    // Such a row has both directions, so V3 would say the wrong thing about it.
+    if descriptor.unavailable_reason == Some(audio_config::UnavailableReason::VirtualCableLoop) {
+        return Err(structured_error(
+            VIRTUAL_CABLE_LOOP,
+            messages::VIRTUAL_CABLE_LOOP,
+        ));
+    }
     audio_config::validate_descriptor_for_apply(descriptor).map_err(ipc_validation_error)?;
     if !catalog.descriptors.iter().any(|d| d == descriptor) {
         return Err(structured_error(audio_config::codes::V27, messages::V27));
@@ -1324,17 +1338,19 @@ pub(crate) mod tests {
             error.map(|_| ()).map_err(|e| error_parts(&e))
         };
         let exclusive = split_descriptor(DeviceBackend::WasapiExclusive);
+        let expected = (
+            VIRTUAL_CABLE_LOOP.to_string(),
+            messages::VIRTUAL_CABLE_LOOP.to_string(),
+        );
         for saved in [&paired, &row, &exclusive] {
-            let expected = (
-                VIRTUAL_CABLE_LOOP.into(),
-                messages::VIRTUAL_CABLE_LOOP.into(),
-            );
-            assert_eq!(refusal(&[&row], config_from(saved)), Err(expected));
+            let refused = refusal(&[&row], config_from(saved));
+            assert_eq!(refused, Err(expected.clone()));
         }
         // The same endpoints without that row are a pair like any other.
         assert_eq!(refusal(&[&paired], config_from(&paired)), Ok(()));
-        // The row itself can be neither checked nor opened.
-        assert!(validate_probe_request(&catalog_with(vec![row.clone()]), &row).is_err());
+        // The row itself can be neither checked nor opened, for the same reason.
+        let error = validate_probe_request(&catalog_with(vec![row.clone()]), &row).unwrap_err();
+        assert_eq!(error_parts(&error), expected);
     }
 
     #[test]
@@ -1556,6 +1572,42 @@ pub(crate) mod tests {
         assert_eq!(error_parts(&apply(ApplyScope::Device)).0, "V20");
     }
 
+    /// The request of a stopped session is kept, but there is no stream left that a
+    /// route could go on with after Windows has grouped its endpoints differently.
+    #[test]
+    fn a_route_that_was_regrouped_after_a_stop_is_reviewed_before_it_starts() {
+        let [paired, independent] = both_groupings();
+        for (before, now) in [(&paired, &independent), (&independent, &paired)] {
+            let caps = capabilities_for(now, 9);
+            let mut open = config_from(before);
+            open.last_layout_fingerprint = Some(caps.layout_fingerprint.clone());
+            let request = ApplyAudioSessionRequest {
+                device: open,
+                capability_revision: None,
+                graph: serde_json::json!({ "nodes": [], "connections": [] }),
+            };
+            let state = detached_state();
+            *state.device_catalog.write().unwrap() = catalog_with(vec![now.clone()]);
+            *state.device_capabilities.write().unwrap() = Some(caps);
+            *state.session_request.write().unwrap() = Some(std::sync::Arc::new(request.clone()));
+            let license = AppLicenseState {
+                state: Default::default(),
+                license_path: Default::default(),
+            };
+            let apply = || {
+                // As the earlier app does it, which does not say what for.
+                let request = apply_audio_session(request.clone(), &state, &license, true, None);
+                crate::runtime::block_on(request).unwrap_err()
+            };
+            let reviewed = |error: &str| error.contains(messages::V27);
+            assert!(!reviewed(&apply()), "{}", apply());
+            state
+                .stream_stopped
+                .store(true, std::sync::atomic::Ordering::Release);
+            assert!(reviewed(&apply()), "{}", apply());
+        }
+    }
+
     fn detached_state() -> EngineState {
         EngineState {
             engine: std::sync::Mutex::new(cxx::UniquePtr::null()),
@@ -1575,6 +1627,7 @@ pub(crate) mod tests {
             device_capabilities: Default::default(),
             voicemeeter_observation: Default::default(),
             session_request: Default::default(),
+            stream_stopped: Default::default(),
             next_command_id: std::sync::atomic::AtomicU64::new(1),
             latest_apply_intent: Default::default(),
             apply_intent_gate: Default::default(),

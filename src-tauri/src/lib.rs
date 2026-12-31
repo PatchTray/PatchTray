@@ -328,6 +328,7 @@ pub fn run() {
                 device_capabilities: RwLock::new(None),
                 voicemeeter_observation: RwLock::new(None),
                 session_request: RwLock::new(None),
+                stream_stopped: std::sync::atomic::AtomicBool::new(false),
                 // WIN-11: apply correlation IDs start at one; zero is reserved
                 // for legacy/non-correlated commands.
                 next_command_id: std::sync::atomic::AtomicU64::new(1),

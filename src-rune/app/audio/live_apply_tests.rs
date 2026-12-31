@@ -1001,11 +1001,13 @@ fn starting_or_opening_a_patch_ends_the_question_about_lost_settings() {
     assert_eq!(settings(&s, &id), Some(json!(OLD)));
     assert_saves(&mut s, State::save);
     assert!(!s.settings_loaded(false));
-    for remapped in [false, true] {
-        let usual = running_notice(remapped, false);
-        let outdated = running_notice(remapped, true);
+    for (remapped, silent) in [(false, false), (false, true), (true, false), (true, true)] {
+        let usual = running_notice(remapped, silent, false);
+        let outdated = running_notice(remapped, silent, true);
         assert!(!usual.contains("last known settings"));
         assert!(outdated.starts_with(&usual) && outdated.contains("last known settings"));
+        // New channels can leave nothing connected as well, but have more to say.
+        assert_eq!(usual.contains("no input"), silent && !remapped);
     }
 
     // An edit of the live patch keeps its plug-ins, and what only they know.
@@ -1127,7 +1129,7 @@ fn a_format_that_the_user_applied_is_no_warning() {
         let mut device = s.session.device.clone().unwrap();
         device.sample_rate_hz = rate;
         device.buffer_size_samples = buffer;
-        let message = running_notice(true, false);
+        let message = running_notice(true, false, false);
         s.notice(message.clone());
         s.announcements.clear();
         let mut report = warning("V26", FORMAT);
@@ -1172,7 +1174,7 @@ fn a_plug_in_that_fails_during_an_apply_is_named_after_it() {
         }
         s.session.pending = false;
         s.session.status = Status::Live;
-        s.notice(running_notice(false, false));
+        s.notice(running_notice(false, false, false));
         if !in_time {
             send(&mut s, 31, &faults);
         }

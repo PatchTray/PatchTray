@@ -19,6 +19,8 @@
 mod native;
 pub mod startup;
 
+pub use native::Com;
+
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -247,7 +249,7 @@ impl Shell {
             let watch = native::Watch {
                 quit,
                 on_quit: Box::new(move || asking.ask_to_quit()),
-                on_session_end: Arc::new(move || ending.exit()),
+                on_session_end: Arc::new(move || ending.end_session()),
                 show,
                 on_show: Box::new(move || showing.show()),
                 rival: native::Rival::new(LEGACY_MUTEX),
@@ -305,7 +307,13 @@ impl ShellHandle {
         self.0.exit();
     }
 
-    /// The same, as the answer to [`ShellRequest::QuitSignal`]. Copies that are started before
+    /// Windows is ending the session. PatchTray quits for that without asking, so its app has
+    /// to keep what would be lost.
+    pub fn session_ending(&self) -> bool {
+        self.0.session_ending.load(SeqCst)
+    }
+
+    /// [`Self::exit`], as the answer to [`ShellRequest::QuitSignal`]. Copies that are started before
     /// this one is gone then quit too, instead of taking over and holding up the installer.
     pub fn exit_for_signal(&self) {
         self.0.exit_for_signal();
@@ -424,6 +432,7 @@ struct Inner {
     close_to_tray: AtomicBool,
     audio_running: AtomicBool,
     exiting: AtomicBool,
+    session_ending: AtomicBool,
 }
 
 impl Inner {
@@ -445,6 +454,7 @@ impl Inner {
             close_to_tray: AtomicBool::new(close_to_tray),
             audio_running: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
+            session_ending: AtomicBool::new(false),
         }
     }
 
@@ -480,6 +490,12 @@ impl Inner {
         if self.stop_serving() {
             self.app.quit();
         }
+    }
+
+    /// Rune can hear of it later than this window, so the reason goes ahead of the request.
+    fn end_session(&self) {
+        self.session_ending.store(true, SeqCst);
+        self.exit();
     }
 
     /// `--quit` arrived. Only the app knows whether anything would be lost. Returns false if it is
@@ -897,9 +913,11 @@ mod tests {
 
     #[test]
     fn only_a_quit_signal_turns_waiting_launches_away() {
-        // Also the end of the session, which never asks the app.
+        // Also the end of the session, which never asks anybody.
         let shell = fixture(true, 0);
-        shell.inner.exit();
+        assert!(!ShellHandle(shell.inner.clone()).session_ending());
+        shell.inner.end_session();
+        assert!(ShellHandle(shell.inner.clone()).session_ending());
         assert!(!shell.inner.quit.unwrap().is_set());
         assert_eq!(shell.calls(), [Call::Quit]);
         // The answer can come after the user has quit from the tray.

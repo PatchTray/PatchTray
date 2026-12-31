@@ -33,7 +33,7 @@ pub(super) fn read_patch(dir: &std::path::Path, name: &str, pro: bool) -> Result
 
 /// The patch in a preset document, with its cards where the editor puts them:
 /// where they were saved, or apart if the application before this one saved them.
-fn shown(document: &Value) -> Result<Graph, String> {
+pub(super) fn shown(document: &Value) -> Result<Graph, String> {
     let mut graph = decode(document)?;
     if !Graph::has_own_places(document) {
         graph.spread();
@@ -297,9 +297,11 @@ impl State {
     }
     pub(crate) fn install_document(&mut self, graph: Graph, name: Option<String>) {
         self.steady.patch_came();
+        self.drop_copy();
         // What is open on the one that goes closes with it. A menu sees to that itself.
         if match self.dialog {
-            Dialog::Save | Dialog::Overwrite | Dialog::PartialSave | Dialog::Pages => true,
+            Dialog::Save | Dialog::Overwrite | Dialog::PartialSave => true,
+            Dialog::PartialEdit | Dialog::Pages => true,
             Dialog::Rename => self.renaming_node,
             _ => false,
         } {
@@ -379,14 +381,22 @@ impl State {
                     });
                     return;
                 }
+                let mut graph = graph;
+                if name.is_none() {
+                    // Its cable would send the dry input out at once, at the levels
+                    // that are set for the patch before.
+                    graph.connections.clear();
+                }
                 self.apply_document(device, caps, graph, name);
             }
         } else {
             self.install_document(graph, name);
             if let Some(name) = &self.files.current {
                 self.notice(format!("Loaded {name}."));
-            } else {
+            } else if self.editor.has_path() {
                 self.notice("New patch. Add a plug-in or edit the cable.");
+            } else {
+                self.notice("New patch. No input is connected to an output.");
             }
         }
     }
@@ -415,6 +425,13 @@ impl State {
         }
     }
     pub fn request_document(&mut self, name: Option<String>) {
+        self.request_next(name, false);
+    }
+    /// Starts over with one input and one output, and no cable between them.
+    pub fn clear_patch(&mut self) {
+        self.request_next(None, true);
+    }
+    fn request_next(&mut self, name: Option<String>, clear: bool) {
         self.steady.asks_nowhere();
         self.session.queued = None;
         if self.files.pending || self.busy() {
@@ -422,6 +439,8 @@ impl State {
             return;
         }
         self.files.discarded = None;
+        // The answer to a question about unsaved changes goes on from here.
+        self.files.clearing = clear;
         if self.editor.dirty {
             self.offer_replace(name, None, None);
         } else {
@@ -459,7 +478,11 @@ impl State {
                 .as_ref()
                 .map(|c| (c.input_channel_names.len(), c.output_channel_names.len()))
                 .unwrap_or((1, 2));
-            self.replace_with(Graph::starter(i, o), None, edits);
+            let mut blank = Graph::starter(i, o);
+            if self.files.clearing {
+                blank.connections.clear();
+            }
+            self.replace_with(blank, None, edits);
         }
     }
     pub fn load_preset(&mut self, name: String) {
@@ -677,8 +700,7 @@ impl State {
         let intent = self.files.after_save.take();
         let name = write.name;
         if failed_capture {
-            let reason = "One or more plug-ins did not return their settings.";
-            self.offer_partial_save(name, write.overwrite, reason);
+            self.offer_partial_save(name, write.overwrite, engine::NO_SETTINGS);
             return;
         }
         let Some(graph) = self.report(result) else {
@@ -686,6 +708,7 @@ impl State {
         };
         self.editor
             .mark_saved(graph, write.revision, write.plugin_revision);
+        self.drop_copy();
         if !write.with_capture {
             self.editor.touch_plugin();
         }

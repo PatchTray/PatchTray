@@ -321,7 +321,7 @@ fn entry(s: &State, command: Command, ruled: bool) -> El {
     // The button says that it waits for keys, so arming it moves nothing. Why one was
     // refused is under the name.
     let waits = armed.map(|slot| {
-        let (key, line) = if s.error {
+        let (key, line) = if refused(s) {
             ("shortcut-refused", line(s.message.clone(), DANGER))
         } else {
             ("shortcut-awaited", el().a11y_hidden())
@@ -545,6 +545,15 @@ fn cancel(s: &mut State) {
     s.recording = None;
     s.notice("Shortcut unchanged.");
 }
+pub(crate) fn refuse(s: &mut State, why: &str) {
+    s.fail(why);
+    s.refused_keys.clone_from(&s.message);
+}
+/// Whether the message is about keys that cannot be used, and stands beside them. The
+/// dialog shows any other one.
+pub(super) fn refused(s: &State) -> bool {
+    s.recording.is_some() && s.error && s.message == s.refused_keys
+}
 
 /// Handles a key press while a shortcut is being recorded. Returns whether the
 /// key was used up; Tab is passed on so that it still moves focus.
@@ -567,7 +576,7 @@ pub(crate) fn record(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             return event.key != Key::Tab;
         }
         Capture::Rejected(reason) => {
-            s.fail(reason);
+            refuse(s, reason);
             return true;
         }
         Capture::Captured(binding) => binding,
@@ -582,7 +591,7 @@ pub(crate) fn record(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             ));
             s.persist();
         }
-        Err(error) => s.fail(error.to_string()),
+        Err(error) => refuse(s, &error.to_string()),
     }
     true
 }
@@ -860,6 +869,33 @@ mod tests {
                     e.rect, e.visible
                 );
             }
+        }
+    }
+
+    /// Something else can fail while keys are awaited. The dialog says that, and the
+    /// row says nothing about keys that nobody has pressed.
+    #[test]
+    fn an_error_from_elsewhere_is_no_refused_shortcut() {
+        const ELSEWHERE: &str = "The audio device was removed.";
+        let mut rt = driver(|_| {}, 1280., 768.);
+        let at = |rt: &Runtime<State>, text: &str| {
+            let mut all = rt.elements();
+            all.retain(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(text)));
+            assert_eq!(all.len(), 1, "{text}: {all:#?}");
+            all.remove(0).path.contains("shortcut-refused")
+        };
+        press(&mut rt, "shortcut-save-preset-0");
+        for _ in 0..2 {
+            rt.update(|s, tx| s.comes(tx, |s| s.fail(ELSEWHERE)));
+            rt.frame(0.6);
+            assert!(!at(&rt, ELSEWHERE));
+            assert_eq!(rt.state.recording, Some((Command::Save, 0)));
+            assert_eq!(focused(&rt), "shortcut-save-preset-0");
+            // This is what Undo has.
+            stroke(&mut rt, Key::Command('z'), true);
+            rt.frame(0.6);
+            let why = rt.state.message.clone();
+            assert!(why.contains("Undo") && at(&rt, &why), "{why}");
         }
     }
 
@@ -1163,7 +1199,7 @@ mod tests {
             }),
             ("refused", |s| {
                 s.recording = Some((Command::Save, 0));
-                s.fail("Hold Ctrl with that key.");
+                refuse(s, "Hold Ctrl with that key.");
             }),
             ("asking", |s| {
                 change(s);

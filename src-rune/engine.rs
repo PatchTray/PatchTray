@@ -187,7 +187,7 @@ impl Profile {
 
 /// Whatever interrupts this, `path` keeps either all of the old contents or
 /// all of the new ones. Without the flush, a power cut could leave neither.
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -384,6 +384,7 @@ impl Host {
             device_capabilities: Default::default(),
             voicemeeter_observation: Default::default(),
             session_request: Default::default(),
+            stream_stopped: Default::default(),
             next_command_id: 1.into(),
             latest_apply_intent: Default::default(),
             apply_intent_gate: Default::default(),
@@ -478,6 +479,17 @@ impl Drop for Host {
 /// in its slot until the pump receives it: this wire event has no request ID,
 /// so retrying early could attribute an old reply to a newer preset.
 pub fn capture(state: &EngineState, graph: &mut Graph) -> Result<(), String> {
+    capture_within(state, graph, Duration::from_secs(5))
+}
+/// Why there are none to save or to copy.
+pub const NO_SETTINGS: &str = "One or more plug-ins did not return their settings.";
+/// The same with another limit. Only the end of the Windows session leaves no time for a
+/// worker.
+pub fn capture_within(
+    state: &EngineState,
+    graph: &mut Graph,
+    limit: Duration,
+) -> Result<(), String> {
     if !graph
         .nodes
         .iter()
@@ -506,10 +518,19 @@ pub fn capture(state: &EngineState, graph: &mut Graph) -> Result<(), String> {
         }
     }
     let raw = receiver
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(limit)
         .map_err(|_| "The plug-in state capture timed out. Wait a moment and try again.")??;
-    let live = serde_json::from_str(&raw)
-        .map_err(|e| format!("Could not read live plug-in state. {e}"))?;
+    take_settings(graph, &raw)
+}
+/// Puts the settings in `raw`, the graph that the engine has sent, into `graph`.
+fn take_settings(graph: &mut Graph, raw: &str) -> Result<(), String> {
+    let live: Value =
+        serde_json::from_str(raw).map_err(|e| format!("Could not read live plug-in state. {e}"))?;
+    // If it could not read one of them, or they are too large, the engine sends an empty
+    // object. The cause is in an event of its own.
+    if live.get("nodes").is_none() {
+        return Err(NO_SETTINGS.into());
+    }
     graph.merge_engine_capture(&live, &[])?;
     Ok(())
 }
@@ -592,6 +613,24 @@ pub fn check() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plug_ins_that_could_not_be_read_are_named_as_the_reason() {
+        let mut graph = Graph::starter(1, 2);
+        let id = graph.insert_plugin("D:/fx.vst3", "Gain", None).unwrap();
+        let (blank, state) = (graph.clone(), Some(&serde_json::json!("AQID")));
+        // As the engine answers if one of them has too many.
+        assert_eq!(take_settings(&mut graph, "{}"), Err(NO_SETTINGS.into()));
+        assert!(take_settings(&mut graph, "{").is_err());
+        assert_eq!(graph, blank);
+        let mut live = graph.to_json();
+        for node in live["nodes"].as_array_mut().unwrap() {
+            if node["id"] == id.as_str() {
+                node["state"] = "AQID".into();
+            }
+        }
+        assert_eq!(take_settings(&mut graph, &live.to_string()), Ok(()));
+        assert_eq!(graph.node(&id).unwrap().metadata("state"), state);
+    }
     #[test]
     fn settings_read_failure_blocks_writes_even_after_the_file_becomes_readable() {
         let own: fn(&Profile) -> PathBuf = Profile::settings_path;

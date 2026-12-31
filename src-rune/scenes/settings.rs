@@ -176,7 +176,7 @@ pub(super) fn shortcut_conflict(s: &mut State) {
     record(s, Command::Save, 0);
     let taken = shortcuts::bindings(&s.settings, Command::Undo).remove(0);
     let refused = shortcuts::assign(&mut s.settings, Command::Save, 0, &taken);
-    s.fail(refused.unwrap_err().to_string());
+    crate::ui::shortcuts::refuse(s, &refused.unwrap_err().to_string());
 }
 pub(super) fn shortcuts_reset(s: &mut State) {
     shortcuts_changed(s);

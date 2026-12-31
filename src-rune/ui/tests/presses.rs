@@ -379,7 +379,8 @@ fn a_card_can_be_dragged_right_after_a_press() {
 // ---- What a second press may not do ----
 
 /// The first click adds the effect, and the sound is live. The second is the rest
-/// of a double click. Somebody who wants two of them waits a moment.
+/// of a double click. Somebody who wants two of them waits a moment. The same goes for
+/// the button that adds one without cables.
 #[test]
 fn a_double_click_in_the_library_adds_one_effect() {
     let mut rt = real(scene("editor"), (1280., 768.));
@@ -393,6 +394,16 @@ fn a_double_click_in_the_library_adds_one_effect() {
     tap(&mut rt, at);
     rest(&mut rt);
     assert_eq!(nodes(&rt), before + 2);
+
+    let at = place(&rt, "details-0");
+    tap(&mut rt, at);
+    rest(&mut rt);
+    let at = place(&rt, "unwired-0");
+    tap(&mut rt, at);
+    rt.frame(0.1);
+    tap(&mut rt, at);
+    rest(&mut rt);
+    assert_eq!(nodes(&rt), before + 3);
 }
 
 /// Every way to close a dialog, and a second press where the first one was. What

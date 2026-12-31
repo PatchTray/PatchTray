@@ -319,9 +319,14 @@ fn key_entry(s: &State, first: bool) -> El {
         .autofill(Autofill::Off)
         .description("Paste it from your purchase email. It activates Pro on this device.")
         .read_only(s.licensing)
-        .autofocus()
         .on_submit(State::activate_license);
-    // A page asks for one thing: Pro or a refresh, until there is a key.
+    // A page asks for one thing: Pro or a refresh, until there is a key. Where that is a
+    // refresh, the keyboard starts there.
+    let input = if first || typed(s) {
+        input.autofocus()
+    } else {
+        input
+    };
     let look = if typed(s) { Look::Main } else { Look::Plain };
     card()
         .child(lead(if first {
@@ -333,12 +338,7 @@ fn key_entry(s: &State, first: bool) -> El {
             "License key",
             input,
             [
-                reveal(
-                    "license-key-show",
-                    "Show license key",
-                    shown,
-                    State::toggle_key,
-                ),
+                reveal("license-key-show", "license key", shown, State::toggle_key),
                 request(
                     s,
                     "license-activate",
@@ -471,7 +471,7 @@ fn recovery(s: &State) -> El {
                 .on_submit(State::recover_license),
             [reveal(
                 "license-code-show",
-                "Show recovery code",
+                "recovery code",
                 s.code.is_revealed(),
                 State::toggle_code,
             )],
@@ -555,10 +555,11 @@ fn buy(s: &State, name: &str, look: Look) -> El {
         .data(crate::app::steady::Once)
 }
 
-fn reveal(key: &str, name: &str, shown: bool, action: fn(&mut State)) -> El {
-    large(button(key, if shown { "Hide" } else { "Show" }, action))
-        .label(name.to_owned())
-        .checked(shown)
+/// Shows what is typed in a field, or hides it again. Its name changes with its word, so it
+/// is not a switch: `hide` that is on would say that it is hidden.
+fn reveal(key: &str, what: &str, shown: bool, action: fn(&mut State)) -> El {
+    let word = if shown { "Hide" } else { "Show" };
+    large(button(key, word, action)).label(format!("{word} {what}"))
 }
 
 /// Why a stored license isn't active, in a few words.
@@ -584,7 +585,7 @@ fn offline(until: i64, now: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{App, AppSpec, Env, Runtime};
+    use rune::{App, AppSpec, Env, Key, KeyEvent, Runtime};
     #[test]
     fn offline_time_is_plain_and_never_overstated() {
         assert_eq!(offline(100, 100), "Refresh needed");
@@ -722,6 +723,81 @@ mod tests {
             let said = all.iter().filter_map(|e| e.label.as_deref());
             let said = said.into_iter().find(|label| label.starts_with("Status:"));
             assert_eq!(said, status, "{name}");
+        }
+    }
+
+    fn focused(rt: &Runtime<State>) -> Option<String> {
+        rt.elements().into_iter().find(|e| e.focused)?.key
+    }
+
+    /// Return does what the page asks for, or a key can be pasted at once.
+    #[test]
+    fn every_page_starts_on_what_it_asks_for() {
+        for (name, first) in [
+            ("free", "license-key"),
+            ("lapsed", "license-refresh"),
+            ("managed", "license-refresh"),
+            ("pro", "license-refresh"),
+            ("confirm", "license-keep"),
+            ("email", "license-email"),
+            ("code", "license-code"),
+        ] {
+            for size in [(1280., 800.), (533., 400.)] {
+                let mut rt = show(name, false, 100, size);
+                rt.frame(0.02);
+                assert_eq!(focused(&rt).as_deref(), Some(first), "{name} {size:?}");
+            }
+        }
+        // Without a host, a request leaves a note that it can't run.
+        let mut rt = show("lapsed", false, 100, (1280., 800.));
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(0.02);
+        let note = &rt.state.account.note;
+        assert!(!note.is_empty() && !note.contains("key"), "{note}");
+        // With a key in the field, that is what it asks for. To type one, or to take it out
+        // again, leaves the keyboard there.
+        let mut rt = show("lapsed", false, 100, (1280., 800.));
+        rt.update(|s, tx| s.steady.tab_to(tx, "license-key", true));
+        for key in [Key::Text("P".into()), Key::Text("T".into()), Key::Backspace] {
+            rt.key(KeyEvent::from(key));
+            rt.frame(0.02);
+            rt.frame(0.02);
+            assert_eq!(focused(&rt).as_deref(), Some("license-key"));
+        }
+        assert_eq!(rt.state.key.text, "P");
+        rt.update(|s, _| s.dialog = Dialog::None);
+        rt.frame(0.02);
+        rt.update(|s, _| s.dialog = Dialog::License);
+        rt.frame(0.02);
+        rt.frame(0.02);
+        assert_eq!(focused(&rt).as_deref(), Some("license-key"));
+    }
+
+    /// The button beside a key or a code reads `show` or `hide`. A voice command says that.
+    #[test]
+    fn what_hides_a_key_again_is_named_so() {
+        for (name, key, what) in [
+            ("free", "license-key-show", "license key"),
+            ("lapsed", "license-key-show", "license key"),
+            ("code", "license-code-show", "recovery code"),
+        ] {
+            let mut rt = show(name, false, 100, (1280., 800.));
+            for word in ["Show", "Hide", "Show"] {
+                let heard = crate::ui::heard::hear(&rt, key);
+                assert_eq!(heard.name, format!("{word} {what}"), "{name}");
+                assert_eq!(heard.kind, "Button", "{name}, {word}");
+                let issues = crate::ui::heard::audit(&rt);
+                assert!(issues.is_empty(), "{name}, {word}: {issues:?}");
+                let tree = rt.accessibility_tree();
+                let mut nodes = tree.nodes.iter();
+                let (_, node) = nodes.find(|(_, n)| n.author_id() == Some(key)).unwrap();
+                assert_eq!(node.toggled(), None, "{name}, {word}");
+                rt.update(move |s, tx| s.steady.tab_to(tx, key, true));
+                rt.frame(0.02);
+                rt.key(KeyEvent::from(Key::Enter));
+                rt.frame(0.02);
+                rt.frame(0.02);
+            }
         }
     }
 

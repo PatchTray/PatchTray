@@ -869,14 +869,16 @@ void MidiControlEngine::process(MidiDeviceRegistry& registry,
                         state.has_pickup_previous = true;
                         if (binding.pickup && !state.pickup_acquired) {
                             constexpr double deadband = 2.0 / 127.0;
+                            // The control cannot leave its range. It takes over
+                            // a value outside at the end nearest to that.
+                            const double goal =
+                                std::clamp(target.normalized_value,
+                                           binding.minimum, binding.maximum);
                             const bool near =
-                                std::abs(output - target.normalized_value) <=
-                                deadband;
+                                std::abs(output - goal) <= deadband;
                             const bool crossed = has_previous &&
-                                ((previous <= target.normalized_value &&
-                                  output >= target.normalized_value) ||
-                                 (previous >= target.normalized_value &&
-                                  output <= target.normalized_value));
+                                ((previous <= goal && output >= goal) ||
+                                 (previous >= goal && output <= goal));
                             if (!near && !crossed) {
                                 ++tick_pickup_wait_count;
                                 latest_pickup_wait_binding = &binding;

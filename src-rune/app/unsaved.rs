@@ -53,7 +53,7 @@ fn read_settings(
 
 /// Captures the plug-ins of `live`, and returns it if one of them differs from
 /// `saved`.
-fn read_edits(
+pub(super) fn read_edits(
     saved: &Graph,
     live: Graph,
     loaded: &[String],
@@ -100,7 +100,7 @@ impl State {
     }
 
     /// The plug-ins that have an instance, so that they can return settings.
-    fn loaded_plugins(&self) -> Vec<String> {
+    pub(super) fn loaded_plugins(&self) -> Vec<String> {
         let nodes = self.editor.graph.nodes.iter();
         nodes
             .filter(|n| n.kind == Kind::Plugin)
@@ -150,7 +150,7 @@ impl State {
     }
 
     /// Ends a wait for the plug-ins. Returns whether the app is still in use.
-    fn finish_reading(&mut self) -> bool {
+    pub(super) fn finish_reading(&mut self) -> bool {
         if !self.closing {
             // What has been reported by now still belongs to this document. The
             // session counts as busy meanwhile, so that no edit is applied.
@@ -441,6 +441,17 @@ impl State {
         self.finish_route(request, true);
     }
 
+    /// The audio has ended while the channels of a preset were reviewed. There is no route
+    /// left that it could go on, so it opens without one, as any preset does then.
+    pub(super) fn open_unrouted(&mut self, request: StartRequest, edits: Edits) {
+        if self.busy() || self.files.pending {
+            self.fail("Wait for the current operation to finish.");
+        } else if let Some((name, graph)) = request.incoming {
+            self.dismiss();
+            self.replace_with(graph, Some(name), edits);
+        }
+    }
+
     /// Offers to save before a preset that is ready to open on a confirmed route,
     /// and keeps both for the answer.
     pub(super) fn offer_route(
@@ -474,6 +485,8 @@ impl State {
             Check::Saved => {
                 if consent || self.running() {
                     self.finish_route(request, consent);
+                } else {
+                    self.open_unrouted(request, Edits::Saved);
                 }
             }
             Check::Unsaved(problem) => self.offer_route(request, consent, problem),
@@ -1131,6 +1144,55 @@ mod tests {
         s.session.running = false;
         s.replacement_checked(review, false, Check::Saved);
         assert!(!submitted(&s));
+    }
+
+    /// The menu of the tray can stop the audio while the channels are reviewed. What
+    /// "continue" is about is the preset, and it opens like any other without audio.
+    #[test]
+    fn a_reviewed_preset_opens_after_the_audio_has_stopped() {
+        let stopped = |status| {
+            let (mut s, id) = matching();
+            if status == Status::Live {
+                turn(&mut s, &id, 0.9);
+                assert!(s.editor.dirty);
+            }
+            s.session.running = false;
+            s.session.status = status;
+            // Nothing that only an engine could know.
+            s.session.hosted = false;
+            (s, id)
+        };
+        let (mut s, id) = stopped(Status::Stopped);
+        s.confirm_channels();
+        assert_eq!(s.dialog, Dialog::None);
+        assert!(opened(&s, &id) && !s.running() && !s.error);
+        assert_eq!(s.message, "Loaded Next.");
+        // It stops after "continue", while the plug-ins are read.
+        let (mut s, id) = stopped(Status::Stopped);
+        s.replacement_checked(Dialog::MatchChannels, false, Check::Saved);
+        assert_eq!(s.dialog, Dialog::None);
+        assert!(opened(&s, &id), "{}", s.message);
+        // What is not saved is asked about first, as with audio.
+        let (mut s, id) = stopped(Status::Live);
+        s.session.status = Status::Stopped;
+        s.confirm_channels();
+        assert_eq!(s.dialog, Dialog::Discard);
+        assert!(!opened(&s, &id) && s.editor.dirty);
+        discard(&mut s);
+        assert_eq!(s.dialog, Dialog::None);
+        assert!(opened(&s, &id), "{}", s.message);
+        // It has not stopped yet, and nothing can be opened before that. The review stays.
+        let (mut s, id) = stopped(Status::Stopping);
+        s.confirm_channels();
+        assert_eq!(s.dialog, Dialog::MatchChannels);
+        assert!(s.error && s.message.starts_with("Wait"), "{}", s.message);
+        s.session.status = Status::Stopped;
+        s.confirm_channels();
+        assert!(opened(&s, &id), "{}", s.message);
+        // The device has gone. That takes an answer of its own.
+        let (mut s, id) = stopped(Status::Lost);
+        s.confirm_channels();
+        assert!(!opened(&s, &id) && s.error && !s.message.is_empty());
     }
 
     #[test]

@@ -551,6 +551,13 @@ impl Editor {
             ..Default::default()
         };
     }
+    /// Opens a patch with changes that `saved` does not have. Nothing can take those back,
+    /// so it stays unsaved until a save.
+    pub fn load_unsaved(&mut self, graph: Graph, saved: Graph) {
+        self.load(graph);
+        self.saved = saved;
+        self.touch_plugin();
+    }
     /// The document as it was last loaded or saved.
     pub fn saved(&self) -> &Graph {
         &self.saved

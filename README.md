@@ -9,7 +9,7 @@ PatchTray is a Windows x64 VST3 host for live audio. Route a microphone or inter
 1. **Quit any earlier PatchTray from the system tray.** Closing its window may leave audio running. Extract the entire portable ZIP and launch `PatchTray.exe`, or run the per-user installer.
 2. Connect headphones and turn their volume down. On a new profile **Setup** opens by itself. Otherwise open **Settings** at the top and its **Audio device** tab. Choose **Windows Audio**. Check the suggested Windows input and output or choose your own. A microphone and a headset can be on different devices.
 3. Choose **Start audio** and confirm **Start at low gain**. Speak into the mic, check the meters and raise output gain gradually. A microphone near speakers can feed back. **Edit offline** lets you patch without starting a stream.
-4. Select **PatchTray Voice** in the plug-in library to try the included effect, or choose a different VST3. Select a cable first to affect just that branch. Use **Ctrl+S** to save. Open **Guide and keyboard help** (`guide` at the bottom of the window) for the guide and keyboard commands.
+4. Select **PatchTray Voice** in the plug-in library to try the included effect, or choose a different VST3. Select a cable first to affect just that branch. Use **Ctrl+S** to save. Press **F1** or choose `guide` at the bottom of the window for the quick guide. The keyboard commands are in **Settings**, on the **Keyboard** tab.
 
 ## Choose a route
 

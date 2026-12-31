@@ -925,6 +925,8 @@ fn a_scan_counts_in_the_head_as_in_the_text() {
     };
     assert_eq!(count(&rt), ("37".into(), "37 plug-ins".into()));
     assert!(shows(&rt, "37 plugins found so far."));
+    change(&mut rt, |s| s.files.found = 1);
+    assert!(shows(&rt, "1 plugin found so far."));
     change(&mut rt, |s| {
         s.files.scanning = false;
         s.ready = true;

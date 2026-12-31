@@ -521,7 +521,7 @@ mod tests {
 
     #[test]
     fn every_dialog_reads_well() {
-        let open: [(&str, &str, fn(&mut State)); 23] = [
+        let open: [(&str, &str, fn(&mut State)); 24] = [
             ("Block", "editor", |s| {
                 s.files.target = s.files.plugins[0].path.clone();
                 s.open(Dialog::Block)
@@ -551,6 +551,7 @@ mod tests {
                 s.open(Dialog::Overwrite)
             }),
             ("PartialSave", "editor", |s| s.open(Dialog::PartialSave)),
+            ("PartialEdit", "editor", |s| s.open(Dialog::PartialEdit)),
             ("OpenOffline", "editor", |s| s.open(Dialog::OpenOffline)),
             ("Pages", "effect", |s| s.open(Dialog::Pages)),
             ("Updates", "editor", |s| s.open(Dialog::Updates)),

@@ -873,6 +873,17 @@ impl Parameters {
         changed
     }
 
+    /// Events of the engine are gone, and nothing says which ones. A node that waits
+    /// for one of them would wait forever, and one whose plug-in was replaced would not
+    /// know. So every catalog is asked for again. What was sent before that is stale.
+    pub fn events_lost(&mut self) {
+        for node in self.nodes.values_mut() {
+            node.want_catalog();
+            node.revision += 1;
+        }
+        self.work = true;
+    }
+
     /// Replaces the set of parameters on screen, in display order. They are
     /// loaded ahead of everything else. Cheap to call on every render.
     pub fn show(&mut self, id: &str, visible: &[u32]) {
@@ -1741,6 +1752,34 @@ mod tests {
         params.ingest(23, &discovering("9007199254740994", "2"));
         assert!(params.ingest(13, &catalog("9007199254740994", &knobs(3))));
         assert_eq!(requested(&params.take_commands()), [2]);
+    }
+
+    #[test]
+    fn lost_events_leave_no_node_waiting_or_out_of_date() {
+        // The answer to a request, or word of a new plug-in, may be among them.
+        for mut params in [requesting(), ready(&knobs(3))] {
+            params.show(NODE, &[2]);
+            params.take_commands();
+            params.graph_applied();
+            assert!(
+                params.take_commands().is_empty(),
+                "a new graph does not help"
+            );
+            params.events_lost();
+            assert_eq!(params.phase(NODE), Phase::Discovering);
+            let commands = params.take_commands();
+            assert_eq!(commands.len(), 1);
+            let token = payload(&commands[0])["request_token"].clone();
+            assert_eq!(token, "2");
+            // What was sent before that says nothing any more.
+            assert!(!params.ingest(23, &discovering(GENERATION, "1")));
+            assert!(!params.ingest(13, &catalog(GENERATION, &knobs(3))));
+            assert!(!params.ingest(14, &live(GENERATION, 0, 0.9, "loud")));
+
+            params.ingest(23, &discovering("9007199254740994", "2"));
+            assert!(params.ingest(13, &catalog("9007199254740994", &knobs(3))));
+            assert_eq!(requested(&params.take_commands()), [2]);
+        }
     }
 
     #[test]

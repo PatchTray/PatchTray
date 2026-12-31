@@ -594,7 +594,8 @@ fn sweep_of_the_refit() {
 #[test]
 fn a_level_can_be_turned_down_while_a_route_is_being_applied() {
     let mut wrong = vec![];
-    for key in ["fader-in", "fader-out", "master-level"] {
+    // Each with the level that it sets.
+    for (key, own) in [("fader-in", 0), ("fader-out", 1), ("master-level", 1)] {
         let mut rt = levels_driver("editor");
         set_levels(&mut rt, 0.);
         // As `apply` leaves it while the driver opens another device.
@@ -609,7 +610,8 @@ fn a_level_can_be_turned_down_while_a_route_is_being_applied() {
         rt.update(|s, tx| s.steady.tab_to(tx, key, true));
         rt.frame(0.016);
         stroke(&mut rt, Key::PageDown);
-        if levels(&rt) == before {
+        let paged = levels(&rt);
+        if paged[own] >= before[own] {
             wrong.push(format!(
                 "{key}: Page Down did nothing, message {:?}, shown as off: {off}",
                 rt.state.message
@@ -620,8 +622,15 @@ fn a_level_can_be_turned_down_while_a_route_is_being_applied() {
         rt.pointer_move(x, y + 80.);
         rt.pointer_up(x, y + 80.);
         rt.frame(0.016);
-        if levels(&rt) == before {
+        let dragged = levels(&rt);
+        if dragged[own] >= paged[own] {
             wrong.push(format!("{key}: a drag down did nothing"));
+        }
+        let others = (0..3).filter(|at| *at != own);
+        if others.clone().any(|at| dragged[at] != before[at]) {
+            wrong.push(format!(
+                "{key}: another level went from {before:?} to {dragged:?}"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -692,8 +701,17 @@ fn undo_redo_and_another_patch_leave_the_levels_alone() {
         assert_ne!(rt.state.editor.graph, before, "{name} did nothing");
         assert_eq!(levels(&rt)[..2], [-9., -30.], "{name}");
     }
-    rt.update(|s, _| s.editor.load(crate::graph::Graph::starter(2, 2)));
+    for panel in [Panel::Routing, Panel::Presets, Panel::Midi, Panel::Library] {
+        rt.update(move |s, _| s.panel(panel));
+        rt.frame(0.6);
+        assert_eq!(levels(&rt)[..2], [-9., -30.], "{panel:?}");
+    }
+    rt.update(|s, _| {
+        let next = crate::graph::Graph::starter(2, 2);
+        s.install_document(next, Some("Other".into()));
+    });
     rt.frame(0.6);
+    assert_eq!(rt.state.files.current.as_deref(), Some("Other"));
     assert_eq!(levels(&rt)[..2], [-9., -30.], "another patch");
 }
 
@@ -939,6 +957,7 @@ fn double_clicks_on_the_ends(
     n: usize,
 ) {
     let mut wrong = vec![];
+    let mut clicked = BTreeSet::new();
     for &(w, h) in sizes {
         for &(name, stage) in stages {
             let mut rt = real(stage, (w, h));
@@ -957,6 +976,7 @@ fn double_clicks_on_the_ends(
                     if under(&rt, at) != key {
                         continue;
                     }
+                    clicked.insert((key, w as u32));
                     let before = sound(&rt.state);
                     tap(&mut rt, at);
                     rt.frame(0.12);
@@ -974,6 +994,11 @@ fn double_clicks_on_the_ends(
             }
         }
     }
+    // An end that nobody could click proves nothing.
+    let all = sizes
+        .iter()
+        .flat_map(|(w, _)| keys.iter().map(|k| (*k, *w as u32)));
+    assert_eq!(clicked, all.collect());
     assert!(
         wrong.is_empty(),
         "{} times\n{}",
@@ -1081,7 +1106,7 @@ fn a_blocked_effect_that_still_sounds_is_not_drawn_as_silent() {
         .find(|c| c.source == id)
         .unwrap()
         .clone();
-    assert!(s.running() && super::super::board::flows(&s, &out));
+    assert!(s.running() && super::super::board::flowing(&s)(&out));
     // What `State::block` ends with. The route is not applied again.
     s.files.quarantine = vec![crate::plugin_probe::PluginQuarantineRecord {
         path: node.path.clone(),
@@ -1098,12 +1123,10 @@ fn a_blocked_effect_that_still_sounds_is_not_drawn_as_silent() {
         committed.connections.contains(&out),
         "the engine still has the cable"
     );
-    println!(
-        "the card says {:?}",
-        super::super::board::state_of(&s, &node).0
-    );
+    // Its card says so. The cable goes by what is heard.
+    assert_eq!(super::super::board::state_of(&s, &node).0, "blocked");
     assert!(
-        super::super::board::flows(&s, &out),
+        super::super::board::flowing(&s)(&out),
         "drawn as silent while the sound goes on"
     );
 }
@@ -1516,9 +1539,19 @@ fn double_clicks_on_the_rest(sizes: &[(f32, f32)], some: &[&str], keys: &[&str],
                     rt.frame(wait);
                     let once = sound(&rt.state);
                     let (hit, dialog) = (under(&rt, at), rt.state.dialog);
+                    let said = rt.state.message.clone();
+                    State::asked_to_write();
                     tap(&mut rt, at);
                     calm(&mut rt);
                     let twice = sound(&rt.state);
+                    // A save would show in neither: there is no folder here, or it is refused.
+                    let saves = State::asked_to_write().map(|(name, _)| name);
+                    if saves.is_some() || rt.state.message != said {
+                        wrong.push(format!(
+                            "{w}x{h}: {key}, after {wait} s {hit}: saves {saves:?}, says {:?}",
+                            rt.state.message
+                        ));
+                    }
                     if once != twice || dialog != rt.state.dialog {
                         wrong.push(format!(
                             "{w}x{h}, {name}: {key}, after {wait} s {hit}: {}, {dialog:?} to {:?}",

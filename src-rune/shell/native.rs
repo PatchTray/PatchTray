@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::io;
+use std::marker::PhantomData;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -17,6 +18,9 @@ use windows::core::{w, HRESULT, HSTRING};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, HANDLE, HWND, LPARAM, LRESULT,
     WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -530,6 +534,32 @@ unsafe extern "system" fn session_procedure(
         }
         // SAFETY: the arguments are the ones Windows passed.
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+/// One use of COM on the thread that made it, for as long as the value lives. The thread of the
+/// window keeps one until its loop has ended.
+///
+/// When the session ends with the window open, Rune drops the window, and its own uses of COM with
+/// it, inside `WM_ENDSESSION`. Giving back the last use of a thread in there only returns once
+/// Windows has stopped waiting for the answer. The engine is still open then, so the next start
+/// would find an interrupted session.
+pub struct Com(PhantomData<*const ()>);
+
+impl Com {
+    /// `None` if this thread cannot have it. Then everything works as it would without.
+    pub fn enter() -> Option<Self> {
+        // SAFETY: the kind of apartment that Rune asks for as well; `drop` gives a success back.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
+            .is_ok()
+            .then_some(Self(PhantomData))
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: gives back what `enter` got, once, and on its thread: the value cannot leave it.
+        unsafe { CoUninitialize() };
     }
 }
 

@@ -3801,6 +3801,56 @@ void test_midi_control_transform_edges_and_learn_lifecycle() {
                           }));
 }
 
+void test_midi_control_pickup_meets_a_value_outside_its_range() {
+    struct Case {
+        double current;  // where the parameter is, outside 0.25 to 0.5
+        bool invert;
+        int start;  // what the control sends first
+        int end;    // and where it takes over
+        double taken;
+    };
+    for (const auto& item : {Case{0.9, false, 0, 127, 0.5},
+                             Case{0.1, false, 127, 0, 0.25},
+                             Case{0.9, true, 127, 0, 0.5},
+                             Case{0.1, true, 0, 127, 0.25}}) {
+        patchtray::MidiDeviceRegistry registry(
+            patchtray::MidiDeviceRegistry::TestBackend{
+                [] {
+                    return std::vector<patchtray::MidiInputDescriptor>{
+                        {"controller-1", "Controller One"}};
+                },
+                [](const std::string&, MidiSourceHandle&) { return true; }});
+        PT_REQUIRE(registry.refresh());
+        patchtray::MidiControlEngine control;
+        TestMidiControlSink sink;
+        sink.current = item.current;
+        control.apply_bindings(
+            std::string{
+                R"({"bindings":[{"id":"ranged","enabled":true,"source":{"device_identifier":"controller-1","protocol":"midi1","device_name":"Controller One"},"match":{"channel":1,"message":{"kind":"cc","number":74}},"transform":{"mode":"absolute","pickup":true,"invert":)"} +
+                (item.invert ? "true" : "false") +
+                R"(,"min":0.25,"max":0.5,"sensitivity":1.0},"target":{"type":"node_param","node_id":"plugin-1","param_id":3}}]})",
+            registry, sink);
+        const auto source = registry.source_for("controller-1");
+        PT_REQUIRE(source != nullptr);
+        const auto turn = [&](int value) {
+            source->handleIncomingMidiMessage(
+                nullptr, juce::MidiMessage::controllerEvent(1, 74, value));
+            control.process(registry, sink);
+        };
+        turn(item.start);
+        turn(64);
+        PT_REQUIRE(sink.parameters.empty());
+        turn(item.end);
+        PT_REQUIRE(sink.parameters.size() == 1);
+        PT_REQUIRE(std::abs(sink.parameters.back() - item.taken) < 1.0e-9);
+        // It has taken over and does not wait again on the way back.
+        turn(64);
+        PT_REQUIRE(sink.parameters.size() == 2);
+        PT_REQUIRE(sink.parameters.back() > 0.25 &&
+                   sink.parameters.back() < 0.5);
+    }
+}
+
 void test_midi_control_parameter_pickup_uses_live_closed_editor_value() {
     constexpr std::uint32_t parameter_id = 0xf1234567u;
     AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
@@ -9381,7 +9431,7 @@ void test_a_new_format_leaves_plugins_alone_that_the_graph_does_not_reuse() {
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 83> tests{{
+    const std::array<NamedTest, 84> tests{{
         {"parameter metadata includes late inspector requests",
          test_late_controls_rebuild_the_parameter_metadata},
         {"01 graph-build failure preserves old graph and reusable owners",
@@ -9484,6 +9534,8 @@ int patchtray_run_native_tests() {
          test_midi_control_tap_isolated_from_routing_panic},
         {"46 MIDI control transforms, edges, and learn lifecycle are bounded",
          test_midi_control_transform_edges_and_learn_lifecycle},
+        {"MIDI control pickup takes over a value outside its range at the nearest end",
+         test_midi_control_pickup_meets_a_value_outside_its_range},
         {"47 MIDI control pickup and opaque ParamID dispatch use live node values",
          test_midi_control_parameter_pickup_uses_live_closed_editor_value},
         {"48 opening a document starts fresh while live edits keep instances",

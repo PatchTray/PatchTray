@@ -37,7 +37,7 @@ use std::{
 use windows::{
     core::{PCWSTR, PWSTR},
     Win32::{
-        Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM},
         System::{
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
@@ -58,8 +58,9 @@ use windows::{
         UI::{
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::{
-                EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-                IsWindowVisible,
+                EnumWindows, GetClassNameW, GetClientRect, GetWindowTextW,
+                GetWindowThreadProcessId, IsWindow, IsWindowVisible, SendMessageTimeoutW,
+                SMTO_NORMAL, WM_ENDSESSION, WM_QUERYENDSESSION,
             },
         },
     },
@@ -84,6 +85,8 @@ const FIRST_FRAME: Duration = Duration::from_secs(15);
 const GPU_FRAME: Duration = Duration::from_secs(12);
 const STEP: Duration = Duration::from_secs(6);
 const QUIET: Duration = Duration::from_millis(500);
+/// After this long without an answer, Windows says that an app holds up the shutdown.
+const SESSION_END: Duration = Duration::from_secs(5);
 
 static WAKE: std::sync::OnceLock<rune::Waker> = std::sync::OnceLock::new();
 static POLLS: AtomicU32 = AtomicU32::new(0);
@@ -138,7 +141,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> i32 {
     } else {
         // run.ps1 looks for the start of this text to tell that a build has the test.
         eprintln!(
-            "usage: --inspect-window [--require-gpu | --cpu-only] [--require-uia] [--start-hidden]"
+            "usage: --inspect-window [--require-gpu | --cpu-only] [--require-uia] [--start-hidden] [--end-session]"
         );
         USAGE
     }
@@ -154,6 +157,8 @@ struct Options {
     uia: bool,
     /// Start in the background.
     hidden: bool,
+    /// Leave as Windows ends a session, with the window open, instead of by the app's own quit.
+    end: bool,
 }
 
 impl Options {
@@ -165,6 +170,7 @@ impl Options {
                 "--cpu-only" => options.cpu = true,
                 "--require-uia" => options.uia = true,
                 "--start-hidden" => options.hidden = true,
+                "--end-session" => options.end = true,
                 _ => return None,
             }
         }
@@ -179,17 +185,17 @@ impl Options {
             (false, true) => "visible-uia",
             (true, true) => "hidden-uia",
         };
-        if self.cpu {
-            format!("cpu-{base}")
-        } else {
-            base.into()
-        }
+        let cpu = if self.cpu { "cpu-" } else { "" };
+        let end = if self.end { "-end" } else { "" };
+        format!("{cpu}{base}{end}")
     }
 
     fn from_mode(mode: &OsStr) -> Option<Self> {
         let mode = mode.to_str()?;
         let cpu = mode.starts_with("cpu-");
-        let (hidden, uia) = match mode.strip_prefix("cpu-").unwrap_or(mode) {
+        let mode = mode.strip_prefix("cpu-").unwrap_or(mode);
+        let end = mode.ends_with("-end");
+        let (hidden, uia) = match mode.strip_suffix("-end").unwrap_or(mode) {
             "visible" => (false, false),
             "hidden" => (true, false),
             "visible-uia" => (false, true),
@@ -201,6 +207,7 @@ impl Options {
             cpu,
             uia,
             hidden,
+            end,
         })
     }
 }
@@ -591,6 +598,7 @@ fn exercise(
     stages.enter("start");
     // Without this, Rune ends the process on quit and `try_run` never returns.
     rune::orderly_exit();
+    let _com = crate::shell::Com::enter();
     // The same window as `app::run`, without its setup, shell, placement and updates.
     let spec = AppSpec {
         min_size: Some(MINIMUM),
@@ -705,9 +713,13 @@ fn exercise(
         return Err(format!("Rune could not create the window: {error}"));
     }
     driven?;
-    if (closed, quit, cleanups) != (1, 1, 1) {
+    // The end of a session leaves no time for the cleanup. It also closes the reopened window,
+    // which a quit only hides.
+    let expected = if options.end { (2, 1, 0) } else { (1, 1, 1) };
+    if (closed, quit, cleanups) != expected {
         return Err(format!(
-            "on_close ran {closed} times, on_quit {quit} times and cleanup {cleanups} times, expected once each"
+            "on_close, on_quit and the cleanup ran {:?} times, expected {expected:?}",
+            (closed, quit, cleanups)
         ));
     }
     stages.enter("done");
@@ -945,8 +957,13 @@ impl Probe {
             // Only here, after every check has passed. The parent looks for it.
             facts["uia"]["checked"] = json!(true);
         }
-        self.stages.enter("quit");
-        self.handle.quit();
+        if options.end {
+            self.stages.enter("session end");
+            facts["session_end_ms"] = json!(end_session()?);
+        } else {
+            self.stages.enter("quit");
+            self.handle.quit();
+        }
         Ok(())
     }
 
@@ -1102,26 +1119,38 @@ fn devices_layout(frame: &Frame, window: &Window) -> Result<(), String> {
 struct Window(isize);
 
 impl Window {
-    /// `EnumWindows` only lists the calling thread's desktop, so no user window is ever looked at.
     fn find() -> Result<Self, String> {
+        Self::named(TITLE, |hwnd, title| unsafe { GetWindowTextW(hwnd, title) })
+    }
+
+    /// The hidden one in which Rune hears that the session ends.
+    fn of_session() -> Result<Self, String> {
+        Self::named("RuneSession", |hwnd, class| unsafe {
+            GetClassNameW(hwnd, class)
+        })
+    }
+
+    /// `EnumWindows` only lists the calling thread's desktop, so no user window is ever looked at.
+    fn named(name: &str, read: fn(HWND, &mut [u16]) -> i32) -> Result<Self, String> {
         unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
-            let found = unsafe { &mut *(found.0 as *mut Vec<isize>) };
+            let found = unsafe { &mut *(found.0 as *mut Vec<Window>) };
             let mut process = 0;
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)) };
             if process == std::process::id() {
-                let mut title = [0; 64];
-                let length = unsafe { GetWindowTextW(hwnd, &mut title) }.max(0) as usize;
-                if String::from_utf16_lossy(&title[..length]) == TITLE {
-                    found.push(hwnd.0 as isize);
-                }
+                found.push(Window(hwnd.0 as isize));
             }
             true.into()
         }
-        let mut found = Vec::<isize>::new();
+        let mut found = Vec::<Self>::new();
         let _ = unsafe { EnumWindows(Some(visit), LPARAM(std::ptr::addr_of_mut!(found) as isize)) };
+        found.retain(|window| {
+            let mut text = [0; 64];
+            let length = read(window.hwnd(), &mut text).max(0) as usize;
+            String::from_utf16_lossy(&text[..length]) == name
+        });
         match found[..] {
-            [window] => Ok(Self(window)),
-            _ => Err(format!("found {} probe windows, expected 1", found.len())),
+            [window] => Ok(window),
+            _ => Err(format!("found {} windows of {name}, not 1", found.len())),
         }
     }
 
@@ -1152,6 +1181,37 @@ impl Window {
         }
         Ok((client.right as f32 / scale, client.bottom as f32 / scale))
     }
+}
+
+/// Asks whether the session may end, then says that it does, as Windows would. Returns how long
+/// both answers took, in milliseconds.
+fn end_session() -> Result<u64, String> {
+    let window = Window::of_session()?;
+    let started = Instant::now();
+    for (what, message, ends) in [
+        ("asked whether the session may end", WM_QUERYENDSESSION, 0),
+        ("told that the session ends", WM_ENDSESSION, 1),
+    ] {
+        let mut answer = 0;
+        let answered = unsafe {
+            SendMessageTimeoutW(
+                window.hwnd(),
+                message,
+                WPARAM(ends),
+                LPARAM(0),
+                SMTO_NORMAL,
+                SESSION_END.as_millis() as u32,
+                Some(&mut answer),
+            )
+        };
+        if answered.0 == 0 {
+            return Err(format!("no answer within {SESSION_END:?} when {what}"));
+        }
+        if message == WM_QUERYENDSESSION && answer == 0 {
+            return Err("the app did not let the session end".into());
+        }
+    }
+    Ok(started.elapsed().as_millis() as u64)
 }
 
 // ---- Shared Win32 helpers ----
@@ -1265,14 +1325,20 @@ mod tests {
             none,
             &["--start-hidden"],
             &["--require-uia"],
-            &["--cpu-only", "--require-uia", "--start-hidden"],
+            &["--end-session"],
+            &[
+                "--cpu-only",
+                "--require-uia",
+                "--start-hidden",
+                "--end-session",
+            ],
         ] {
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             let asked = Options::parse(&args).unwrap();
             let got = Options::from_mode(OsStr::new(&asked.mode())).unwrap();
             assert_eq!(
-                (got.hidden, got.uia, got.cpu),
-                (asked.hidden, asked.uia, asked.cpu)
+                (got.hidden, got.uia, got.cpu, got.end),
+                (asked.hidden, asked.uia, asked.cpu, asked.end)
             );
         }
         assert!(Options::parse(&["--child".into()]).is_none());

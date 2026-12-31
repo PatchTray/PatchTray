@@ -1026,7 +1026,7 @@ fn picker(s: &State, editing: Option<&Key>) -> El {
         let (editing, holds) = (editing.cloned(), format!("{target:?}"));
         line.on_press(dialogs::answer(holds, move |s, tx| {
             let focus = if let Some(key) = &editing {
-                s.change_mapping(key, Edit::Target(target.clone()));
+                s.retarget_mapping(key, target.clone());
                 DONE
             } else {
                 s.learn_target(target.clone());
@@ -1595,9 +1595,11 @@ pub(super) mod tests {
             "transform": transform, "target": target })
     }
 
-    /// A plug-in with ten controls and the MIDI view beside it.
+    /// A plug-in with ten controls, all on pages that are saved, and the MIDI view
+    /// beside it.
     fn unmapped(s: &mut State) {
-        fixture::open(s, 10);
+        let pages = json!([[0, 3, 6, 9, 1, 2], [4, 5, 7, 8, -1, -1]]);
+        fixture::open_with(s, 10, json!({ "paramPages": pages }));
         s.dismiss();
         s.inspector = false;
         s.sidebar = true;
@@ -2563,6 +2565,57 @@ pub(super) mod tests {
             press(&mut rt, key);
             assert!((step(&rt) - expected).abs() < 1e-6, "{key}");
         }
+    }
+
+    /// The list opens on the target that the mapping has. To take that is no change.
+    #[test]
+    fn the_target_in_use_keeps_its_settings() {
+        let set = |s: &mut State| {
+            settings_of(0)(s);
+            for edit in [
+                Edit::Invert(true),
+                Edit::Pickup(false),
+                Edit::Range { min: 0.2, max: 0.6 },
+            ] {
+                s.change_mapping(&key_of(s, 0), edit);
+            }
+            s.clear_notice();
+        };
+        let mut rt = driver(set, 1280., 1000.);
+        let settings = |rt: &Runtime<State>| {
+            let binding = rt.state.mapping_rows()[0].binding.clone().unwrap();
+            (binding.target, binding.transform)
+        };
+        let before = settings(&rt);
+        press(&mut rt, "midi-retarget");
+        let current = focused(&rt);
+        assert!(current.starts_with("midi-target-"), "{current}");
+        press(&mut rt, &current);
+        assert_eq!(settings(&rt), before);
+        assert!(!rt.state.midi.learn.view.retargeting && rt.state.message.is_empty());
+        assert_eq!(focused(&rt), DONE);
+        // Another one starts with the defaults, and so does the first one after that.
+        for target in ["midi-target-1", current.as_str()] {
+            press(&mut rt, "midi-retarget");
+            press(&mut rt, target);
+            let default = Transform::Continuous(mapping::Continuous::default());
+            assert_eq!(settings(&rt).1, default, "{target}");
+        }
+        assert_eq!(settings(&rt).0, before.0);
+        // The engine takes no range like this. The defaults repair it.
+        change(&mut rt, |s| {
+            with_records(s, |node| {
+                let mut all = records(node);
+                all[0]["transform"]["max"] = json!(7.);
+                all.into()
+            });
+            s.edit_mapping(key_of(s, 0));
+        });
+        let row = |rt: &Runtime<State>| rt.state.mapping_rows().swap_remove(0);
+        assert_eq!(row(&rt).status, Status::Problem);
+        press(&mut rt, "midi-retarget");
+        press(&mut rt, &current);
+        assert_eq!(row(&rt).status, Status::Active);
     }
 
     #[test]

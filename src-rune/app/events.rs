@@ -35,7 +35,9 @@ impl State {
             }
             changed |= visibility;
             if inbox.overflow {
-                self.params.graph_applied();
+                // What was turned meanwhile goes out first. A new catalog forgets it.
+                let _ = self.flush_commands();
+                self.params.events_lost();
                 self.fail("The engine sent more updates than the display could keep up with. Refresh the device list if it has changed.");
                 changed = true;
             }

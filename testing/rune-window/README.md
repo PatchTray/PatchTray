@@ -25,6 +25,9 @@ nothing.
 
 # Also check background setup and wake handling before the editor opens
 ./testing/rune-window/run.ps1 -PatchTrayExe <PatchTray.exe> -StartHidden
+
+# Leave as at a Windows shutdown, with the window open, instead of by quitting
+./testing/rune-window/run.ps1 -PatchTrayExe <PatchTray.exe> -EndSession
 ```
 
 It prints one line, `PASS {...}` or `FAIL {...}`, with the details as JSON.
@@ -50,6 +53,11 @@ there on a machine without a usable one. Without `-RequireGpu` that still passes
 6. Hiding keeps the window, and showing it draws the editor again.
 7. Closing runs `on_close` once and removes the editor from view. With the event loop still running, the editor can be reopened. Rune may keep the window and its GPU resources cached.
 8. Quit runs `on_quit` and asynchronous cleanup once each, then returns from Rune.
+
+With `-EndSession`, the last step is the end of a Windows session instead. The test sends
+`WM_QUERYENDSESSION` and `WM_ENDSESSION` to its own window only, so your session goes on. Both have
+to be answered within five seconds each, or Windows would say that PatchTray holds up the shutdown.
+Rune then returns without the cleanup, and `session_end_ms` in the output is the time it took.
 
 With `-RequireUia`, a read-only client on the private desktop checks named buttons, sliders,
 numeric ranges and live value changes, the titles and states of the MIDI panel, the settings

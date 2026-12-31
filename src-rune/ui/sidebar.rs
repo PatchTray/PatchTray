@@ -562,6 +562,7 @@ pub(super) fn turns_to_add(s: &State) -> Option<(&'static str, &'static str)> {
         (nearest < page).then_some(("prev-fx", "Prev"))
     }
 }
+const SEARCH: &str = "field-plugins";
 /// How many of them there are on a page, and the one that is shown.
 const PAGE: usize = 36;
 fn shown_page(s: &State, count: usize) -> usize {
@@ -614,7 +615,8 @@ fn library(s: &State, pane: El, fit: Fit) -> El {
     if found.is_empty() {
         let (title, body) = match listed(s) {
             Listed::Fills => {
-                let body = format!("{} plug-ins found so far.", f.found);
+                let s = if f.found == 1 { "" } else { "s" };
+                let body = format!("{} plug-in{s} found so far.", f.found);
                 (FILLS, Some(body))
             }
             Listed::NoMatch => ("No matches", None),
@@ -765,6 +767,7 @@ fn library(s: &State, pane: El, fit: Fit) -> El {
                                 control(format!("unwired-{i}"), "Add unwired", move |s| {
                                     s.insert(&file, &name, false)
                                 })
+                                .data(steady::Once)
                                 .child(caption(
                                     if compact { "unwired" } else { "add unwired" },
                                     MUTED,
@@ -807,17 +810,20 @@ fn library(s: &State, pane: El, fit: Fit) -> El {
                 .gap(4.)
                 .center_y()
                 .child(
-                    field("field-plugins", "Find a plug-in", &f.filter, |s| {
-                        s.files.page = 0;
-                        &mut s.files.filter
-                    })
-                    .placeholder("search...", DIM)
-                    .grow(1.)
-                    .min_w(0.),
+                    field(SEARCH, "Find a plug-in", &f.filter, |s| &mut s.files.filter)
+                        .on_input_change(|s: &mut State, _| s.files.page = 0)
+                        .placeholder("search...", DIM)
+                        .grow(1.)
+                        .min_w(0.),
                 )
                 .children((!q.is_empty()).then(|| {
-                    tool("clear-filter", "Clear search", CLOSE, |s| {
-                        s.files.filter = TextEdit::new("")
+                    let clear = tool("clear-filter", "Clear search", CLOSE, |_| {});
+                    clear.on_press(|s: &mut State, tx: &mut Tx| {
+                        s.files.filter = TextEdit::new("");
+                        s.files.page = 0;
+                        // This button goes with the text, and focus was on it.
+                        let ring = tx.by_keys();
+                        focus_in_view(tx, SEARCH, &[], ring);
                     })
                 })),
         )

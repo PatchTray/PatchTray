@@ -1,4 +1,4 @@
-use super::*;
+use super::{unsaved::Edits, *};
 use crate::controls::ApplyScope;
 
 /// Only the recovery policy may be changed in place without re-negotiating
@@ -356,6 +356,7 @@ impl State {
         };
         let replaces = request.incoming.is_some();
         if replaces && !consent && !self.running() {
+            self.open_unrouted(request, Edits::Protect);
             return;
         }
         // finish_route explains why a proposal does not fit any more.
@@ -847,7 +848,8 @@ impl State {
                         }
                         // What is wrong with the levels stays on screen, and goes on.
                         let well = level_ok && !s.explains_late_mute();
-                        s.announce_start(well.then(|| running_notice(remapped, outdated)));
+                        let silent = !s.editor.has_path();
+                        s.announce_start(well.then(|| running_notice(remapped, silent, outdated)));
                         // After the notice, which would hide what these report.
                         s.recheck_headphones();
                         s.keep_new_mappings();
@@ -886,6 +888,7 @@ impl State {
                         } else {
                             Status::Stopped
                         };
+                        s.send_held_switches();
                         // Now that it is known whether anything can be heard.
                         s.undo_start_gain();
                         if let Some(latest) = latest
@@ -1319,7 +1322,7 @@ impl State {
 
     /// After a failed apply: whether the live route, now or once its device is
     /// back, is missing an edit that is on the board.
-    fn edits_unapplied(&self) -> bool {
+    pub(super) fn edits_unapplied(&self) -> bool {
         let live = self.session.committed.as_ref();
         (self.running() || self.session.status == Status::Lost)
             && (self.session.changed || live.is_some_and(|g| !g.same_audio(&self.editor.graph)))
@@ -1428,12 +1431,13 @@ fn accept_format(report: &mut Value, device: &AudioDeviceConfig) {
     }
 }
 
-/// `outdated` says that plug-ins had newer settings than those now loaded.
-fn running_notice(remapped: bool, outdated: bool) -> String {
-    let mut text = String::from(if remapped {
-        "Audio is running with the new channels. Save the preset to keep the change."
-    } else {
-        "Audio is running."
+/// `silent` says that no input reaches an output, and `outdated` that plug-ins had
+/// newer settings than those now loaded.
+fn running_notice(remapped: bool, silent: bool, outdated: bool) -> String {
+    let mut text = String::from(match (remapped, silent) {
+        (true, _) => "Audio is running with the new channels. Save the preset to keep the change.",
+        (false, true) => "Audio is running, but no input is connected to an output.",
+        (false, false) => "Audio is running.",
     });
     if outdated {
         text.push_str(
@@ -1700,7 +1704,12 @@ impl State {
     /// to say, because it waits for the first sound and not for a good one.
     pub(crate) fn announce_start(&mut self, words: Option<String>) {
         if let Some(words) = words {
-            self.notice(words);
+            if let Some(back) = self.take_put_back_words() {
+                self.notice(format!("{words} {back}"));
+                self.notice_expiry = None;
+            } else {
+                self.notice(words);
+            }
         }
         self.offer_guide();
     }

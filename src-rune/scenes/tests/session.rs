@@ -563,6 +563,8 @@ fn start_session() -> (TestApp, String) {
                 ready: true,
                 ..State::default()
             };
+            let local = s.host.as_ref().unwrap().profile.local.clone();
+            s.keep_copies_in(&local);
             s.picker.scanning = true;
             s.files.plugins.push(Plugin {
                 name: "PatchTray Test Gain".into(),
@@ -655,7 +657,7 @@ fn native_signal_roundtrip() {
     rig.until("empty document", |s| {
         !s.busy() && s.files.current.is_none() && s.editor.graph.node(&id).is_none()
     });
-    rig.ratio("no effects", 1.);
+    rig.ratio("nothing is connected", 0.);
     rig.ui.update(|s, _| s.load_preset(NAME.into()));
     rig.until("load saved document", |s| {
         !s.files.pending && !s.busy() && s.files.current.as_deref() == Some(NAME)
@@ -801,7 +803,7 @@ fn native_signal_roundtrip() {
         });
     }
 
-    // The same preset after the app has moved. Unity without the effect first,
+    // The same preset after the app has moved. Silence without the effect first,
     // so that an old meter reading cannot pass for the restored trim.
     let saved_path = || {
         let saved = Graph::from_json(&storage::load(&presets, NAME).unwrap()).unwrap();
@@ -811,7 +813,7 @@ fn native_signal_roundtrip() {
     rig.until("unload Voice before the move", |s| {
         !s.busy() && s.files.current.is_none() && s.editor.graph.node(&id).is_none()
     });
-    rig.ratio("no Voice", 1.);
+    rig.ratio("no Voice", 0.);
     let preset = crate::presets::preset_path(&presets, NAME);
     let old = lose_install(&preset, rig.profile.path(), &id);
     assert_eq!(saved_path(), old);
@@ -1265,6 +1267,130 @@ fn cancelled_swap_never_saves_old_settings() {
     let discarded = save_after_swap(&mut rig, &id, &edit, 1.);
     // Had the app heard of it, this would only repeat the case above.
     assert_eq!(discarded, Some(known), "the app was told of the edit");
+}
+
+/// The board does not have the last settings of a live plug-in until something reads them.
+/// When Windows ends the session, that has to happen on the spot.
+#[test]
+#[ignore = "requires the in-memory audio backend and the local TestGain VST3"]
+fn windows_closing_keeps_what_only_the_plugins_have() {
+    let (mut rig, id) = start_session();
+    save_rehearsal(&mut rig, &id);
+    let node = rig.ui.state.editor.graph.node(&id).unwrap();
+    let edit = rig.captured(&id, &node.path).unwrap();
+    assert_ne!(state_of(&rig.ui.state.editor.graph, &id), edit);
+    let folder = rig.host().profile.local.clone();
+    rig.ui.update(|s, _| s.session_ends());
+
+    let file = storage::load(&rig.host().state.presets_dir, NAME).unwrap();
+    let file = Graph::from_json(&file).unwrap();
+    let (next, live) = State::after_session_end(&folder, NAME, Some(file)).unwrap();
+    assert_eq!(state_of(&next.editor.graph, &id), edit);
+    assert_eq!(state_of(next.editor.saved(), &id), rig.stored(&id));
+    assert!(live && next.editor.dirty);
+    assert_eq!(next.files.current.as_deref(), Some(NAME));
+
+    // Another program can keep Windows from closing, and then all goes on as before.
+    rig.ratio("after a cancelled shutdown", 1.5);
+    rig.save();
+    let s = &rig.ui.state;
+    assert!(!s.error && !s.editor.dirty, "{}", s.message);
+    assert_eq!(rig.stored(&id), edit);
+    assert!(State::after_session_end(&folder, NAME, None).is_none());
+}
+
+/// A blank patch takes the place of what plays. Its first cable must not send out the
+/// microphone, which until then only an effect at half level was heard of.
+#[test]
+#[ignore = "requires the in-memory audio backend and the local TestGain VST3"]
+fn a_blank_patch_is_silent_until_it_is_connected() {
+    use crate::shortcuts::Command;
+    let (mut rig, id) = start_session();
+    let mut quiet = vec![];
+    let from = unix_ms();
+    for command in [Command::New, Command::ClearGraph] {
+        rig.ui.update(|s, _| s.command(command));
+        assert_eq!(rig.ui.state.dialog, Dialog::Discard);
+        rig.click("discard");
+        rig.until("blank patch", |s| {
+            !s.busy() && !s.editor.dirty && s.editor.graph.nodes.len() == 2
+        });
+        let s = &rig.ui.state;
+        assert!(s.editor.graph.node(&id).is_none() && s.running());
+        assert!(s.message.contains("no input is connected"), "{}", s.message);
+        rig.settle("after the switch");
+        let since = unix_ms();
+        rig.ratio("nothing is connected", 0.);
+        rig.settle("silence");
+        quiet.push(since..=unix_ms());
+        if command == Command::New {
+            // The level that was heard before, for the second round.
+            rig.click("plugin-0");
+            let id = effect_id(&rig.ui);
+            rig.ui.update(|s, _| {
+                s.connect("device-input-1", &id);
+                assert!(!s.error, "{}", s.message);
+            });
+            rig.until("insert effect", |s| !s.busy() && !s.session.changed);
+            rig.parameter(&id, "Gain", 0.25);
+            rig.ratio("plug-in gain 0.5", 0.5);
+        }
+    }
+    let to = unix_ms();
+    // A cable that is made by hand is heard. So the output was silent, not stalled.
+    rig.ui
+        .update(|s, _| s.connect("device-input-1", "device-output-1"));
+    rig.ratio("connected by hand", 1.);
+    rig.stop("stop test");
+
+    let mut heard = sink_trace();
+    heard.retain(|b| b.sink == "speakers" && (from..=to).contains(&b.unix_ms));
+    let peak = |b: &Block| b.peak_l.max(b.peak_r);
+    for span in quiet {
+        let mut blocks = heard.iter().filter(|b| span.contains(&b.unix_ms));
+        assert!(blocks.clone().count() >= 3, "{span:?}: {heard:?}");
+        assert!(blocks.all(|b| peak(b) < 0.00001), "{span:?}: {heard:?}");
+    }
+}
+
+/// The engine has refused an edit, and the route from before it plays on. Its effects
+/// must still be muted at once.
+#[test]
+#[ignore = "requires the in-memory audio backend and the local TestGain VST3"]
+fn a_mute_is_heard_after_a_refused_edit() {
+    let (mut rig, id) = start_session();
+    let refused = |rig: &mut TestApp, toggle: bool| {
+        rig.ui.update(|s, _| {
+            let gone = s.host.as_ref().unwrap().profile.local.join("Gone.vst3");
+            s.insert(gone.to_str().unwrap(), "Gone", true);
+            assert!(s.session.pending, "{}", s.message);
+            if toggle {
+                // It comes with the edit, which does not come.
+                s.runtime_toggle(&id, false);
+            }
+        });
+        let deadline = Instant::now() + LIMIT;
+        while rig.ui.state.busy() {
+            assert!(Instant::now() < deadline, "{}", rig.ui.state.message);
+            let _ = rig.signal.recv_timeout(Duration::from_millis(15));
+            rig.ui.frame(0.016);
+        }
+        let s = &rig.ui.state;
+        assert!(s.error && s.running() && s.session.changed);
+        assert!(s.message.contains("still live"), "{}", s.message);
+        rig.ui.update(|s, _| s.clear_notice());
+    };
+    refused(&mut rig, false);
+    rig.ratio("the previous route", 0.5);
+    for (muted, ratio) in [(true, 0.), (false, 0.5)] {
+        rig.ui.update(|s, _| s.runtime_toggle(&id, false));
+        assert_eq!(rig.ui.state.editor.graph.node(&id).unwrap().muted, muted);
+        rig.ratio("switched after the edit", ratio);
+    }
+    refused(&mut rig, true);
+    assert!(rig.ui.state.editor.graph.node(&id).unwrap().muted);
+    rig.ratio("switched during the edit", 0.);
+    rig.stop("stop test");
 }
 
 #[test]

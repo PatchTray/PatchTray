@@ -1289,7 +1289,10 @@ impl EventPump {
                 }
                 return;
             }
-            EVENT_DEVICE_STATE => self.io_meters.device_state(&payload.message),
+            EVENT_DEVICE_STATE => {
+                track_stream(state, &payload.message);
+                self.io_meters.device_state(&payload.message);
+            }
             EVENT_TELEMETRY => self.io_meters.telemetry(&payload.message),
             EVENT_GRAPH_STATE => {
                 resolve_graph_request(host, state, payload.message);
@@ -1499,6 +1502,18 @@ fn resolve_graph_request(host: &impl PumpHost, state: &EngineState, engine_graph
             eprintln!("event_pump: dropping kind-11 graph result with no pending request");
         }
     }
+}
+
+/// Notes whether the stream of the committed session was stopped. A device that
+/// was lost can come back to the same session, so that does not count.
+fn track_stream(state: &EngineState, message: &str) {
+    let report = serde_json::from_str::<Value>(message).unwrap_or_default();
+    let stopped = match report["status"].as_str() {
+        Some("Stopped") => true,
+        Some("Running") => false,
+        _ => return,
+    };
+    state.stream_stopped.store(stopped, Ordering::Release);
 }
 
 /// EVENT_WINDOW lifecycle: JUCE owns the independent editor windows.
@@ -2066,6 +2081,7 @@ pub(super) mod tests {
             device_capabilities: RwLock::new(None),
             voicemeeter_observation: RwLock::new(None),
             session_request: RwLock::new(None),
+            stream_stopped: AtomicBool::new(false),
             next_command_id: AtomicU64::new(1),
             latest_apply_intent: AtomicU64::new(0),
             apply_intent_gate: Mutex::new(()),
@@ -2446,6 +2462,26 @@ pub(super) mod tests {
         // A rollback can restore the closed session's generation.
         rig.event(EVENT_IO_METERS, io_meters(3, 0.4).to_string());
         assert_eq!(rig.sent_after_interval(), [io_meters(3, 0.4)]);
+    }
+
+    #[test]
+    fn only_a_stop_ends_the_stream_of_a_session() {
+        let mut rig = MeterRig::new();
+        let stopped = |rig: &MeterRig| rig.state.stream_stopped.load(Ordering::Acquire);
+        for (status, expected) in [
+            ("Running", false),
+            ("Disconnected", false),
+            ("Error", false),
+            ("Stopped", true),
+            // A late report of the stream that was stopped starts nothing.
+            ("Error", true),
+            ("Running", false),
+        ] {
+            rig.status(status);
+            assert_eq!(stopped(&rig), expected, "{status}");
+        }
+        rig.event(EVENT_DEVICE_STATE, "no report");
+        assert!(!stopped(&rig));
     }
 
     #[test]

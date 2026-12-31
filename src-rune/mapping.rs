@@ -174,6 +174,22 @@ impl Param {
     }
 }
 
+/// Ids that a node's saved pages name, as the engine reads them. It does not know
+/// what a page without a saved layout shows.
+fn named_params(node: &crate::graph::Node) -> HashSet<u32> {
+    let slots = |page: &Value, zero_is_empty: bool| -> Vec<u32> {
+        let slots = page.as_array().into_iter().flatten().take(PARAM_PAGE_SLOTS);
+        let ids = slots.filter_map(|slot| u32::try_from(slot.as_u64()?).ok());
+        ids.filter(|id| *id != 0 || !zero_is_empty).collect()
+    };
+    if let Some(pages) = node.metadata("paramPages").and_then(Value::as_array) {
+        let pages = pages.iter().take(MAX_PARAM_PAGES);
+        return pages.flat_map(|page| slots(page, false)).collect();
+    }
+    let grid = node.metadata("paramGrid");
+    grid.map_or_else(HashSet::new, |grid| slots(grid, true).into_iter().collect())
+}
+
 /// Ids assigned to a node's parameter pages. Pages without a saved layout are
 /// filled automatically, curated and commonly used parameters first.
 fn assigned_params(node: &crate::graph::Node, params: &[Param]) -> HashSet<u32> {
@@ -341,14 +357,16 @@ impl TargetOption {
 }
 
 /// Everything that can be mapped: the automatable parameters on the plug-ins'
-/// parameter pages, plus bypass and mute of each plug-in.
+/// parameter pages, plus bypass and mute of each plug-in. An automatic page can
+/// show more than the engine accepts: see [`why_not`].
 pub fn targets(graph: &Graph, params: &Params) -> Vec<TargetOption> {
     let mut options = Vec::new();
     for node in graph.nodes.iter().filter(|n| n.kind == Kind::Plugin) {
         let catalog = params.get(&node.id).map_or(&[][..], Vec::as_slice);
-        let assigned = assigned_params(node, catalog);
+        let (assigned, named) = (assigned_params(node, catalog), named_params(node));
         for param in catalog {
-            if assigned.contains(&param.id) && param.is_mappable() {
+            let known = param.is_curated || named.contains(&param.id);
+            if assigned.contains(&param.id) && known && param.is_mappable() {
                 options.push(TargetOption {
                     target: Target::param(&node.id, param.id),
                     node: node.name.clone(),
@@ -370,6 +388,30 @@ pub fn targets(graph: &Graph, params: &Params) -> Vec<TargetOption> {
     options
 }
 
+/// Why a parameter of a plug-in that has loaded is not among the [`targets`].
+fn why_not(graph: &Graph, params: &Params, target: &Target) -> String {
+    let shown = || {
+        let Target::Param { node, id } = target else {
+            return None;
+        };
+        let catalog = params.get(node)?;
+        let param = catalog.iter().find(|param| param.id == *id)?;
+        let assigned = assigned_params(graph.node(node)?, catalog);
+        (param.is_mappable() && assigned.contains(id)).then_some(param)
+    };
+    match shown() {
+        // The engine picks the parameters of a plug-in that MIDI may move, and
+        // leaves out names such as "Bypass Fade", "MIDI Learn" or "Mod Wheel".
+        // Those on a page that the user has made come on top of that.
+        Some(param) => format!(
+            "“{}” sounds like a bypass or a MIDI setting, so it is not mapped by itself. Move it \
+             to another slot of its parameter page first.",
+            param.title
+        ),
+        None => explain(codes::PARAM_NOT_ELIGIBLE, ""),
+    }
+}
+
 /// Finds a mappable target, or explains why it cannot be mapped.
 fn target_option(graph: &Graph, params: &Params, target: &Target) -> Result<TargetOption, String> {
     if let Some(option) = targets(graph, params)
@@ -385,7 +427,7 @@ fn target_option(graph: &Graph, params: &Params, target: &Target) -> Result<Targ
             "The parameters of {} are still loading. Try again in a moment.",
             node.name
         ),
-        Some(_) => explain(codes::PARAM_NOT_ELIGIBLE, ""),
+        Some(_) => why_not(graph, params, target),
     };
     Err(reason)
 }
@@ -1006,6 +1048,24 @@ pub fn key(graph: &Graph, id: &str) -> Option<Key> {
         index,
         id: id.to_owned(),
     })
+}
+
+/// Whether a mapping has this target already, with settings that work for it. To choose it
+/// again is then no change, and [`Edit::Target`] would lose the settings.
+pub fn drives(graph: &Graph, params: &Params, key: &Key, target: &Target) -> bool {
+    let Ok(index) = locate(graph, key) else {
+        return false;
+    };
+    let fits = |binding: Binding| {
+        let option = target_option(graph, params, target);
+        binding.target == *target
+            && option.is_ok_and(|to| to.continuous == binding.transform.is_continuous())
+    };
+    let stored = graph.metadata(FIELD).unwrap_or(&Value::Null);
+    Binding::read(&records(graph)[index]).is_some_and(fits)
+        && !validate(stored, &policy_graph(graph))
+            .iter()
+            .any(|issue| issue.index == Some(index))
 }
 
 /// Target of the mapping with this id.
@@ -1960,12 +2020,19 @@ impl Monitor {
 }
 
 impl Pickup {
-    fn hint(&self, plain: Option<&str>) -> String {
-        let target = match plain.map(str::trim).filter(|plain| !plain.is_empty()) {
+    /// `plain` is the plug-in's text for the value that the parameter has.
+    fn hint(&self, settings: Continuous, plain: Option<&str>) -> String {
+        // The control cannot leave its range. The engine lets it take over at the
+        // end that is nearest to a value outside.
+        let goal = self.target.max(settings.min).min(settings.max);
+        let plain = plain.map(str::trim).filter(|plain| !plain.is_empty());
+        let target = match plain.filter(|_| goal == self.target) {
             Some(plain) => plain.to_owned(),
-            None => format!("{:.0}%", (self.target.clamp(0.0, 1.0) * 100.0).round()),
+            None => format!("{:.0}%", (goal.clamp(0.0, 1.0) * 100.0).round()),
         };
-        let direction = if self.controller > self.target {
+        // `controller` is what the control would set. An inverted one has to be
+        // turned the other way for that.
+        let direction = if (self.controller > goal) != settings.invert {
             "down"
         } else {
             "up"
@@ -2137,14 +2204,17 @@ pub fn rows(
             };
         };
 
-        if let Some(code) = monitor.issues.get(&binding.id) {
-            push_problem(&mut problems, Problem::new(code, ""));
-        }
         let node_id = binding.target.node_id();
         // Until its parameters arrive, a plug-in's mappings are not judged.
         let is_loaded = graph.node(node_id).is_some() && params.contains_key(node_id);
         if is_loaded && !options.contains(&binding.target) {
-            push_problem(&mut problems, Problem::new(codes::PARAM_NOT_ELIGIBLE, ""));
+            let text = why_not(graph, params, &binding.target);
+            let code = codes::PARAM_NOT_ELIGIBLE.into();
+            push_problem(&mut problems, Problem { code, text });
+        }
+        // The engine gives no more than the code.
+        if let Some(code) = monitor.issues.get(&binding.id) {
+            push_problem(&mut problems, Problem::new(code, ""));
         }
         let device = monitor.devices.get(&binding.device_identifier);
         if let Some(problem) = device.and_then(SourceState::problem) {
@@ -2167,10 +2237,14 @@ pub fn rows(
                 .and_then(|params| params.iter().find(|param| param.id == *id)),
             Target::Action { .. } => None,
         };
-        let uses_pickup = binding.enabled
-            && matches!(binding.transform, Transform::Continuous(settings)
-                if settings.pickup && settings.mode == Mode::Absolute);
-        let pickup = monitor.pickups.get(&binding.id).filter(|_| uses_pickup);
+        let settings = match binding.transform {
+            Transform::Continuous(settings) => Some(settings),
+            Transform::Discrete(_) => None,
+        };
+        let waits = settings.filter(|settings| {
+            binding.enabled && settings.pickup && settings.mode == Mode::Absolute
+        });
+        let pickup = waits.zip(monitor.pickups.get(&binding.id));
         let plain = |text: &Option<String>| {
             let text = text.as_deref().map(str::trim).unwrap_or_default();
             (!text.is_empty()).then(|| text.to_owned())
@@ -2184,8 +2258,10 @@ pub fn rows(
             status,
             problems,
             also_routed: is_routed(graph, &binding.device_identifier, node_id),
-            pickup_hint: pickup
-                .map(|pickup| pickup.hint(param.map(|param| param.current_value_plain.as_str()))),
+            pickup_hint: pickup.map(|(settings, pickup)| {
+                let plain = param.map(|param| param.current_value_plain.as_str());
+                pickup.hint(settings, plain)
+            }),
             plain_range: param.and_then(|param| {
                 let (min, max) = (plain(&param.plain_minimum)?, plain(&param.plain_maximum)?);
                 Some(format!("{min} to {max}"))
@@ -2390,6 +2466,8 @@ mod tests {
             step_count,
             flags: 1,
             widget_type: "Knob".into(),
+            // As the engine marks up to 30 of them, unless the name speaks against it.
+            is_curated: true,
             ..Param::default()
         }
     }
@@ -2920,17 +2998,19 @@ mod tests {
 
     #[test]
     fn targets_follow_the_parameter_pages() {
+        // The engine curates up to 30 parameters. The common ones of them come first.
         let mut catalog: Vec<Param> = (10..45)
             .map(|id| param(id, &format!("Other {id}"), 0))
             .collect();
         catalog.push(param(1, "Output Gain", 0));
         catalog.push(param(2, "MIDI CC 7", 0));
-        let mut fixed = param(3, "Curated", 0);
-        fixed.is_curated = true;
-        catalog.push(fixed);
+        catalog.push(param(3, "Drive", 0));
         let mut read_only = param(4, "Mix", 0);
         read_only.flags |= 1 << 1;
         catalog.push(read_only);
+        for param in &mut catalog {
+            param.is_curated = param.id != 2 && param.id < 37;
+        }
         let params = Params::from([("amp".to_string(), catalog)]);
         let mappable = |graph: &Graph| -> Vec<u32> {
             let options = targets(graph, &params).into_iter();
@@ -2951,8 +3031,88 @@ mod tests {
         let node = graph.node_mut("amp").unwrap();
         node.set_metadata("paramPages", Some(pages));
         let customized = mappable(&graph);
+        // The engine has not curated 44, but the page names it.
         assert!(customized.contains(&44) && !customized.contains(&3));
         assert_eq!(customized.len(), 19);
+    }
+
+    #[test]
+    fn a_control_that_the_engine_refuses_is_not_offered() {
+        let mut catalog = vec![param(1, "Gain", 0), param(2, "Bypass Fade", 0)];
+        catalog[1].is_curated = false;
+        let params = Params::from([("amp".to_string(), catalog)]);
+        let fade = Target::param("amp", 2);
+        let offered = |graph: &Graph| targets(graph, &params).iter().any(|o| o.target == fade);
+
+        // The automatic page of the card shows both.
+        let mut graph = graph_with(json!([record("a", 7, None, fade.clone())]));
+        let shown = assigned_params(graph.node("amp").unwrap(), &params["amp"]);
+        assert_eq!(shown, HashSet::from([1, 2]));
+        assert!(!offered(&graph));
+        let mut learn = Learn::default();
+        let reason = learn.start(fade.clone(), &graph, &params).unwrap_err();
+        assert!(reason.contains("“Bypass Fade”") && reason.contains("another slot"));
+        // One that is mapped already says why it does not work, and only once.
+        let mut monitor = Monitor::default();
+        let refused = json!({ "bindings": [
+            { "id": "a", "active": false, "error_code": codes::PARAM_NOT_ELIGIBLE },
+        ]});
+        let _ = monitor.event(EVENT_CONTROL_STATE, &refused.to_string(), Instant::now());
+        let row = rows(&graph, &params, &[input("dev-1", "Keys")], &monitor).swap_remove(0);
+        assert_eq!(row.status, Status::Problem);
+        let problems: Vec<_> = row.problems.iter().map(|p| p.text.clone()).collect();
+        assert_eq!(problems, [reason]);
+
+        // The engine knows the pages that are saved. Moving a control does that.
+        for (field, saved) in [
+            ("paramPages", json!([[2, 1, -1, -1, -1, -1]])),
+            ("paramGrid", json!([2, 1])),
+        ] {
+            let node = graph.node_mut("amp").unwrap();
+            node.set_metadata("paramPages", None);
+            node.set_metadata(field, Some(saved));
+            assert!(offered(&graph), "{field}");
+            assert!(Learn::default()
+                .start(fade.clone(), &graph, &params)
+                .is_ok());
+        }
+        // It does not read the old field beside the new one, and then only this page
+        // is one that the user has made.
+        let node = graph.node_mut("amp").unwrap();
+        node.set_metadata("paramPages", Some(json!([])));
+        assert!(named_params(graph.node("amp").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn the_pickup_hint_names_a_place_and_a_way_that_the_control_has() {
+        let hint = |settings: Value, controller: f64, target: f64| {
+            let mut record = record("a", 7, None, Target::param("amp", 1));
+            for (key, value) in settings.as_object().unwrap() {
+                record["transform"][key] = value.clone();
+            }
+            let graph = graph_with(json!([record]));
+            let mut params = params();
+            params.get_mut("amp").unwrap()[0].current_value_plain = "-6 dB".into();
+            let mut monitor = Monitor::default();
+            let waits = json!({ "binding_id": "a", "matched_count": 1, "pickup_wait_count": 1,
+                "controller_norm": controller, "target_norm": target });
+            assert!(monitor.event(EVENT_CONTROL_ACTIVITY, &waits.to_string(), Instant::now()));
+            let row = rows(&graph, &params, &[], &monitor).swap_remove(0);
+            row.pickup_in_short().unwrap()
+        };
+        assert_eq!(hint(json!({}), 0.9, 0.2), "turn down to -6 dB");
+        assert_eq!(hint(json!({}), 0.1, 0.2), "turn up to -6 dB");
+        // The engine reports what the control would set. Its own way is the other one.
+        let inverted = json!({ "invert": true });
+        assert_eq!(hint(inverted.clone(), 0.9, 0.2), "turn up to -6 dB");
+        assert_eq!(hint(inverted, 0.1, 0.2), "turn down to -6 dB");
+        // It cannot get to a value outside its range, only to the end of that.
+        let range = json!({ "min": 0.25, "max": 0.5 });
+        assert_eq!(hint(range.clone(), 0.3, 0.8), "turn up to 50%");
+        assert_eq!(hint(range.clone(), 0.4, 0.1), "turn down to 25%");
+        assert_eq!(hint(range, 0.3, 0.4), "turn up to -6 dB");
+        let both = json!({ "min": 0.25, "max": 0.5, "invert": true });
+        assert_eq!(hint(both, 0.3, 0.8), "turn down to 50%");
     }
 
     #[test]

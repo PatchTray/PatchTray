@@ -181,6 +181,7 @@ fn a_question_starts_on_cancel_and_enter_changes_nothing() {
         Dialog::Delete,
         Dialog::Overwrite,
         Dialog::PartialSave,
+        Dialog::PartialEdit,
         Dialog::OpenOffline,
         Dialog::Discard,
         Dialog::Quit,

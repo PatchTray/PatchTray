@@ -8,6 +8,17 @@ use crate::{
 use std::collections::HashMap;
 pub const PAGE: usize = 10;
 
+/// An edit that removes or copies effects, so that it needs their current settings first,
+/// and what it was asked for.
+pub(crate) struct Uncaptured {
+    /// Why there are none, once that is known.
+    pub(crate) reason: String,
+    then: Box<dyn FnOnce(&mut State) + Send>,
+    revision: u64,
+    selected: Vec<String>,
+    cable: Option<(String, String)>,
+}
+
 impl State {
     /// Snapshot the current instance before it can be removed or copied.
     /// A late snapshot must never drive an action on a different selection.
@@ -31,43 +42,79 @@ impl State {
             self.fail(e);
             return;
         }
-        let (Some(host), Some(handle)) = (&self.host, self.reply()) else {
+        let edit = Uncaptured {
+            reason: String::new(),
+            then: Box::new(then),
+            revision: self.editor.revision,
+            selected: self.editor.selected.clone(),
+            cable: self.editor.cable.clone(),
+        };
+        let plugin_rev = self.editor.plugin_revision;
+        let engine = self.host.as_ref().map(|host| host.state.clone());
+        let Some((state, handle)) = engine.zip(self.reply()) else {
+            let error = "The audio engine is unavailable.".into();
+            self.captured(edit, plugin_rev, Err(error));
             return;
         };
-        let state = host.state.clone();
-        let mut g = self.editor.graph.clone();
-        let rev = self.editor.revision;
-        let plugin_rev = self.editor.plugin_revision;
+        let mut live = self.editor.graph.clone();
         let generation = self.session.generation;
-        let selection = self.editor.selected.clone();
-        let cable = self.editor.cable.clone();
         self.session.capturing = true;
         runtime::pool().spawn_blocking(move || {
-            let result = engine::capture(&state, &mut g);
+            let result = engine::capture(&state, &mut live).map(|()| live);
             handle.update(move |s, _| {
-                s.session.capturing = false;
-                if s.session.generation != generation || s.closing {
-                    return;
+                let same = s.session.generation == generation;
+                // The engine reports a failure in words of its own, which are not to come
+                // up beside the question about it.
+                if s.finish_reading() && same {
+                    s.captured(edit, plugin_rev, result);
                 }
-                if s.editor.revision != rev
-                    || selection != s.editor.selected
-                    || cable != s.editor.cable
-                {
-                    s.notice("The selection changed. Try the edit again.");
-                    return;
-                }
-                if let Err(e) = result {
-                    s.fail(format!(
-                        "The plug-in settings could not be captured. {} The patch has not changed.",
-                        graph::error_message(&e)
-                    ));
-                    return;
-                }
-                // Keep runtime changes (mute or bypass) received in the meantime.
-                s.keep_settings(&g, plugin_rev);
-                then(s);
             });
         });
+    }
+    /// The plug-ins have returned the settings they had at `revision`, or not all did.
+    fn captured(&mut self, edit: Uncaptured, revision: u64, live: Result<Graph, String>) {
+        if !self.still_asked(&edit) {
+            return;
+        }
+        match live {
+            Ok(live) => {
+                // Keep runtime changes (mute or bypass) received in the meantime.
+                self.keep_settings(&live, revision);
+                (edit.then)(self);
+            }
+            Err(e) => self.offer_partial_edit(edit, graph::error_message(&e)),
+        }
+    }
+    /// Whether the patch and what is selected in it are what `edit` was meant for.
+    fn still_asked(&mut self, edit: &Uncaptured) -> bool {
+        let editor = &self.editor;
+        let same = editor.revision == edit.revision
+            && editor.selected == edit.selected
+            && editor.cable == edit.cable;
+        if !same {
+            self.notice("The selection changed. Try the edit again.");
+        }
+        same
+    }
+    /// Asks before an edit goes on without the current settings of the plug-ins. An
+    /// effect that never returns them would otherwise keep all the others from being
+    /// removed or copied as well.
+    fn offer_partial_edit(&mut self, edit: Uncaptured, reason: String) {
+        if !self.nothing_over() {
+            // Somebody is busy with something else by now.
+            self.fail(format!("{reason} The patch has not changed."));
+            return;
+        }
+        self.open(Dialog::PartialEdit);
+        self.uncaptured = Some(Uncaptured { reason, ..edit });
+    }
+    /// The answer to that: what is removed or copied has the settings on the board.
+    pub fn edit_without_capture(&mut self) {
+        let edit = self.uncaptured.take();
+        self.dismiss();
+        if let Some(edit) = edit.filter(|edit| self.still_asked(edit)) {
+            (edit.then)(self);
+        }
     }
     /// Validation and history have a single commit point even for paste and wire insertion.
     fn change<T>(&mut self, edit: impl FnOnce(&mut Graph) -> Result<T, String>) -> Option<T> {
@@ -610,25 +657,40 @@ impl State {
         self.dismiss();
     }
     pub fn runtime_toggle(&mut self, id: &str, bypass: bool) {
+        let action = if bypass { Action::Bypass } else { Action::Mute };
+        self.toggle_effects(&[id.to_owned()], action);
+    }
+    /// Switches these effects in one step, and all of them alike: while one is not
+    /// bypassed or muted yet, that is what happens to all.
+    fn toggle_effects(&mut self, ids: &[String], action: Action) {
         let mut graph = self.editor.graph.clone();
-        let Some(n) = graph.node_mut(id).filter(|n| n.kind == Kind::Plugin) else {
+        let effects = graph.nodes.iter_mut();
+        let effects = effects.filter(|n| n.kind == Kind::Plugin && ids.contains(&n.id));
+        let mut effects: Vec<_> = effects.collect();
+        if effects.is_empty() {
             self.fail("Select a plug-in first.");
             return;
-        };
-        let action = if bypass { Action::Bypass } else { Action::Mute };
-        let value = !*switch(n, action);
-        *switch(n, action) = value;
-        // With a change of the route on its way, the switch comes with that.
-        let at_once = self.running() && !self.session.pending && !self.session.changed;
-        if at_once {
-            let result = self.send_switch(id, action, value);
-            if self.report(result).is_none() {
-                return;
+        }
+        let value = !effects.iter_mut().all(|n| *switch(n, action));
+        let (mut switched, mut sent) = (false, vec![]);
+        for node in effects {
+            if *switch(node, action) == value {
+                continue;
             }
-            if let Some(node) = self.session.committed.as_mut().and_then(|g| g.node_mut(id)) {
-                node.bypassed = n.bypassed;
-                node.muted = n.muted;
+            // With a change of the route on its way, the switch comes with that. One that
+            // was refused, or that waits, does not keep it from an effect that plays on.
+            if self.running() && !self.session.pending && self.plays_on(node) {
+                let result = self.switch_live(&node.id, action, value);
+                if self.report(result).is_none() {
+                    break;
+                }
+                sent.push(node.id.clone());
             }
+            *switch(node, action) = value;
+            switched = true;
+        }
+        if !switched {
+            return;
         }
         // The switch cuts no cable, so the one in the inspector stays there.
         let cable = self.editor.cable.clone();
@@ -637,9 +699,51 @@ impl State {
         if self.session.pending || self.session.status == Status::Lost {
             self.session.changed = true;
         }
-        if bypass && at_once {
+        for id in sent.iter().filter(|_| action == Action::Bypass) {
             self.guide_switched(id);
         }
+    }
+    /// Whether the live route has this effect of the board. While it is missing an
+    /// edit, that can be the one that brought the effect.
+    fn plays_on(&self, node: &graph::Node) -> bool {
+        let live = self.session.committed.as_ref();
+        let live = live.and_then(|graph| graph.node(&node.id));
+        !self.session.changed || live.is_some_and(|live| live.path == node.path)
+    }
+    /// The route goes on as it was before an apply that failed. A switch that was to come
+    /// with it needs no apply, and the board shows it already.
+    pub(super) fn send_held_switches(&mut self) {
+        let Some(live) = self.session.committed.as_ref().filter(|_| self.running()) else {
+            return;
+        };
+        let mut held = vec![];
+        for old in live.nodes.iter().filter(|n| n.kind == Kind::Plugin) {
+            let board = self.editor.graph.node(&old.id);
+            let Some(now) = board.filter(|now| now.path == old.path) else {
+                continue;
+            };
+            for (action, was, is) in [
+                (Action::Bypass, old.bypassed, now.bypassed),
+                (Action::Mute, old.muted, now.muted),
+            ] {
+                if was != is {
+                    held.push((old.id.clone(), action, is));
+                }
+            }
+        }
+        for (id, action, value) in held {
+            // One that cannot be sent waits for the next apply, like the other edits.
+            let _ = self.switch_live(&id, action, value);
+        }
+    }
+    /// Switches an effect of the live route, and in what is known of that.
+    fn switch_live(&mut self, id: &str, action: Action, value: bool) -> Result<(), String> {
+        self.send_switch(id, action, value)?;
+        let live = self.session.committed.as_mut();
+        if let Some(node) = live.and_then(|graph| graph.node_mut(id)) {
+            *switch(node, action) = value;
+        }
+        Ok(())
     }
     /// Switches the running engine without applying the route again.
     fn send_switch(&mut self, id: &str, action: Action, value: bool) -> Result<(), String> {
@@ -1063,7 +1167,8 @@ impl State {
                 self.inspector = false;
                 self.panel(Panel::Presets);
             }
-            New | ClearGraph => self.request_document(None),
+            New => self.request_document(None),
+            ClearGraph => self.clear_patch(),
             Undo | Redo => self.history(command == Redo),
             Copy => self.capture_then(|s| {
                 s.copy();
@@ -1117,8 +1222,13 @@ impl State {
                 }
             }
             Bypass | Mute => {
-                if let Some(id) = id {
-                    self.runtime_toggle(&id, command == Bypass);
+                if id.is_some() {
+                    let action = match command {
+                        Bypass => Action::Bypass,
+                        _ => Action::Mute,
+                    };
+                    let selected = self.editor.selected.clone();
+                    self.toggle_effects(&selected, action);
                 }
             }
             Editor => {
@@ -1162,6 +1272,8 @@ impl State {
                     | Command::Copy
                     | Command::Cut
                     | Command::Duplicate
+                    | Command::Bypass
+                    | Command::Mute
                     | Command::Inspector
                     | Command::NudgeLeft
                     | Command::NudgeRight
@@ -1316,6 +1428,81 @@ mod tests {
     fn mute(id: &str, value: bool, origin: &str, after: u64, during: bool) -> Value {
         json!({"node_id":id,"action":"mute","value":value,"origin":origin,
             "after_request":after,"during_apply":during})
+    }
+    #[test]
+    fn an_effect_that_returns_no_settings_does_not_keep_the_others_on_the_board() {
+        use Command::*;
+        let effects = |s: &State| {
+            let nodes = s.editor.graph.nodes.iter();
+            nodes.filter(|n| n.kind == Kind::Plugin).count()
+        };
+        // Without an engine, none of them can be read. This is how many effects there are
+        // then, and whether one is on the clipboard.
+        for (command, left, copied) in [
+            (Delete, 0, false),
+            (Cut, 0, true),
+            (Copy, 1, true),
+            (Duplicate, 2, false),
+            (Undo, 0, false),
+        ] {
+            let (mut s, id) = live();
+            let graph = s.editor.graph.clone();
+            let mut dry = graph.clone();
+            assert!(dry.remove(&id));
+            s.editor.load(dry);
+            s.editor.commit(graph.clone(), true);
+            s.editor.select(&id, false);
+            let done = |s: &State| (effects(s), s.clipboard.is_some());
+
+            s.command(command);
+            assert_eq!(s.dialog, Dialog::PartialEdit, "{command:?}");
+            let edit = s.uncaptured.as_ref().unwrap();
+            assert!(edit.reason.contains("unavailable"), "{command:?}");
+            assert!(s.editor.graph == graph && s.clipboard.is_none());
+            // No is an answer as well, and a late one is not for this edit.
+            s.cancel_dialog();
+            assert!(s.uncaptured.is_none(), "{command:?}");
+            s.edit_without_capture();
+            assert_eq!(done(&s), (1, false), "{command:?}");
+
+            s.command(command);
+            s.edit_without_capture();
+            assert_eq!(s.dialog, Dialog::None, "{command:?}");
+            assert!(!s.error, "{command:?}: {}", s.message);
+            assert_eq!(done(&s), (left, copied), "{command:?}");
+        }
+    }
+    #[test]
+    fn an_edit_without_settings_is_only_for_what_it_was_asked_for() {
+        let (mut s, id) = live();
+        let graph = s.editor.graph.clone();
+        s.editor.select(&id, false);
+        // Something else was selected by the time of the answer.
+        s.remove();
+        assert_eq!(s.dialog, Dialog::PartialEdit);
+        s.editor.clear_selection();
+        s.edit_without_capture();
+        assert_eq!(s.dialog, Dialog::None);
+        assert!(s.message.contains("selection changed"), "{}", s.message);
+        assert_eq!(s.editor.graph, graph);
+
+        // Another patch takes the question with it.
+        s.editor.select(&id, false);
+        s.remove();
+        s.install_document(graph.clone(), None);
+        assert_eq!(s.dialog, Dialog::None);
+        assert!(s.uncaptured.is_none());
+
+        // It does not come up over what somebody has opened in the meantime.
+        let (mut s, id) = live();
+        s.editor.select(&id, false);
+        s.remove();
+        let edit = s.uncaptured.take().unwrap();
+        s.open(Dialog::Preferences);
+        s.captured(edit, 0, Err("They did not answer.".into()));
+        assert_eq!(s.dialog, Dialog::Preferences);
+        assert!(s.error && s.message.contains("has not changed"));
+        assert!(s.uncaptured.is_none() && s.editor.graph.node(&id).is_some());
     }
     /// The board as it is now, on its way to the engine.
     fn applying(s: &mut State) -> Graph {
@@ -1607,10 +1794,153 @@ mod tests {
         assert!(!controller(&mut s, "gone", "mute", true));
         assert!(!s.session.changed);
     }
+    /// Puts the board back in the state it has when an edit was refused, or waits. The
+    /// edit has brought another effect, which the live route does not have.
+    fn unapplied(s: &mut State, deferred: bool) -> String {
+        let mut graph = s.editor.graph.clone();
+        let other = graph.insert_plugin("D:/verb.vst3", "Verb", None).unwrap();
+        s.editor.commit(graph, true);
+        s.session.changed = true;
+        s.session.deferred_edit = deferred;
+        other
+    }
+    #[test]
+    fn an_edit_that_was_refused_does_not_keep_a_mute_from_what_plays_on() {
+        let sent = || SENT.with_borrow_mut(std::mem::take);
+        for deferred in [false, true] {
+            for (bypass, name) in [(false, "mute"), (true, "bypass")] {
+                let (mut s, id) = live();
+                let other = unapplied(&mut s, deferred);
+                sent();
+                for value in [true, false] {
+                    s.runtime_toggle(&id, bypass);
+                    assert_eq!(sent(), [json!([id, name, value])]);
+                    let live = s.session.committed.as_ref().unwrap();
+                    for graph in [&s.editor.graph, live] {
+                        let node = graph.node(&id).unwrap();
+                        assert_eq!(
+                            (node.bypassed, node.muted),
+                            (value && bypass, value && !bypass)
+                        );
+                    }
+                    // The edit itself is still to come.
+                    assert!(s.session.changed && s.session.deferred_edit == deferred);
+                    assert!(live.node(&other).is_none());
+                }
+                // What came with the edit is not live, so it waits with that.
+                s.runtime_toggle(&other, bypass);
+                assert!(sent().is_empty());
+                let node = s.editor.graph.node(&other).unwrap();
+                assert!(if bypass { node.bypassed } else { node.muted });
+            }
+        }
+
+        // An effect that has taken the place of another one is not that one.
+        let (mut s, id) = live();
+        unapplied(&mut s, false);
+        s.editor.graph.node_mut(&id).unwrap().path = "D:/new.vst3".into();
+        sent();
+        s.runtime_toggle(&id, false);
+        assert!(sent().is_empty() && muted(&s.editor.graph, &id));
+        assert!(!muted(s.session.committed.as_ref().unwrap(), &id));
+    }
+    #[test]
+    fn a_switch_that_waited_for_an_apply_is_sent_when_that_fails() {
+        let sent = || SENT.with_borrow_mut(std::mem::take);
+        let (mut s, id) = live();
+        let other = unapplied(&mut s, false);
+        applying(&mut s);
+        sent();
+        s.runtime_toggle(&id, false);
+        s.runtime_toggle(&other, false);
+        assert!(sent().is_empty() && s.session.changed);
+        // The previous route goes on, and with it the effect.
+        s.session.pending = false;
+        s.send_held_switches();
+        assert_eq!(sent(), [json!([id, "mute", true])]);
+        agree(&s, &id, true);
+        s.send_held_switches();
+        assert!(sent().is_empty(), "it has been sent already");
+
+        // With no route left there is nothing to switch.
+        s.runtime_toggle(&id, false);
+        sent();
+        s.session
+            .committed
+            .as_mut()
+            .unwrap()
+            .node_mut(&id)
+            .unwrap()
+            .muted = true;
+        s.session.running = false;
+        s.send_held_switches();
+        assert!(sent().is_empty());
+    }
+    #[test]
+    fn bypass_and_mute_switch_everything_that_is_selected() {
+        let sent = || SENT.with_borrow_mut(std::mem::take);
+        for (command, name) in [(Command::Bypass, "bypass"), (Command::Mute, "mute")] {
+            let is_on = |s: &State, id: &str| {
+                let node = s.editor.graph.node(id).unwrap();
+                assert!(!(node.bypassed && node.muted));
+                node.bypassed || node.muted
+            };
+            let (mut s, first) = live();
+            let mut graph = s.editor.graph.clone();
+            let second = graph.insert_plugin("D:/verb.vst3", "Verb", None).unwrap();
+            let third = graph.insert_plugin("D:/eq.vst3", "EQ", None).unwrap();
+            s.editor.load(graph.clone());
+            s.session.committed = Some(graph);
+            s.runtime_toggle(&second, command == Command::Bypass);
+            sent();
+
+            // One of the two is switched already. The input has no such switch.
+            s.editor.selected = vec![first.clone(), IN.into(), second.clone()];
+            s.command(command);
+            assert_eq!(sent(), [json!([first, name, true])]);
+            assert!(is_on(&s, &first) && is_on(&s, &second) && !is_on(&s, &third));
+            assert_eq!(s.editor.selected.len(), 3, "it stays selected");
+            // One step back is what the command did.
+            let on = s.editor.graph.clone();
+            s.history_captured(false);
+            assert!(!is_on(&s, &first) && is_on(&s, &second));
+            s.history_captured(true);
+            assert!(s.editor.graph.same_audio(&on));
+            s.session.pending = false;
+            s.session.changed = false;
+            s.session.committed = Some(on);
+
+            // Now all are, so the same command takes it back, for all.
+            sent();
+            s.editor.selected = vec![first.clone(), second.clone()];
+            s.command(command);
+            assert_eq!(sent().len(), 2);
+            assert!(!is_on(&s, &first) && !is_on(&s, &second));
+
+            // Without an effect among them it says so.
+            s.editor.selected = vec![IN.into(), OUT.into()];
+            s.command(command);
+            assert!(s.error && s.message.contains("Select a plug-in"));
+            assert!(sent().is_empty());
+        }
+    }
+    #[test]
+    fn a_key_on_one_of_the_selected_cards_means_all_of_them() {
+        for command in [Command::Bypass, Command::Mute] {
+            let (mut s, id) = live();
+            let all = vec![id.clone(), OUT.to_owned()];
+            s.editor.selected = all.clone();
+            assert!(s.target_for_key(command, &format!("node-{id}")));
+            assert_eq!(s.editor.selected, all);
+            // Elsewhere it is about the card that has the focus.
+            assert!(s.target_for_key(command, &format!("node-{IN}")));
+            assert_eq!(s.editor.selected, [IN]);
+        }
+    }
     #[test]
     fn the_live_graph_follows_a_controller_the_board_already_agrees_with() {
         let (mut s, id) = live();
-        s.session.changed = true; // the last apply failed
+        s.session.pending = true; // the switch comes with the next apply
         s.runtime_toggle(&id, false);
         let live = s.session.committed.as_ref().unwrap();
         assert!(!live.node(&id).unwrap().muted);

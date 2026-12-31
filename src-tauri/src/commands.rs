@@ -40,10 +40,10 @@ pub const AUTOSTART_ARG: &str = "--autostart";
 /// RM-initiated `ENDSESSION_CLOSEAPP`.
 pub const QUIT_ARG: &str = "--quit";
 
-use crate::controls::{self, session_catalog_id, MidiPanicTarget};
+use crate::controls::{self, ipc_validation_error, session_catalog_id, MidiPanicTarget};
 #[cfg(test)]
 use crate::controls::{
-    ipc_validation_error, messages,
+    messages,
     tests::{asio_descriptor, config_from, error_parts, split_descriptor, TEST_DRIVER},
 };
 
@@ -2242,6 +2242,7 @@ mod tests {
             device_capabilities: RwLock::new(None),
             voicemeeter_observation: RwLock::new(None),
             session_request: RwLock::new(None),
+            stream_stopped: std::sync::atomic::AtomicBool::new(false),
             next_command_id: std::sync::atomic::AtomicU64::new(1),
             latest_apply_intent: std::sync::atomic::AtomicU64::new(0),
             apply_intent_gate: Mutex::new(()),

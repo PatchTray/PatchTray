@@ -233,6 +233,56 @@ fn new_patch_preserves_the_free_slot_and_replacing_it_requires_consent() {
     assert!(!s.files.pending);
 }
 #[test]
+fn a_cleared_patch_has_no_cable_and_a_new_one_starts_with_one() {
+    use crate::shortcuts::Command;
+    let blank = |s: &State| {
+        let kinds: Vec<_> = s.editor.graph.nodes.iter().map(|n| n.kind).collect();
+        assert_eq!(kinds, [Kind::Input, Kind::Output]);
+        assert!(!s.editor.dirty && s.files.current.is_none());
+        s.editor.graph.connections.len()
+    };
+    let mut s = configured();
+    s.command(Command::ClearGraph);
+    assert_eq!(blank(&s), 0);
+    assert!(!s.error && s.message.contains("No input is connected"));
+    s.command(Command::New);
+    assert_eq!(blank(&s), 1);
+    assert!(!s.error && s.message.contains("edit the cable"));
+
+    // Also when the question about unsaved changes comes in between. The answer is
+    // about what was asked for last.
+    let edited = || {
+        let mut s = selected();
+        let mut graph = s.editor.graph.clone();
+        graph.insert_plugin("C:/Fx/EQ.vst3", "EQ", None).unwrap();
+        s.editor.commit(graph, true);
+        s
+    };
+    for (first, last, cables) in [
+        (Command::New, Command::ClearGraph, 0),
+        (Command::ClearGraph, Command::New, 1),
+    ] {
+        let mut s = edited();
+        s.command(first);
+        assert_eq!(s.dialog, Dialog::Discard);
+        s.cancel_dialog();
+        s.command(last);
+        assert_eq!(s.dialog, Dialog::Discard);
+        assert_eq!(s.editor.graph.nodes.len(), 3);
+        s.replace_document(s.after_discard.clone());
+        assert_eq!(blank(&s), cables);
+    }
+
+    // One that comes too early changes nothing about the question that is open.
+    let mut s = edited();
+    s.command(Command::ClearGraph);
+    s.files.pending = true;
+    s.request_document(None);
+    s.files.pending = false;
+    s.replace_document(None);
+    assert_eq!(blank(&s), 0);
+}
+#[test]
 fn reported_latency_includes_effects_and_gain_is_bounded() {
     let mut s = configured();
     s.session.latency = Some(9.);
@@ -355,6 +405,30 @@ fn the_saved_start_is_bound_to_its_original_preset_device_and_graph() {
         s.picker.scanning = false;
         s.advance_start(Instant::now());
         assert!(!s.waiting_to_start() && !s.session.pending && !s.running() && !s.error);
+    }
+}
+
+/// Windows can end a session while a live patch has unsaved changes. The next launch then
+/// goes on with that patch.
+#[test]
+fn only_a_patch_that_was_put_back_starts_by_itself_with_unsaved_changes() {
+    for put_back in [true, false] {
+        let mut s = configured();
+        s.settings.preferences.native.resume_audio = true;
+        s.picker.scanning = true;
+        if put_back {
+            let patch = s.editor.graph.clone();
+            s.editor.load_unsaved(patch.clone(), patch);
+        }
+        s.queue_start(true);
+        s.editor.touch_plugin();
+        assert!(s.editor.dirty);
+        s.picker.scanning = false;
+        s.advance_start(Instant::now());
+        // It reached the native submit.
+        let submitted = s.message.contains("unavailable in this view");
+        assert_eq!(submitted, put_back, "{}", s.message);
+        assert!(!s.waiting_to_start() && s.dialog == Dialog::None);
     }
 }
 

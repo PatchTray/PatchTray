@@ -267,7 +267,7 @@ fn every_control_of_the_settings_can_be_reached() {
 
 // ---- Questions ----
 
-const ASKED: [(&str, fn(&mut State)); 10] = [
+const ASKED: [(&str, fn(&mut State)); 11] = [
     ("Save", |s| s.open(Dialog::Save)),
     ("Rename", |s| s.open(Dialog::Rename)),
     ("Delete", |s| s.open(Dialog::Delete)),
@@ -282,6 +282,7 @@ const ASKED: [(&str, fn(&mut State)); 10] = [
         s.account.confirming = true;
     }),
     ("Overwrite", |s| open_scene(s, "file-changed")),
+    ("PartialEdit", |s| s.open(Dialog::PartialEdit)),
 ];
 
 #[test]
@@ -293,6 +294,7 @@ fn a_question_is_as_wide_as_its_answers_and_as_high_as_its_text() {
         let wide = match name {
             "Quit" => 560. ..590.,
             "Discard" => 400. ..420.,
+            "PartialEdit" => 420. ..430.,
             "PartialSave" | "Overwrite" => 380. ..410.,
             _ => 380. ..381.,
         };
@@ -354,6 +356,7 @@ fn an_answer_that_loses_something_is_red() {
         (ASKED[6].1, "discard"),
         (ASKED[7].1, "exit"),
         (ASKED[8].1, "license-deactivate-now"),
+        (ASKED[10].1, "edit-partial"),
     ] {
         ask(&mut rt, open);
         let ink = element(&rt, key).unwrap().border_color.unwrap();

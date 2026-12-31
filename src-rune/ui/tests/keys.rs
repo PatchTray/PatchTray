@@ -1,6 +1,6 @@
 //! The rule about keys (`app\steady.rs`) in the whole window, with the keys that somebody
 //! presses: none acts on what they did not aim at, and none that they aimed is lost.
-use super::presses::{audio, place, real, rest, scene, show, stopped, tap};
+use super::presses::{audio, place, real, rest, scene, show, stopped, tap, Stage};
 use super::*;
 use crate::audio_config::DeviceBackend;
 use crate::devices::virtual_cable::fixture::catalog;
@@ -754,6 +754,125 @@ fn a_name_that_is_typed_at_once_is_saved_at_once() {
         key(&mut rt, Key::Enter);
         // There is no library to write to here, and it says so.
         assert!(!rt.state.message.is_empty(), "focus on nothing: {nothing}");
+    }
+}
+/// More plug-ins than there are on one page of the library.
+fn many(s: &mut State) {
+    scene("editor")(s);
+    s.files.scan_id += 1;
+    s.files.plugins = (0..60)
+        .map(|i| crate::library::Plugin {
+            name: format!("Processor {i:02}"),
+            path: format!("C:/VST3/{i}.vst3"),
+            vendor: Some("Studio".into()),
+        })
+        .collect();
+}
+/// Goes to a control and presses it, unless it is a field.
+#[track_caller]
+fn go_to(rt: &mut Runtime<State>, to: &'static str, by: Go) {
+    match by {
+        Go::Pointer => {
+            rt.update(|_, tx| tx.scroll_into_view(to));
+            rest(rt);
+            let at = place(rt, to);
+            tap(rt, at);
+        }
+        Go::Tab => walk(rt, to),
+        Go::Back => {
+            for _ in 0..40 {
+                if focused(rt) != to {
+                    back(rt);
+                }
+            }
+            assert_eq!(focused(rt), to);
+        }
+    }
+    if by != Go::Pointer && !to.starts_with("field-") {
+        key(rt, Key::Enter);
+    }
+    rest(rt);
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Go {
+    Pointer,
+    Tab,
+    /// With Shift and Tab. A list that is scrolled takes Tab at what is in sight, so it
+    /// does not always come round to the same control.
+    Back,
+}
+/// To go somewhere, and back from there.
+const WAYS: [[Go; 2]; 2] = [[Go::Tab, Go::Back], [Go::Pointer; 2]];
+/// Focus that comes to a search or leaves it does not turn the page of its list. A new
+/// text does, because that is another list.
+#[test]
+fn a_list_stays_on_its_page_until_its_search_changes() {
+    type Page = fn(&State) -> usize;
+    let lists: [(Stage, &str, &str, Page); 4] = [
+        (many, "next-fx", "field-plugins", |s| s.files.page),
+        (
+            |s| crate::pages::fixture::open(s, 40),
+            "choices-forward",
+            "field-pages",
+            |s| s.pages.list,
+        ),
+        (
+            |s| {
+                crate::pages::fixture::open(s, 40);
+                s.dismiss();
+                s.inspector = true;
+                s.session.running = true;
+                s.session.status = crate::app::Status::Live;
+                s.refresh_visible_params();
+            },
+            "next-controls",
+            "field-params",
+            |s| s.param_page,
+        ),
+        (
+            scene("notices"),
+            "credits-next",
+            "field-credits",
+            |s| match &s.support.notices {
+                Some(Ok(book)) => book.page,
+                _ => panic!("no notices"),
+            },
+        ),
+    ];
+    for (stage, next, field, page) in lists {
+        for [there, again] in WAYS {
+            let case = format!("{field}, {there:?}");
+            let mut rt = real(stage, WIDE);
+            go_to(&mut rt, next, there);
+            assert_eq!(page(&rt.state), 1, "{case}");
+            go_to(&mut rt, field, again);
+            assert_eq!(focused(&rt), field, "{case}");
+            assert_eq!(page(&rt.state), 1, "{case}: focus came");
+            key(&mut rt, Key::Tab);
+            assert_ne!(focused(&rt), field, "{case}");
+            assert_eq!(page(&rt.state), 1, "{case}: focus left");
+            back(&mut rt);
+            assert_eq!(focused(&rt), field, "{case}");
+            key(&mut rt, Key::Text("o".into()));
+            rt.frame(0.016);
+            assert_eq!(page(&rt.state), 0, "{case}: a new text");
+        }
+    }
+}
+/// The button that clears the search goes away with the text.
+#[test]
+fn a_search_that_is_cleared_has_focus_and_shows_its_first_page() {
+    for [there, again] in WAYS {
+        let mut rt = real(many, WIDE);
+        go_to(&mut rt, "field-plugins", there);
+        key(&mut rt, Key::Text("p".into()));
+        go_to(&mut rt, "next-fx", there);
+        assert_eq!(rt.state.files.page, 1);
+        go_to(&mut rt, "clear-filter", again);
+        assert_eq!(rt.state.files.filter.text, "");
+        assert_eq!(rt.state.files.page, 0, "{there:?}");
+        assert_eq!(focused(&rt), "field-plugins", "{there:?}");
+        assert!(find(&rt, "clear-filter").is_none());
     }
 }
 /// What nobody has asked for has focus, and text goes on into a field all the same.

@@ -63,6 +63,7 @@ pub(crate) mod first_run;
 pub(crate) mod guide;
 mod routes;
 mod saved;
+mod session_end;
 mod startup;
 pub(crate) mod steady;
 pub(crate) mod support;
@@ -111,6 +112,8 @@ pub enum Dialog {
     Quit,
     Overwrite,
     PartialSave,
+    /// The same question as for a save, before an effect is removed or copied.
+    PartialEdit,
     OpenOffline,
     Pages,
     Updates,
@@ -302,8 +305,12 @@ pub struct Files {
     pub leaving: u64,
     /// The document and plug-in revision the user agreed to discard.
     pub discarded: Option<(u64, u64)>,
+    /// The blank patch that was asked for last is to have no cable. See `clear_patch`.
+    clearing: bool,
     /// Belongs to the save prompt that is open, or to the save chosen there.
     pub staged: Option<Staged>,
+    /// Where unsaved work goes when Windows ends the session, once the profile is open.
+    pub(crate) copy: Option<session_end::CopyFile>,
     /// Set only while a replacement goes on right after its plug-ins were asked
     /// for their settings, whether they answered or not.
     plugins_read: bool,
@@ -362,6 +369,8 @@ pub struct State {
     pub panel: Panel,
     pub dialog: Dialog,
     pub after_discard: Option<String>,
+    /// Set while `Dialog::PartialEdit` asks whether it goes on.
+    pub(crate) uncaptured: Option<edit::Uncaptured>,
     pub sidebar: bool,
     pub inspector: bool,
     pub(crate) first_press: Option<ui::FirstPress>,
@@ -402,6 +411,9 @@ pub struct State {
     pub first_catalog: bool,
     pub closing: bool,
     pub recording: Option<(crate::shortcuts::Command, usize)>,
+    /// Why the last keys that were pressed for it cannot be used. While they are
+    /// awaited, `message` can also be about something else.
+    pub refused_keys: String,
     pub clipboard: Option<Graph>,
     pub minimap: bool,
     /// Whether the sidebar shows the plug-ins below their head.
@@ -457,6 +469,7 @@ impl Default for State {
             panel: Panel::Library,
             dialog: Dialog::None,
             after_discard: None,
+            uncaptured: None,
             sidebar: true,
             inspector: false,
             first_press: None,
@@ -490,6 +503,7 @@ impl Default for State {
             first_catalog: true,
             closing: false,
             recording: None,
+            refused_keys: String::new(),
             clipboard: None,
             minimap: false,
             plugins: true,
@@ -678,6 +692,7 @@ impl State {
             self.files.retry = None;
             self.files.held_save = None;
         }
+        self.uncaptured = None;
         if self.dialog == Dialog::License {
             self.account.close();
             self.key = TextEdit::new("").secure();
@@ -895,6 +910,8 @@ pub fn run() {
         )
     };
     rune::orderly_exit();
+    // Has to outlive the loop, or Windows waits in vain for an open window at the end of a session.
+    let com = shell::Com::enter();
     let app = ui::menu::wire(App::new(spec));
     let handle = app.handle();
     let shell = shell::Shell::start(instance, app.handle(), true, State::shell_request);
@@ -927,6 +944,12 @@ pub fn run() {
         .on_close_request(|s, _| {
             s.close_window(false);
             rune::CloseResponse::Defer
+        })
+        // Before the cleanup, and the only one of the two when Windows ends the session.
+        .on_quit(|s, _| {
+            let shell = s.shell.as_ref();
+            let ends = rune::session_ending() || shell.is_some_and(ShellHandle::session_ending);
+            s.quitting(ends);
         })
         .on_quit_cleanup(Duration::from_secs(15), |s, cleanup, _| {
             rune::exit_deadline(Duration::from_secs(20));
@@ -968,4 +991,5 @@ pub fn run() {
     }
     app.run();
     drop(shell);
+    drop(com);
 }

@@ -179,12 +179,13 @@ fn the_folders_are_on_the_page_of_the_plug_ins() {
 /// of the title. What is left of them is whole.
 #[test]
 fn no_title_is_cut_beside_its_dashes() {
-    const ASKED: [&str; 8] = [
+    const ASKED: [&str; 9] = [
         "account-deactivate",
         "replace",
         "file-unreadable",
         "discard",
         "partial-save",
+        "partial-edit",
         "open-offline",
         "start",
         "devices",
@@ -262,6 +263,7 @@ fn the_least_window_shows_what_each_dialog_is_about() {
             ("open-offline", "This stops monitoring."),
             ("start", "Your input will play through this output."),
             ("partial-save", "changes will remain unsaved."),
+            ("partial-edit", "This uses the last known"),
             ("file-unreadable", "Replace overwrites the file"),
             ("account-pro", "PatchTray Pro"),
             ("account-managed-pro", "PatchTray Pro"),

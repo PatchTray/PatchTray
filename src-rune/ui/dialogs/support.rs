@@ -140,10 +140,14 @@ pub(super) fn notices(s: &State) -> El {
         &book.query,
         |s| {
             let book = s.support.notices.as_mut().unwrap().as_mut().unwrap();
-            book.page = 0;
             &mut book.query
         },
     )
+    .on_input_change(|s: &mut State, _| {
+        if let Some(Ok(book)) = &mut s.support.notices {
+            book.page = 0;
+        }
+    })
     .grow(1.)
     .min_w(0.)
     // The notices load after the dialog opens, and focus waited on "about".

@@ -135,8 +135,10 @@ function Test-Session {
     try {
         # Each test gets its own process and traces, so that none can pass with the signal or the
         # plug-in loads of another.
-        foreach ($test in 'native_signal_roundtrip', 'review_mute_then_remove', 'review_disk_discard_race',
-            'cancelled_swap_never_saves_old_settings') {
+        foreach ($test in 'native_signal_roundtrip', 'review_mute_then_remove',
+            'a_blank_patch_is_silent_until_it_is_connected', 'a_mute_is_heard_after_a_refused_edit',
+            'review_disk_discard_race', 'cancelled_swap_never_saves_old_settings',
+            'windows_closing_keeps_what_only_the_plugins_have') {
             $trace = Join-Path $WorkDir "session-trace-$test.log"
             $sinks = Join-Path $docs "sinks-$test.json"
             if (-not $DryRun) { Remove-Item -LiteralPath $trace, $sinks -ErrorAction Ignore }

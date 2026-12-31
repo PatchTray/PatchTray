@@ -198,6 +198,7 @@ pub const SCENES: &[Scene] = &[
     ("quit", questions::quit),
     ("discard", questions::discard),
     ("partial-save", questions::partial_save),
+    ("partial-edit", questions::partial_edit),
     ("open-offline", questions::open_offline),
     ("start", questions::start),
 ];

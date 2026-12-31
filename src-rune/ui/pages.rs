@@ -409,7 +409,7 @@ fn after_a_choice(s: &State, view: &View) -> Vec<El> {
         hints.push(told(
             "Not live yet",
             ORANGE,
-            "Update the live route so new controls follow the plug-in and MIDI.",
+            "Update the live route so that the plug-in and MIDI follow these pages.",
             None,
         ));
     }
@@ -818,17 +818,19 @@ fn picker(s: &State, view: &View) -> El {
                 )),
         );
     }
-    let first = found.first().map(|(id, _)| *id);
+    // Return takes the first one that is in the list below.
+    let first = found.get(page * LISTED).map(|(id, _)| *id);
     let body = body.child(head).child(
         field(SEARCH, "Find by name or section", &s.pages.search, |s| {
-            s.pages.list = 0;
             &mut s.pages.search
         })
         .w_full()
+        .on_input_change(|s: &mut State, _| s.pages.list = 0)
         .on_submit(move |s: &mut State, _| {
             if let (Some(id), false) = (first, s.pages.search.text.trim().is_empty()) {
                 s.assign_slot(s.pages.slot, id);
                 s.pages.search = TextEdit::new("");
+                s.pages.list = 0;
             }
         }),
     );
@@ -1580,6 +1582,23 @@ mod tests {
         assert!(!grid(&rt).contains(&Some(list[0])));
         stroke(&mut rt, Key::Enter, false);
         assert_eq!(grid(&rt)[0], Some(list[0]));
+
+        // On another page of the list it is the first one there.
+        rt.update(|s, tx| {
+            s.pages.search = TextEdit::new("control");
+            s.steady.tab_to(tx, SEARCH, true);
+        });
+        rt.frame(0.016);
+        press(&mut rt, "choices-forward");
+        let list = listed(&rt);
+        rt.update(|s, tx| s.steady.tab_to(tx, SEARCH, true));
+        rt.frame(0.016);
+        assert_eq!((rt.state.pages.list, listed(&rt)), (1, list.clone()));
+        let slot = rt.state.pages.slot;
+        stroke(&mut rt, Key::Enter, false);
+        assert_eq!(grid(&rt)[slot], Some(list[0]));
+        assert_eq!(rt.state.pages.list, 0);
+        assert!(rt.state.pages.search.text.is_empty());
     }
 
     #[test]
@@ -1692,9 +1711,9 @@ mod tests {
             rt.frame(0.6);
             assert!(rt.state.pages_await_route());
             let at = format!("{size:?} at {scale}%");
-            for (old, new) in before.iter().zip(&places(&rt)) {
-                assert_eq!(old, new, "{at}");
-            }
+            // Each is where it was, and none has come or gone.
+            assert!(before.len() > 20, "{at}: {}", before.len());
+            assert_eq!(places(&rt), before, "{at}");
             // The sign is there, below the list, and can be scrolled to.
             let names = crate::ui::heard::names(&rt);
             assert!(names.iter().any(|name| name == "Not live yet"), "{at}");
@@ -1823,8 +1842,10 @@ mod tests {
             (2, 6, "-12.50 dB"),
             (3, 9, "100.0 %"),
         ];
+        // And one of them has a name that no slot has room for.
+        const LONG: &str = "Width of the low band in the detector before the second stage";
         let valued: fn(&mut State) = |s| {
-            large(s);
+            fixture::named(s, 40, VALUES[2].1, LONG);
             for (_, id, value) in VALUES {
                 let event = serde_json::json!({ "schema_version": 2, "node_id": s.pages.node,
                     "plugin_generation": "5", "catalog_revision": 1, "param_id": id,
@@ -1838,13 +1859,18 @@ mod tests {
             let all = rt.elements();
             for (slot, id, value) in VALUES {
                 let key = slot_key(slot);
-                let mut texts = all.iter().filter(|e| e.path.contains(&key));
-                let shown = texts.find(|e| e.text.as_deref() == Some(value));
-                let shown = shown.unwrap_or_else(|| panic!("{at}: no {value}"));
+                let text = |words: &str| {
+                    let mut own = all.iter().filter(|e| e.path.contains(&key));
+                    let found = own.find(|e| e.text.as_deref() == Some(words));
+                    found.unwrap_or_else(|| panic!("{at}: no {words}"))
+                };
+                let shown = text(value);
                 assert!(!shown.text_cut, "{at}: {value} in {:?}", shown.rect);
                 // What takes focus has the tooltip, so the keyboard gets it too.
                 let help = find(&rt, &key).help.unwrap_or_default();
                 let name = name(&rt.state.params, &rt.state.pages.node, id);
+                assert_eq!(name == LONG, slot == 2, "{at}: {name}");
+                assert!(slot != 2 || text(LONG).text_cut, "{at}: {name} is not cut");
                 assert!(help.contains(&name) && help.contains(value), "{at}: {help}");
             }
         }
@@ -2159,10 +2185,11 @@ mod tests {
                     title.visible,
                     title.rect
                 );
-                if name.len() > 200 {
-                    // Too long for any window, so the pointer gets all of it.
-                    assert_eq!(title.help.as_deref(), Some(name), "{at}");
-                }
+                // The pointer gets all of one that is cut. The longer one is too long for
+                // any window.
+                let help = title.help.as_deref();
+                assert!(!title.text_cut || help == Some(name), "{at}: {help:?}");
+                assert!(name.len() < 200 || title.text_cut, "{at}");
                 assert!(whole(&find(&rt, "dismiss")), "{at}");
             }
         }

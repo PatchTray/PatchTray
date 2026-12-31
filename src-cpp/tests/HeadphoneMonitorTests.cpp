@@ -145,6 +145,7 @@ struct Stream {
     std::function<void(double, int)> store_format;
     Block in;   // set by the test
     Block out;  // result of the latest callback
+    std::chrono::steady_clock::time_point stopped;  // when it last was
 
     void set_input(float value) {
         in.assign(2, std::vector<float>(static_cast<std::size_t>(config.block),
@@ -245,6 +246,7 @@ public:
         {
             const std::lock_guard<std::mutex> lock(stream_->mutex);
             if (!std::exchange(stream_->playing, false)) return;
+            stream_->stopped = std::chrono::steady_clock::now();
         }
         stream_->callback->audioDeviceStopped();
     }
@@ -1867,6 +1869,9 @@ void test_18_stop_silences_at_once_and_then_closes() {
     // obsolete, so the main device stays open. The monitor must still end.
     rig.go_live();
     rig.enable(command);
+    const auto main = rig.type.streams.at("Speakers");
+    const auto opened = rig.type.created_count("Speakers");
+    main->stopped = {};
     rig.on_control_thread([&] {
         rig.impl.close_device();
         rig.submit();
@@ -1876,6 +1881,10 @@ void test_18_stop_silences_at_once_and_then_closes() {
     PT_REQUIRE(pump_until([&] { return rig.impl.headphone_monitor == nullptr; }));
     PT_REQUIRE(rig.state().status == "Stopped");
     rig.expect_closed();
+    PT_REQUIRE(rig.type.streams.at("Speakers") == main);
+    PT_REQUIRE(rig.type.created_count("Speakers") == opened);
+    PT_REQUIRE(main->open && main->playing);
+    PT_REQUIRE(main->stopped == std::chrono::steady_clock::time_point{});
     // An explicit retry works.
     rig.enable(command);
 }
@@ -2194,13 +2203,17 @@ void test_25_shutdown_while_both_devices_run() {
 
 void test_26_turning_it_off_fades_out_before_closing() {
     EngineRig rig;
-    rig.go_live();
-    for (const bool switch_main : {false, true}) {
+    int starved = 0;
+    for (int round = 0; round < 2;) {
+        const bool switch_main = round == 1;
+        rig.go_live();
         rig.enable();
         rig.run(12);
         const auto phones = rig.type.streams.at("Headphones");
         PT_REQUIRE(close_to(phones->out[0].back(), 0.5f));
         std::vector<float> heard{phones->out[0].back()};
+        int fading = 0;  // callbacks since the fade began
+        const auto began = std::chrono::steady_clock::now();
         {
             // The headphones keep running while the message thread closes them.
             RepeatingThreads audio;
@@ -2209,6 +2222,7 @@ void test_26_turning_it_off_fades_out_before_closing() {
                 if (!phones->pump()) return;
                 heard.insert(heard.end(), phones->out[0].begin(),
                              phones->out[0].end());
+                fading += !close_to(heard.back(), 0.5f);
             });
             if (switch_main) {
                 rig.apply(kHeadsetId);
@@ -2217,6 +2231,13 @@ void test_26_turning_it_off_fades_out_before_closing() {
             }
         }
         PT_REQUIRE(!phones->open);
+        // The fade and the silence after it take five callbacks, and closing waits
+        // 80 ms for them. A PC that is too busy for that says nothing about the fade.
+        if (fading < 5 && phones->stopped - began >= 80ms) {
+            PT_REQUIRE_DETAIL(++starved < 50, "this PC is too busy");
+            continue;
+        }
+        ++round;
         PT_REQUIRE(heard.size() > 1 && heard.back() == 0.0f);
         PT_REQUIRE_DETAIL(roughness(heard) < 0.0022f,
                           std::to_string(roughness(heard)));

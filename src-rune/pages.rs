@@ -496,10 +496,22 @@ impl State {
             if !view.ready {
                 return Err(NOT_LOADED.into());
             }
-            if total >= MAX_PAGES {
-                return Err(format!("A plug-in can have up to {MAX_PAGES} pages."));
+            let all = total + view.hidden;
+            if all >= MAX_PAGES {
+                let hidden = match view.hidden {
+                    0 => "",
+                    _ => " Some of them are hidden here. Show them to remove one.",
+                };
+                return Err(format!(
+                    "A plug-in can have up to {MAX_PAGES} pages.{hidden}"
+                ));
             }
-            saved.set(total, Some(Grid::default()));
+            // Saved pages that are hidden stay behind the new one.
+            if view.hidden > 0 {
+                saved.grids.insert(total, Some(Grid::default()));
+            } else {
+                saved.set(total, Some(Grid::default()));
+            }
             saved.count = Some(total + 1);
             saved.current = total;
             Ok(format!("Added page {}. Choose its controls.", total + 1))
@@ -519,7 +531,11 @@ impl State {
                     "This page fills itself from the plug-in and cannot be removed.".into(),
                 );
             }
-            saved.set(last, None);
+            // Those that are hidden behind it move up.
+            if last < saved.grids.len() {
+                saved.grids.remove(last);
+                saved.trim();
+            }
             saved.count = Some(last);
             saved.current = view.page.min(last - 1);
             Ok(format!("Removed page {}.", last + 1))
@@ -586,9 +602,9 @@ impl State {
             .collect()
     }
 
-    /// The live route was applied before a control was put on a page. Until it
-    /// is applied again the engine neither follows that control nor lets MIDI
-    /// move it, unless it curated the control itself.
+    /// The live route has other pages. Until it is applied again the engine neither
+    /// follows a control that was put on one nor lets MIDI move it, and MIDI still
+    /// moves one that was taken off. What the engine curated itself does not wait.
     pub fn pages_await_route(&self) -> bool {
         let (true, Some(node), Some(live)) =
             (self.running(), self.paged_node(), &self.session.committed)
@@ -599,10 +615,19 @@ impl State {
             .node(&node.id)
             .map(|n| Saved::read(n).named())
             .unwrap_or_default();
-        Saved::read(node).named().into_iter().any(|id| {
-            let param = self.params.param(&node.id, id);
-            !live.contains(&id) && param.is_some_and(|param| !param.curated)
-        })
+        let named = Saved::read(node).named();
+        let waits = |id: &&u32| {
+            let param = self.params.param(&node.id, **id);
+            param.is_some_and(|param| !param.curated)
+        };
+        if named.difference(&live).any(|id| waits(&id)) {
+            return true;
+        }
+        let mut gone = live.difference(&named).filter(waits).peekable();
+        gone.peek().is_some() && {
+            let mapped = self.mapped_params();
+            gone.any(|id| mapped.contains(id))
+        }
     }
 }
 
@@ -651,7 +676,8 @@ pub(crate) mod fixture {
             p["shortTitle"] = json!(short);
             p["currentValueNormalized"] = json!(value);
             p["currentValuePlain"] = json!(plain);
-            p["isCurated"] = json!(p["id"].as_u64().unwrap() < 6);
+            // The engine does this to up to 30 controls, unless the name speaks against it.
+            p["isCurated"] = json!(true);
         }
         load_catalog(s, node, data.to_string());
     }
@@ -679,6 +705,16 @@ pub(crate) mod fixture {
             p["currentValuePlain"] = json!(plain);
         }
         load_catalog(s, &id, data.to_string());
+    }
+    /// Opens the page editor on a plug-in with `count` controls, of which `id` has the
+    /// name `title`.
+    #[cfg(all(test, feature = "inspection"))]
+    pub(crate) fn named(s: &mut State, count: u32, id: u32, title: &str) {
+        open(s, 0);
+        let node = s.pages.node.clone();
+        let mut data: Value = serde_json::from_str(&catalog(&node, count)).unwrap();
+        data["params"][id as usize]["title"] = json!(title);
+        load_catalog(s, &node, data.to_string());
     }
     fn load_catalog(s: &mut State, node: &str, catalog_json: String) {
         s.params.graph_applied();
@@ -923,16 +959,44 @@ mod tests {
     }
 
     #[test]
+    fn a_new_page_leaves_the_hidden_ones_as_they_are() {
+        let pages = json!([null, null, [1, 2, -1, -1, -1, -1]]);
+        let (mut s, _) = state(4, json!({ "paramPages": pages }));
+        s.add_page();
+        let shown = view(&s);
+        assert_eq!((shown.grids.len(), shown.page, shown.hidden), (2, 1, 2));
+        assert_eq!(*shown.grid(), Grid::default());
+        assert_eq!(field(&s, "paramPages")[3], pages[2]);
+        s.remove_page();
+        assert_eq!(field(&s, "paramPages"), pages);
+        assert_eq!((view(&s).grids.len(), view(&s).hidden), (1, 2));
+        // Together there are no more than five.
+        s.add_page();
+        s.add_page();
+        let full = field(&s, "paramPages");
+        assert_eq!(full.as_array().unwrap().len(), MAX_PAGES);
+        s.error = false;
+        s.add_page();
+        assert!(s.error && s.message.contains("hidden"), "{}", s.message);
+        assert_eq!(field(&s, "paramPages"), full);
+    }
+
+    #[test]
     fn midi_targets_are_the_controls_on_the_pages() {
         let grid = json!([5, 5, 99, -1, -1, -1]);
-        for (count, fields) in [
-            (45, json!({})),
-            (4, json!({ "paramGrid": [0, 2] })),
-            (20, json!({ "paramPages": [null, grid], "pageCount": 5 })),
-            (4, json!({ "paramPages": [null, null, grid] })),
+        for (count, fields, saved) in [
+            (45, json!({}), None),
+            (4, json!({ "paramGrid": [0, 2] }), Some(2)),
+            (
+                20,
+                json!({ "paramPages": [null, grid], "pageCount": 5 }),
+                Some(5),
+            ),
+            (4, json!({ "paramPages": [null, null, grid] }), None),
             (
                 20,
                 json!({ "paramPages": [[], grid, null], "pageCount": 0 }),
+                Some(5),
             ),
         ] {
             let (mut s, id) = state(count, fields);
@@ -945,9 +1009,13 @@ mod tests {
                 })
                 .collect();
             let shown = view(&s).grids.into_iter().flatten().flatten();
+            // An automatic page also holds controls that the engine has not curated.
+            // It takes these only from a page that is saved.
+            let known = |id: &u32| id.is_multiple_of(3) || saved == Some(*id);
             let shown: HashSet<u32> = shown
-                .filter(|p| s.params.param(&id, *p).is_some())
+                .filter(|p| s.params.param(&id, *p).is_some() && known(p))
                 .collect();
+            assert!(!shown.is_empty() && saved.is_none_or(|id| shown.contains(&id)));
             assert_eq!(shown, targets);
         }
     }
@@ -962,6 +1030,26 @@ mod tests {
         assert!(!s.pages_await_route());
         s.assign_slot(0, 38);
         assert!(s.pages_await_route());
+        s.session.committed = Some(s.editor.graph.clone());
+        assert!(!s.pages_await_route());
+        // Nothing depends on one that was taken off, unless MIDI moves it.
+        s.clear_slot(0);
+        assert!(!s.pages_await_route());
+        for (param, waits) in [(3, false), (38, true)] {
+            let mut document = s.editor.graph.to_json();
+            document["midi_control_bindings"] = json!([{
+                "id": "1", "enabled": true,
+                "source": { "device_identifier": "a", "protocol": "midi1", "device_name": "Keys" },
+                "match": { "channel": 1, "message": { "kind": "cc", "number": 21 } },
+                "transform": { "mode": "absolute", "pickup": true, "invert": false,
+                    "min": 0.0, "max": 1.0, "sensitivity": 1.0 },
+                "target": { "type": "node_param", "node_id": s.pages.node, "param_id": param },
+            }]);
+            let graph = crate::graph::Graph::from_json(&document).unwrap();
+            s.editor.load(graph);
+            assert_eq!(s.mapped_params(), HashSet::from([param]));
+            assert_eq!(s.pages_await_route(), waits, "{param}");
+        }
         s.session.committed = Some(s.editor.graph.clone());
         assert!(!s.pages_await_route());
     }

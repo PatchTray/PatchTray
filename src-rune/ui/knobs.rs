@@ -27,8 +27,7 @@ const GAP: f32 = 16.;
 /// Pointer travel for the whole range, and with Shift held.
 const TRAVEL: f32 = 150.;
 const FINE_TRAVEL: f32 = 1500.;
-/// Travel that is still a click, as in Rune.
-const SLOP: f32 = 4.;
+
 /// Selectors with more positions than this are drawn as a knob with a tick for
 /// each, because the segments of a strip would be too narrow to tell apart.
 const MAX_SEGMENTS: u32 = 6;
@@ -503,14 +502,15 @@ fn turn(s: &mut State, d: &mut Drag, fine: bool, id: &str, param: u32) {
             d.data_rect = [value, value, 0., 0.];
         }
         Phase::Move => {
-            if moved == 0. && d.dy.abs() <= SLOP {
+            let slip = slip(d);
+            if moved == 0. && d.dy.abs() <= slip {
                 return;
             }
             let Some(p) = s.params.param(id, param) else {
                 return;
             };
             let last = if moved == 0. {
-                SLOP.copysign(d.dy)
+                slip.copysign(d.dy)
             } else {
                 last
             };

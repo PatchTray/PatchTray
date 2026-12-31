@@ -79,11 +79,19 @@ PatchTray once had a virtual microphone driver of its own. It was dropped before
 
 ### Protect a patch
 
+PatchTray cannot ask about unsaved changes when Windows shuts down, restarts or signs you out. It keeps them on this PC instead, with the plug-in settings as they are at that moment. After the next start the patch is back, still unsaved, and a message says so. Save it, or open another preset and choose to discard the changes.
+
 If another program changes the open preset on disk, PatchTray asks before replacing it. **Cancel** keeps both the file and the unsaved patch in the editor. Copy the file somewhere safe before choosing **Replace** if you need both versions.
 
 Before switching to another preset, PatchTray closes open plug-in windows. If one does not close, your patch stays open. Close the window and try again, or stop audio first. If you edit the patch while the next preset is loading, PatchTray can ask about unsaved changes again. Your earlier choice to discard does not cover the new edits.
 
 If PatchTray cannot read the current plug-in settings, **Save last known settings** can still preserve the layout, cables and MIDI assignments. This can happen when a driver stalls while stopping or an effect stops responding. Recent changes in the plug-in window may be missing. The patch stays open and marked unsaved so you can retry. Wait until the audio has stopped and the button at the top reads **Start audio** before starting another route.
+
+**Delete**, **Cut**, **Copy**, **Duplicate** and an **Undo** that takes an effect away need those settings as well. If PatchTray cannot read them, **Continue anyway** uses the last known ones. A copy, or an effect that **Undo** brings back later, may then lack recent changes. An effect with more than 8 MB of settings always leads to this question.
+
+Mute and bypass act on the running audio at once, also while another edit waits for a device or could not be applied.
+
+**Clear patch** leaves one input and one output with no cable between them. **New patch** puts a cable there, except while audio is running, because the unprocessed sound would go out at once.
 
 Removing a muted effect leaves its path disconnected, so the unprocessed sound does not reach the output through it. **Undo** brings the effect back, still muted. You can also connect a new cable. Removing a single effect that is not muted joins the cables on either side where their channels match.
 
@@ -91,7 +99,7 @@ Removing a muted effect leaves its path disconnected, so the unprocessed sound d
 
 Use **F6** and **Shift+F6** between panes, **Tab** between controls, and **Enter** or **Space** to activate a control. **Shift+F10** opens an item's menu. In **Routing**, which opens at the left edge, start a cable on a source and choose a destination. **Escape** cancels an unfinished cable. To interrupt a patch that is still opening while audio is live, choose **Cancel and stop audio**. A question takes no clicks for the length of a double-click after it appears, and the second click of a pair only acts on the control that took the first. Keys work at once. Only where the program has moved the keyboard focus by itself, or something new has come to stand where it was, **Enter** and **Space** wait as long as a click does.
 
-Use arrows to adjust the focused control. On gain readouts **Page Up** and **Page Down** change 3 dB, and **Home** takes the level down to −60 dB. The master output can go above unity, so raise it gradually. A level climbs by at most 3 dB in a tenth of a second, however fast you turn it up, and goes down at once. The interface size, stronger borders and graphics acceleration are on the **Preferences** tab of **Settings**, and the keyboard commands on the **Keyboard** tab. The graphics option takes effect after quitting and reopening. The host exposes controls through Windows UI Automation. Vendor VST3 editor accessibility depends on the vendor. The inspector and parameter pages are alternatives. Select a card for the inspector, or press **Ctrl+I** where a selection does not open it. Choose `cfg` on the card to edit its pages.
+Use arrows to adjust the focused control. On gain readouts **Page Up** and **Page Down** change 3 dB, and **Home** takes the level down to −60 dB. The master output can go above unity, so raise it gradually. A level climbs by at most 3 dB in a tenth of a second, however fast you turn it up, and goes down at once. The interface size, stronger borders and graphics acceleration are on the **Preferences** tab of **Settings**, and the keyboard commands on the **Keyboard** tab. The graphics option takes effect after quitting and reopening. The host exposes controls through Windows UI Automation. Vendor VST3 editor accessibility depends on the vendor. The inspector and parameter pages are alternatives. Select a card for the inspector, or press **Ctrl+I** where a selection does not open it. Choose `cfg` on the card to edit its pages. With several cards selected, **Ctrl+B** bypasses all of their effects in one step and **Ctrl+Shift+M** mutes them. Once all of them are switched, the same keys switch them back.
 
 ## What the quick guide said
 
@@ -133,13 +141,13 @@ Both distributions use the current user's PatchTray data. The ZIP keeps its conf
 | `%APPDATA%\io.patchtray.desktop\settings.json` | The same for 0.5.x and the first Rune previews. This version reads it once and never writes it |
 | `%APPDATA%\io.patchtray.desktop\settings.pre-rune.json` | Copy of the 0.5.x settings, made when this version took them over |
 | `%APPDATA%\io.patchtray.desktop\presets\` | Preset JSON, plug-in state and per-preset MIDI assignments |
-| `%LOCALAPPDATA%\io.patchtray.desktop\` | Local license, quarantine, crash files, window placement and session marker |
+| `%LOCALAPPDATA%\io.patchtray.desktop\` | Local license, quarantine, crash files, window placement, session marker and the unsaved changes that a Windows shutdown interrupted |
 
 Before upgrading, make a private copy of the roaming folder. Never share the license file. Older presets are read in memory. Explicitly saving writes the current preset format. The settings backup does **not** back up the presets.
 
 The first launch imports the settings of 0.5.x or of an earlier Rune preview into `settings.rune.json`. After that the two files are independent. Changes in one version do not appear in the other, and an older version cannot drop preferences it does not know. A settings file that is unreadable or from a future version blocks saving to prevent data loss. If `settings.rune.json` is damaged, PatchTray keeps a copy and starts with defaults. It does not return to the older settings by itself. To import `settings.json` again, quit PatchTray and rename `settings.rune.json`.
 
-The first launch after migrating older settings requires manual audio start. **Start PatchTray with Windows** and **Start audio with my saved preset when PatchTray opens** are separate preferences. Start and save a connected patch before enabling automatic audio. A previous interruption or a missing or changed route pauses automatic start. A blocked plug-in is listed in **Settings**, on the **Plug-ins** tab under **Blocked files**. One whose file is missing is not listed there, but the error names it. Open the patch offline to repair it.
+The first launch after migrating older settings requires manual audio start. **Start PatchTray with Windows** and **Start audio with my saved preset when PatchTray opens** are separate preferences. Start and save a connected patch before enabling automatic audio. A previous interruption or a missing or changed route pauses automatic start. Unsaved changes that a Windows shutdown interrupted start with the preset only if exactly this patch was playing then. If it was not, the start is paused, and you can look at the patch first. A blocked plug-in is listed in **Settings**, on the **Plug-ins** tab under **Blocked files**. One whose file is missing is not listed there, but the error names it. Open the patch offline to repair it.
 
 Windows has one startup entry for PatchTray, whichever version it opens. If it opens another copy, such as 0.5.x, this version leaves it alone and says so after importing the settings. To switch, choose **Start this copy instead** in **Settings**, on the **Preferences** tab under **Windows**. The offer stays there for as long as the entry opens another copy. An entry that is turned off in Windows stays off until you turn on **Start PatchTray with Windows**. If you keep both versions, turning startup on in the older one points the entry back to it.
 
@@ -163,10 +171,11 @@ cargo build --locked --features inspection
 $exe = '.\target\debug\PatchTray.exe'
 ./testing/rune-window/run.ps1 -PatchTrayExe $exe -RequireUia -StartHidden
 ./testing/rune-window/run.ps1 -PatchTrayExe $exe -RequireUia -CpuOnly
+./testing/rune-window/run.ps1 -PatchTrayExe $exe -EndSession
 & $exe --scene editor --size 1280x768 --scale 1 --snap editor.png --tree editor.json
 ```
 
-The test-only scene and desktop paths never start the production host. The [private desktop test](../testing/rune-window/README.md) verifies live accessibility values and the window lifecycle. The separate `--check-engine` mode reads the machine's device catalog without starting a stream. The [VST3 harness](../testing/rune-vst3/README.md) builds a local test plug-in and exercises accepted and rejected files. No test requires a paid account.
+The test-only scene and desktop paths never start the production host. The [private desktop test](../testing/rune-window/README.md) verifies live accessibility values, the window lifecycle and the answer to a Windows shutdown. The separate `--check-engine` mode reads the machine's device catalog without starting a stream. The [VST3 harness](../testing/rune-vst3/README.md) builds a local test plug-in and exercises accepted and rejected files. No test requires a paid account.
 
 A window of a test (`Runtime<State>`) takes 70 KiB, and the thread of a test has 2 MiB of stack. Do not put windows into an array to `map` or to loop over them: without optimization that puts many copies of them on the stack, and a stack that is over ends the whole run. Return what the test compares. No test takes more than 1.4 MiB now, and a run with `RUST_MIN_STACK=1572864` ends at one that does and names it. The application has 1 MiB for its window, and `src-rune/ui/tests/stack.rs` keeps a fifth of that free in every scene and after every command. A debug build draws what is in a `memo` anew where the released app copies what it has kept, so a test for that calls `rt.set_paint_keep_copies(true)`.
 
@@ -355,6 +364,7 @@ The dashes of live cables and the squares of a loader move with the clock. Add `
 | `quit` | Question: unsaved changes on quitting |
 | `discard` | Question: unsaved changes on opening another preset |
 | `partial-save` | Question: save without the current plug-in settings |
+| `partial-edit` | Question: remove or copy an effect without them |
 | `open-offline` | A preset could not start: open it offline |
 | `start` | Question before audio starts |
 

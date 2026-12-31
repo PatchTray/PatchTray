@@ -193,7 +193,7 @@ static SPECS: [Spec; 43] = [
     spec(Command::SelectAll, "select-all", Group::Editing, "Select all",
         "Select every node and cable in the graph.", &[ctrl("KeyA")]),
     spec(Command::ClearGraph, "clear-graph", Group::Editing, "Clear graph",
-        "Remove every node and cable from the graph.", &[ctrl_shift("KeyN")]),
+        "Start over with one input and one output that are not connected.", &[ctrl_shift("KeyN")]),
 
     spec(Command::Insert, "insert-plugin", Group::Nodes, "Insert plug-in",
         "Choose a plug-in to add to the graph.", &[bare("Insert"), ctrl_shift("KeyA")]),
@@ -210,7 +210,7 @@ static SPECS: [Spec; 43] = [
     spec(Command::Bypass, "toggle-bypass", Group::Nodes, "Toggle bypass",
         "Bypass or re-enable the selected plug-in nodes.", &[ctrl("KeyB")]),
     spec(Command::Mute, "toggle-mute", Group::Nodes, "Toggle mute",
-        "Mute or unmute the selected nodes.", &[ctrl_shift("KeyM")]),
+        "Mute or unmute the selected plug-in nodes.", &[ctrl_shift("KeyM")]),
     spec(Command::Editor, "toggle-plugin-editor", Group::Nodes, "Toggle plug-in editor",
         "Open or close the editor window of the selected plug-in.", &[ctrl_shift("KeyE")]),
     spec(Command::Rename, "rename-selection", Group::Nodes, "Rename selection",
@@ -484,6 +484,9 @@ pub enum AssignError {
     Duplicate,
     /// Another command uses it. Clear or reassign that one first.
     Taken(Command),
+    /// The settings have it for a command that is not in this version. They are only
+    /// saved if no two commands have the same shortcut.
+    Unknown(KeyBinding),
     /// The command has no free slot.
     Full,
 }
@@ -497,6 +500,12 @@ impl fmt::Display for AssignError {
                 f,
                 "{} already uses that shortcut. Unbind it there first, or press another.",
                 command.label()
+            ),
+            Self::Unknown(binding) => write!(
+                f,
+                "Your settings have {} for a command that this version of PatchTray does not \
+                 know. Use another shortcut instead of it.",
+                label(binding)
             ),
             Self::Full => write!(
                 f,
@@ -546,11 +555,22 @@ pub fn assign(
 
     if chords == command.spec().defaults {
         reset(settings, command);
-    } else {
-        let row = chords.into_iter().map(self::binding).collect();
-        settings.keybindings.insert(command.id().to_owned(), row);
+        return Ok(());
     }
+    if let Some(chord) = chords.iter().find(|chord| is_unknown(settings, **chord)) {
+        return Err(AssignError::Unknown(self::binding(*chord)));
+    }
+    let row = chords.into_iter().map(self::binding).collect();
+    settings.keybindings.insert(command.id().to_owned(), row);
     Ok(())
+}
+
+/// Whether the settings have `chord` for a command that this version does not know, as
+/// those of a newer one can.
+fn is_unknown(settings: &AppSettings, chord: Chord) -> bool {
+    let rows = settings.keybindings.iter();
+    let mut rows = rows.filter(|(id, _)| SPECS.iter().all(|spec| spec.id != id.as_str()));
+    rows.any(|(_, row)| row.iter().any(|binding| parse(binding) == Ok(chord)))
 }
 
 /// Leaves the command without a shortcut.
@@ -1200,6 +1220,31 @@ mod tests {
         );
         assert_eq!(conflict(&settings, Command::Undo, &free), None);
         validate_settings(&settings).unwrap();
+    }
+
+    /// Two commands with the same shortcut would keep all settings from being saved.
+    #[test]
+    fn a_shortcut_of_a_command_that_this_version_does_not_know_is_refused() {
+        let id = "command-of-a-newer-version";
+        // The second one is a default of Redo. That is not in the file before Redo gets
+        // another one.
+        let theirs = [code("KeyU", CTRL), code("KeyY", CTRL)];
+        let mut settings = settings(&[(id, &theirs)]);
+        assert_eq!(bindings(&settings, Command::Redo)[1], theirs[1]);
+        let (before, free) = (settings.keybindings.clone(), code("KeyJ", CTRL));
+        for (command, wanted, unknown) in [
+            (Command::Undo, &theirs[0], &theirs[0]),
+            (Command::Redo, &free, &theirs[1]),
+        ] {
+            let error = assign(&mut settings, command, 0, wanted).unwrap_err();
+            assert_eq!(error, AssignError::Unknown(unknown.clone()));
+            assert!(error.to_string().contains(&label(unknown)), "{error}");
+            assert_eq!(settings.keybindings, before);
+        }
+
+        assign(&mut settings, Command::Redo, 1, &free).unwrap();
+        validate_settings(&settings).unwrap();
+        assert_eq!(settings.keybindings.get(id), before.get(id));
     }
 
     #[test]

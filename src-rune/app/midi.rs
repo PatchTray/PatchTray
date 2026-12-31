@@ -329,6 +329,16 @@ impl State {
         }
     }
 
+    /// Another target for a mapping, with the defaults for that. The one that it has keeps its
+    /// settings, unless they need the defaults to work again.
+    pub fn retarget_mapping(&mut self, key: &mapping::Key, target: mapping::Target) {
+        if mapping::drives(&self.editor.graph, &self.midi.params, key, &target) {
+            self.midi.learn.view.retargeting = false;
+        } else {
+            self.change_mapping(key, mapping::Edit::Target(target));
+        }
+    }
+
     pub fn remove_mapping(&mut self, key: &mapping::Key) {
         let change = mapping::remove(&self.editor.graph, &self.midi.params, key);
         if let Some(change) = self.report(change) {

@@ -9,6 +9,7 @@ on:
       - src-core/**
       - src-cpp/**
       - src-voice/**
+      - assets/fonts/**
       - json_schema/preset.schema.json
       - json_schema/settings.schema.json
       # Rust sources, icons and fixtures the Rune build shares with the Tauri shell.

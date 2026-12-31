@@ -1,6 +1,9 @@
 //! The worker owns the opening host until the event loop (or a simultaneous
 //! Quit) receives it. The first frame never blocks on storage or drivers.
-use super::*;
+use super::{
+    session_end::{CopyFile, Kept},
+    *,
+};
 use crate::shell::startup::Login;
 use std::sync::mpsc::{self, TryRecvError};
 
@@ -85,6 +88,7 @@ pub(crate) struct Opened {
     files: Result<Vec<String>, String>,
     blocked: Result<Vec<PluginQuarantineRecord>, String>,
     active: Result<Option<Graph>, String>,
+    kept: Result<Option<Kept>, String>,
     clean: bool,
 }
 
@@ -115,6 +119,7 @@ fn open(wake: Waker) -> Result<Opened, String> {
         Ok(_) if !name.is_empty() => Err(format!("The last preset “{name}” is missing. Audio is stopped. Open a different preset or create a new patch.")),
         _ => Ok(None),
     };
+    let kept = Kept::read(&host.profile.local);
     let blocked = host.state.plugin_probe.list_quarantine();
     Ok(Opened {
         host,
@@ -124,6 +129,7 @@ fn open(wake: Waker) -> Result<Opened, String> {
         files,
         blocked,
         active,
+        kept,
         clean,
     })
 }
@@ -255,6 +261,7 @@ impl State {
             files,
             blocked,
             active,
+            kept,
             clean,
         } = match result {
             Ok(opened) => opened,
@@ -272,6 +279,7 @@ impl State {
         if let Some(sh) = &self.shell {
             sh.set_close_to_tray(self.settings.preferences.minimize_to_system_tray);
         }
+        self.files.copy = Some(CopyFile::new(&host.profile.local));
         self.host = Some(host);
         if prefs.pre_rune
             && self.show_startup_settings
@@ -290,7 +298,12 @@ impl State {
         if let Some(list) = self.report(blocked) {
             self.files.quarantine = list;
         }
-        if let Some(Some(graph)) = self.report(active) {
+        // Whether what the last session has left was live, if it has left anything.
+        let mut kept_live = None;
+        if let Some(Some(kept)) = self.report(kept) {
+            kept_live = Some(kept.live);
+            self.put_back(kept, active.ok().flatten());
+        } else if let Some(Some(graph)) = self.report(active) {
             self.editor.load(graph);
             self.files.current = Some(self.settings.active_preset.clone());
         }
@@ -304,6 +317,7 @@ impl State {
         if self.host.as_ref().is_some_and(|h| h.profile.imported()) {
             self.finish_import();
         }
+        self.tell_put_back();
         if self.settings.preferences.native.resume_audio {
             if !clean {
                 self.settings.preferences.native.resume_needs_start = true;
@@ -313,6 +327,10 @@ impl State {
                 self.abandon_resume(
                     self.resume_hint()
                         .unwrap_or("Check your saved preset and devices before starting audio."),
+                );
+            } else if kept_live == Some(false) {
+                self.abandon_resume(
+                    "Automatic start is paused, because these changes were not live.",
                 );
             } else {
                 self.queue_start(true);
@@ -332,7 +350,10 @@ impl State {
     pub(super) fn abandon_resume(&mut self, reason: &str) {
         self.session.queued = None;
         if !self.error {
-            self.fail(reason);
+            match self.take_put_back_words() {
+                Some(back) => self.fail(format!("{back} {reason}")),
+                None => self.fail(reason),
+            }
         }
         self.reveal_failure();
     }

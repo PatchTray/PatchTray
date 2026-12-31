@@ -118,26 +118,28 @@ fn the_rail_only_closes_the_inspector_where_it_stands_in_the_way() {
 #[test]
 fn a_card_s_own_button_never_changes_which_panel_shows() {
     type Shown = fn(&mut State);
-    let shown: [(&str, Shown); 4] = [
-        ("nothing", |_| {}),
-        ("the effect", |s| {
+    // What the inspector is about, beside one of the panels each.
+    let shown: [(Panel, &str, Shown); 4] = [
+        (Panel::Midi, "nothing", |_| {}),
+        (Panel::Routing, "the effect", |s| {
             let id = effect(s);
             s.select(&id, false);
         }),
-        ("another card", |s| {
+        (Panel::Presets, "another card", |s| {
             let id = s.editor.graph.nodes[0].id.clone();
             s.select(&id, false);
         }),
-        ("a cable", |s| {
+        (Panel::Library, "a cable", |s| {
             let link = s.editor.graph.connections[0].clone();
             s.select_wire(&link.source, &link.target);
         }),
     ];
     for (w, h) in [(860., 560.), (1024., 640.), (1280., 768.)] {
-        for (name, show) in shown {
+        for (panel, name, show) in shown {
             let mut rt = driver("editor", w, h);
             for button in ["bypass", "pages", "forward"] {
                 change(&mut rt, |s| {
+                    s.panel(panel);
                     s.editor.clear_selection();
                     s.inspector = false;
                     show(s);
@@ -150,8 +152,20 @@ fn a_card_s_own_button_never_changes_which_panel_shows() {
                 settle(&mut rt);
                 let key = format!("{button}-{}", effect(&rt.state));
                 assert!(!get(&rt, &key).disabled, "{key} at {w}");
-                let open = |rt: &Runtime<State>| sides(rt).map(|side| side.is_some());
+                // The key of the sidebar names its panel.
+                let open = |rt: &Runtime<State>| sides(rt).map(|side| side?.key);
+                let about = |rt: &Runtime<State>| {
+                    let editor = &rt.state.editor;
+                    (editor.selected.clone(), editor.cable.clone())
+                };
                 let before = open(&rt);
+                let own = format!("sidebar-{panel:?}");
+                assert!(before[0].iter().all(|key| *key == own), "{before:?}");
+                // The pages are those of the effect that is selected.
+                let chosen = match button {
+                    "pages" => (vec![effect(&rt.state)], None),
+                    _ => about(&rt),
+                };
                 focus(&mut rt, &key);
                 stroke(&mut rt, Key::Enter);
                 if rt.state.dialog != Dialog::None {
@@ -159,7 +173,9 @@ fn a_card_s_own_button_never_changes_which_panel_shows() {
                     change(&mut rt, State::dismiss);
                 }
                 settle(&mut rt);
-                assert_eq!(open(&rt), before, "{button} at {w} beside {name}");
+                let at = format!("{button} at {w} beside {name}");
+                assert_eq!(open(&rt), before, "{at}");
+                assert_eq!(about(&rt), chosen, "{at}");
             }
         }
     }

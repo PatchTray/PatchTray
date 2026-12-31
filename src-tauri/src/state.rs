@@ -257,6 +257,9 @@ pub struct EngineState {
     /// side actually committed. Consumed by preset loading as the base
     /// session request.
     pub session_request: RwLock<Option<Arc<ApplyAudioSessionRequest>>>,
+    /// The stream of that request was stopped, as far as the engine has
+    /// reported. The request outlives it, because preset loading starts from it.
+    pub stream_stopped: AtomicBool,
     /// Monotonic source of nonzero correlation IDs for apply commands
     /// (WIN-11). Zero is reserved for legacy/non-correlated commands.
     pub next_command_id: AtomicU64,
@@ -1160,6 +1163,7 @@ mod tests {
             device_capabilities: RwLock::new(None),
             voicemeeter_observation: RwLock::new(None),
             session_request: RwLock::new(None),
+            stream_stopped: AtomicBool::new(false),
             next_command_id: AtomicU64::new(1),
             latest_apply_intent: AtomicU64::new(0),
             apply_intent_gate: Mutex::new(()),

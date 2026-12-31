@@ -2663,6 +2663,9 @@ fn answer(s: &State, short: bool) -> Option<(El, &'static str)> {
         Some((open, word))
     };
     let msg = s.message.to_lowercase();
+    // How this program words what a license is needed for. "free " alone would also
+    // be in a message about disk space.
+    const LICENSE: [&str; 4] = ["pro license", "patchtray pro", "free tier", "free includes"];
     // An effect that crashed is not tried again. What it wrote is in the message.
     let failed = s.session.failed_plugin.as_ref();
     let crashed = failed.is_some_and(|(_, path, error)| {
@@ -2675,8 +2678,7 @@ fn answer(s: &State, short: bool) -> Option<(El, &'static str)> {
             "blocked",
             Dialog::Quarantine,
         )
-    } else if msg.contains("pro license") || msg.contains("patchtray pro") || msg.contains("free ")
-    {
+    } else if LICENSE.iter().any(|words| msg.contains(words)) {
         open("review-license", "License", "license", Dialog::License)
     } else if s.session.status == Status::Lost || msg.contains("device") || msg.contains("driver") {
         open("review-devices", "Devices", "devices", Dialog::Devices)
@@ -4611,6 +4613,24 @@ mod tests {
         assert_eq!(key(&at("stop-unconfirmed")), Some("retry"));
         assert_eq!(key(&at("lost")), Some("devices"));
         assert_eq!(key(&at("settings-offer")), Some("settings"));
+        // A license helps with its limits. The word "free" alone is not about one.
+        let io = crate::graph_policy::FREE_TIER_IO_UPSELL_MESSAGE;
+        for (message, word) in [
+            (
+                "Free includes one preset. Upgrade for more.",
+                Some("license"),
+            ),
+            (io, Some("license")),
+            ("This preset needs PatchTray Pro.", Some("license")),
+            (
+                "Check that folder's permissions and free space, then try again.",
+                None,
+            ),
+        ] {
+            let mut s = at("editor");
+            s.fail(message);
+            assert_eq!(key(&s), word, "{message}");
+        }
     }
 
     #[test]

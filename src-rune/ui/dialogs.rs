@@ -303,6 +303,10 @@ pub(super) fn overlay(s: &State, w: f32, h: f32) -> El {
             "Save without live settings?",
             &["cancel", "save last known settings"],
         ),
+        Dialog::PartialEdit => ask(
+            "Continue without live settings?",
+            &["cancel", "continue anyway"],
+        ),
         Dialog::OpenOffline => ask(
             "Open the preset offline?",
             &["cancel", "stop and open offline"],
@@ -419,6 +423,7 @@ pub(super) fn overlay(s: &State, w: f32, h: f32) -> El {
                 | Dialog::Delete
                 | Dialog::Overwrite
                 | Dialog::PartialSave
+                | Dialog::PartialEdit
                 | Dialog::OpenOffline
                 | Dialog::Discard
                 | Dialog::Quit
@@ -471,7 +476,7 @@ pub(super) fn overlay(s: &State, w: f32, h: f32) -> El {
     let shown = match s.dialog {
         Dialog::Devices | Dialog::OtherApps | Dialog::License => true,
         Dialog::Learn => s.midi.learn.error() == Some(&s.message),
-        Dialog::Shortcuts => s.recording.is_some(),
+        Dialog::Shortcuts => shortcuts::refused(s),
         _ => false,
     };
     // The strip above the answers keeps its room.
@@ -1128,6 +1133,10 @@ fn simple(s: &State) -> El {
         // What the answers do is in the brighter ink, and why they are needed below.
         Dialog::Overwrite=>body.children(overwrite_question(s).into_iter().enumerate().map(|(at,words)|para(words).wrap_anywhere().color(if at==0{INK}else{MUTED}))),
         Dialog::PartialSave=>body.child(prose("The most recent plug-in changes will remain unsaved. The layout, cables and MIDI mappings are saved with the last known plug-in settings.")),
+        // Here as well, and the first of them is short for the least window.
+        Dialog::PartialEdit=>body.child(prose("This uses the last known plug-in settings."))
+            .child(prose("Copies, and effects that you bring back later with Undo, may lack the most recent changes.").color(MUTED))
+            .children(s.uncaptured.as_ref().map(|edit|prose(&edit.reason).color(MUTED))),
         Dialog::OpenOffline=>body.child(para(format!("This stops monitoring. “{}” could not start. Once it is open, you can fix the route or remove what is not available.",s.files.failed_load.as_deref().unwrap_or("Preset"))).wrap_anywhere()),
         Dialog::Discard|Dialog::Quit=>body.child(para(if s.dialog==Dialog::Quit{
             "Quitting stops audio and discards unsaved changes. You can keep PatchTray running in the tray instead."
@@ -1268,6 +1277,15 @@ fn simple_actions(s: &State, width: f32) -> Option<El> {
             };
             let save = give(loss, "save-partial", word, State::save_without_capture);
             pane.child(save.label(name).pending(s.files.pending))
+        }
+        Dialog::PartialEdit => {
+            let word = if narrow {
+                "continue"
+            } else {
+                "continue anyway"
+            };
+            let go_on = give(loss, "edit-partial", word, State::edit_without_capture);
+            pane.child(go_on.label("Continue anyway, with the last known settings"))
         }
         Dialog::OpenOffline => {
             let word = if narrow {
@@ -2027,6 +2045,7 @@ mod tests {
                 Dialog::Block,
                 Dialog::Overwrite,
                 Dialog::PartialSave,
+                Dialog::PartialEdit,
                 Dialog::OpenOffline,
                 Dialog::Discard,
                 Dialog::Quit,
@@ -2063,7 +2082,7 @@ mod tests {
     /// Everything that asks before it goes on, and the keys of its answers.
     /// The first one changes nothing.
     type Question = (&'static str, fn(&mut State), &'static [&'static str]);
-    const QUESTIONS: [Question; 14] = [
+    const QUESTIONS: [Question; 15] = [
         (
             "block",
             |s| {
@@ -2108,6 +2127,11 @@ mod tests {
                 s.files.retry = Some(("Broadcast".into(), crate::app::Overwrite::Never));
             },
             &["cancel", "save-partial"],
+        ),
+        (
+            "partial edit",
+            |s| s.open(Dialog::PartialEdit),
+            &["cancel", "edit-partial"],
         ),
         (
             "open offline",
@@ -2577,13 +2601,14 @@ mod tests {
 
     #[test]
     fn the_answer_that_changes_nothing_comes_first_and_the_one_asked_for_last() {
-        let answers: [(Dialog, &[&str]); 10] = [
+        let answers: [(Dialog, &[&str]); 11] = [
             (Dialog::Block, &["cancel", "block-plugin"]),
             (Dialog::Save, &["cancel", "submit-name"]),
             (Dialog::Rename, &["cancel", "submit-name"]),
             (Dialog::Delete, &["cancel", "delete-preset"]),
             (Dialog::Overwrite, &["cancel", "overwrite"]),
             (Dialog::PartialSave, &["cancel", "save-partial"]),
+            (Dialog::PartialEdit, &["cancel", "edit-partial"]),
             (Dialog::OpenOffline, &["cancel", "open-stopped"]),
             (Dialog::Discard, &["cancel", "discard", "save-changes"]),
             (Dialog::Quit, &["cancel", "keep-tray", "exit", "save-quit"]),
