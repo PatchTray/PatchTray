@@ -655,6 +655,31 @@ pub(crate) mod fixture {
         }
         load_catalog(s, node, data.to_string());
     }
+    /// Opens the page editor on the included Voice, with its noise reduction `on` or not.
+    #[cfg(all(test, feature = "inspection"))]
+    pub(crate) fn voice(s: &mut State, on: bool) {
+        use crate::library::voice;
+        open(s, 0);
+        let id = s.pages.node.clone();
+        s.editor.graph.node_mut(&id).unwrap().path = voice::fixture().path;
+        s.sync_graph();
+        let mut data: Value = serde_json::from_str(&catalog(&id, 10)).unwrap();
+        for (param, title, value, plain) in [
+            (
+                voice::NOISE_REDUCTION,
+                "AI noise reduction",
+                f64::from(u8::from(on)),
+                "",
+            ),
+            (voice::NOISE_AMOUNT, "AI amount", 0.75, "75%"),
+        ] {
+            let p = &mut data["params"][param as usize];
+            p["title"] = json!(title);
+            p["currentValueNormalized"] = json!(value);
+            p["currentValuePlain"] = json!(plain);
+        }
+        load_catalog(s, &id, data.to_string());
+    }
     fn load_catalog(s: &mut State, node: &str, catalog_json: String) {
         s.params.graph_applied();
         let request = s.params.take_commands().remove(0);

@@ -49,7 +49,12 @@ fn ctrl(rt: &mut Runtime<State>, letter: char) {
         key: Key::Command(letter),
         mods,
     });
-    rest(rt);
+    // The frames of `rest`. A notice goes in real time, which a slow test run can
+    // use up, so what the key said is held after the first one.
+    rt.frame(0.016);
+    rt.state.notice_expiry = None;
+    rt.frame(0.6);
+    rt.frame(0.6);
 }
 type Point = (f32, f32);
 fn tap(rt: &mut Runtime<State>, (x, y): Point) {

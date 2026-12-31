@@ -392,8 +392,7 @@ pub(super) fn overlay(s: &State, w: f32, h: f32) -> El {
         Dialog::Shortcuts => col()
             .w_full()
             .gap(16.)
-            // The page says below what to do with one.
-            .child(intro("Keyboard shortcuts", "Every command and its keys."))
+            .child(lead("Keyboard shortcuts"))
             .child(shortcuts::panel(s)),
         Dialog::Pages => pages::panel(s, inner, height),
         Dialog::Updates => updates::panel(s),
@@ -531,8 +530,17 @@ pub(super) fn overlay(s: &State, w: f32, h: f32) -> El {
     };
     // Where the page has no sentence about itself, a screen reader has one.
     let about = match s.dialog {
-        Dialog::Devices if setup && !s.details_shown() => Some(device::about(s.picker.backend)),
-        Dialog::OtherApps => Some(other_apps::ABOUT),
+        Dialog::Devices => {
+            let backend = s.picker.backend;
+            // The first run shows the warning only with the audio systems.
+            let hidden = setup && !s.details_shown();
+            let warning = device::warning(backend).filter(|_| hidden);
+            let about = device::about(backend);
+            Some(warning.map_or(about.into(), |warning| format!("{about} {warning}")))
+        }
+        Dialog::Quarantine => Some(BLOCKED.into()),
+        Dialog::OtherApps => Some(other_apps::ABOUT.into()),
+        Dialog::Headphones => Some(headphones::ABOUT.into()),
         _ => None,
     };
     let pane = col()
@@ -1083,6 +1091,7 @@ fn listed(row: El, list: &str, key: &str) -> El {
         if here && tx.focus_visible() {
             tx.scroll_into_view(list.clone());
             tx.scroll_into_view(key.clone());
+            follow::reaches(tx, "dialog-scroll", key.clone());
         }
     })
 }
@@ -1316,8 +1325,6 @@ fn preferences(s: &State, to_copy: bool) -> El {
         .child(windows(s))
         .child(program())
 }
-/// Why the cables do not move, whatever their setting says.
-const STILL: &str = "Animation effects are off in Windows, so cables stay still either way.";
 fn interface(s: &State, start: bool) -> El {
     let prefs = &s.settings.preferences;
     let mut scales = vec![85, 90, 100, 110, 125, 150];
@@ -1350,16 +1357,13 @@ fn interface(s: &State, start: bool) -> El {
         .w_full()
         .gap(6.)
         .child(tiny("size").a11y_hidden())
-        .child(segments(choices).role("group").label("Interface size"))
-        .child(hint(
-            "Scales the canvas, the controls and every panel between 85% and 150%.",
-        ));
+        .child(segments(choices).role("group").label("Interface size"));
     let keys = crate::shortcuts::hint(&s.settings, crate::shortcuts::Command::Inspector);
     let keys = keys.map_or(String::new(), |keys| format!("{keys} or "));
     let inspector = format!("Shows the settings of a card or cable beside the canvas as soon as you select it. When this is off, {keys}its menu opens them.");
+    let still = LESS_MOTION.get();
     settings_part(
         "Interface",
-        "How large everything is drawn, and how much of it moves.",
         [
             size,
             toggle(
@@ -1383,15 +1387,16 @@ fn interface(s: &State, start: bool) -> El {
                 s.selection_opens(),
                 State::switch_selection_opens,
             ),
-            toggle(
+            toggle_held(
                 "moving-cables",
                 "Animate cables while audio runs",
-                // Here, because it overrules the choice.
-                if LESS_MOTION.get() {
-                    STILL
+                if still {
+                    "Cables stay still either way."
                 } else {
                     "Animates live routing cables. Turn this off to reduce renderer and GPU activity."
                 },
+                // Here, because it overrules the choice.
+                still.then_some("animations are off in Windows"),
                 !prefs.native.still_cables,
                 |s| {
                     let native = &mut s.settings.preferences.native;
@@ -1430,14 +1435,14 @@ fn audio(s: &State, start: bool) -> El {
     };
     settings_part(
         "Audio",
-        "What the devices do when PatchTray opens, and a copy of the mix.",
         [
-            toggle(
+            toggle_held(
                 "resume",
                 "Start audio with my saved preset when PatchTray opens",
                 // What it still needs, or what it will do, once there is either.
                 s.resume_hint()
                     .unwrap_or("Opens the last preset and starts its route without asking."),
+                s.resume_waits().map(|(state, _)| state),
                 prefs.native.resume_audio,
                 |s| {
                     let enabled = !s.settings.preferences.native.resume_audio;
@@ -1448,7 +1453,7 @@ fn audio(s: &State, start: bool) -> El {
             .pending(!prefs.native.resume_audio && !s.can_resume()),
             toggle(
                 "follow-device-rate",
-                "Match the device sample rate on startup",
+                "Start with the device's current sample rate",
                 "On the next launch, uses the device's current sample rate instead of requiring its last saved rate. On by default.",
                 prefs.match_device_sample_rate_on_startup,
                 |s| {
@@ -1489,16 +1494,12 @@ fn windows(s: &State) -> El {
         )
         .pending(s.files.changing_startup),
     ];
-    settings_part(
-        "Windows",
-        "What PatchTray does when you close it or sign in.",
-        login::offer(s).into_iter().chain(rows),
-    )
+    settings_part("Windows", login::offer(s).into_iter().chain(rows))
 }
 fn folders(s: &State) -> El {
     let mut rows = Vec::new();
     if s.settings.plugin_directories.is_empty() {
-        rows.push(para("Searching standard VST3 locations."));
+        rows.push(flag("standard locations", MUTED));
     }
     for (i, dir) in s.settings.plugin_directories.iter().enumerate() {
         let key = dir.clone();
@@ -1541,16 +1542,11 @@ fn folders(s: &State) -> El {
                 .pending(s.files.choosing_folder),
         ),
     );
-    settings_part(
-        "VST3 folders",
-        "Where PatchTray looks for effects. A change starts a new scan.",
-        rows,
-    )
+    settings_part("VST3 folders", rows)
 }
 fn program() -> El {
     settings_part(
         "PatchTray",
-        "How it works, and the way to end it with everything it runs.",
         [row()
             .w_full()
             .gap(8.)
@@ -1574,22 +1570,14 @@ fn plugins(s: &State) -> El {
     let page = col().w_full().gap(24.);
     page.child(folders(s)).child(quarantine(s))
 }
+/// What a screen reader gets about the plug-ins on that page as it opens.
+const BLOCKED: &str = "Blocked plug-ins stay on disk. Remove them from your patch to start audio.";
 fn quarantine(s: &State) -> El {
-    let mut rows = vec![prose(
-        "Blocked plug-ins stay on disk. Remove them from your patch to start audio, or unblock files you trust.",
-    )
-    .key(MESSAGE)];
-    if s.files.quarantine.is_empty() {
-        rows.push(
-            col()
-                .w_full()
-                .gap(8.)
-                .child(lamp("empty", MUTED))
-                .child(prose(
-                    "No plug-in is blocked. One that fails while it loads is listed here.",
-                )),
-        );
-    }
+    let mut rows = vec![if s.files.quarantine.is_empty() {
+        lamp("empty", MUTED)
+    } else {
+        para("Unblock only files you trust.").key(MESSAGE)
+    }];
     for (i, p) in s.files.quarantine.iter().enumerate() {
         let path = p.path.clone();
         rows.push(
@@ -1622,11 +1610,7 @@ fn quarantine(s: &State) -> El {
                 ),
         );
     }
-    settings_part(
-        "Blocked",
-        "Files that failed while they were loaded, and those you blocked.",
-        rows,
-    )
+    settings_part("Blocked files", rows)
 }
 /// The whole window while the audio engine opens. There is no patch to show
 /// yet, and quitting is all that can be done. On the very first start its parts

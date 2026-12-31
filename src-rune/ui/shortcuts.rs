@@ -7,19 +7,19 @@
 
 use super::{
     border_color, button, card, control, danger, dialogs, field, flag, focus_in_view, hint, label,
-    midi, mono, sans, tiny, Dialog, Off, State, CAPTION, DANGER, DASH, EDGE, INK, LINE, MUTED,
-    ORANGE, STRONG, SURFACE,
+    midi, mono, sans, tiny, Dialog, Off, State, DANGER, DASH, EDGE, INK, LINE, MUTED, ORANGE,
+    STRONG, SURFACE,
 };
 use crate::settings::{AppSettings, KEYBINDINGS_PER_COMMAND_MAX};
 use crate::shortcuts::{self, Capture, Command, Group};
 use rune::tok::TextStyle;
-use rune::{col, row, Color, El, Key, KeyEvent, TextCase, Tx};
+use rune::{col, el, row, Color, El, Key, KeyEvent, TextCase, Tx};
 
 const FILTER: &str = "field-shortcuts";
 const KEEP: &str = "shortcut-reset-keep";
 
-/// The name of a command. With the line below it, a row is as high as a button
-/// makes it.
+/// The name of a command. Also with a line below it, a row is hardly higher than a
+/// button makes it.
 const COMMAND: TextStyle = sans(12., 600.).lh(15.);
 /// Beside the rows and the heads of the list.
 const INSET: f32 = 14.;
@@ -77,8 +77,7 @@ pub(super) fn panel(s: &State) -> El {
         shown += fixed.len();
     }
     let status = match shown {
-        _ if query.is_empty() => "Choose a shortcut to change it.".to_owned(),
-        0 => "No shortcuts match. Try a command name or a key.".to_owned(),
+        0 => "No shortcuts match.".to_owned(),
         1 => "1 command".to_owned(),
         _ => format!("{shown} commands"),
     };
@@ -319,37 +318,27 @@ fn entry(s: &State, command: Command, ruled: bool) -> El {
                 .wrap(),
         )
         .children(modified.then(|| flag("modified", ORANGE)));
-    // What it is waiting for stands where the row says what the command does,
-    // so that arming it moves nothing.
-    let about_it = match armed {
-        None => label(midi::drawn(command.description()))
-            .a11y_value(command.description())
-            .font(CAPTION)
-            .color(MUTED)
-            .w_full()
-            .wrap(),
-        Some(slot) => {
-            let (key, line) = if s.error {
-                ("shortcut-refused", line(s.message.clone(), DANGER))
-            } else {
-                let wait = "Press the new shortcut. Escape cancels.";
-                ("shortcut-awaited", line(wait, ORANGE))
-            };
-            line.key(key).on_mount(move |_: &mut State, tx: &mut Tx| {
-                // What waits for keys has focus, or it stops waiting.
-                tx.focus(slot_key(command, slot), tx.focus_visible());
-                // It can take more lines than what it replaces.
-                tx.scroll_into_view(row_key(command));
-            })
-        }
-    };
+    // The button says that it waits for keys, so arming it moves nothing. Why one was
+    // refused is under the name.
+    let waits = armed.map(|slot| {
+        let (key, line) = if s.error {
+            ("shortcut-refused", line(s.message.clone(), DANGER))
+        } else {
+            ("shortcut-awaited", el().a11y_hidden())
+        };
+        line.key(key).on_mount(move |_: &mut State, tx: &mut Tx| {
+            // What waits for keys has focus, or it stops waiting.
+            tx.focus(slot_key(command, slot), tx.focus_visible());
+            tx.scroll_into_view(row_key(command));
+        })
+    });
     // It takes what the columns beside it leave, on a line of its own too.
     let mut about = col()
         .grow(1000.)
         .flex_basis(NAME)
         .min_w(0.)
         .child(name)
-        .child(about_it);
+        .children(waits);
     for (binding, other) in shortcuts::shadowed(&s.settings, command) {
         let keys = shortcuts::label(&binding);
         let taken = format!("{keys} is used by “{}”.", other.label());
@@ -384,7 +373,13 @@ fn entry(s: &State, command: Command, ruled: bool) -> El {
                 ),
             )
         };
-        slot_button(command, slot, shown, spoken, armed == Some(slot))
+        let button = slot_button(command, slot, shown, spoken, armed == Some(slot));
+        // What the command does is only for a screen reader, and once.
+        if slot == 0 {
+            button.description(command.description())
+        } else {
+            button
+        }
     });
 
     // Both always stand here. If one came or went with what the other does, the
@@ -752,17 +747,32 @@ mod tests {
         for command in Command::all() {
             let shown = texts(&rt, &row_key(command));
             assert_eq!(shown[0], midi::drawn(command.label()));
-            assert_eq!(shown[1], midi::drawn(command.description()));
+            // What it does is for a screen reader only, on the first of its buttons.
+            let about = midi::drawn(command.description());
+            assert!(!shown.contains(&about), "{shown:?}");
         }
+        for command in Command::all() {
+            // It only gets the rows that are in sight.
+            filter(&mut rt, command.id());
+            let all = crate::ui::heard::heard(&rt);
+            let told = all.iter().filter(|h| {
+                h.description == command.description() || h.name == command.description()
+            });
+            let told: Vec<_> = told.map(|h| h.key.clone()).collect();
+            assert_eq!(told, [slot_key(command, 0)], "{command:?}");
+        }
+        // Nor does it take that sentence to be found by it.
+        filter(&mut rt, "clipboard");
+        let found = [Command::Copy, Command::Cut, Command::Paste].map(Command::id);
+        assert_eq!(listed(&rt), found);
         // It is drawn as "plugin" and read as "plug-in". Either finds it.
         for search in ["insert plugin", "insert plug-in"] {
             filter(&mut rt, search);
             assert_eq!(listed(&rt), [Command::Insert.id()], "{search}");
         }
         let names = crate::ui::heard::names(&rt);
-        for words in [Command::Insert.label(), Command::Insert.description()] {
-            assert!(names.iter().any(|name| name == words), "{names:?}");
-        }
+        let name = Command::Insert.label();
+        assert!(names.iter().any(|heard| heard == name), "{names:?}");
     }
 
     /// A press that hides its button, or brings up the other, would let the
@@ -977,7 +987,7 @@ mod tests {
         filter(&mut rt, "nothing like it");
         assert_eq!(listed(&rt), [""; 0]);
         let names = crate::ui::heard::names(&rt);
-        let none = "No shortcuts match. Try a command name or a key.";
+        let none = "No shortcuts match.";
         assert!(names.iter().any(|name| name == none), "{names:?}");
     }
 

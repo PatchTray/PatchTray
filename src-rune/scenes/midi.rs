@@ -5,9 +5,9 @@ use crate::{graph::Graph, mapping, state::MidiInputDescriptor};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-const HERE: [&str; 2] = ["a", "Launch Control XL"];
+pub(super) const HERE: [&str; 2] = ["a", "Launch Control XL"];
 
-fn input(identifier: &str, name: &str) -> MidiInputDescriptor {
+pub(super) fn input(identifier: &str, name: &str) -> MidiInputDescriptor {
     MidiInputDescriptor {
         identifier: identifier.into(),
         name: name.into(),
@@ -16,7 +16,12 @@ fn input(identifier: &str, name: &str) -> MidiInputDescriptor {
     }
 }
 /// A mapping as a preset has it.
-fn record(id: &str, [identifier, name]: [&str; 2], message: Value, target: Value) -> Value {
+pub(super) fn record(
+    id: &str,
+    [identifier, name]: [&str; 2],
+    message: Value,
+    target: Value,
+) -> Value {
     let transform = if target["type"] == "node_param" {
         json!({ "mode": "absolute", "pickup": true, "invert": false, "min": 0.0, "max": 1.0,
             "sensitivity": 1.0 })

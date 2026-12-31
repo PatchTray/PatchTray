@@ -20,10 +20,7 @@ pub(super) fn panel(s: &State) -> El {
         .key("updates-panel")
         .w_full()
         .gap(16.)
-        .child(intro(
-            "Application updates",
-            "Check for new PatchTray releases and install them when you are ready.",
-        ))
+        .child(lead("Application updates"))
         .child(
             card()
                 // The state goes below the headline where both have no room.
@@ -32,7 +29,7 @@ pub(super) fn panel(s: &State) -> El {
                 .child(versions(&u.step))
                 .children(progress(&u.step)),
         )
-        .child(detail(s))
+        .children(detail(s))
         // Next to the action that tries again, which is also where focus goes.
         .children(u.problem.as_deref().map(|problem| {
             if unchecked {
@@ -75,47 +72,42 @@ fn versions(step: &Step) -> El {
         .children(newer.map(|version| item("Available", version.to_string())))
 }
 
-/// The preference and what it means, shown before anyone turns it on.
+/// The preference and what it sends, shown before anyone turns it on.
 fn automatic(on: bool) -> El {
-    card()
-        .child(toggle(
-            AUTOMATIC,
-            "Check for updates automatically",
-            "Asks GitHub for the newest version after PatchTray opens and about every four hours.",
-            on,
-            State::toggle_update_checks,
-        ))
-        .child(rule())
-        .child(para("GitHub sees your IP address, but no account or patch details are sent. A new version only adds a small link to the status bar."))
+    const SENDS: &str = "GitHub sees your IP address, never your account or patches.";
+    card().child(toggle_with(
+        AUTOMATIC,
+        "Check for updates automatically",
+        &format!(
+            "Asks GitHub for the newest version after PatchTray opens and about every four hours. {SENDS}"
+        ),
+        Some(under(SENDS)),
+        on,
+        State::toggle_update_checks,
+    ))
 }
 
-fn detail(s: &State) -> El {
-    let page = || col().w_full().gap(12.);
+/// What a step has besides its head: what the release brings, or where it was saved.
+fn detail(s: &State) -> Option<El> {
     match &s.updates.step {
-        Step::Idle|Step::Checking=>page()
-            .child(para(if s.settings.preferences.native.check_for_updates {
-                "You can check GitHub now or leave it to the automatic checks. PatchTray never downloads or installs anything by itself."
-            }else{"PatchTray contacts GitHub for updates only when you check. It never downloads or installs anything by itself."})),
-        Step::Unpublished=>page()
-            .child(para("This edition of PatchTray has no public download yet. There is nothing you need to do.")),
-        Step::Current=>page().child(para("You have the newest release of this edition.")),
-        Step::Available(release)=>page()
-            .children((!release.notes.is_empty()).then(||notes(&release.notes)))
-            .child(para("PatchTray checks the publisher's signature before you can save the installer. Audio keeps running while it downloads.")),
-        Step::Downloading{..}=>page()
-            .child(para("You can close this dialog. The download continues.")),
-        Step::Ready(_)=>page()
-            .child(para("The signature is valid. Choose where to keep the installer. PatchTray will not open it.")),
-        // The place has been chosen by now.
-        Step::Saving(_)=>page()
-            .child(para("The signature is valid. PatchTray writes the installer and will not open it.")),
-        Step::Saved{path,..}=>page()
-            .child(card().gap(3.).px(12.).py(10.)
-                .child(fact("Installer",readout(path.display().to_string()).key("update-path").selectable(true).w_full().wrap_anywhere()).w_full()))
-            .child(para(if s.running()||s.editor.dirty {
-                "Save your patch first. When you can stop the audio, open this file to update. Your presets and settings stay in place."
-            }else{"Open this file when you are ready to update. Your presets and settings stay in place."}))
-            .child(para("The file is marked as downloaded, so Windows may check it or ask before it opens.")),
+        Step::Available(release) => (!release.notes.is_empty()).then(|| notes(&release.notes)),
+        Step::Saved { path, .. } => {
+            let path = readout(path.display().to_string())
+                .key("update-path")
+                .selectable(true);
+            let path = fact("Installer", path.w_full().wrap_anywhere()).w_full();
+            // What the installer costs whoever opens it now.
+            let costs = [
+                (s.editor.dirty, "Save your patch first."),
+                (s.running(), "Updating stops the audio."),
+            ];
+            let costs = costs.map(|(now, words)| now.then_some(words));
+            let costs: Vec<_> = costs.into_iter().flatten().collect();
+            let path = card().gap(3.).px(12.).py(10.).child(path);
+            let page = col().w_full().gap(12.).child(path);
+            Some(page.children((!costs.is_empty()).then(|| para(costs.join(" ")))))
+        }
+        _ => None,
     }
 }
 

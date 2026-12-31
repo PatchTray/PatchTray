@@ -382,10 +382,10 @@ fn card() -> El {
         .fill(BG)
         .border(1., border_color(LINE))
 }
-/// One part of the settings: its head, a sentence about it, and its rows in a
-/// card, with a hairline between two of them.
-fn settings_part(title: &str, about: &str, rows: impl IntoIterator<Item = El>) -> El {
-    let head = intro(title, about);
+/// One part of the settings: its head, and its rows in a card, with a hairline
+/// between two of them.
+fn settings_part(title: &str, rows: impl IntoIterator<Item = El>) -> El {
+    let head = lead(title);
     let mut all = card().gap(10.);
     for (i, row) in rows.into_iter().enumerate() {
         all = all.children((i > 0).then(rule)).child(row);
@@ -647,13 +647,43 @@ fn switch(
         .on_press(action)
         .child(switch_box(on))
 }
-/// A setting that is on or off: its name, a sentence on what it does, and the
-/// box. All of the row is the target. It belongs in a card, as the rows of
-/// `settings_part` are. The sentence is read as its description.
+/// A setting that is on or off: its name and the box. All of the row is the
+/// target. It belongs in a card, as the rows of `settings_part` are. What it does
+/// is only for a screen reader, as its description: the name has to say enough.
 fn toggle(
     key: &str,
     name: &str,
     about: &str,
+    on: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    toggle_with(key, name, about, None, on, action)
+}
+/// The same with what stands against the choice, if anything does, as a flag under the
+/// name: `[ no saved preset open ]`. Like every flag on a control it is part of what a
+/// screen reader calls it.
+fn toggle_held(
+    key: &str,
+    name: &str,
+    about: &str,
+    state: Option<&str>,
+    on: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    let flag = state.map(|state| flag(state, MUTED).w_full().wrap());
+    let row = toggle_with(key, name, about, flag, on, action);
+    match state {
+        Some(state) => row.label(format!("{name}, {state}")),
+        None => row,
+    }
+}
+/// The same with a `line` under the name, for what somebody has to know before they
+/// choose. It is not read by itself, so the description has to say it as well.
+fn toggle_with(
+    key: &str,
+    name: &str,
+    about: &str,
+    line: Option<El>,
     on: bool,
     action: impl Fn(&mut State) + 'static,
 ) -> El {
@@ -684,9 +714,13 @@ fn toggle(
                         .w_full()
                         .wrap(),
                 )
-                .child(label(about).font(CAPTION).color(MUTED).w_full().wrap()),
+                .children(line),
         )
         .child(switch_box(on))
+}
+/// A sentence under the name of a setting.
+fn under(words: &str) -> El {
+    label(words).font(CAPTION).color(MUTED).w_full().wrap()
 }
 fn field(key: &str, title: &str, model: &TextEdit, edit: fn(&mut State) -> &mut TextEdit) -> El {
     text_input(model, CODE)
@@ -985,18 +1019,11 @@ fn framed(ink: Color) -> El {
         .fill(BG)
         .border(1., edge)
 }
-/// `▸ title` with a sentence below it, past the sign: how a page of the settings
-/// opens, and each part of a long one. Both are drawn in lowercase.
-fn intro(title: &str, about: &str) -> El {
-    col().w_full().gap(4.).child(lead(title)).child(
-        label(about)
-            .font(CAPTION)
-            .text_case(TextCase::Lowercase)
-            .color(MUTED)
-            .w_full()
-            .pl(COLUMN + 8.)
-            .wrap(),
-    )
+/// `▸ title` with a line below it, past the sign, for what somebody has to know before
+/// they use what is under it. Both are drawn in lowercase.
+fn intro(title: &str, fact: &str) -> El {
+    let line = under(fact).text_case(TextCase::Lowercase).pl(COLUMN + 8.);
+    col().w_full().gap(4.).child(lead(title)).child(line)
 }
 /// The words of a line that are drawn in lowercase: all but the names. A name has
 /// a capital or a digit after its first letter, as in ASIO, VoiceMeeter or

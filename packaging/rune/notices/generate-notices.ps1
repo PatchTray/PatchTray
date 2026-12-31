@@ -60,7 +60,7 @@ $target = 'x86_64-pc-windows-msvc'
 # --- Facts checked by hand. Recheck them when the version next to them changes. ---
 
 # Rune: which bundled files reach a Windows build, and what its code and tables come from.
-$checkedRuneRevision = '29a30bbc0d92a74d8f47f4c1c8ae38da925c35fe'
+$checkedRuneRevision = '8601abf754a3f752d469fb9e64edfc803dee9cf2'
 # JUCE: its bundled libraries that PatchTray's CMake configuration compiles, used when
 # there is no build log to read, and the version of HarfBuzz in upstream\sources.json.
 $checkedJuceVersion = '8.0.14'

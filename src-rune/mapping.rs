@@ -514,9 +514,9 @@ impl Behavior {
     pub fn label(self) -> &'static str {
         match self {
             Behavior::Toggle => "Toggle",
-            Behavior::Momentary => "Momentary",
-            Behavior::OnOnly => "On only",
-            Behavior::OffOnly => "Off only",
+            Behavior::Momentary => "While held",
+            Behavior::OnOnly => "Switch on",
+            Behavior::OffOnly => "Switch off",
         }
     }
 }

@@ -7,10 +7,7 @@ pub(super) fn about(s: &State) -> El {
     col()
         .w_full()
         .gap(16.)
-        .child(intro(
-            "About PatchTray",
-            "A visual VST3 host for live audio.",
-        ))
+        .child(lead("About PatchTray"))
         .child(plate_of_origin())
         .child(
             col()
@@ -28,7 +25,7 @@ pub(super) fn about(s: &State) -> El {
         )))
         .child(intro(
             "Diagnostic snapshot",
-            "This report omits names, file paths and account details. It stays on this computer until you choose to share it.",
+            "No names, file paths or account details. Nothing is sent.",
         ))
         .child(snapshot(s))
 }

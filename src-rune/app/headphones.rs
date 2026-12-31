@@ -27,6 +27,15 @@ struct Route {
     /// The stream it was started on, as rate, buffer and channel layout.
     stream: (Option<u32>, Option<u32>, Option<String>),
 }
+/// Why no copy can start: the state in a few words, and what helps as a sentence.
+#[derive(Clone, Copy, Debug)]
+pub struct Missing {
+    pub state: &'static str,
+    pub helps: &'static str,
+}
+fn missing(state: &'static str, helps: &'static str) -> Missing {
+    Missing { state, helps }
+}
 /// Whether an input records what an output plays, by their Windows names. VB-CABLE
 /// gives back at "CABLE Output" what goes to "CABLE Input". Both ends of a Virtual
 /// Audio Cable have one name, and "Stereo Mix" records its own adapter.
@@ -280,17 +289,24 @@ impl State {
             self.headphones.source = sources.first().cloned().unwrap_or_default();
         }
     }
-    fn headphone_route(&self) -> Result<Route, &'static str> {
+    fn headphone_route(&self) -> Result<Route, Missing> {
         if self.headphones.stop_unconfirmed {
-            return Err(
+            return Err(missing(
+                "main audio must stop first",
                 "Extra output status is unknown. Stop main audio before starting another copy.",
-            );
+            ));
         }
         if !self.running() || self.session.status != Status::Live {
-            return Err("Start a Windows Audio or ASIO route first.");
+            return Err(missing(
+                "main audio is not running",
+                "Start a Windows Audio or ASIO route first.",
+            ));
         }
         if self.session.changed || self.session.pending {
-            return Err("Finish updating your main route before monitoring it.");
+            return Err(missing(
+                "main route has unapplied changes",
+                "Finish updating your main route before monitoring it.",
+            ));
         }
         let h = &self.headphones;
         self.copy_route(&h.selected, &h.source, h.safe)
@@ -313,46 +329,67 @@ impl State {
     }
     /// The copy of one output of the live graph on the open stream. Edits that
     /// the engine does not have yet make no difference.
-    fn copy_route(&self, output: &str, source: &str, safe: bool) -> Result<Route, &'static str> {
-        let device = self
-            .session
-            .device
-            .as_ref()
-            .ok_or("Choose a primary output device first.")?;
-        crate::audio_config::validate_config_structure(device)
-            .map_err(|_| "Choose the main audio device again.")?;
+    fn copy_route(&self, output: &str, source: &str, safe: bool) -> Result<Route, Missing> {
+        let no_main = missing(
+            "no main output device",
+            "Choose a primary output device first.",
+        );
+        let device = self.session.device.as_ref().ok_or(no_main)?;
+        crate::audio_config::validate_config_structure(device).map_err(|_| {
+            missing(
+                "main audio device is not valid",
+                "Choose the main audio device again.",
+            )
+        })?;
         let main = match device.backend {
             DeviceBackend::WasapiShared => Main::Windows(
                 device
                     .output_endpoint_id
                     .as_ref()
                     .filter(|v| !v.is_empty())
-                    .ok_or("Choose a primary output device first.")?
+                    .ok_or(no_main)?
                     .clone(),
             ),
             DeviceBackend::Asio => {
                 if self.is_insert(device) {
-                    return Err("Use VoiceMeeter to monitor an Insert route.");
+                    return Err(missing(
+                        "main route is a VoiceMeeter insert",
+                        "Use VoiceMeeter to monitor an Insert route.",
+                    ));
                 }
                 Main::Asio(device.display_name.clone())
             }
-            _ => return Err("An extra output requires Windows Audio or ASIO on the main route."),
+            _ => {
+                return Err(missing(
+                    "main route is not Windows Audio or ASIO",
+                    "An extra output requires Windows Audio or ASIO on the main route.",
+                ))
+            }
         };
         if output.is_empty() {
-            return Err("Choose headphones or a virtual cable for the extra output.");
+            return Err(missing(
+                "no device chosen",
+                "Choose headphones or a virtual cable for the extra output.",
+            ));
         }
         if matches!(&main, Main::Windows(id) if id.eq_ignore_ascii_case(output)) {
-            return Err("Choose a different device from the primary output.");
+            return Err(missing(
+                "chosen device is the main output",
+                "Choose a different device from the primary output.",
+            ));
         }
         if self.copy_howls(device.input_endpoint_id.as_deref(), Some(output)) {
-            return Err(COPY_LOOP);
+            return Err(missing("would howl", COPY_LOOP));
         }
         if !self
             .headphone_choices()
             .iter()
             .any(|r| r.output_endpoint_id.as_deref() == Some(output))
         {
-            return Err("The extra output is unavailable. Reconnect it or choose another device.");
+            return Err(missing(
+                "chosen device is unavailable",
+                "The extra output is unavailable. Reconnect it or choose another device.",
+            ));
         }
         let node = self
             .session
@@ -361,24 +398,39 @@ impl State {
             .filter(|g| fed(g, source))
             .and_then(|g| g.node(source))
             .filter(|n| n.kind == Kind::Output)
-            .ok_or("Choose a routed output to copy.")?;
-        let binding = node
-            .binding
-            .as_ref()
-            .ok_or("Select the primary output channels first.")?;
-        crate::audio_config::validate_binding_shape(binding)
-            .map_err(|_| "Invalid output channel map.")?;
+            .ok_or(missing(
+                "no output to copy",
+                "Choose a routed output to copy.",
+            ))?;
+        let binding = node.binding.as_ref().ok_or(missing(
+            "main output has no channels",
+            "Select the primary output channels first.",
+        ))?;
+        crate::audio_config::validate_binding_shape(binding).map_err(|_| {
+            missing(
+                "output channels are not valid",
+                "Invalid output channel map.",
+            )
+        })?;
         let channels = match binding.channels[..] {
             [ch] => [ch, ch],
             [l, r] => [l, r],
-            _ => return Err("Use a mono or stereo output."),
+            _ => {
+                return Err(missing(
+                    "output is not mono or stereo",
+                    "Use a mono or stereo output.",
+                ))
+            }
         };
         if self.session.caps.as_ref().is_none_or(|caps| {
             channels
                 .iter()
                 .any(|ch| *ch as usize >= caps.output_channel_names.len())
         }) {
-            return Err("The source channels are no longer available.");
+            return Err(missing(
+                "source channels are gone",
+                "The source channels are no longer available.",
+            ));
         }
         Ok(Route {
             main,
@@ -393,8 +445,12 @@ impl State {
             ),
         })
     }
-    pub fn headphone_hint(&self) -> Option<&'static str> {
+    pub fn headphone_missing(&self) -> Option<Missing> {
         self.headphone_route().err()
+    }
+    #[cfg(test)]
+    pub fn headphone_hint(&self) -> Option<&'static str> {
+        self.headphone_missing().map(|missing| missing.helps)
     }
     /// Whether the main input records what the chosen device plays, so that a copy
     /// would come back in. Only a warning: the names are all there is to go by. That is
@@ -459,7 +515,8 @@ impl State {
         if self.headphones.pending() || self.headphones.active() || self.picker.scanning {
             return;
         }
-        let Some(route) = self.report(self.headphone_route().map_err(str::to_string)) else {
+        let route = self.headphone_route();
+        let Some(route) = self.report(route.map_err(|missing| missing.helps.to_owned())) else {
             return;
         };
         self.clear_notice();

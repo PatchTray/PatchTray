@@ -108,17 +108,38 @@ impl State {
             && !self.settings.preferences.native.resume_needs_preset
     }
 
-    pub fn resume_hint(&self) -> Option<&'static str> {
+    /// Why audio cannot start by itself yet: the state in a few words, and what
+    /// helps as a sentence.
+    pub fn resume_waits(&self) -> Option<(&'static str, &'static str)> {
         let p = &self.settings.preferences.native;
         if p.resume_needs_start {
-            Some("Automatic start is paused after an interrupted session. Check the route and start it manually once.")
+            Some((
+                "paused until you start audio once",
+                "Automatic start is paused after an interrupted session. Check the route and start it manually once.",
+            ))
         } else if p.resume_needs_preset || self.files.current.is_none() {
-            Some("Save or open a preset before using automatic start.")
+            Some((
+                "no saved preset open",
+                "Save or open a preset before using automatic start.",
+            ))
         } else if !self.editor.has_path() {
-            Some("Connect a source to an output and save the preset first.")
+            Some((
+                "no input connected to an output",
+                "Connect a source to an output and save the preset first.",
+            ))
         } else if !self.can_resume() {
-            Some("Start this route once to confirm its devices and channel layout.")
-        } else if p.resume_audio {
+            Some((
+                "this route has not run yet",
+                "Start this route once to confirm its devices and channel layout.",
+            ))
+        } else {
+            None
+        }
+    }
+    pub fn resume_hint(&self) -> Option<&'static str> {
+        if let Some((_, helps)) = self.resume_waits() {
+            Some(helps)
+        } else if self.settings.preferences.native.resume_audio {
             Some("Only the saved preset and confirmed device layout can start automatically. Extra output stays off.")
         } else {
             None

@@ -549,7 +549,13 @@ fn what_a_failure_brings_waits_no_longer_than_that_and_for_a_press_only() {
     in_every(&[LOW[0], LOW[3], LOW[4]], |view| {
         // The last one of these switches, which work without anything outside of the
         // window. The failure covers it at the end of what is in sight.
-        const SWITCHES: [&str; 4] = ["contrast", "minimap", "selection-opens", "graphics"];
+        const SWITCHES: [&str; 5] = [
+            "contrast",
+            "minimap",
+            "selection-opens",
+            "graphics",
+            "follow-device-rate",
+        ];
         let low = |rt: &Runtime<State>| {
             let all = in_page(rt).into_iter();
             let switches = all.filter(|e| SWITCHES.contains(&e.key.as_deref().unwrap()));
@@ -658,7 +664,8 @@ fn a_page_goes_on_for_the_keyboard_while_the_hand_rests() {
             &[(0., false), (0.2, false), (0.44, false), (0.6, true)],
         ),
     ];
-    in_every(&[LOW[0], LOW[3], LOW[4]], |view| {
+    // The page of the devices nearly fits into the first of `LOW`.
+    in_every(&[((1280., 500.), 100), LOW[3], LOW[4]], |view| {
         for name in ["preferences", "devices"] {
             let mut rt = opened(name, view);
             let mut found = None;

@@ -291,6 +291,21 @@ impl TestApp {
             self.until("Voice keeps amount", |s| {
                 control(s, id, "AI amount").is_some_and(|p| (p.value - 0.35).abs() < 1e-5)
             });
+            if let Some(out) = std::env::var_os("PATCHTRAY_TEST_DOCUMENTS").filter(|_| to == 0) {
+                let out = PathBuf::from(out);
+                self.picture(id, SIZE, &out.join("voice-ai-off.png"));
+                // Only for their pictures: another rate, and a delay that is not known yet.
+                let rate = self.ui.state.session.rate;
+                self.ui.update(|s, _| s.session.rate = 88_200);
+                self.picture(id, SIZE, &out.join("voice-ai-rate.png"));
+                let known = self.ui.state.session.latencies.clone();
+                self.ui.update(|s, _| {
+                    s.session.rate = rate;
+                    s.session.latencies.clear();
+                });
+                self.picture(id, SIZE, &out.join("voice-ai-checking.png"));
+                self.ui.update(|s, _| s.session.latencies = known);
+            }
         }
         self.parameter(id, "AI amount", 0.75);
         self.ui.update(|s, _| s.set_inspector(false));

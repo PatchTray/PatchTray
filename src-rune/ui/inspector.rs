@@ -665,47 +665,72 @@ fn voice_timing(s: &State, n: &Node, width: f32, [held, lit]: [bool; 2]) -> Opti
     let target = if requested { delay.unwrap_or(0) } else { 0 };
     let pending = live.is_some_and(|actual| actual != target);
     let node = id.clone();
+    // The model has no version for any other rate. Without one there is nothing to say yet.
+    let impossible = delay.is_none() && rate > 0;
     let mut panel = col().key("voice-timing").w_full().gap(6.).child(
-        toggle(
+        toggle_held(
             "voice-ai",
             "AI noise reduction",
             "Reduce background noise on this computer.",
+            impossible.then_some("needs 44.1, 48 or 96 kHz"),
             requested,
             move |s| s.adjust(&node, NOISE_REDUCTION, if requested { 0. } else { 1. }),
         )
         .pending(held),
     );
-    let note = match (delay, live) {
-        (None, _) => "AI is available at 44.1, 48 and 96 kHz. Voice adds no delay here.".into(),
-        (_, None) => "Checking Voice latency…".into(),
-        (_, Some(actual)) if pending => format!(
-            "Voice adds {actual} samples now. Applying the change switches to {target} samples and briefly interrupts audio."
-        ),
-        (Some(d), Some(0)) => format!(
-            "No added delay. AI adds {:.1} ms ({d} samples).",
-            1000. * d as f64 / rate as f64
-        ),
-        (_, Some(d)) => format!(
-            "{:.1} ms ({d} samples). Monitor before Voice. Keep dry and delayed paths on separate outputs.",
-            1000. * d as f64 / rate as f64
+    // `30.0 ms (1440 smp)`, as in the status bar, and what is said for it.
+    let ms = |samples: u32| format!("{:.1} ms", 1000. * samples as f64 / rate as f64);
+    let reading = |samples: u32| match samples {
+        0 => ("none".to_owned(), "None".to_owned()),
+        _ => (
+            format!("{} ({samples} smp)", ms(samples)),
+            format!("{}, {samples} samples", ms(samples)),
         ),
     };
-    panel = panel.child(
-        label(note)
-            .w_full()
-            .wrap()
-            .color(if pending { ORANGE } else { MUTED }),
-    );
+    let line = |name: &str, (shown, said): (String, String)| {
+        entry(name, mono(shown).a11y_value(said).color(INK).wrap())
+    };
+    let mut rows = Vec::new();
+    match (delay, live) {
+        (None, _) if impossible => rows.push(line("Delay", reading(0))),
+        (None, _) | (_, None) => {
+            let word = "checking…".to_owned();
+            rows.push(line("Delay", (word, "Checking…".into())));
+        }
+        (_, Some(now)) if pending => {
+            let short = |samples| match samples {
+                0 => "none".to_owned(),
+                _ => ms(samples),
+            };
+            let [from, to] = [now, target].map(short);
+            let said = format!("{from} now, {to} once applied");
+            rows.push(line("Delay", (format!("{from} → {to}"), sentence(&said))));
+            rows.push(entry("Change", flag("not applied", ORANGE)));
+        }
+        (Some(with), Some(0)) => {
+            rows.push(line("Delay", reading(0)));
+            rows.push(line("With AI", reading(with)));
+        }
+        (_, Some(now)) => rows.push(line("Delay", reading(now))),
+    }
+    panel = panel.child(col().key("voice-delay").w_full().gap(5.).children(rows));
     if pending {
-        panel = panel.child(
-            button(
-                "apply-voice-timing",
-                "Apply AI change",
-                State::apply_voice_timing,
+        panel = panel
+            .child(
+                label("Applying briefly interrupts audio.")
+                    .w_full()
+                    .wrap()
+                    .color(MUTED),
             )
-            .w_full()
-            .pending(held),
-        );
+            .child(
+                button(
+                    "apply-voice-timing",
+                    "Apply AI change",
+                    State::apply_voice_timing,
+                )
+                .w_full()
+                .pending(held),
+            );
     }
     if let Some(amount) = s.params.param(id, crate::library::voice::NOISE_AMOUNT) {
         panel = panel.child(param_row(s, id, amount, width, [held, lit]));
@@ -1286,6 +1311,93 @@ mod tests {
             }
         }
         assert!(issues.is_empty(), "{}", issues.join("\n"));
+    }
+
+    /// What Voice adds to the way of the sound is a reading, and so is all that can stand
+    /// in for one. Only a change that waits has a sentence: what applying it interrupts.
+    #[test]
+    #[cfg(feature = "inspection")]
+    fn the_delay_of_voice_is_a_reading_in_every_state() {
+        const NOW: &str = "30.0 ms (1440 smp)";
+        const COST: &str = "Applying briefly interrupts audio.";
+        type Case = (
+            &'static str,
+            u32,
+            Option<u32>,
+            bool,
+            &'static [&'static str],
+        );
+        let states: [Case; 6] = [
+            ("with AI", 48_000, Some(1440), true, &["Delay", NOW]),
+            (
+                "without",
+                48_000,
+                Some(0),
+                false,
+                &["Delay", "none", "With AI", NOW],
+            ),
+            ("at 88.2 kHz", 88_200, Some(0), true, &["Delay", "none"]),
+            ("not read yet", 48_000, None, true, &["Delay", "checking…"]),
+            (
+                "switched off",
+                48_000,
+                Some(1440),
+                false,
+                &["Delay", "30.0 ms → none", "Change", "[ not applied ]"],
+            ),
+            (
+                "switched on",
+                48_000,
+                Some(0),
+                true,
+                &["Delay", "none → 30.0 ms", "Change", "[ not applied ]"],
+            ),
+        ];
+        for (name, rate, live, on, expected) in states {
+            for w in [304., 254.] {
+                let rt = driver(w, 900., move |s| {
+                    fixture::voice(s, on);
+                    s.dialog = Dialog::None;
+                    s.session.rate = rate;
+                    let id = s.pages.node.clone();
+                    s.session.latencies = live.map(|samples| (id, samples)).into_iter().collect();
+                });
+                let all = rt.elements();
+                let text = |key: &str| -> Vec<String> {
+                    let of = all.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+                    let inside = format!("{}/", of.path);
+                    let texts = all.iter().filter(|e| e.path.starts_with(&inside));
+                    texts
+                        .filter_map(|e| Some(e.text.as_deref()?.to_owned()))
+                        .collect()
+                };
+                let at = format!("{name} at {w}");
+                assert_eq!(text("voice-delay"), expected, "{at}");
+                let waits = name.starts_with("switched");
+                assert_eq!(rt.find("apply-voice-timing").is_some(), waits, "{at}");
+                let timing = text("voice-timing");
+                let sentences: Vec<_> = timing.iter().filter(|t| t.ends_with('.')).collect();
+                assert_eq!(sentences, if waits { vec![COST] } else { vec![] }, "{at}");
+                // Why the switch does nothing at this rate is in its name.
+                let switch = crate::ui::heard::hear(&rt, "voice-ai");
+                let held = if rate == 88_200 {
+                    ", needs 44.1, 48 or 96 kHz"
+                } else {
+                    ""
+                };
+                assert_eq!(switch.name, format!("AI noise reduction{held}"), "{at}");
+                assert_eq!(
+                    switch.description,
+                    "Reduce background noise on this computer."
+                );
+                let audit = crate::ui::heard::audit(&rt);
+                assert!(audit.is_empty(), "{at}: {audit:#?}");
+                for e in &all {
+                    let [x, _, width, _] = e.rect;
+                    assert!(x > -0.6 && x + width < w + 0.6, "{at}: {}", e.path);
+                }
+            }
+        }
     }
 
     #[test]

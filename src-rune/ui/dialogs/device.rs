@@ -174,9 +174,6 @@ const RECORDS: TextStyle = LABEL.lh(15.);
 /// How much of its neighbour shows when a list scrolls to a row, with the space
 /// between them. A list that ended with that row would look as if it were all.
 pub(super) const PEEK: f32 = 18.;
-/// The room for the sentence in the head of the page. The audio systems are at
-/// its right, or below it.
-const INTRO: f32 = 212.;
 /// How the dialog fits its pane.
 #[derive(Clone, Copy)]
 struct Fit {
@@ -256,16 +253,11 @@ impl Fit {
         // buttons: see `route`. The first run has no such title, and its heads are the
         // same with every audio system.
         let more = head - if shared || setup { 28. } else { 16. };
-        // The audio systems are beside their title with a line on what they are
-        // for, or below it with two. The title of the lists is below that. In the
-        // settings their title is the head of the page, with its sentence.
-        let system = match (width, setup) {
-            (690.0.., false) => 60.,
-            (690.0.., true) => 53.,
-            (590.0.., false) => 94.,
-            (590.0.., true) => 87.,
-            _ => 113.,
-        };
+        // The audio systems are beside their title, or below it. If the selected one can
+        // interrupt something, the next line says so. Then there is the title of the lists.
+        let system = if width < 570. { 50.25 } else { 28. };
+        let warns = if warning(backend).is_some() { 25. } else { 0. };
+        let system = system + warns;
         let above = EDGE_SPACE + system + if setup { 28. } else { 54. };
         // More than four rows, and it ends inside one, to show it goes on.
         let long = if width < 690. { 186. } else { 181. };
@@ -273,8 +265,8 @@ impl Fit {
         // format. In the space between two lines it would look as if that were
         // all, so the lists push what is below them down by a part of a line.
         let end = room - above - 112. - more - long;
-        let gaps = [-12.0..6., 28.0..46., 67.0..82.];
-        let between = gaps.iter().any(|gap| gap.contains(&end));
+        let gaps = [-12.0..6., 28.0..46., 67.0..94.];
+        let between = gaps.iter().find(|gap| gap.contains(&end));
         // The least is two rows and a part of the next one. That is all in sight in the
         // least window, also above the words for what went wrong.
         let least = 96.;
@@ -296,8 +288,9 @@ impl Fit {
         let long = if both {
             // Below a long list the title of the format says that the page goes on.
             rows - if most > 5 && rows > 134. { 34. } else { 0. }
-        } else if between {
-            long + 14.
+        } else if let Some(gap) = between {
+            // No more than leaves the last row of the list cut.
+            (long + (end - gap.start + 1.).max(14.)).min(204.)
         } else {
             long
         };
@@ -459,10 +452,10 @@ fn lower(s: &State, fit: Fit) -> f32 {
             (67.5, 83.5),
             (91.5, 104.),
             (107., 122.),
-            (142., 177.),
+            (147., 169.),
         ]
     } else {
-        &[title, (52., 64.5), (67.5, 82.5), (102.5, 137.5)]
+        &[title, (52., 64.5), (67.5, 82.5), (107.5, 129.5)]
     };
     let end = drawn[drawn.len() - 1].1;
     let shows = |by: &f32| {
@@ -472,8 +465,8 @@ fn lower(s: &State, fit: Fit) -> f32 {
                 .iter()
                 .any(|(from, to)| left > from + 4. && left < to - 4.)
     };
-    let most = (left - 20.).clamp(0., 24.);
-    let mut steps = (0..=24).map(|by| by as f32).take_while(|by| *by <= most);
+    let most = (left - 20.).clamp(0., 34.);
+    let mut steps = (0..=34).map(|by| by as f32).take_while(|by| *by <= most);
     steps.find(shows).unwrap_or_default()
 }
 /// Whether Windows uses this device, if nobody says which one.
@@ -745,7 +738,7 @@ fn endpoints(s: &State, input: bool, fit: Fit, list: bool, first: Option<&str>) 
         let words = if input {
             "No available input."
         } else if picker.input.is_none() {
-            "Choose an input to see matching outputs."
+            "No input chosen yet."
         } else {
             "No available output for this input."
         };
@@ -1307,7 +1300,7 @@ pub(super) fn panel(s: &State, width: f32, room: f32, with_tabs: bool) -> El {
     page.children((!looking).then(|| once("devices-shown")))
         .children((!looking && suggested).then(|| once("devices-suggested")))
 }
-/// The audio systems, with a line on what the selected one is for. In the settings
+/// The audio systems, with a line for what the selected one can interrupt. In the settings
 /// they are the head of the page. Focus can `start` on the selected one.
 fn systems(s: &State, setup: bool, start: bool) -> El {
     let picker = &s.picker;
@@ -1344,15 +1337,15 @@ fn systems(s: &State, setup: bool, start: bool) -> El {
                 .gap(6.)
                 .flex_wrap()
                 .center_y()
-                .child(if setup {
-                    lead("Audio system")
+                .child(lead(if setup {
+                    "Audio system"
                 } else {
-                    intro("Audio device", "Configure driver inputs and outputs.").w(INTRO)
-                })
+                    "Audio device"
+                }))
                 .child(spacer())
                 .child(modes),
         )
-        .child(description(picker.backend))
+        .children(warning(picker.backend).map(|words| para(words).key(MESSAGE)))
 }
 /// The lists of the devices, or what there is to say while there are none, and what
 /// can be done about that. Focus starts on the row with the key `first_row`, or on the
@@ -1399,25 +1392,28 @@ fn route(s: &State, fit: Fit, looking: bool, first_row: Option<&str>) -> El {
         route = route.child(instead(
             s,
             "devices-scanning",
-            scanning("scanning").child(
-                para("Looking for audio devices…")
-                    .text_case(TextCase::Lowercase)
-                    .role("status")
-                    .on_mount(|s: &mut State, _: &mut Tx| s.waits_for_devices()),
-            ),
+            framed(ORANGE)
+                .child(
+                    row().gap(8.).center_y().child(led(7., ORANGE)).child(
+                        flag("Looking for audio devices", ORANGE)
+                            .role("status")
+                            .on_mount(|s: &mut State, _: &mut Tx| s.waits_for_devices()),
+                    ),
+                )
+                .child(loader()),
         ));
     } else if empty && shared {
-        let message = para("No capture and playback pair is available. Connect an input and headphones, then rescan. You can edit your patch offline.");
+        let empty = lamp("no input and output pair", MUTED);
         route = route.child(
-            state("empty", MUTED)
-                .child(instead(s, "devices-empty", message))
+            framed(MUTED)
+                .child(instead(s, "devices-empty", empty))
                 .child(rescan(s, first_row == Some(RESCAN))),
         );
     } else if empty {
-        let message = para("No compatible pair in this mode. Select Windows Audio or connect a compatible interface.");
+        let empty = lamp("no compatible device", MUTED);
         route = route.child(
-            state("empty", MUTED)
-                .child(instead(s, "devices-empty", message))
+            framed(MUTED)
+                .child(instead(s, "devices-empty", empty))
                 .child(row().child(
                     button("use-windows-audio", "use Windows Audio", |_| {}).on_press(steady(
                         "use-windows-audio",
@@ -1532,34 +1528,24 @@ fn inserts(s: &State) -> Option<String> {
         caps.vm_profile.is_some() && crate::controls::session_catalog_id(device) == caps.catalog_id;
     (shown && !s.insert_warnings.is_empty()).then(|| s.insert_warnings.join(" "))
 }
-/// What the selected audio system is for. It has the room of the longest text
-/// of them all, so that what is below it stays in place when another one shows.
-/// So all of them are short enough for one line where the systems share one.
-fn description(backend: DeviceBackend) -> El {
-    let shown = about(backend);
-    let others = devices::MODES.iter().map(|mode| about(*mode));
-    let room = others.filter(|other| *other != shown).map(|text| {
-        let line = para(text).grid_cell(0).opacity(0.);
-        line.a11y_hidden().inert()
-    });
-    el().w_full()
-        .equal_columns(1)
-        .child(para(shown).key(MESSAGE).grid_cell(0))
-        .children(room)
+/// What the selected audio system can do to other sound. It has to fit one line in the
+/// least window.
+pub(super) fn warning(backend: DeviceBackend) -> Option<&'static str> {
+    match backend {
+        DeviceBackend::Asio => Some("A check can briefly initialize the interface."),
+        DeviceBackend::WasapiExclusive => Some("This can interrupt other apps."),
+        _ => None,
+    }
 }
-/// The words for that. Where the first run does not show them, the dialog still tells
-/// them to a screen reader when it opens.
+/// What the selected audio system is for. The page does not say it. The dialog tells it to
+/// a screen reader when it opens.
 pub(super) fn about(backend: DeviceBackend) -> &'static str {
     match backend {
         DeviceBackend::WasapiShared => {
             "Choose a microphone and headphones. Windows Audio can use two different devices."
         }
-        DeviceBackend::Asio => {
-            "Choose a driver to check its channels. This can briefly initialize the interface."
-        }
-        DeviceBackend::WasapiExclusive => {
-            "This can interrupt other apps. Choose a matched input and output on one interface."
-        }
+        DeviceBackend::Asio => "Choose a driver to check its channels.",
+        DeviceBackend::WasapiExclusive => "Choose a matched input and output on one interface.",
         DeviceBackend::WasapiLowLatency => {
             "Choose a matching pair on one device. For separate USB devices, use Windows Audio."
         }
@@ -1715,7 +1701,7 @@ fn format(s: &State, caps: Option<&DeviceCapabilities>, fit: Fit) -> El {
         }) {
             let safer = toggle(
                 "safe-buffer",
-                "Extra buffering for separate devices (higher latency)",
+                "Extra buffering for separate devices (fewer gaps, higher latency)",
                 "Two devices never run at quite the same speed. More room between them keeps the sound free of gaps.",
                 picker.safer_buffer,
                 |_| {},
@@ -1727,7 +1713,7 @@ fn format(s: &State, caps: Option<&DeviceCapabilities>, fit: Fit) -> El {
     }
     if c.vm_profile.is_some() {
         pane = pane.child(hint(
-            "Check Insert patching in VoiceMeeter and use the same sample rate in both apps.",
+            "Needs Insert patching and the same sample rate in VoiceMeeter.",
         ));
         // Above the answers, unless something has gone wrong as well: `trouble`.
         if let Some(words) = inserts(s).filter(|_| s.device_failure().is_some()) {
@@ -2293,8 +2279,12 @@ pub(super) mod tests {
 
     #[test]
     fn choosing_an_audio_system_leaves_all_of_them_in_place() {
-        // In some widths only some of the descriptions need a second line.
-        let narrow = [(100, (640., 480.)), (100, (700., 560.))];
+        // In the last one, a system without devices says so below what is in sight.
+        let narrow = [
+            (100, (640., 480.)),
+            (100, (700., 560.)),
+            (125, (640., 400.)),
+        ];
         let mut moved = 0;
         for view in VIEWS.into_iter().chain(narrow) {
             for tab in [false, true] {
@@ -2475,10 +2465,12 @@ pub(super) mod tests {
     #[test]
     fn a_double_click_on_a_way_out_of_the_question_changes_no_device() {
         let mut hit = std::collections::BTreeSet::new();
-        // How many devices there are decides what the question is over.
-        let plain = [1, 3, 6].map(|rows| ("devices", rows, VIEWS[0]));
+        // How many devices there are decides what the question is over, and how high the
+        // window is.
+        let plain = [VIEWS[0], (100, (1280., 700.)), (100, (1280., 660.))];
+        let plain = plain.map(|view| [1, 3, 6].map(|rows| ("devices", rows, view)));
         let long = VIEWS.map(|view| ("studio", 64, view));
-        for (scene, rows, view) in plain.into_iter().chain(long) {
+        for (scene, rows, view) in plain.into_iter().flatten().chain(long) {
             let mut rt = show(
                 scene,
                 move |s| {
@@ -3086,7 +3078,7 @@ pub(super) mod tests {
             let rt = show(scene, change, ROOM);
             assert!(found(&rt, DETAILS).is_none(), "{scene}");
             assert!(numbered(&rt).is_empty(), "{scene}");
-            for key in ["mode-0", "format", "reconnect", MESSAGE] {
+            for key in ["mode-0", "format", "reconnect"] {
                 assert!(found(&rt, key).is_some(), "{scene}: {key}");
             }
         }
@@ -3449,7 +3441,7 @@ pub(super) mod tests {
             let said = all.filter_map(|e| e.text.filter(|_| e.opacity > 0.));
             let said: Vec<_> = said.filter(|text| text.ends_with('.')).collect();
             let expected: &[&str] = match scene {
-                "setup" => &["Choose an input to see matching outputs."],
+                "setup" => &["No input chosen yet."],
                 _ => &[],
             };
             assert_eq!(said, expected, "{scene}");

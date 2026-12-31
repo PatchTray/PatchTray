@@ -275,14 +275,23 @@ fn a_switch_row_is_one_target_with_a_name_and_a_description() {
     let mut rt = show(500., 200., |s| {
         settings_part(
             "Interface",
-            "How large everything is drawn.",
-            [toggle(
-                "contrast",
-                "Stronger borders",
-                "Draws lighter edges around controls.",
-                s.contrast,
-                |s| s.contrast = !s.contrast,
-            )],
+            [
+                toggle(
+                    "contrast",
+                    "Stronger borders",
+                    "Draws lighter edges around controls.",
+                    s.contrast,
+                    |s| s.contrast = !s.contrast,
+                ),
+                toggle_held(
+                    "resume",
+                    "Start audio",
+                    "Save or open a preset first.",
+                    Some("no saved preset"),
+                    false,
+                    |_| {},
+                ),
+            ],
         )
     });
     let row = get(&rt, "contrast");
@@ -291,14 +300,32 @@ fn a_switch_row_is_one_target_with_a_name_and_a_description() {
     assert_eq!(heard.kind, "CheckBox");
     assert_eq!(heard.name, "Stronger borders");
     assert_eq!(heard.description, "Draws lighter edges around controls.");
-    // The box is at the right end, and the texts stop before it.
+    // Nothing but the name is drawn. The box is at the right end, and the name stops
+    // before it.
     let texts = words(&rt, &row);
-    let [title, about, word] = &texts[..] else {
+    let [title, word] = &texts[..] else {
         panic!("{texts:?}")
     };
+    assert_eq!(title.text.as_deref(), Some("Stronger borders"));
     assert_eq!(word.text.as_deref(), Some("off"));
-    assert!(right(title) < word.rect[0] && right(about) < word.rect[0]);
-    assert!(below(title) <= about.rect[1] + 0.05);
+    assert!(right(title) < word.rect[0]);
+    assert!(row.rect[3] >= 32., "{:?}", row.rect);
+    // A state is under the name, and it is only read as a part of that.
+    let texts = words(&rt, &get(&rt, "resume"));
+    let [title, state, word] = &texts[..] else {
+        panic!("{texts:?}")
+    };
+    assert_eq!(state.text.as_deref(), Some("[ no saved preset ]"));
+    assert!(right(title) < word.rect[0] && right(state) < word.rect[0]);
+    assert!(below(title) <= state.rect[1] + 0.05);
+    let said = heard::hear(&rt, "resume");
+    assert_eq!(said.name, "Start audio, no saved preset");
+    assert_eq!(said.description, "Save or open a preset first.");
+    let names = heard::names(&rt).into_iter();
+    assert_eq!(
+        names.filter(|name| name.contains("saved preset")).count(),
+        1
+    );
     // Every part of the row turns it.
     let (y, mut on) = (row.rect[1] + row.rect[3] / 2., false);
     for x in [
@@ -312,7 +339,7 @@ fn a_switch_row_is_one_target_with_a_name_and_a_description() {
         on = !on;
         assert_eq!(rt.state.contrast, on, "at {x}");
     }
-    let word = &words(&rt, &get(&rt, "contrast"))[2];
+    let word = &words(&rt, &get(&rt, "contrast"))[1];
     assert_eq!(word.text.as_deref(), Some("on"));
     assert_eq!(heard::faults(&rt), [String::new(); 0]);
 }

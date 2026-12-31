@@ -233,18 +233,19 @@ fn knob(
         (lit, STRONG.get()),
     );
     let face = memo(format!("face-{key}"), version, || {
-        let shape = if p.read_only() {
-            column(if known { value } else { 0. }, lit)
+        let boxed = if p.read_only() {
+            gauge(if known { value as f32 } else { 0. }, lit, z)
         } else if toggle {
-            return plaque(z).child(on_off(value >= 0.5, lit, z));
+            on_off(value >= 0.5, lit, z)
         } else if (1..=MAX_SEGMENTS).contains(&stops) {
-            return plaque(z).child(positions(value as f32, stops, lit, z));
+            positions(value as f32, stops, lit, z)
         } else {
-            dial(value as f32, stops, bipolar, lit)
+            let shape = dial(value as f32, stops, bipolar, lit, z);
+            return canvas(shape.view_box(48., 48.))
+                .size(size, size)
+                .a11y_hidden();
         };
-        canvas(shape.view_box(48., 48.))
-            .size(size, size)
-            .a11y_hidden()
+        plaque(z).child(boxed)
     });
     let caption = if p.short_name.trim().is_empty() {
         &p.name
@@ -605,9 +606,13 @@ fn track() -> Color {
     }
 }
 
-/// The dials and meters are drawn in a box of 48 by 48. A dial turns 270
-/// degrees and leaves its gap at the bottom.
-fn dial(value: f32, stops: u32, bipolar: bool, lit: bool) -> Shape {
+/// The dials are drawn in a box of 48 by 48. A dial turns 270 degrees and leaves
+/// its gap at the bottom.
+///
+/// Rune stretches the points of a box to the size on the card, but not the radius of
+/// a corner nor the width of a line. So those are times `ratio`, that size over 48,
+/// but for the ring of the face, which is a hairline at every size.
+fn dial(value: f32, stops: u32, bipolar: bool, lit: bool, ratio: f32) -> Shape {
     let ink = set_ink(lit);
     let angle = |v: f32| (135. + 270. * v).to_radians();
     let at = |v: f32, r: f32| [24. + r * angle(v).cos(), 24. + r * angle(v).sin()];
@@ -619,7 +624,7 @@ fn dial(value: f32, stops: u32, bipolar: bool, lit: bool) -> Shape {
             shape = shape.line(
                 at(v, if on { 17.5 } else { 19. }),
                 at(v, 21.75),
-                if on { 3.5 } else { 2. },
+                if on { 3.5 } else { 2. } * ratio,
                 LineCap::Butt,
                 if on { ink } else { border_color(EDGE) },
             );
@@ -629,18 +634,37 @@ fn dial(value: f32, stops: u32, bipolar: bool, lit: bool) -> Shape {
         // As one filled outline. `stroke_path` draws a piece for each bit of the
         // curve, and thin seams show between them.
         let flat = StrokeStyle::new().with_cap(LineCap::Butt);
-        shape = shape.stroke_path_styled(&arc(0., 1.), 3.5, &flat, track());
+        shape = shape.stroke_path_styled(&arc(0., 1.), 3.5 * ratio, &flat, track());
         let from = if bipolar { 0.5 } else { 0. };
         if (value - from).abs() > 0.002 {
             let set = arc(from.min(value), from.max(value));
-            shape = shape.stroke_path_styled(&set, 3.5, &flat, ink);
+            shape = shape.stroke_path_styled(&set, 3.5 * ratio, &flat, ink);
         }
     }
+    // Not two boxes: Rune puts the edges of a box on whole pixels, and where two edges
+    // fell on the same one, that side of the ring was gone.
+    let ring = circle(16. - 0.5 / ratio);
     shape
-        .rounded_rect([8., 8., 32., 32.], 16., border_color(LINE))
-        .rounded_rect([8.6, 8.6, 30.8, 30.8], 15.4, SURFACE)
-        .line([24., 24.], at(value, 16.), 1.75, LineCap::Round, INK)
-        .rounded_rect([22.5, 22.5, 3., 3.], 1.5, ink)
+        .fill_path(&ring, SURFACE)
+        .stroke_path_styled(&ring, 1., &StrokeStyle::new(), border_color(LINE))
+        .line(
+            [24., 24.],
+            at(value, 16.),
+            1.75 * ratio,
+            LineCap::Round,
+            INK,
+        )
+        .rounded_rect([22.5, 22.5, 3., 3.], 1.5 * ratio, ink)
+}
+
+/// A circle round the middle of a dial. It is closed, and no point is in it twice, as
+/// the first one of `Path::arc` would be: there is no start to be seen.
+fn circle(radius: f32) -> Path {
+    let at = |step: u8| {
+        let angle = (f32::from(step) * 5.).to_radians();
+        [24. + radius * angle.cos(), 24. + radius * angle.sin()]
+    };
+    Path::new().polygon((0..72).map(at).collect::<Vec<_>>())
 }
 
 /// The place of a box among dials, so that the names below stay in line.
@@ -694,23 +718,30 @@ fn positions(value: f32, stops: u32, lit: bool, z: f32) -> El {
     strip
 }
 
-/// A level the plug-in measures: a framed column with marks at the quarters.
-fn column(value: f64, lit: bool) -> Shape {
-    let h = 42. * value.clamp(0., 1.) as f32;
-    let shape = Shape::new()
-        .rect([17., 2., 14., 44.], border_color(EDGE))
-        .rect([18., 3., 12., 42.], BG)
-        .rect(
-            [19., 45. - h, 10., h],
-            if lit { GREEN } else { set_ink(false) },
-        );
-    [0.25, 0.5, 0.75].into_iter().fold(shape, |shape, at| {
-        shape.rect([18., 45. - 42. * at, 12., 1.], border_color(LINE))
-    })
+/// A level the plug-in measures: a framed column with marks at the quarters. The frame
+/// and the marks are hairlines, and nothing in the frame lies on it.
+fn gauge(value: f32, lit: bool, z: f32) -> El {
+    let ([w, h], value) = ([14. * z, 44. * z], value.clamp(0., 1.));
+    // How far down a level is, and what the bar leaves at its sides.
+    let (down, gap) = (|at: f32| 1. + (h - 2.) * (1. - at), z.max(1.));
+    let bar = el()
+        .absolute(1. + gap, down(value))
+        .size(w - 2. * (1. + gap), (h - 2.) * value)
+        .fill(if lit { GREEN } else { set_ink(false) });
+    let marks = [0.25, 0.5, 0.75].map(|at| {
+        el().absolute(1., down(at))
+            .size(w - 2., 1.)
+            .fill(border_color(LINE))
+    });
+    el().size(w, h)
+        .border(1., border_color(EDGE))
+        .fill(BG)
+        .child(bar)
+        .children(marks)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::pages::fixture;
     use rune::{App, AppSpec, Env, Mods, PhysicalInput, Runtime};
@@ -728,6 +759,7 @@ mod tests {
         cx.press_on_return();
         let n = s.paged_node().expect("a plug-in");
         let z = s.editor.camera.zoom;
+        let (x, y) = (20. + s.editor.camera.x, 20. + s.editor.camera.y);
         el().key("board")
             .size(STAGE.0, STAGE.1)
             .fill(BG)
@@ -739,8 +771,9 @@ mod tests {
             })
             .child(
                 el().key("card")
-                    .absolute(20., 20.)
+                    .absolute(x, y)
                     .size(340. * z, 384. * z)
+                    .fill(SURFACE)
                     .role("button")
                     .label("Card")
                     .focusable(true)
@@ -751,10 +784,7 @@ mod tests {
                         }
                     }),
             )
-            .child(
-                el().absolute(20. + 16. * z, 20. + 52. * z)
-                    .child(grid(s, n, z)),
-            )
+            .child(el().absolute(x + 16. * z, y + 52. * z).child(grid(s, n, z)))
     }
     /// Room for a card at 200%.
     const STAGE: (f32, f32) = (720., 810.);
@@ -934,12 +964,296 @@ mod tests {
     #[test]
     fn the_arcs_of_a_knob_are_drawn_whole() {
         for (value, bipolar, arcs) in [(0., false, 1), (0.7, false, 2), (0.2, true, 2)] {
-            let shape = dial(value, 0, bipolar, true);
+            let shape = dial(value, 0, bipolar, true, 1.);
             let ops: Vec<_> = shape.ops.iter().map(|op| format!("{op:?}")).collect();
             let of = |kind: &str| ops.iter().filter(|op| op.starts_with(kind)).count();
-            assert_eq!(of("StrokeStyled"), arcs, "{ops:?}");
+            // And the ring of the face.
+            assert_eq!(of("StrokeStyled"), arcs + 1, "{ops:?}");
             // The pointer is the only other line.
-            assert!(ops.len() <= arcs + 4, "{} for {arcs} arcs", ops.len());
+            assert_eq!(of("Stroke {"), 1, "{ops:?}");
+            assert_eq!(ops.len(), arcs + 4, "{ops:?}");
+        }
+    }
+
+    /// The box of a dial stretches where things are, but no corner and no line. With
+    /// those of 100 % the face was a rounded square at 200 %.
+    #[test]
+    fn a_dial_has_the_same_shape_at_every_size() {
+        use rune::shape::Op;
+        // Its value, its stops, whether it is bipolar, and its lines at 100 %.
+        let kinds: [(f32, u32, bool, &[f32]); 3] = [
+            (0.7, 0, false, &[3.5, 3.5, 1.75]),
+            (0.25, 0, true, &[3.5, 3.5, 1.75]),
+            (0.5, 2, false, &[2., 3.5, 2., 1.75]),
+        ];
+        // How far out the points of a circle round the middle are, in the box.
+        let radius = |points: &[[f32; 2]], case: &str| {
+            let far = |p: &[f32; 2]| (p[0] - 24.).hypot(p[1] - 24.);
+            let radius = far(&points[0]);
+            let even = points.iter().all(|p| (far(p) - radius).abs() < 1e-4);
+            // Neighbours are as far from each other all the way round, and so are the
+            // last point and the first.
+            let steps = (0..points.len()).map(|i| {
+                let (a, b) = (points[i], points[(i + 1) % points.len()]);
+                (a[0] - b[0]).hypot(a[1] - b[1])
+            });
+            let step = std::f32::consts::TAU * radius / points.len() as f32;
+            let whole = steps.into_iter().all(|s| (s - step).abs() < 0.01);
+            assert!(even && whole && points.len() >= 72, "{case}: {points:?}");
+            radius
+        };
+        for (value, stops, bipolar, lines) in kinds {
+            for ratio in [0.75, 0.81, 1., 1.47, 1.5, 2.] {
+                let case = format!("{stops} stops, bipolar {bipolar}, at {ratio}");
+                let shape = dial(value, stops, bipolar, true, ratio);
+                let (mut widths, mut discs, mut rings, mut hubs) = (vec![], vec![], vec![], 0);
+                for op in &shape.ops {
+                    match op {
+                        Op::Rect { rect, radius, .. } => {
+                            assert_eq!(*rect, [22.5, 22.5, 3., 3.], "{case}");
+                            assert_eq!(*radius, 1.5 * ratio, "{case}");
+                            hubs += 1;
+                        }
+                        Op::FillCompound { contours, .. } => {
+                            assert_eq!(contours.len(), 1, "{case}");
+                            discs.push(radius(&contours[0], &case));
+                        }
+                        Op::StrokeStyled(line) if line.closed => {
+                            // In points of the display, which the ratio leads to.
+                            let half = line.width / 2. / ratio;
+                            rings.push((radius(&line.points, &case) + half, line.width));
+                        }
+                        Op::StrokeStyled(line) => widths.push(line.width),
+                        Op::Stroke { width, .. } => widths.push(*width),
+                        op => panic!("{case}: {op:?}"),
+                    }
+                }
+                let ([disc], [(edge, width)], 1) = (&discs[..], &rings[..], hubs) else {
+                    panic!("{case}: {discs:?}, {rings:?}, {hubs} hubs");
+                };
+                assert!((edge - 16.).abs() < 1e-4 && disc < edge, "{case}: {edge}");
+                assert_eq!(*width, 1., "{case}");
+                let wanted: Vec<_> = lines.iter().map(|width| width * ratio).collect();
+                assert_eq!(widths, wanted, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dial_at_100_percent_is_drawn_from_these() {
+        let flat = StrokeStyle::new().with_cap(LineCap::Butt);
+        let arc = |shape: Shape, from: f32, to: f32, ink| {
+            let path = Path::arc([24., 24.], 20., from.to_radians(), to.to_radians());
+            shape.stroke_path_styled(&path, 3.5, &flat, ink)
+        };
+        let tick = |shape: Shape, from: [f32; 2], to: [f32; 2], width, ink| {
+            shape.line(from, to, width, LineCap::Butt, ink)
+        };
+        let face = |shape: Shape, tip: [f32; 2]| {
+            shape
+                .fill_path(&circle(15.5), SURFACE)
+                .stroke_path_styled(&circle(15.5), 1., &StrokeStyle::new(), LINE)
+                .line([24., 24.], tip, 1.75, LineCap::Round, INK)
+                .rounded_rect([22.5, 22.5, 3., 3.], 1.5, ORANGE)
+        };
+
+        let plain = arc(Shape::new(), 135., 405., TRACK);
+        let plain = arc(plain, 135., 337.5, ORANGE);
+        let plain = face(plain, [38.782_074, 17.877_065]);
+        assert_eq!(dial(0.75, 0, false, true, 1.).ops, plain.ops);
+
+        let bipolar = arc(Shape::new(), 135., 405., TRACK);
+        let bipolar = arc(bipolar, 202.5, 270., ORANGE);
+        let bipolar = face(bipolar, [9.217_928, 17.877_065]);
+        assert_eq!(dial(0.25, 0, true, true, 1.).ops, bipolar.ops);
+
+        let edge = border_color(EDGE);
+        let stepped = [
+            ([10.564_971, 37.435_028], [8.620_428, 39.379_57], 2., edge),
+            ([24., 6.5], [24., 2.25], 3.5, ORANGE),
+            ([37.435_028, 37.435_028], [39.379_57, 39.379_57], 2., edge),
+        ];
+        let stepped = stepped
+            .into_iter()
+            .fold(Shape::new(), |shape, (from, to, width, ink)| {
+                tick(shape, from, to, width, ink)
+            });
+        let stepped = face(stepped, [24., 8.]);
+        assert_eq!(dial(0.5, 2, false, true, 1.).ops, stepped.ops);
+    }
+
+    /// What a renderer gets of one kind for a control, in the order it is drawn. On the
+    /// display of these tests a point is a pixel.
+    fn painted(rt: &Runtime<State>, key: &str, kind: f32) -> Vec<rune::render::Instance> {
+        let mut all = rt.elements().into_iter();
+        let cell = all.find(|e| e.key.as_deref() == Some(key)).unwrap();
+        let [x, y, w, h] = cell.rect;
+        let here = rt.instances().iter().filter(|it| {
+            let (across, down) = (it.rect[0] - x, it.rect[1] - y);
+            (0. ..w).contains(&across) && (0. ..h).contains(&down)
+        });
+        here.filter(|it| it.params[1] == kind).cloned().collect()
+    }
+    /// What a box leaves of the one it lies on: at the left, top, right and bottom.
+    fn sides(outer: [f32; 4], inner: [f32; 4]) -> [f32; 4] {
+        let far = |of: [f32; 4], axis: usize| of[axis] + of[axis + 2];
+        [
+            inner[0] - outer[0],
+            inner[1] - outer[1],
+            far(outer, 0) - far(inner, 0),
+            far(outer, 1) - far(inner, 1),
+        ]
+    }
+    /// Four dials, the first with a tick for each position, and a meter that is full. The
+    /// pointers are between the directions in which the rings are looked at.
+    const DIALS: [(usize, u32); 4] = [(0, 0), (3, 9), (4, 1), (5, 2)];
+    fn dials(s: &mut State) {
+        mixed(s);
+        stepped(s, 8);
+        let id = s.pages.node.clone();
+        for ((_, param), value) in DIALS.into_iter().zip([2. / 7., 0.21, 0.21, 0.79]) {
+            set(s, &id, param, value);
+        }
+        measure(s, 1.);
+    }
+    fn measure(s: &mut State, level: f64) {
+        let level = serde_json::json!({"node_id":s.pages.node,
+            "meters":[{"param_id":6,"value_norm":level,"plain":"-6"}]});
+        assert!(s.levels.ingest(15, &level.to_string()));
+    }
+    /// A window of this size in pixels, drawn by Rune's CPU painter without a GPU.
+    pub(in crate::ui) fn picture(rt: &mut Runtime<State>, (w, h): (f32, f32)) -> Vec<u8> {
+        use rune::render::cpu_boot::{CpuPainter, Scene, Target};
+        let (w, h) = (w as u32, h as u32);
+        let mut painter = CpuPainter::new(1);
+        painter.fill_masks(&mut rt.text.atlas);
+        let clear = rt.clear_color();
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear)
+            .fade_stops(rt.fade_stops())
+            .spatial_nodes(rt.spatial_nodes());
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        let drawn = painter.paint(&scene, &mut Target::new(&mut pixels, w, h));
+        drawn.expect("a picture");
+        pixels
+    }
+    /// These as pixels, at zooms from 75 to 200 % and in three places each: a dial is
+    /// seldom on whole pixels, and what it loses depends on where it is.
+    fn pictures(look: impl Fn(&Runtime<State>, &dyn Fn(i32, i32) -> [f32; 3], &str)) {
+        let mut rt = driver(dials);
+        for zoom in [0.75, 0.81, 0.847, 0.97, 1., 1.08, 1.2, 1.33, 1.47, 2.] {
+            for (x, y) in [(0., 0.), (0.37, 0.61), (0.73, 0.23)] {
+                rt.update(move |s, _| s.editor.camera = crate::editor::Camera { zoom, x, y });
+                rt.frame(0.016);
+                let all = picture(&mut rt, STAGE);
+                let pixel = |x: i32, y: i32| {
+                    let at = (y * STAGE.0 as i32 + x) as usize * 4;
+                    [2, 1, 0].map(|part| f32::from(all[at + part]) / 255.)
+                };
+                look(&rt, &pixel, &format!("{zoom} at {x}, {y}"));
+            }
+        }
+    }
+    fn seen(ink: Color) -> [f32; 3] {
+        let [r, g, b, _] = ink.premul_srgb(1.);
+        [r, g, b]
+    }
+
+    /// Two round boxes made it once, whose edges were on whole pixels. Where two of them
+    /// fell on the same one, that side was gone.
+    #[test]
+    fn the_ring_of_a_knob_is_whole_at_every_zoom() {
+        let (card, line) = (seen(SURFACE), seen(LINE));
+        pictures(|rt, pixel, case| {
+            // How much of the ring's colour is over the card's, if it is that one.
+            let ink = |x: i32, y: i32| {
+                let of = pixel(x, y);
+                let parts = [0, 1, 2].map(|i| (of[i] - card[i]) / (line[i] - card[i]));
+                let most = parts.into_iter().fold(f32::MIN, f32::max);
+                let least = parts.into_iter().fold(f32::MAX, f32::min);
+                (most <= 1.1).then_some(least)
+            };
+            for (slot, param) in DIALS {
+                let key = at(&rt.state, slot, param);
+                // The pointer goes from the middle of the face to its edge.
+                let pointer = painted(rt, &key, rune::render::KIND_SEGMENT);
+                let [x, y, tip_x, tip_y] = pointer.last().expect("a dial").radii;
+                let ring = (tip_x - x).hypot(tip_y - y) - 0.5;
+                for step in 0..16 {
+                    let angle = (22.5 * step as f32).to_radians();
+                    let on = [x + ring * angle.cos(), y + ring * angle.sin()];
+                    let [across, down] = on.map(|v| v.floor() as i32);
+                    // The pixels there that the ring goes through.
+                    let near = (across - 1..=across + 1)
+                        .flat_map(|x| (down - 1..=down + 1).map(move |y| (x, y)))
+                        .filter(|p| {
+                            let far = (p.0 as f32 + 0.5 - x).hypot(p.1 as f32 + 0.5 - y);
+                            (far - ring).abs() <= 0.75
+                        });
+                    let best = near.filter_map(|(x, y)| ink(x, y)).fold(0., f32::max);
+                    assert!(best >= 0.4, "{case}: {best} at step {step} of {key}");
+                }
+            }
+        });
+    }
+
+    /// It lost sides below 100 %, when it was thinner than a pixel there.
+    #[test]
+    fn the_frame_of_a_meter_is_whole_at_every_zoom() {
+        let edge = seen(EDGE);
+        pictures(|rt, pixel, case| {
+            let boxes = painted(rt, &at(&rt.state, 2, 6), rune::render::KIND_RECT);
+            let boxes: Vec<_> = boxes.iter().map(|it| it.rect).collect();
+            let [frame, level, marks @ ..] = &boxes[..] else {
+                panic!("{case}: {boxes:?}");
+            };
+            let [x, y, w, h] = frame.map(|v| v as i32);
+            assert_eq!([x, y, w, h].map(|v| v as f32), *frame, "{case}");
+            let across = (x..x + w).flat_map(|x| [(x, y), (x, y + h - 1)]);
+            let down = (y..y + h).flat_map(|y| [(x, y), (x + w - 1, y)]);
+            for (x, y) in across.chain(down) {
+                let of = pixel(x, y);
+                let same = of.iter().zip(edge).all(|(a, b)| (a - b).abs() < 0.01);
+                assert!(same, "{case}: {of:?} at {x}, {y} of {frame:?}");
+            }
+            // One pixel is the frame, and the full bar leaves another at each side of it.
+            let [left, top, right, bottom] = sides(*frame, *level);
+            assert!(left >= 2. && right >= 2., "{case}: {left} and {right}");
+            assert!(top >= 1. && bottom >= 1., "{case}: {top} and {bottom}");
+            assert_eq!(marks.len(), 3, "{case}");
+            for mark in marks {
+                let [left, _, right, _] = sides(*frame, *mark);
+                assert_eq!([left, right, mark[3]], [1.; 3], "{case}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_meter_shows_its_level_between_marks_at_the_quarters() {
+        for (zoom, value) in [(0.75, 0.25), (1., 0.5), (1.47, 1.), (2., 0.75)] {
+            let rt = driver(move |s| {
+                mixed(s);
+                measure(s, value);
+                s.editor.camera.zoom = zoom;
+            });
+            let boxes = painted(&rt, &at(&rt.state, 2, 6), rune::render::KIND_RECT);
+            let boxes: Vec<_> = boxes.iter().map(|it| it.rect).collect();
+            let [frame, level, marks @ ..] = &boxes[..] else {
+                panic!("{zoom}: {boxes:?}");
+            };
+            let near = |a: f32, b: f32| (a - b).abs() <= 1.;
+            let [_, _, w, h] = *frame;
+            assert!(
+                near(w, 14. * zoom) && near(h, 44. * zoom),
+                "{zoom}: {frame:?}"
+            );
+            let room = h - 2.;
+            assert_eq!(sides(*frame, *level)[3], 1., "{zoom}: {level:?}");
+            assert!(near(level[3], room * value as f32), "{zoom}: {level:?}");
+            assert_eq!(marks.len(), 3, "{zoom}");
+            for (mark, part) in marks.iter().zip([0.75, 0.5, 0.25]) {
+                let down = sides(*frame, *mark)[1] - 1.;
+                assert!(near(down, room * part), "{zoom}: {mark:?}");
+            }
         }
     }
 

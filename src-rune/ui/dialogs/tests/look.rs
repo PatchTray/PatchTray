@@ -67,6 +67,8 @@ fn what_hides_something_shows_its_thumb_and_nothing_else_does() {
         "open-offline",
         "start",
     ];
+    // Lists that scroll by themselves. The last one is that of the extra output.
+    let lists = |key: &str| key.ends_with("-list") || key == "monitor-devices";
     in_every(&FOUR, |view| {
         let mut rt = window(view, |_| ());
         let mut seen = 0;
@@ -75,7 +77,7 @@ fn what_hides_something_shows_its_thumb_and_nothing_else_does() {
             let all = shown(&rt);
             for area in all.iter().filter(|e| {
                 e.key.as_deref().is_some_and(|key| {
-                    matches!(key, "dialog-scroll" | "dialog-error") || key.ends_with("-list")
+                    matches!(key, "dialog-scroll" | "dialog-error") || lists(key)
                 }) && e.path.contains("/dialog-")
             }) {
                 let at = format!("{name} in {view:?}: {:?}", area.key);
@@ -89,7 +91,11 @@ fn what_hides_something_shows_its_thumb_and_nothing_else_does() {
                         let out = y < above - 1. || y + h > below + 1.;
                         let within = e.path.strip_prefix(&inside);
                         // What a list in the page hides has a thumb of the list.
-                        within.is_some_and(|path| !path.contains("-list/")) && h > 0. && out
+                        let page = |path: &str| {
+                            let (around, _) = path.rsplit_once('/').unwrap_or_default();
+                            !around.split('/').any(lists)
+                        };
+                        within.is_some_and(page) && h > 0. && out
                     })
                 };
                 let hidden = hides(0.);
@@ -121,7 +127,8 @@ fn what_hides_something_shows_its_thumb_and_nothing_else_does() {
     });
 }
 
-/// FD4. Each page of the settings opens with its name and what it is for.
+/// FD4. Each page of the settings opens with its name, and goes on with what is there
+/// to set, not with a sentence about it.
 #[test]
 fn every_page_of_the_settings_opens_with_its_head() {
     in_every(&FOUR[..3], |view| {
@@ -147,8 +154,8 @@ fn every_page_of_the_settings_opens_with_its_head() {
             let at = format!("{dialog:?} in {view:?}");
             assert_eq!(first.role, "heading", "{at}: {:?}", first.text);
             assert_eq!(first.text.as_deref(), Some(head), "{at}");
-            let about = words.next().unwrap().text.clone().unwrap();
-            assert!(about.ends_with('.') && about.len() < 80, "{at}: {about}");
+            let next = words.next().unwrap().text.clone().unwrap();
+            assert!(!next.ends_with('.'), "{at}: {next}");
         }
     });
 }
@@ -161,7 +168,7 @@ fn the_folders_are_on_the_page_of_the_plug_ins() {
     let folder = rect(&rt, "folder");
     let blocked = shown(&rt)
         .into_iter()
-        .find(|e| e.role == "heading" && e.text.as_deref() == Some("Blocked"));
+        .find(|e| e.role == "heading" && e.text.as_deref() == Some("Blocked files"));
     assert!(blocked.unwrap().rect[1] > folder[1] + folder[3]);
     rt.update(|s, _| s.open(Dialog::Preferences));
     rt.frame(0.6);
@@ -256,8 +263,8 @@ fn the_least_window_shows_what_each_dialog_is_about() {
             ("start", "Your input will play through this output."),
             ("partial-save", "changes will remain unsaved."),
             ("file-unreadable", "Replace overwrites the file"),
-            ("account-pro", "Pro is active on this device."),
-            ("account-managed-pro", "Pro is active on this device."),
+            ("account-pro", "PatchTray Pro"),
+            ("account-managed-pro", "PatchTray Pro"),
             ("devices-error", "The driver did not respond."),
             ("setup-error", "The driver did not respond."),
             ("copy-error", "could not be opened"),
@@ -287,7 +294,7 @@ fn a_warning_and_the_last_words_of_a_page_are_above_the_fold() {
         scene(&mut rt, "devices-inserts");
         assert!(whole(&rt, "PATCH INSERT is off there"), "{view:?}");
         scene(&mut rt, "account-code");
-        assert!(whole(&rt, "activates this one."), "{view:?}");
+        assert!(whole(&rt, "signs out your other devices."), "{view:?}");
     });
 }
 

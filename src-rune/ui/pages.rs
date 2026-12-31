@@ -923,6 +923,7 @@ fn choice(s: &State, slot: usize, index: usize, id: u32, on: Option<usize>) -> E
 mod tests {
     use super::*;
     use crate::pages::fixture;
+    use crate::ui::knobs::tests::picture;
     use crate::ui::midi::tests::{poll, rings};
     use rune::{App, AppSpec, ElementInfo, Env, Mods, Runtime};
 
@@ -961,6 +962,12 @@ mod tests {
     /// Presses the middle of a control, which must be there to be pressed.
     #[track_caller]
     fn press(rt: &mut Runtime<State>, key: &str) {
+        press_for(rt, key, 2);
+    }
+
+    /// The same with so many frames after it.
+    #[track_caller]
+    fn press_for(rt: &mut Runtime<State>, key: &str, frames: usize) {
         let control = find(rt, key);
         let [x, y, w, h] = control.rect;
         let (x, y) = (x + w / 2., y + h / 2.);
@@ -971,8 +978,9 @@ mod tests {
         );
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        rt.frame(0.016);
-        rt.frame(0.016);
+        for _ in 0..frames {
+            rt.frame(0.016);
+        }
     }
 
     /// Whether all of it can be seen.
@@ -1972,6 +1980,80 @@ mod tests {
         assert_eq!(focused(&rt), "pages-done");
         press(&mut rt, "pages-done");
         assert_eq!(rt.state.dialog, Dialog::None);
+    }
+
+    /// Nine controls, as PatchTray Voice has. Two are switches, and these come first on
+    /// the second page.
+    fn voice(s: &mut State) {
+        fixture::open(s, 9);
+        let switch = |id: u32| serde_json::json!({ "id": id, "widgetType": "Toggle" });
+        let switches = serde_json::json!({ "schema_version": 1, "node_id": s.pages.node,
+            "plugin_generation": "5", "catalog_revision": 1, "patches": [switch(5), switch(7)] });
+        assert!(s.params.ingest(24, &switches.to_string()));
+        (s.sidebar, s.inspector) = (false, false);
+    }
+
+    /// The face of a control is in a `memo`. Rune puts away what it drew of it when the
+    /// control leaves the window, and that has to fit the window it comes back to. Once
+    /// it did not: the app crashed, or half of the window was gone.
+    #[test]
+    fn a_control_comes_back_as_it_was() {
+        /// Past every transition, and past the time that makes two clicks a pair.
+        fn settle(rt: &mut Runtime<State>) {
+            rt.pointer_move(0., 0.);
+            for _ in 0..20 {
+                rt.frame(0.05);
+            }
+        }
+        /// Presses one after the other. On the card, `*` stands for the plug-in.
+        fn go(rt: &mut Runtime<State>, keys: &str, frames: usize) {
+            for key in keys.split_whitespace() {
+                let key = key.replace('*', &rt.state.pages.node);
+                press_for(rt, &key, frames);
+            }
+        }
+        // A debug build draws everything anew and only compares it with what it has kept,
+        // unless it is told to copy that, as the released app does.
+        for copies in [true, false] {
+            for (size, zoom) in [((571., 1360.), Some(1.5)), ((1280., 800.), None)] {
+                let mut rt = driver(voice, size.0, size.1);
+                rt.set_paint_keep_copies(copies);
+                rt.set_paint_keep_strict(true);
+                let switch = format!("knob-{}-0-5", rt.state.pages.node);
+                let way = |rt: &mut Runtime<State>, away: &str, back: &str| {
+                    settle(rt);
+                    let (before, view) = (picture(rt, size), rt.state.editor.camera);
+                    for frames in 1..=3 {
+                        let case = format!("{away}, {back}: {size:?}, {frames} frames, {copies}");
+                        assert!(rt.find(&switch).is_some(), "{case}");
+                        go(rt, away, frames);
+                        assert!(rt.find(&switch).is_none(), "{case}");
+                        go(rt, back, frames);
+                        // Zooming in as often as out ends a hair beside it.
+                        rt.update(move |s, _| s.editor.camera = view);
+                        settle(rt);
+                        assert!(picture(rt, size) == before, "{case}");
+                    }
+                };
+
+                go(&mut rt, "pages-done", 3);
+                if let Some(zoom) = zoom {
+                    rt.update(move |s, _| s.editor.zoom(zoom / s.editor.resolved().zoom));
+                }
+                settle(&mut rt);
+                go(&mut rt, "forward-*", 3);
+                // Until the card has no controls, and back.
+                way(&mut rt, &"zoom-out ".repeat(5), &"zoom-in ".repeat(5));
+                way(&mut rt, "back-*", "forward-*");
+                // This is what somebody did when the app crashed.
+                go(&mut rt, "back-* forward-* forward-* back-* pages-*", 3);
+                settle(&mut rt);
+                go(&mut rt, "choice-0 page-slot-0", 3);
+                way(&mut rt, "slot-forward", "slot-back");
+                way(&mut rt, "page-tab-1", "page-tab-0");
+                way(&mut rt, "pages-reset-all", "page-slot-0 choice-0");
+            }
+        }
     }
 
     // ------------------------------------------------- What is said about it

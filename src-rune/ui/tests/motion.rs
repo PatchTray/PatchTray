@@ -243,7 +243,7 @@ fn cables_told_to_hold_still_look_as_with_less_motion() {
 }
 
 const MOVING: &str = "moving-cables";
-const HINT: &str = "Animation effects are off in Windows, so cables stay still either way.";
+const HINT: &str = "[ animations are off in windows ]";
 
 #[test]
 fn the_choice_to_move_the_cables_changes_nothing_else() {

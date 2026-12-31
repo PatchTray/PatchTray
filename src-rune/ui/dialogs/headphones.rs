@@ -1,6 +1,7 @@
 use super::device::measure;
 use super::*;
 use crate::app::headphones::Phase;
+use crate::devices::virtual_cable::COPY_LOOP;
 use crate::ui::chrome::Gain;
 
 const LIST: &str = "monitor-devices";
@@ -101,12 +102,6 @@ pub(super) fn panel(s: &State, room: f32, width: f32) -> El {
                 .label(format!("Extra output {status}"))
                 .role("status"),
         );
-    let mut about = String::from("Send a copy to headphones or a virtual cable. It follows effects and master gain. The controls here only change the copy. Start it again if the main route stops.");
-    if h.running() {
-        // The level has the place of the note that says so: see `strip`.
-        about = format!("{about} {GOES_ON}");
-    }
-    let about = para(about).key(MESSAGE);
     if h.stop_unconfirmed {
         // Nothing can be sent now, so this is what the dialog has to say, and the
         // only way on is beside it. It comes first, or it would be out of sight
@@ -120,8 +115,7 @@ pub(super) fn panel(s: &State, room: f32, width: f32) -> El {
         let stop = primary("phones-stop-main", short, State::stop)
             .label("Stop main audio")
             .focus_return(STOP);
-        let words =
-            label("Extra output status is unknown. Stop main audio before starting another copy.");
+        let words = label("Stop main audio before starting another copy.");
         let unknown = instead(
             s,
             "phones-unknown",
@@ -136,9 +130,9 @@ pub(super) fn panel(s: &State, room: f32, width: f32) -> El {
                 )
                 .child(words.w_full().wrap()),
         );
-        return pane.child(unknown).child(head).child(about);
+        return pane.child(unknown).child(head);
     }
-    pane = pane.child(col().w_full().gap(8.).child(head).child(about));
+    pane = pane.child(head);
     if h.running() {
         pane = pane.child(
             row()
@@ -157,11 +151,6 @@ pub(super) fn panel(s: &State, room: f32, width: f32) -> El {
                 .child(measure("Gaps", report.xruns.to_string())),
         );
     }
-    if h.running() && report.xruns > 0 && !h.safe {
-        pane = pane.child(hint(
-            "If you hear gaps, stop monitoring and try Extra buffering.",
-        ));
-    }
     // While the devices can be chosen, it is above the answers: see `trouble`.
     if locked {
         pane = pane.children(told(s).map(|message| {
@@ -174,7 +163,9 @@ pub(super) fn panel(s: &State, room: f32, width: f32) -> El {
         }));
     }
     let sources: Vec<_> = s.headphone_sources().collect();
-    let none = sources.is_empty().then(|| para("No connected output."));
+    let none = sources
+        .is_empty()
+        .then(|| flag("no connected output", MUTED));
     let alone = sources.len() == 1;
     let mut only = None;
     let mut src = Vec::new();
@@ -253,7 +244,9 @@ pub(super) fn panel(s: &State, room: f32, width: f32) -> El {
             .as_ref()
             .is_some_and(|d| d.backend == crate::audio_config::DeviceBackend::Asio)
     {
-        target = target.child(hint("Use a separate device or virtual cable. Opening the ASIO interface a second time in Windows can interrupt the main route."));
+        target = target.child(hint(
+            "A copy to the ASIO interface itself can interrupt the main route.",
+        ));
     }
     // What has gone wrong is read first, from the top of the page, so focus starts
     // on the way out then. Later on nothing moves by itself.
@@ -306,9 +299,7 @@ pub(super) fn panel(s: &State, room: f32, width: f32) -> El {
         .scroll(ScrollSpec::default())
         .scroll_margin(super::device::PEEK);
     if devices.is_empty() {
-        list = list.child(state("empty", MUTED).key("phones-empty").child(para(
-            "Connect a second Windows playback device, then refresh.",
-        )));
+        list = list.child(state("no second playback device", MUTED).key("phones-empty"));
     }
     let mut selected = None;
     for (i, d) in devices.iter().enumerate() {
@@ -402,7 +393,7 @@ pub(super) fn panel(s: &State, room: f32, width: f32) -> El {
             card().child(
                 toggle(
                     "safe-headphones",
-                    "Extra buffering (higher latency)",
+                    "Extra buffering (fewer gaps, higher latency)",
                     "Gives the copy more room before a late moment becomes a gap.",
                     h.safe,
                     |_| {},
@@ -440,9 +431,11 @@ fn device_gone() -> El {
         })
 }
 
-const GOES_ON: &str = "The copy goes on when you close this dialog.";
-/// How high `strip` is, with the line above it.
-pub(super) const NOTE: f32 = 43.;
+/// What the dialog is for. It shows that by itself, and tells it to a screen reader.
+pub(super) const ABOUT: &str = "Send a copy to headphones or a virtual cable. It follows effects and master gain. The controls here only change the copy. Start it again if the main route stops.";
+/// How high `strip` is, with the line above it. In the least window this leaves just
+/// enough of the page for a row of three lines above a message.
+pub(super) const NOTE: f32 = 42.;
 /// What is above the answers wherever the page is scrolled to: the level of a copy
 /// that runs, or else a note. It is as high whatever it holds, so that nothing
 /// moves when that changes, and a message takes its room from the page.
@@ -501,37 +494,36 @@ fn level(s: &State, width: f32) -> El {
         .child(spacer())
         .child(mute.label("Mute extra output"))
 }
-/// What a copy does when it starts, or what is missing for one. Starting a copy
-/// asks nothing further, so this is all the warning there is.
+/// What a copy does when it starts, or the state that stands against one: its button
+/// tells a screen reader what helps. Starting a copy asks nothing further, so this is
+/// all the warning there is, and that of a loop is a sentence.
 fn note(s: &State) -> El {
     let h = &s.headphones;
     let idle = !h.active() && !s.running() && !h.pending();
-    let (words, said, ink) = if h.stop_unconfirmed {
-        let words = "No copy can start until the main audio has stopped.";
-        (words, words, MUTED)
-    } else if h.active() {
-        (GOES_ON, GOES_ON, MUTED)
-    } else if let Some(missing) = s.headphone_hint() {
-        (missing, missing, MUTED)
+    let warns = |words: &str, ink| label(words).font(CAPTION).color(ink);
+    let words = if h.active() && !h.stop_unconfirmed {
+        let (state, ink) = status(s);
+        flag(state, ink)
+    } else if let Some(missing) = s.headphone_missing() {
+        if missing.helps == COPY_LOOP {
+            warns(COPY_LOOP, ORANGE)
+        } else {
+            flag(missing.state, MUTED)
+        }
     } else if s.copy_feeds_back() {
         // It is a warning and no refusal: the names are all there is to go by.
-        let words = "Your main input records what this device plays. The copy would feed back.";
-        (words, words, ORANGE)
+        warns(
+            "Your main input records what this device plays. The copy would feed back.",
+            ORANGE,
+        )
     } else {
-        (
+        warns(
             "Avoid speakers near a microphone. Starts at −24 db or quieter.",
-            "Avoid speakers near a microphone. Starts at −24 dB or quieter.",
             INK,
         )
+        .a11y_value("Avoid speakers near a microphone. Starts at −24 dB or quieter.")
     };
-    let words = label(words)
-        .key("phones-note")
-        .a11y_value(said)
-        .font(CAPTION)
-        .color(ink)
-        .grow(1.)
-        .min_w(0.)
-        .wrap();
+    let words = words.key("phones-note").grow(1.).min_w(0.).wrap();
     row().gap(12.).child(words).children(idle.then(|| {
         button("main-device", "devices", |s| s.open(Dialog::Devices))
             .shrink_by(0.)
@@ -548,9 +540,21 @@ pub(super) fn actions(s: &State, width: f32) -> El {
     let stopping = h.pending() && !h.active();
     let stop = if stopping { "stopping…" } else { "stop copy" };
     let can_start = !h.active() && !h.pending() && !s.picker.scanning;
-    let can_start = can_start && s.headphone_hint().is_none();
+    let missing = s.headphone_missing();
+    let can_start = can_start && missing.is_none();
+    // What the note above says in a few words, unless it has all of it.
+    let helps = missing.map_or("", |missing| missing.helps);
+    let helps = if h.active() || helps == COPY_LOOP {
+        ""
+    } else {
+        helps
+    };
     // The copy goes on without this dialog, so its way out is alone at the left.
-    let done = reply(width, plain, "phones-close", "done", "done").on_press(State::cancel_dialog);
+    let mut done =
+        reply(width, plain, "phones-close", "done", "done").on_press(State::cancel_dialog);
+    if h.active() {
+        done = done.description("The copy goes on when you close this dialog.");
+    }
     // They keep focus when they have done what they can.
     foot_with(width, Some(done.autofocus()))
         .child(held(
@@ -565,6 +569,7 @@ pub(super) fn actions(s: &State, width: f32) -> El {
                 "start copy",
                 "start",
             )
+            .description(helps)
             .on_press(State::start_headphones),
             !can_start,
         ))
@@ -679,7 +684,7 @@ mod tests {
         let unknown = |s: &mut State| s.headphones.stop_unconfirmed = true;
         for (change, words) in [
             (failed as fn(&mut State), "The device is in use"),
-            (unknown, "Extra output status is unknown."),
+            (unknown, "Stop main audio before starting another copy."),
         ] {
             for view in [
                 ROOM,
@@ -702,6 +707,79 @@ mod tests {
                 );
                 let inner = all.iter().find(|e| e.path.contains("dialog-scroll/"));
                 assert_eq!(inner.unwrap().scrolled[1], 0., "{view:?}");
+            }
+        }
+    }
+
+    /// Above the answers is a state in a few words, and the button that waits for it tells
+    /// a screen reader what helps. A loop is said in full, and only once.
+    #[test]
+    fn what_stands_against_a_copy_is_a_state_and_a_loop_is_a_sentence() {
+        type Change = fn(&mut State);
+        let states: [(&str, Change, &str, &str); 6] = [
+            (
+                "headphones",
+                |_| {},
+                "[ no device chosen ]",
+                "Choose headphones or a virtual cable for the extra output.",
+            ),
+            (
+                "headphones",
+                |s| s.headphones.selected = "Gone".into(),
+                "[ chosen device is unavailable ]",
+                "The extra output is unavailable. Reconnect it or choose another device.",
+            ),
+            (
+                "headphones",
+                |s| s.session.running = false,
+                "[ main audio is not running ]",
+                "Start a Windows Audio or ASIO route first.",
+            ),
+            (
+                "headphones",
+                |s| s.headphones.stop_unconfirmed = true,
+                "[ main audio must stop first ]",
+                "Extra output status is unknown. Stop main audio before starting another copy.",
+            ),
+            (
+                "virtual-cable-copy-loop",
+                |s| {
+                    let mut rows = s.headphone_choices().into_iter();
+                    let howls = rows.find(|row| s.copy_note(row).is_some_and(|note| note.blocked));
+                    s.headphones.selected = howls.unwrap().output_endpoint_id.clone().unwrap();
+                },
+                COPY_LOOP,
+                "",
+            ),
+            (
+                "headphones",
+                |s| {
+                    s.headphones.selected = "CABLE Input".into();
+                    let device = s.session.device.as_mut().unwrap();
+                    device.input_endpoint_id = Some("CABLE Output".into());
+                    device.output_endpoint_id = Some("Headphones (USB DAC)".into());
+                },
+                "Your main input records what this device plays. The copy would feed back.",
+                "",
+            ),
+        ];
+        for (scene, change, shown, helps) in states {
+            for view in [ROOM, (100, (533., 400.)), (150, (533., 400.))] {
+                let mut rt = show(scene, change, view);
+                rt.frame(0.6);
+                let at = format!("{shown} in {view:?}");
+                let all = rt.elements();
+                let note = all.iter().find(|e| e.key.as_deref() == Some("phones-note"));
+                let note = note.unwrap();
+                assert_eq!(note.text.as_deref(), Some(shown), "{at}");
+                assert!(whole(note) && !note.text_cut, "{at}: {:?}", note.rect);
+                let start = crate::ui::heard::hear(&rt, "phones-start");
+                assert_eq!(start.description, helps, "{at}");
+                let told = crate::ui::heard::heard(&rt);
+                let twice = told.iter().filter(|h| h.name == shown).count();
+                assert!(twice <= 1, "{at}: heard {twice} times");
+                let dialog = crate::ui::heard::hear(&rt, "dialog-Headphones");
+                assert_eq!(dialog.description, ABOUT, "{at}");
             }
         }
     }

@@ -559,7 +559,7 @@ const LESS: [Less; 6] = [
             s.picker.scanning = true;
             s.picker.caps = None;
         },
-        "Looking for audio devices",
+        "looking for audio devices",
     ),
     (
         "nothing found",
@@ -568,7 +568,7 @@ const LESS: [Less; 6] = [
             s.picker.catalog.descriptors.clear();
             s.picker.caps = None;
         },
-        "No capture and playback pair",
+        "no input and output pair",
     ),
     (
         "a search",

@@ -23,13 +23,11 @@ pub(super) fn offer(s: &State) -> Option<El> {
             .key("login-offer")
             .border(1., border_color(EDGE))
             .child(
-                label("Windows opens another copy of PatchTray when you sign in.")
+                flag("another copy starts with Windows", ORANGE)
                     .w_full()
                     .wrap(),
             )
-            .child(para(
-                "Only one copy can run at a time, and each version keeps its own settings.",
-            ))
+            .child(para("Each version keeps its own settings."))
             .child(answers().child(switch)),
     )
 }

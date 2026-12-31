@@ -139,7 +139,7 @@ Before upgrading, make a private copy of the roaming folder. Never share the lic
 
 The first launch imports the settings of 0.5.x or of an earlier Rune preview into `settings.rune.json`. After that the two files are independent. Changes in one version do not appear in the other, and an older version cannot drop preferences it does not know. A settings file that is unreadable or from a future version blocks saving to prevent data loss. If `settings.rune.json` is damaged, PatchTray keeps a copy and starts with defaults. It does not return to the older settings by itself. To import `settings.json` again, quit PatchTray and rename `settings.rune.json`.
 
-The first launch after migrating older settings requires manual audio start. **Start PatchTray with Windows** and **Start audio with my saved preset when PatchTray opens** are separate preferences. Start and save a connected patch before enabling automatic audio. A previous interruption or a missing or changed route pauses automatic start. A blocked plug-in is listed in **Settings**, on the **Plug-ins** tab under **Blocked**. One whose file is missing is not listed there, but the error names it. Open the patch offline to repair it.
+The first launch after migrating older settings requires manual audio start. **Start PatchTray with Windows** and **Start audio with my saved preset when PatchTray opens** are separate preferences. Start and save a connected patch before enabling automatic audio. A previous interruption or a missing or changed route pauses automatic start. A blocked plug-in is listed in **Settings**, on the **Plug-ins** tab under **Blocked files**. One whose file is missing is not listed there, but the error names it. Open the patch offline to repair it.
 
 Windows has one startup entry for PatchTray, whichever version it opens. If it opens another copy, such as 0.5.x, this version leaves it alone and says so after importing the settings. To switch, choose **Start this copy instead** in **Settings**, on the **Preferences** tab under **Windows**. The offer stays there for as long as the entry opens another copy. An entry that is turned off in Windows stays off until you turn on **Start PatchTray with Windows**. If you keep both versions, turning startup on in the older one points the entry back to it.
 
@@ -168,7 +168,7 @@ $exe = '.\target\debug\PatchTray.exe'
 
 The test-only scene and desktop paths never start the production host. The [private desktop test](../testing/rune-window/README.md) verifies live accessibility values and the window lifecycle. The separate `--check-engine` mode reads the machine's device catalog without starting a stream. The [VST3 harness](../testing/rune-vst3/README.md) builds a local test plug-in and exercises accepted and rejected files. No test requires a paid account.
 
-A window of a test (`Runtime<State>`) takes 70 KiB, and the thread of a test has 2 MiB of stack. Do not put windows into an array to `map` or to loop over them: without optimization that puts many copies of them on the stack, and a stack that is over ends the whole run. Return what the test compares. No test takes more than 1.4 MiB now, and a run with `RUST_MIN_STACK=1572864` ends at one that does and names it. The application has 1 MiB for its window, and `src-rune/ui/tests/stack.rs` keeps a fifth of that free in every scene and after every command.
+A window of a test (`Runtime<State>`) takes 70 KiB, and the thread of a test has 2 MiB of stack. Do not put windows into an array to `map` or to loop over them: without optimization that puts many copies of them on the stack, and a stack that is over ends the whole run. Return what the test compares. No test takes more than 1.4 MiB now, and a run with `RUST_MIN_STACK=1572864` ends at one that does and names it. The application has 1 MiB for its window, and `src-rune/ui/tests/stack.rs` keeps a fifth of that free in every scene and after every command. A debug build draws what is in a `memo` anew where the released app copies what it has kept, so a test for that calls `rt.set_paint_keep_copies(true)`.
 
 For UI timings, run `cargo run --release --locked --features inspection -- --benchmark-ui`. The result covers headless meter updates, layout and display-list work. Each case discards 20 warm-up frames and measures 240 frames. It excludes GPU presentation, physical audio latency and vendor plug-in cost. **Rebuild with default features after benchmarking** before packaging.
 
@@ -212,6 +212,9 @@ The dashes of live cables and the squares of a loader move with the clock. Add `
 | `stopped-plugin` | A plug-in that stopped working while audio goes on |
 | `lost` | The device was disconnected |
 | `knobs` | Cards with one, three and six parameters at 100 % |
+| `zoom-200` | A card with a control of every kind at 200 %, the most the canvas has. 1600x1000 shows the whole card, 1280x768 all of its controls, and 355x267 one of its dials |
+| `zoom-147` | The same at 147 %, where the controls end between two pixels |
+| `zoom-75` | The same at 75 %, the least at which a card has its controls |
 | `long-names` | A very long plug-in name and long parameter names, on the card and in the inspector |
 | `dozen` | Patch of twelve cards drawn small, with the minimap |
 | `cable` | A cable that is being drawn from the input |

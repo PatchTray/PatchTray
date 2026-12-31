@@ -197,19 +197,12 @@ pub(super) fn beside(words: El, control: El) -> El {
 }
 
 fn header(s: &State) -> El {
-    let about = if s.license.is_pro {
-        "Pro is active on this device."
-    } else if s.license_managed() || s.license.status.is_some() {
-        "Pro is not active on this device."
-    } else {
-        "A license key unlocks Pro on this device."
-    };
     // The card below names the plan, so the badge is only for the eye.
     row()
         .w_full()
         .gap(12.)
-        .items_start()
-        .child(intro("License management", about).grow(1.).min_w(0.))
+        .center_y()
+        .child(lead("License management").grow(1.))
         .child(badge(s.license.is_pro))
 }
 
@@ -240,18 +233,13 @@ fn plan(s: &State) -> El {
         };
     }
     if managed {
-        return page("license-managed").child(card().child(para(format!(
-            "{} Your administrator can renew it. The protected key stays on this device, so refresh here once they have.",
-            standing(s.license.status.as_deref()))))
-            .child(rule())
-            .child(facts(s)));
+        return page("license-managed").child(card().child(facts(s)));
     }
     if s.license.status.is_some() {
         return page("license-lapsed")
             .child(
                 card()
-                    .child(lamp(INACTIVE, ORANGE))
-                    .child(para(standing(s.license.status.as_deref())))
+                    .child(fact_list("License details").children(status(s)))
                     .child(answers().child(buy(s, "Renew PatchTray Pro", Look::Plain))),
             )
             .child(key_entry(s, false))
@@ -259,19 +247,14 @@ fn plan(s: &State) -> El {
     }
     page("license-free")
         .child(
-            card()
-                .child(para(
-                    "Free is yours to keep, with no time limit. Pro raises these limits:",
-                ))
-                .child(limits())
-                .child(
-                    buy(
-                        s,
-                        "Get PatchTray Pro",
-                        if typed(s) { Look::Plain } else { Look::Main },
-                    )
-                    .w_full(),
-                ),
+            card().child(limits()).child(
+                buy(
+                    s,
+                    "Get PatchTray Pro",
+                    if typed(s) { Look::Plain } else { Look::Main },
+                )
+                .w_full(),
+            ),
         )
         .child(key_entry(s, true))
         .child(lost_key(s))
@@ -334,7 +317,7 @@ fn key_entry(s: &State, first: bool) -> El {
     let input = field("license-key", "License key", &s.key, |s| &mut s.key)
         .placeholder("PT-XXXX-XXXX-XXXX-XXXX", DIM)
         .autofill(Autofill::Off)
-        .described_by("license-key-help")
+        .description("Paste it from your purchase email. It activates Pro on this device.")
         .read_only(s.licensing)
         .autofocus()
         .on_submit(State::activate_license);
@@ -366,10 +349,6 @@ fn key_entry(s: &State, first: bool) -> El {
                 ),
             ],
         ))
-        .child(
-            hint("Paste it from your purchase email. It activates Pro on this device.")
-                .key("license-key-help"),
-        )
 }
 
 fn facts(s: &State) -> El {
@@ -390,14 +369,21 @@ fn facts(s: &State) -> El {
     if let Some(until) = info.valid_until.filter(|_| info.is_pro) {
         rows.push(("Offline use", offline(until, license_manager::now_unix())));
     }
-    let (standing, ink) = if info.is_pro {
+    fact_list("License details")
+        .children(status(s))
+        .children(rows.into_iter().map(|(name, value)| item(name, value)))
+}
+/// Whether Pro is active here, and what stands against it.
+fn status(s: &State) -> Vec<El> {
+    let (word, ink) = if s.license.is_pro {
         ("active", GREEN)
     } else {
-        (INACTIVE, ORANGE)
+        ("pro inactive", ORANGE)
     };
-    fact_list("License details")
-        .child(item_with("Status", standing, lamp(standing, ink)))
-        .children(rows.into_iter().map(|(name, value)| item(name, value)))
+    let why = s.license.status.as_deref().filter(|_| !s.license.is_pro);
+    let why = why.map(|status| item("Reason", standing(status)));
+    let status = item_with("Status", word, lamp(word, ink));
+    std::iter::once(status).chain(why).collect()
 }
 
 fn refresh(s: &State, look: Look, short: bool) -> El {
@@ -440,9 +426,7 @@ fn lost_key(s: &State) -> El {
         "Lost your key?"
     };
     card().child(beside(
-        col().gap(6.).child(lead(title)).child(hint(
-            "Confirm your purchase email to get a replacement and activate this device.",
-        )),
+        lead(title),
         step(
             s,
             "license-recover",
@@ -469,21 +453,35 @@ fn recovery(s: &State) -> El {
             .child(entry("Purchase email",
                 field("license-email","Purchase email",&s.email,|s|&mut s.email)
                     .placeholder("you@example.com",DIM).autofill(Autofill::Email)
-                    .described_by("license-email-help").read_only(s.licensing).autofocus()
-                    .on_submit(State::send_recovery_code),[]))
-            .child(hint("We'll email a code. For privacy, the reply is the same whether or not we find a license.").key("license-email-help"));
+                    .description("We'll email a code. For privacy, the reply is the same whether or not we find a license.")
+                    .read_only(s.licensing).autofocus()
+                    .on_submit(State::send_recovery_code),[]));
     };
-    shows(page("license-recovery-code"),"license-code").child(lead("Enter your recovery code"))
+    shows(page("license-recovery-code"), "license-code")
+        .child(lead("Enter your recovery code"))
         .child(para(sent.clone()))
-        .child(entry("Recovery code",
-            field("license-code","Recovery code",&s.code,|s|&mut s.code)
-                .placeholder("XXXXX-XXXXX",DIM).autofill(Autofill::OneTimeCode)
-                .described_by("license-code-help").read_only(s.licensing).autofocus()
+        .child(entry(
+            "Recovery code",
+            field("license-code", "Recovery code", &s.code, |s| &mut s.code)
+                .placeholder("XXXXX-XXXXX", DIM)
+                .autofill(Autofill::OneTimeCode)
+                .described_by("license-code-help")
+                .read_only(s.licensing)
+                .autofocus()
                 .on_submit(State::recover_license),
-            [reveal("license-code-show","Show recovery code",s.code.is_revealed(),State::toggle_code)]))
+            [reveal(
+                "license-code-show",
+                "Show recovery code",
+                s.code.is_revealed(),
+                State::toggle_code,
+            )],
+        ))
         // It costs the other devices their activation, so it reads as a sentence.
-        .child(para("Continuing replaces your current key, signs out your other devices and activates this one.")
-            .key("license-code-help").color(INK))
+        .child(
+            para("Replaces your key and signs out your other devices.")
+                .key("license-code-help")
+                .color(INK),
+        )
 }
 
 /// A field under its small label, with its controls beside it, or below it in
@@ -563,26 +561,23 @@ fn reveal(key: &str, name: &str, shown: bool, action: fn(&mut State)) -> El {
         .checked(shown)
 }
 
-/// What a stored license that isn't active says in brackets.
-const INACTIVE: &str = "pro inactive";
-
-/// Why a stored license isn't active, and what helps.
-fn standing(status: Option<&str>) -> String {
-    match status.unwrap_or("inactive") {
-        "offline_grace_expired"=>"Pro needs a quick online check after a while offline. Connect and refresh to pick up where you left off.".into(),
-        "expired"=>"This Pro license has expired.".into(),
-        "revoked"=>"This license key was replaced or revoked.".into(),
-        "invalid"|"invalid_lease"=>"The saved license could not be confirmed on this device. Refreshing usually fixes it.".into(),
-        other=>format!("This license is {}.",other.replace('_'," ")),
+/// Why a stored license isn't active, in a few words.
+fn standing(status: &str) -> String {
+    match status {
+        "offline_grace_expired" => "Online check needed".into(),
+        "expired" => "Expired".into(),
+        "revoked" => "Key replaced or revoked".into(),
+        "invalid" | "invalid_lease" => "Not confirmed on this device".into(),
+        other => sentence(&other.replace('_', " ")),
     }
 }
 
 fn offline(until: i64, now: i64) -> String {
     match until.saturating_sub(now) {
-        left if left <= 0 => "Refresh to keep using Pro offline".into(),
-        left if left < 86_400 => "Less than a day before the next online check".into(),
-        left if left < 172_800 => "1 day before the next online check".into(),
-        left => format!("{} days before the next online check", left / 86_400),
+        left if left <= 0 => "Refresh needed".into(),
+        left if left < 86_400 => "Less than a day left".into(),
+        left if left < 172_800 => "1 day left".into(),
+        left => format!("{} days left", left / 86_400),
     }
 }
 
@@ -592,32 +587,24 @@ mod tests {
     use rune::{App, AppSpec, Env, Runtime};
     #[test]
     fn offline_time_is_plain_and_never_overstated() {
-        assert_eq!(offline(100, 100), "Refresh to keep using Pro offline");
-        assert_eq!(
-            offline(86_399, 0),
-            "Less than a day before the next online check"
-        );
-        assert_eq!(offline(86_400, 0), "1 day before the next online check");
-        assert_eq!(
-            offline(3 * 86_400 - 1, 0),
-            "2 days before the next online check"
-        );
-        assert_eq!(
-            offline(3 * 86_400, 0),
-            "3 days before the next online check"
-        );
+        assert_eq!(offline(100, 100), "Refresh needed");
+        assert_eq!(offline(86_399, 0), "Less than a day left");
+        assert_eq!(offline(86_400, 0), "1 day left");
+        assert_eq!(offline(3 * 86_400 - 1, 0), "2 days left");
+        assert_eq!(offline(3 * 86_400, 0), "3 days left");
     }
     #[test]
-    fn every_stored_status_reads_as_a_sentence() {
+    fn every_stored_status_reads_as_a_few_words() {
         for status in [
-            None,
-            Some("expired"),
-            Some("revoked"),
-            Some("invalid_lease"),
-            Some("payment_failed"),
+            "offline_grace_expired",
+            "expired",
+            "revoked",
+            "invalid_lease",
+            "payment_failed",
         ] {
             let text = standing(status);
-            assert!(text.ends_with('.') && !text.contains('_'), "{text}");
+            assert!(text.starts_with(char::is_uppercase), "{text}");
+            assert!(!text.contains(['.', '_']) && text.len() < 32, "{text}");
         }
     }
 

@@ -59,7 +59,7 @@ pub(super) fn follows(area: El, key: &'static str, window: [f32; 2]) -> El {
             // It can be in a list of its own, which is lower now.
             tx.scroll_into_view(on.clone());
         }
-        hidden(tx, key, on, move |s, more, to, tx| {
+        hidden(tx, key, on, RING, move |s, more, to, tx| {
             if by_hand {
                 s.page.left = (more != 0.).then_some(path);
             } else if more != 0. {
@@ -78,7 +78,7 @@ pub(super) fn follows(area: El, key: &'static str, window: [f32; 2]) -> El {
 pub(super) fn shows(tx: &mut Tx, key: &'static str, on: String) {
     tx.read_layout(key, move |_: &mut State, _, tx| {
         tx.live_only();
-        hidden(tx, key, on, move |s, more, to, tx| {
+        hidden(tx, key, on, RING, move |s, more, to, tx| {
             if more != 0. {
                 tx.scroll_to_y(key, to);
                 s.steady.page_moves(tx);
@@ -87,11 +87,28 @@ pub(super) fn shows(tx: &mut Tx, key: &'static str, on: String) {
     });
 }
 
+/// The same for a row that the keyboard comes to, in a list that has just come into
+/// view. In the least window the list can be higher than the page, and its last row is
+/// cut off then. A row has its ring inside.
+pub(super) fn reaches(tx: &mut Tx, key: &'static str, row: String) {
+    tx.read_layout(key, move |_: &mut State, _, tx| {
+        tx.live_only();
+        hidden(tx, key, row, 0., move |_, more, to, tx| {
+            if more.abs() > 0.5 {
+                tx.scroll_to_y(key, to);
+            }
+        });
+    });
+}
+
+/// How much is left free around a control for its ring.
+const RING: f32 = 5.;
 /// How far the page `key` has to go for all of `on`, and where it is then.
 fn hidden(
     tx: &mut Tx,
     key: &'static str,
     on: String,
+    ring: f32,
     then: impl FnOnce(&mut State, f32, f32, &mut Tx) + 'static,
 ) {
     let shown = std::rc::Rc::new(std::cell::Cell::new([0.; 3]));
@@ -111,8 +128,8 @@ fn hidden(
         let Some([_, y, _, h]) = on else { return };
         // With its ring. Of what is higher than the page, the top.
         let [top, height, offset] = shown.get();
-        let above = y - 5. - top;
-        let below = above + h + 10. - height;
+        let above = y - ring - top;
+        let below = above + h + 2. * ring - height;
         let more = below.max(0.).min(above);
         then(s, more, offset + more, tx);
     });

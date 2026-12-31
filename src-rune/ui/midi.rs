@@ -6,8 +6,7 @@
 
 use super::*;
 use crate::mapping::{
-    self, Behavior, Binding, Continuous, Device, Edit, Key, MessageKind, Mode, Phase, Row, Status,
-    Transform,
+    self, Binding, Continuous, Device, Edit, Key, MessageKind, Mode, Phase, Row, Status, Transform,
 };
 use crate::midi_control::MAX_BINDINGS;
 use crate::parameters;
@@ -270,8 +269,7 @@ fn mappings(s: &State, at: &'static str, rows: Vec<Row>, problems: Vec<mapping::
         .child(counted("Mappings", count))
         .children(problems.into_iter().map(|problem| alert(problem.text)));
     if rows.is_empty() && on_page {
-        let text = "No MIDI mappings for this preset.";
-        list = list.child(blank("Empty", Some(text), None));
+        list = list.child(blank("Empty", None, None));
     } else if rows.is_empty() {
         const FIRST: &str = "Move a knob or press a button on your controller to run a plug-in. \
                              Mappings are saved with the preset.";
@@ -560,12 +558,9 @@ fn sources(s: &State, at: &'static str, devices: Vec<Device>) -> El {
         .gap(12.)
         .child(counted("MIDI devices", count));
     if devices.is_empty() {
-        let text = if at == PAGE {
-            "No MIDI devices found. Connect one and it appears here."
-        } else {
-            "No MIDI devices found."
-        };
-        return list.child(blank("No device", Some(text), None));
+        // Under this title the page needs no more than the state.
+        let text = (at != PAGE).then_some("No MIDI devices found.");
+        return list.child(blank("No device", text, None));
     }
     let rows = devices.into_iter().enumerate();
     list.child(lines(
@@ -754,26 +749,11 @@ fn page(key: &str) -> El {
 /// The page of the settings: the lists of the sidebar, for who looks for their
 /// mappings here.
 fn start(s: &State) -> El {
-    const ABOUT: &str = "Map hardware controls to curated plug-in parameters and node actions.";
     let problems = mapping::general_problems(&s.editor.graph, &s.midi.monitor);
     let devices = mapping::devices(&s.editor.graph, &s.midi.inputs, &s.midi.monitor);
-    let head = col()
-        .w_full()
-        .gap(4.)
-        .child(lead("MIDI control"))
-        // Under the title, past its sign.
-        .child(
-            label(drawn(ABOUT).to_lowercase())
-                .a11y_value(ABOUT)
-                .font(CAPTION)
-                .color(MUTED)
-                .w_full()
-                .pl(COLUMN + 8.)
-                .wrap(),
-        );
     page("midi-idle")
         .gap(24.)
-        .child(head)
+        .child(lead("MIDI control"))
         .child(sources(s, PAGE, devices))
         .child(mappings(s, PAGE, s.mapping_rows(), problems))
 }
@@ -835,8 +815,13 @@ fn devices_to_hear(s: &State) -> El {
     let sources = learn.sources(&s.editor.graph, &s.midi.inputs);
     let asks = learn.instruction();
     // The status has it already. A screen reader gets it once.
-    let frame = state("Choose devices", ORANGE)
-        .child(label(asks.clone()).font(HEAD).w_full().wrap().a11y_hidden());
+    let frame = state("Choose devices", ORANGE).child(
+        label("Too many MIDI devices are connected")
+            .font(HEAD)
+            .w_full()
+            .wrap()
+            .a11y_hidden(),
+    );
     let target = learn
         .target()
         .and_then(|target| s.editor.graph.node(target.node_id()));
@@ -949,13 +934,16 @@ fn picker(s: &State, editing: Option<&Key>) -> El {
 
     let body = page("midi-picker");
     let Some(chosen) = chosen else {
-        return body.child(say("Add a plug-in first. MIDI controls run plug-ins."));
+        return body.child(lamp("no effect in the patch", MUTED));
     };
 
-    let mut body = body.child(para(match edited {
-        Some(_) => "Choose what this control should run. Its settings go back to the defaults.",
-        None => "Choose what to control. Next, you move a knob or press a button.",
-    }));
+    let mut body = body.child(match edited {
+        Some(_) => intro(
+            "Choose a new target",
+            "Its settings go back to the defaults.",
+        ),
+        None => lead("Choose what to control"),
+    });
     if plugins.len() > 1 {
         let nodes = plugins.iter().map(|node| {
             let id = node.id.clone();
@@ -984,9 +972,7 @@ fn picker(s: &State, editing: Option<&Key>) -> El {
     } else {
         body = body.child(named("Plug-in", chosen.name.clone()));
     }
-    if let Some(message) = loading(s, &chosen.id) {
-        body = body.child(announced("status", message));
-    }
+    body = body.children(loading(s, &chosen.id));
 
     let targets = offered(s, &chosen.id);
     let current = targets
@@ -1062,22 +1048,31 @@ fn picker(s: &State, editing: Option<&Key>) -> El {
 }
 
 /// Why a plug-in's parameters are not in the list, or `None` if they are.
-fn loading(s: &State, node: &str) -> Option<String> {
+fn loading(s: &State, node: &str) -> Option<El> {
     if s.midi.params.contains_key(node) {
         return None;
     }
+    // The state in a few words, and what a screen reader hears when it comes up.
+    let waits = |state, says: &str| {
+        let flag = flag(state, MUTED).w_full().wrap();
+        flag.label(says.to_owned()).role("status")
+    };
     Some(match s.params.phase(node) {
         parameters::Phase::Failed => {
             let error = s
                 .params
                 .error(node)
                 .unwrap_or("The plug-in did not answer.");
-            format!("The parameters could not be loaded. {error}")
+            announced(
+                "status",
+                format!("The parameters could not be loaded. {error}"),
+            )
         }
-        parameters::Phase::Idle if !s.running() => {
-            "Start audio to list the parameters. Bypass and mute always work.".into()
-        }
-        _ => "Loading the parameters…".into(),
+        parameters::Phase::Idle if !s.running() => waits(
+            "parameters need running audio",
+            "Start audio to list the parameters. Bypass and mute always work.",
+        ),
+        _ => waits("loading parameters", "Loading the parameters…"),
     })
 }
 
@@ -1126,7 +1121,7 @@ fn settings_actions(s: &State, key: &Key, width: f32) -> El {
 fn settings(s: &State, key: &Key) -> El {
     let body = page("midi-settings");
     let Some(item) = row_of(s, key) else {
-        return body.child(para("This mapping is no longer in the patch."));
+        return body.child(lamp("no longer in the patch", MUTED));
     };
     let problems = item.problems.iter().enumerate().map(|(index, problem)| {
         let alert = alert(&problem.text);
@@ -1145,8 +1140,7 @@ fn settings(s: &State, key: &Key) -> El {
                         .label("Damaged mapping"),
                 ),
             )
-            .children(problems)
-            .child(para("Remove it, then learn the control again."));
+            .children(problems);
     };
 
     let (relearn, enabled) = (key.clone(), binding.enabled);
@@ -1155,7 +1149,6 @@ fn settings(s: &State, key: &Key) -> El {
         .children(problems);
     let mapping = settings_part(
         "Mapping",
-        "What the control runs, and which control it is.",
         [
             setting(
                 "Target",
@@ -1199,13 +1192,15 @@ fn settings(s: &State, key: &Key) -> El {
     );
     body = body.child(mapping);
     if let Some(hint) = &item.pickup_hint {
-        body = body.child(announced("status", hint).color(ORANGE));
+        // In as few words as its row in the list has it. A screen reader gets them all.
+        let way = item.pickup_in_short();
+        let waits = way.map_or("waiting".into(), |way| format!("waiting, {way}"));
+        let waits = flag(&waits, ORANGE).w_full().wrap();
+        body = body.child(waits.label(hint.clone()).role("status"));
     }
     if item.also_routed {
-        body = body.child(say(
-            "This device is also connected to the plug-in with a MIDI cable, so the plug-in may \
-             react to the same control twice.",
-        ));
+        let twice = "may react twice: also on a MIDI cable";
+        body = body.child(flag(twice, ORANGE).w_full().wrap());
     }
     let mut rows = match binding.transform {
         Transform::Continuous(settings) => continuous(key, binding.modes(), settings, &item),
@@ -1217,13 +1212,7 @@ fn settings(s: &State, key: &Key) -> El {
                 (option.label().to_owned(), option == behavior, edit)
             }),
             key,
-        )
-        .child(hint(match behavior {
-            Behavior::Toggle => "Each press switches between on and off.",
-            Behavior::Momentary => "On while you hold the control.",
-            Behavior::OnOnly => "Each press switches it on.",
-            Behavior::OffOnly => "Each press switches it off.",
-        }))],
+        )],
     };
     let channels = (0..=16u8).map(|channel| {
         let channel = (channel > 0).then_some(channel);
@@ -1231,11 +1220,7 @@ fn settings(s: &State, key: &Key) -> El {
         (name, channel == binding.channel, Edit::Channel(channel))
     });
     rows.push(choice("midi-channel", "MIDI channel", channels, key));
-    body.child(settings_part(
-        "Response",
-        "How the control moves what it runs.",
-        rows,
-    ))
+    body.child(settings_part("Response", rows))
 }
 
 /// A name under the small label that says what it is of.
@@ -1318,7 +1303,7 @@ fn continuous(key: &Key, modes: &[Mode], settings: Continuous, item: &Row) -> Ve
         rows.push(edits(
             key,
             "midi-pickup",
-            "Pickup",
+            "Pick up without a jump",
             "Prevents jumps: the value stays put until the control passes it. Turn off for immediate response.",
             pickup,
             Edit::Pickup,
@@ -1345,7 +1330,7 @@ fn continuous(key: &Key, modes: &[Mode], settings: Continuous, item: &Row) -> Ve
     rows.push(edits(
         key,
         "midi-invert",
-        "Invert",
+        "Reverse the direction",
         "Reverses the direction of travel. The control's minimum sets the maximum of what it runs.",
         invert,
         Edit::Invert,
@@ -1384,9 +1369,8 @@ fn continuous(key: &Key, modes: &[Mode], settings: Continuous, item: &Row) -> Ve
         format!("{high}%"),
         maximum,
     ));
-    // A sentence about the two rows above it.
-    let range = item.plain_range.as_ref();
-    rows.extend(range.map(|range| hint(drawn(&format!("0% to 100% is {range}.")))));
+    // What the two rows above it are percentages of.
+    rows.extend(item.plain_range.as_ref().map(|r| named("0% to 100%", r)));
     rows
 }
 
@@ -1441,6 +1425,7 @@ fn stepper(key: &Key, id: &str, name: &str, value: String, steps: [(String, bool
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::mapping::Behavior;
     use crate::{graph::Graph, pages::fixture, state::MidiInputDescriptor};
     use rune::{App, AppSpec, ElementInfo, Env, KeyEvent, Mods, Runtime};
     use serde_json::{json, Value};
@@ -2946,8 +2931,7 @@ pub(super) mod tests {
 
         let empty = driver(state("empty page"), 1280., 768.);
         let names = crate::ui::heard::names(&empty);
-        let none = "No MIDI mappings for this preset.";
-        assert!(names.iter().any(|name| name == none), "{names:?}");
+        assert!(names.iter().any(|name| name == "Empty"), "{names:?}");
         assert!(whole(&find(&empty, START)));
     }
 

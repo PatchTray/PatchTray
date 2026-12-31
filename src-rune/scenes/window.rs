@@ -2,7 +2,8 @@
 use super::*;
 use crate::{
     audio_config::{DeviceBackend, DeviceBinding},
-    graph::{Graph, Kind},
+    editor::Camera,
+    graph::{Graph, Kind, MIN_KNOB_ZOOM},
     plugin_probe::PluginQuarantineRecord,
 };
 use serde_json::json;
@@ -345,6 +346,73 @@ pub(super) fn knobs(s: &mut State) {
     menus::press(s, |window| {
         window.update(|s, _| s.editor.zoom(1. / s.editor.resolved().zoom));
     });
+}
+/// A plug-in with a control of every kind that a card can draw. Its card is in the
+/// middle of the board, or one of its dials in a window that is too small for it.
+/// What does not grow with a card is the wrong size here, and right at 100 %.
+fn every_kind(s: &mut State, zoom: f32) {
+    editor(s);
+    s.sidebar = false;
+    let id = plugin(s);
+    let mut graph = s.editor.graph.clone();
+    let drive = json!({ "type": "node_param", "node_id": id, "param_id": 0 });
+    let turned = midi::record(
+        "1",
+        midi::HERE,
+        json!({ "kind": "cc", "number": 21 }),
+        drive,
+    );
+    graph.set_metadata("midi_control_bindings", Some(json!([turned])));
+    s.midi.inputs = vec![midi::input(midi::HERE[0], midi::HERE[1])];
+    applied(s, graph);
+    s.params = Default::default();
+    s.sync_graph();
+    let set: &[Control] = &[
+        ("Drive", "Drive", 0.7, "7.0"),
+        ("Balance", "Balance", 0.25, "50 L"),
+        ("Character", "Char", 3. / 7., "Tape"),
+        ("Limiter", "Limit", 1., "On"),
+        ("Detector", "Detect", 0.5, "RMS"),
+        ("Gain reduction", "Reduction", 0., ""),
+    ];
+    controls(s, &[(&id, set)]);
+    let kinds = json!({ "schema_version": 1, "node_id": id, "plugin_generation": "5",
+        "catalog_revision": 1, "patches": [
+            { "id": 1, "taper": "Bipolar" },
+            { "id": 2, "widgetType": "Dropdown", "discreteOptions":
+                ["Clean", "Warm", "Tube", "Tape", "Fuzz", "Fold", "Clip", "Crush"] },
+            { "id": 3, "widgetType": "Toggle" },
+            { "id": 4, "widgetType": "Segmented", "discreteOptions": ["Peak", "RMS", "Both"] },
+            { "id": 5, "widgetType": "Meter" }] });
+    assert!(s.params.ingest(24, &kinds.to_string()));
+    let level = json!({ "node_id": id, "meters": [
+        { "param_id": 5, "value_norm": 0.6, "plain": "-7.2 dB" }] });
+    assert!(s.levels.ingest(15, &level.to_string()));
+    menus::press(s, |window| {
+        window.update(move |s, _| {
+            let [left, top, right, bottom] = s.editor.graph.node(&id).unwrap().rect(zoom);
+            let (w, h) = s.editor.viewport.get();
+            let mut at = [(left + right) / 2., (top + bottom) / 2., w / 2., h / 2.];
+            if w < (right - left) * zoom {
+                // The dial at the left of the second line, above the commands.
+                at = [left + 89., top + 176., w / 2., h * 0.3];
+            }
+            let (x, y) = (at[2] - at[0] * zoom, at[3] - at[1] * zoom);
+            s.editor.camera = Camera { zoom, x, y };
+        });
+    });
+}
+/// As large as a card can be.
+pub(super) fn zoom_most(s: &mut State) {
+    every_kind(s, 2.);
+}
+/// The controls end between two pixels.
+pub(super) fn zoom_between(s: &mut State) {
+    every_kind(s, 1.47);
+}
+/// As small as a card with its controls can be.
+pub(super) fn zoom_least(s: &mut State) {
+    every_kind(s, MIN_KNOB_ZOOM);
 }
 /// Names as some plug-ins really have them, on the card and in the inspector.
 pub(super) fn long_names(s: &mut State) {

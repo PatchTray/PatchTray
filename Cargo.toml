@@ -27,7 +27,7 @@ tempfile = "3"
 winresource = "0.1"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "29a30bbc0d92a74d8f47f4c1c8ae38da925c35fe", default-features = false, features = [
+rune = { git = "https://github.com/anomalyco/rune", rev = "8601abf754a3f752d469fb9e64edfc803dee9cf2", default-features = false, features = [
   "desktop-shell", "a11y-tree", "accessibility", "cpu-boot", "text-full", "embedded-fonts",
   "text-edit", "icons", "svg", "png", "ico", "json", "virtual-list", "partial-damage",
   "retained-paint", "wgsl-compiler", "tt-hinting", "autohint"
