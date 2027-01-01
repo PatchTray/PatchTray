@@ -67,6 +67,10 @@ struct MidiControlTargetState {
     bool continuous{};
     double normalized_value{};
     bool boolean_value{};
+    // Parameters only. Changes whenever something other than a MIDI control
+    // sets the parameter. The control's own writes leave it as it is, also
+    // while `normalized_value` lags behind them or shows them rounded.
+    std::uint64_t change_revision{};
     std::string error_code;
 };
 

@@ -5,7 +5,7 @@ if(POLICY CMP0091)
   cmake_policy(SET CMP0091 NEW)
 endif()
 
-project(PatchTrayEngine LANGUAGES CXX)
+project(PatchTrayEngine LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,6 +13,17 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(PATCHTRAY_BUILD_TESTS "Build the native PatchTray audit test executable" OFF)
 option(PATCHTRAY_ENABLE_ASAN "Enable AddressSanitizer for PatchTray native targets" OFF)
+# See tests/SessionFixtureDevice.h. An engine built this way has no real audio.
+option(PATCHTRAY_SESSION_FIXTURE "TEST ONLY: replace all audio and MIDI hardware with one in-memory device" OFF)
+if(PATCHTRAY_SESSION_FIXTURE)
+  if(PATCHTRAY_BUILD_TESTS)
+    message(FATAL_ERROR "PATCHTRAY_SESSION_FIXTURE and PATCHTRAY_BUILD_TESTS need separate builds")
+  endif()
+  message(WARNING "PATCHTRAY_SESSION_FIXTURE is ON: this engine cannot use real audio or MIDI. Never ship it.")
+  set(_patchtray_os_audio 0)
+else()
+  set(_patchtray_os_audio 1)
+endif()
 
 # MSVC's Debug defaults include /RTC1 and incremental linking, both of which
 # are incompatible with AddressSanitizer.  Remove the runtime-check option at
@@ -55,6 +66,12 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(JUCE)
 
+option(PATCHTRAY_BUILD_VOICE "Build the optional bundled PatchTray Voice effect" OFF)
+if(PATCHTRAY_BUILD_VOICE)
+  set(PATCHTRAY_JUCE_DIR "${juce_SOURCE_DIR}")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../src-voice" "${CMAKE_CURRENT_BINARY_DIR}/voice")
+endif()
+
 # ---------------------------------------------------------------------------
 # The PatchTray audio engine, built as a static library.
 #
@@ -63,16 +80,21 @@ add_library(patchtray_engine STATIC
   src/AudioEngine.cpp
   src/AudioEngineCallback.cpp
   src/CrashHandler.cpp
+  src/engine/AudioDeviceGuards.cpp
   src/engine/AudioEngineCadenceProbe.cpp
   src/engine/AudioEngineDevice.cpp
   src/engine/AudioEngineEditor.cpp
   src/engine/AudioEngineGraph.cpp
+  src/engine/AudioEngineHeadphones.cpp
   src/engine/AudioEngineParameters.cpp
   src/engine/AudioEnginePlugin.cpp
   src/engine/AudioEngineSession.cpp
   src/engine/AudioEngineSplitDuplex.cpp
   src/engine/AudioEngineTelemetry.cpp
   src/engine/Diagnostics.cpp
+  src/engine/HeadphoneMonitor.cpp
+  src/engine/IndependentDuplexDevice.cpp
+  src/engine/IndependentInputBridge.cpp
   src/engine/MidiDeviceRegistry.cpp
   src/engine/MidiControlEngine.cpp
   src/engine/MidiControlRuntime.cpp
@@ -100,13 +122,16 @@ target_link_libraries(patchtray_engine
     juce::juce_audio_processors
 )
 
+if(WIN32)
+  include(src/juce/PatchJuceWasapi.cmake)
+  patchtray_patch_juce_wasapi(patchtray_engine)
+endif()
+
 # cfgmgr32 resolves the CM_Locate_DevNodeW / CM_Get_Parent / CM_Get_Device_IDW
 # parent-devnode walk in WindowsEndpointIdentity.cpp (device_parent). Linked
 # PUBLIC so the test runner, which links only this static archive, inherits it
 # as well; the source also carries a #pragma comment(lib) for standalone TUs.
-# avrt resolves the MMCSS AvSetMmThreadCharacteristicsW / AvRevertMmThread-
-# Characteristics calls in WindowsRtBoost.cpp (opt-in real-time boost
-# experiment, default off). Same PUBLIC inheritance for the test runner.
+# The device callback uses avrt for per-thread MMCSS scheduling.
 if(WIN32)
   target_link_libraries(patchtray_engine PUBLIC cfgmgr32 avrt)
 endif()
@@ -115,9 +140,9 @@ target_compile_definitions(patchtray_engine
   PRIVATE
     # Phase 2: enable ASIO. JUCE 8 ships the ASIO wrapper headers used when
     # JUCE_ASIO_USE_EXTERNAL_SDK is left unset/0.
-    JUCE_ASIO=1
-    JUCE_WASAPI=1
-    JUCE_DIRECTSOUND=1
+    JUCE_ASIO=${_patchtray_os_audio}
+    JUCE_WASAPI=${_patchtray_os_audio}
+    JUCE_DIRECTSOUND=${_patchtray_os_audio}
     JUCE_PLUGINHOST_VST3=1
     JUCE_PLUGINHOST_VST=0
     JUCE_USE_CURL=0
@@ -129,6 +154,17 @@ target_compile_definitions(patchtray_engine
     # as a standalone context for the modules that check it.
     JUCE_STANDALONE_APPLICATION=1
 )
+
+if(PATCHTRAY_SESSION_FIXTURE)
+  target_sources(patchtray_engine PRIVATE tests/SessionFixtureDevice.cpp)
+  target_compile_definitions(patchtray_engine PRIVATE
+    PATCHTRAY_SESSION_FIXTURE=1
+    # Requiring WinRT MIDI without building it leaves JUCE no MIDI backend.
+    # Otherwise juce::AudioDeviceManager lists the MIDI ports when constructed.
+    JUCE_USE_WINRT_MIDI=0
+    JUCE_FORCE_WINRT_MIDI=1
+  )
+endif()
 
 if(PATCHTRAY_ENABLE_ASAN)
   if(MSVC)
@@ -151,6 +187,9 @@ if(PATCHTRAY_BUILD_TESTS)
     tests/ExclusiveCadenceProbeTests.cpp
     tests/ApplyResultTests.cpp
     tests/ArrivalDiagnosticsTests.cpp
+    tests/IndependentRouteTests.cpp
+    tests/HeadphoneMonitorTests.cpp
+    tests/MidiToggleTests.cpp
     tests/FakeAudioDevice.h
   )
   target_compile_definitions(patchtray_engine PRIVATE
@@ -200,10 +239,16 @@ if(PATCHTRAY_BUILD_TESTS)
   endif()
 
   include(CTest)
+  if(WIN32)
+    add_executable(patchtray_directsound_wait_tests tests/DirectSoundWaitTests.cpp)
+    add_test(NAME patchtray_directsound_wait_tests COMMAND patchtray_directsound_wait_tests)
+  endif()
   add_test(NAME patchtray_engine_tests COMMAND patchtray_engine_tests)
+  # The tests take about a minute, and longer where other programs are busy. The limit
+  # is only for one that hangs.
   set_tests_properties(patchtray_engine_tests PROPERTIES
     RUN_SERIAL TRUE
-    TIMEOUT 60
+    TIMEOUT 300
   )
 endif()
 

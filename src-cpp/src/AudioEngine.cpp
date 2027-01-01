@@ -5,6 +5,9 @@
 #include "engine/AudioEngineImpl.h"
 #include "engine/Diagnostics.h"
 #include "engine/MessageThreadHelpers.h"
+#if PATCHTRAY_SESSION_FIXTURE
+#include "../tests/SessionFixtureDevice.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -67,6 +70,7 @@ constexpr std::uint32_t kStartMidiLearn = 24;
 constexpr std::uint32_t kCancelMidiLearn = 25;
 constexpr std::uint32_t kRetryMidiLearn = 26;
 constexpr std::uint32_t kSetNodeRuntimeControl = 27;
+constexpr std::uint32_t kSetHeadphoneMonitor = 28;  // JSON: HeadphoneMonitor.h
 }  // namespace cmd_kind
 
 namespace {
@@ -141,6 +145,9 @@ AudioEngine::Impl::Impl(std::atomic<double>& input_gain_ref, std::atomic<double>
     : input_gain(input_gain_ref),
       output_gain(output_gain_ref),
       audio_callback(telemetry_fifo, io_meter_fifo, input_gain, output_gain) {
+#if PATCHTRAY_SESSION_FIXTURE
+    install_session_fixture(device_manager);
+#endif
     plugin_work_queue = std::make_shared<MessageThreadWorkQueue>();
     param_discovery_scheduler =
         std::make_shared<ParameterDiscoveryScheduler>(plugin_work_queue);
@@ -678,6 +685,9 @@ void AudioEngine::Impl::complete_apply_once(
     // request, regardless of what the caller stamped.
     result.request_id = transaction->request_id;
     result.session_generation = transaction->session_generation;
+    // The session is final and, if it runs, already live: the reconnect
+    // watchdog may judge it again.
+    transaction->device_work.reset();
     {
         std::lock_guard<std::mutex> lock(in_flight_applies_mutex);
         apply_id_ledger_remember(terminal_apply_ids, terminal_apply_count,
@@ -697,6 +707,47 @@ void AudioEngine::Impl::complete_apply_once(
              result.rollback_succeeded ? 1 : 0,
              result.error_code.c_str());
     push_apply_result(std::move(result));
+}
+
+void AudioEngine::Impl::complete_apply_after_exception(
+    const std::shared_ptr<ApplyTransaction>& transaction,
+    const char* what) noexcept {
+    dbg_logf("native device work threw: %s", what);
+    if (!transaction ||
+        transaction->completed.load(std::memory_order_acquire)) {
+        return;
+    }
+    // The work stopped at an unknown point, perhaps with the candidate device
+    // open and the old graph still published. Close it rather than let recovery
+    // resume that combination, unless a newer request owns the device.
+    if (session_generation.load(std::memory_order_acquire) ==
+        transaction->session_generation) {
+        clear_reconnect_target();
+        try {
+            close_device_on_message_thread(true);
+        } catch (...) {
+            dbg_log("closing the device after a failed apply threw as well");
+        }
+    }
+    ApplyResult result;
+    result.status = ApplyResultStatus::failed;
+    result.active_session_available =
+        audio_callback_registered.load(std::memory_order_acquire);
+    result.error_code = apply_result_code::kNativeApplyException;
+    result.error_message = std::string("native apply exception: ") + what;
+    complete_apply_once(transaction, std::move(result));
+}
+
+void AudioEngine::Impl::complete_apply_superseded(
+    const std::shared_ptr<ApplyTransaction>& transaction) {
+    ApplyResult result;
+    result.status = ApplyResultStatus::superseded;
+    result.active_session_available =
+        audio_callback_registered.load(std::memory_order_acquire);
+    result.error_code = apply_result_code::kApplySuperseded;
+    result.error_message =
+        "a newer apply transaction owns the final session state";
+    complete_apply_once(transaction, std::move(result));
 }
 
 void AudioEngine::Impl::complete_in_flight_apply(std::uint64_t request_id,
@@ -820,6 +871,10 @@ void AudioEngine::Impl::shutdown_owners_on_message_thread() {
     cancel_in_flight_applies_on_shutdown();
 
     alive->store(false, std::memory_order_release);
+    input_check_timer.stop();
+    pending_input_check.reset();
+    // Normally already closed together with the main device.
+    close_headphone_monitor();
     active_graph_build_job.reset();
     {
         std::lock_guard<std::mutex> lock(plugin_mutex);
@@ -929,6 +984,7 @@ void AudioEngine::Impl::control_loop() {
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_telemetry) {
             publish_telemetry();
+            publish_headphone_monitor(now);
             drain_retired_graphs(
                 !audio_callback_registered.load(std::memory_order_acquire));
             // Phase 7: piggyback parameter meter polling + performEdit
@@ -944,6 +1000,10 @@ void AudioEngine::Impl::control_loop() {
                 publish_midi_catalog_and_states();
             }
             service_runtime_control_resets();
+            // A plug-in can only fail while the callback renders it.
+            if (audio_callback_registered.load(std::memory_order_acquire)) {
+                publish_plugin_faults();
+            }
             publish_midi_activity();
             next_telemetry = now + std::chrono::milliseconds(33);
         }
@@ -1069,6 +1129,9 @@ void AudioEngine::Impl::handle_command(const Command& c) {
             break;
         case cmd_kind::kSetNodeRuntimeControl:
             set_node_runtime_control(c.payload);
+            break;
+        case cmd_kind::kSetHeadphoneMonitor:
+            set_headphone_monitor(c.payload);
             break;
         case cmd_kind::kNoop:
         default:

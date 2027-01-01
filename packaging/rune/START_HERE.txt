@@ -1,0 +1,107 @@
+PatchTray for Windows x64 | Rune preview
+========================================
+
+Before you start
+----------------
+Quit any older copy from the system tray. For the portable version, extract
+the whole ZIP to a folder and open PatchTray.exe there. Leave the DLLs in
+that folder. Setup installs a copy for your Windows user.
+
+Both versions use the same presets as earlier releases. To keep a copy of
+your old patches, back up the presets folder under
+%APPDATA%\io.patchtray.desktop before saving changes. The first start
+copies your earlier settings. After that, each release keeps its own.
+
+If Windows still opens an earlier release when you sign in, open
+Settings at the top of the window. On the Preferences tab, under Windows,
+choose Start this copy instead.
+
+Hear your first route
+---------------------
+1. Use headphones and lower their volume. A live microphone near speakers
+   can feed back. You can choose Edit offline to explore without sound.
+2. On a new profile Setup opens by itself. Otherwise open Settings and its
+   Audio device tab. Choose Windows Audio. Check the suggested input and
+   output or select a microphone and headphones yourself. They can be
+   separate devices. You do not need VoiceMeeter, a plug-in or an account.
+3. Choose Start audio, check the route, then Start at low gain. A question
+   like this one takes no clicks for a moment after it appears. Speak into
+   the microphone and check the meters. Raise the output gain gradually.
+   Use Stop audio to end the stream. Closing the window can leave audio
+   running.
+4. Try PatchTray Voice at the top of the plug-in library. Select it to
+   insert it into the route. Low cut reduces rumble, Gate quiets the gaps
+   in speech and Compress evens out loud syllables. Compare with bypass
+   (the word "on" at the top of its card) and adjust Mix to taste. The
+   effect stays off until added. It needs no separate installation.
+5. Press Ctrl+S to save a preset. It keeps the cables, plug-in settings
+   and MIDI controls together. Choose "guide" at the bottom of the window
+   or press F1 for the quick guide. The shortcuts are on the Keyboard tab
+   of the settings.
+
+Free includes one saved preset, one input node, one output node and up to
+four effects. PatchTray Voice counts as one. Extra output uses no effect
+slot or additional output node.
+
+Use the processed sound in a call
+---------------------------------
+A virtual cable carries the sound to the other app. With Windows Audio the
+button "send to other apps" above the outputs shows the steps. It is in
+Setup and on the Audio device tab of the settings.
+
+1. Virtual cable. If none is found, the step names one and its address.
+   Restart Windows after installing it, then choose rescan.
+2. PatchTray output. Choose "select" to send the sound into the cable.
+   Then choose "back" and start audio with these devices. If audio runs
+   already, choose "apply changes" there.
+3. In the other app, choose the name that this step shows as the
+   microphone. For VB-CABLE that is CABLE Output.
+4. Hear yourself. PatchTray plays into the cable now, so you hear nothing
+   until a copy goes to your headphones. While audio runs into the cable,
+   "open" leads to Extra output. Choose your headphones there and start
+   the copy.
+
+Extra output is also at the top of the window (a headphones icon if the
+window is narrow). A very narrow window has no room for it: open Settings
+and choose Extra output on the Preferences tab. The copy has its own level
+and mute. Raise its level gradually. Restart it yourself after a main
+device change.
+
+If you use an ASIO interface as your main route, keep it as the output and
+select the virtual cable in Extra output instead. Avoid opening the same
+ASIO interface twice. A VoiceMeeter Insert route goes back into
+VoiceMeeter, which sends it to other apps and to your headphones.
+
+PatchTray does not create a virtual microphone, install audio drivers or
+change your Windows default devices.
+
+Good to know
+------------
+- For VoiceMeeter Insert, choose ASIO as the audio system.
+- To use a VST3 plug-in of another maker, install it first and then choose
+  "scan" above the plug-ins. If it is still missing, add its folder.
+- An effect that you add goes behind the selected node, or into the
+  selected cable. To select a cable, click its middle.
+- To run an effect with a MIDI controller, connect the controller, open
+  the MIDI panel and choose "learn a control". Then move a knob or press a
+  button on it.
+- If a device goes away while audio runs, PatchTray waits for that device
+  and never takes another one with the same name. Stop audio ends the
+  wait.
+
+Keyboard and troubleshooting
+----------------------------
+F6 and Shift+F6 move between panes. Tab reaches controls. Enter or Space
+selects. Escape cancels a cable, dismisses a dialog, drops a selection and
+then leaves the quick guide. The Routing panel, which opens at the left
+edge, lets you patch without dragging. Adjust interface size in Settings,
+on the Preferences tab.
+
+For dropouts, try a larger buffer or a wired headset. If a device goes
+away, stop audio, reconnect the device and choose Rescan in Settings, on
+the Audio device tab. For an effect problem, bypass it or remove it from
+the patch. Removing a muted effect leaves its route disconnected on
+purpose. Undo or add a cable to connect it again. For help, open Settings
+and its About tab, and choose Copy diagnostics to copy a technical report.
+To exit completely, use Quit at the end of the Preferences tab, or Exit
+in the menu of the system tray icon.

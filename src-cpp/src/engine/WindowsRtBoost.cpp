@@ -67,20 +67,29 @@ RtBoostStatus rt_boost_classify_register_failure(unsigned long error) noexcept {
 }
 
 bool rt_boost_env_enabled(const char* value) noexcept {
-    if (value == nullptr) return false;
-    // Affirmative values only, ASCII case-insensitive: "1", "true", "on".
-    // Any other value (including "0", "false", "off") stays disabled.
+    if (value == nullptr) return true;
     return ascii_iequals(value, "1") || ascii_iequals(value, "true") ||
            ascii_iequals(value, "on");
 }
 
 bool rt_boost_applies_to_type(const char* type_name) noexcept {
-    // Only JUCE's ASIO device type ("ASIO") is eligible, ASCII
-    // case-insensitive. WASAPI and DirectSound devices never participate.
-    return type_name != nullptr && ascii_iequals(type_name, "ASIO");
+    // JUCE 8.0.14 already requests Pro Audio in its WASAPI run loop.
+    return ascii_iequals(type_name, "ASIO") || ascii_iequals(type_name, "DirectSound");
 }
 
 #if defined(_WIN32)
+
+namespace {
+// audioDeviceAboutToStart runs on the control thread. An inline callback
+// there must never promote the UI, even transiently.
+thread_local bool t_device_control = false;
+}
+
+bool rt_boost_prepare(const char* type_name, const char* setting) noexcept {
+    if (!rt_boost_applies_to_type(type_name) || !rt_boost_env_enabled(setting)) return false;
+    t_device_control = true;
+    return true;
+}
 
 // One-shot per-OS-thread state: the first requested callback entry on a
 // thread performs at most one MMCSS registration; the handle is reverted on
@@ -114,7 +123,8 @@ void rt_boost_revert_avrt(void* handle) noexcept {
 }
 
 RtBoostStatus rt_boost_callback_entry(bool wanted) noexcept {
-    return t_rt_boost_gate.entry(wanted);
+    if (!wanted || t_device_control) return RtBoostStatus::disabled;
+    return t_rt_boost_gate.entry(true);
 }
 
 unsigned long rt_boost_last_error() noexcept {
@@ -122,6 +132,10 @@ unsigned long rt_boost_last_error() noexcept {
 }
 
 #else  // !defined(_WIN32)
+
+bool rt_boost_prepare(const char*, const char*) noexcept {
+    return false;
+}
 
 RtBoostStatus rt_boost_callback_entry(bool /*wanted*/) noexcept {
     return RtBoostStatus::disabled;

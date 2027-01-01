@@ -1,0 +1,4 @@
+# License files are kept byte for byte; generate-notices.ps1 checks their hashes.
+* -text
+sources.json text
+.gitattributes text

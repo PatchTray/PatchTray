@@ -17,6 +17,17 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <cfgmgr32.h>
+#endif
+
 #include "WindowsEndpointIdentity.h"
 
 namespace {
@@ -516,9 +527,10 @@ void test_12_live_enumeration_smoke() {
 // --- 13: Full live-rig integration (ground truth 2026-07-30) -----------------
 // Models the confirmed rig: one real-container device (Scarlett) plus every
 // virtual driver sharing the generic software container, discriminated by
-// parent devnode. VB-Cable is 1:2 (unique channel match), VAC and the Steam
-// mic are 1:1, Steam Speakers is render-only, and VoiceMeeter is an 8x9
-// shared-parent bus that must stay entirely directional.
+// parent devnode. VB-Cable is 1:2 and known by its hardware ID, so its three ends
+// stay apart (that ID is from driver databases; the rig recorded only the rest).
+// VAC and the Steam mic are 1:1, Steam Speakers is render-only, and VoiceMeeter is
+// an 8x9 shared-parent bus that must stay entirely directional.
 void test_13_real_rig_integration() {
     const std::string generic = "{00000000-0000-0000-FFFF-FFFFFFFFFFFF}";
     const std::string scarlett = "{19E877CD-53F4-11F1-8B95-F8FE5E81B8AB}";
@@ -541,7 +553,7 @@ void test_13_real_rig_integration() {
                       "Speakers (Focusrite Scarlett)", scarlett, "",
                       focusrite_parent, 2),
         // VB-Cable (generic, parent ROOT\MEDIA\0002): one 2ch capture, a 2ch
-        // render and a 16ch render -> the 2ch render is the unique match.
+        // render and a 16ch render. Both renders feed the one capture.
         make_endpoint("{cable-out}", EndpointDirection::capture,
                       "CABLE Output (VB-Audio Virtual Cable)", generic, "",
                       cable_parent, 2),
@@ -587,24 +599,41 @@ void test_13_real_rig_integration() {
             std::string("Voicemeeter ") + suffix + " (VoiceMeeter VAIO)",
             generic, "", vm_parent, 2));
     }
+    for (auto& endpoint : rig) {
+        endpoint.virtual_cable = endpoint.device_parent == cable_parent &&
+                                 patchtray::is_virtual_cable({"VBAudioVACWDM"});
+    }
 
     const auto check_rig = [&](const std::vector<EndpointIdentity>& endpoints) {
         const auto pairs = patchtray::pair_endpoints_by_container(endpoints);
-        // 27 endpoints -> 4 duplex rows (8 endpoints) + 19 directional rows.
-        PT_REQUIRE(pairs.size() == 23);
+        // 27 endpoints -> 3 duplex rows (6 endpoints) + 21 directional rows.
+        PT_REQUIRE(pairs.size() == 24);
         const PairTally t = tally(pairs);
-        PT_REQUIRE(t.duplex == 4);
-        PT_REQUIRE(t.capture_only == 8);  // the 8 VoiceMeeter captures
-        PT_REQUIRE(t.render_only == 11);  // 9 VM + CABLE 16ch + Steam Speakers
+        PT_REQUIRE(t.duplex == 3);
+        PT_REQUIRE(t.capture_only == 9);  // the 8 VoiceMeeter captures + CABLE
+        PT_REQUIRE(t.render_only == 12);  // 9 VM + 2 CABLE + Steam Speakers
 
-        // Exactly the four expected duplex pairs; the count above rules out
-        // cross-parent pairs (e.g. a VM capture with a CABLE render).
+        // Exactly the three expected duplex pairs; the count above rules out
+        // cross-parent pairs (e.g. a VM capture with a VAC render).
         PT_REQUIRE(has_duplex(pairs, "{sc-cap}", "{sc-ren}"));
-        PT_REQUIRE(has_duplex(pairs, "{cable-out}", "{cable-in}"));
         PT_REQUIRE(has_duplex(pairs, "{vac-cap}", "{vac-ren}"));
         PT_REQUIRE(has_duplex(pairs, "{steam-mic-cap}", "{steam-mic-ren}"));
 
+        // The only loops of the rig are the two ways through the cable.
+        for (const auto& capture : endpoints) {
+            for (const auto& render : endpoints) {
+                PT_REQUIRE(patchtray::is_virtual_cable_loop(
+                               endpoints, capture.endpoint_id,
+                               render.endpoint_id) ==
+                           (capture.endpoint_id == "{cable-out}" &&
+                            (render.endpoint_id == "{cable-in}" ||
+                             render.endpoint_id == "{cable-in-16}")));
+            }
+        }
+
         // Directional survivors.
+        PT_REQUIRE(is_directional(pairs, "{cable-out}"));
+        PT_REQUIRE(is_directional(pairs, "{cable-in}"));
         PT_REQUIRE(is_directional(pairs, "{cable-in-16}"));
         PT_REQUIRE(is_directional(pairs, "{steam-spk-ren}"));
         for (const char* suffix : vm_caps) {
@@ -638,13 +667,14 @@ void test_13_real_rig_integration() {
 void test_14_generic_one_to_many_channel_match() {
     const std::string generic = "{00000000-0000-0000-FFFF-FFFFFFFFFFFF}";
     const std::string parent = "ROOT\\MEDIA\\0002";
-    // 1 capture (2ch) + 2 renders (2ch, 16ch): exactly one render matches.
+    // 1 capture (2ch) + 2 renders (2ch, 16ch): exactly one render matches. The
+    // shape of VB-Cable, on a device whose hardware ID is not known.
     const std::vector<EndpointIdentity> one_to_many{
-        make_endpoint("{cap}", EndpointDirection::capture, "CABLE Output",
+        make_endpoint("{cap}", EndpointDirection::capture, "Virtual Out",
                       generic, "", parent, 2),
-        make_endpoint("{ren-2}", EndpointDirection::render, "CABLE Input",
+        make_endpoint("{ren-2}", EndpointDirection::render, "Virtual In",
                       generic, "", parent, 2),
-        make_endpoint("{ren-16}", EndpointDirection::render, "CABLE In 16ch",
+        make_endpoint("{ren-16}", EndpointDirection::render, "Virtual In 16ch",
                       generic, "", parent, 16),
     };
     const auto pairs = patchtray::pair_endpoints_by_container(one_to_many);
@@ -778,6 +808,308 @@ void test_18_generic_empty_parent_never_pairs() {
     PT_REQUIRE(is_directional(o_pairs, "{ren}"));
 }
 
+// --- 19-27: virtual cables that are known by their hardware ID -----------------
+
+const std::string kGenericContainer = "{00000000-0000-0000-FFFF-FFFFFFFFFFFF}";
+
+// An end of a cable as the scan reports it: known by the hardware ID of its
+// parent, in the container of all software devices.
+EndpointIdentity make_cable_end(const std::string& id,
+                                EndpointDirection direction,
+                                const std::string& name,
+                                const std::string& parent = "ROOT\\MEDIA\\0000") {
+    auto endpoint =
+        make_endpoint(id, direction, name, kGenericContainer, "", parent, 2);
+    endpoint.virtual_cable = patchtray::is_virtual_cable({"VBAudioVACWDM"});
+    return endpoint;
+}
+
+void test_19_a_cable_is_known_by_its_hardware_id_only() {
+    using patchtray::is_virtual_cable;
+    // One line here for each line of the table.
+    for (const std::string id : {"VBAudioVACWDM"}) {
+        std::string lower = id;
+        std::string upper = id;
+        for (char& c : lower) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+        for (char& c : upper) c = c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c;
+        for (const auto& same : {id, lower, upper}) {
+            PT_REQUIRE_DETAIL(is_virtual_cable({same}), same);
+        }
+        // Windows may list more IDs, in any order.
+        PT_REQUIRE_DETAIL(is_virtual_cable({"ROOT\\Something", id}), id);
+        for (const auto& other :
+             {id + "2", id.substr(0, id.size() - 1), id.substr(1), " " + id,
+              id + " ", "ROOT\\" + id, id + "\\0000"}) {
+            PT_REQUIRE_DETAIL(!is_virtual_cable({other}), other);
+        }
+    }
+    PT_REQUIRE(!is_virtual_cable({}));
+    // Names are never read, nor is PatchTray's own parked driver looked for.
+    for (const std::string id :
+         {"", "CABLE Output", "CABLE Input (VB-Audio Virtual Cable)",
+          "VB-Audio Virtual Cable", "ROOT\\MEDIA\\0002",
+          "ROOT\\PatchTrayMicrophone"}) {
+        PT_REQUIRE_DETAIL(!is_virtual_cable({id}), id);
+    }
+}
+
+void test_20_the_two_ends_never_pair() {
+    // A cable that is not in the table is one device for both directions, as each
+    // of the others here was before.
+    const auto line_in = make_endpoint(
+        "{line-cap}", EndpointDirection::capture, "Line 1 (Virtual Audio Cable)",
+        kGenericContainer, "", "ROOT\\MEDIA\\0001", 2);
+    const auto line_out = make_endpoint(
+        "{line-ren}", EndpointDirection::render, "Line 1 (Virtual Audio Cable)",
+        kGenericContainer, "", "ROOT\\MEDIA\\0001", 2);
+    struct Names {
+        const char* recording;
+        const char* playback;
+    };
+    for (const Names names :
+         {Names{"CABLE Output (VB-Audio Virtual Cable)",
+                "CABLE Input (VB-Audio Virtual Cable)"},
+          // The same driver under the name of another vendor.
+          Names{"Virtual Mic (Some Brand)", "Virtual Speaker (Some Brand)"},
+          Names{"\xE3\x83\x9E\xE3\x82\xA4\xE3\x82\xAF", "\xE3\x83\xA9\xE3\x82\xA4\xE3\x83\xB3"},
+          Names{"Line 1 (Virtual Audio Cable)", "Line 1 (Virtual Audio Cable)"},
+          Names{"", ""}}) {
+        const auto recording = make_cable_end(
+            "{cable-out}", EndpointDirection::capture, names.recording);
+        const auto playback = make_cable_end(
+            "{cable-in}", EndpointDirection::render, names.playback);
+        for (const auto& endpoints : std::vector<std::vector<EndpointIdentity>>{
+                 {recording, playback},
+                 {playback, recording},
+                 {recording, line_in, playback, line_out}}) {
+            const auto pairs = patchtray::pair_endpoints_by_container(endpoints);
+            PT_REQUIRE(is_directional(pairs, "{cable-out}"));
+            PT_REQUIRE(is_directional(pairs, "{cable-in}"));
+            const bool with_line = endpoints.size() == 4;
+            PT_REQUIRE(tally(pairs).duplex == (with_line ? 1u : 0u));
+            PT_REQUIRE(has_duplex(pairs, "{line-cap}", "{line-ren}") == with_line);
+            for (const auto& pair : pairs) {
+                PT_REQUIRE(pair.capture.virtual_cable ==
+                           (pair.capture.endpoint_id == "{cable-out}"));
+                PT_REQUIRE(pair.render.virtual_cable ==
+                           (pair.render.endpoint_id == "{cable-in}"));
+            }
+        }
+    }
+    // Neither does a container of its own make them one device, nor a render
+    // endpoint that shares it.
+    auto recording =
+        make_cable_end("{cable-out}", EndpointDirection::capture, "CABLE Output");
+    auto playback =
+        make_cable_end("{cable-in}", EndpointDirection::render, "CABLE Input");
+    recording.container_id = playback.container_id =
+        "{12121212-3434-5656-7878-909090909090}";
+    PT_REQUIRE(tally(patchtray::pair_endpoints_by_container({recording, playback}))
+                   .duplex == 0);
+    playback.virtual_cable = false;
+    PT_REQUIRE(tally(patchtray::pair_endpoints_by_container({recording, playback}))
+                   .duplex == 0);
+}
+
+void test_21_one_active_end_stays_a_one_way_device() {
+    const auto recording =
+        make_cable_end("{cable-out}", EndpointDirection::capture, "CABLE Output");
+    const auto playback =
+        make_cable_end("{cable-in}", EndpointDirection::render, "CABLE Input");
+    auto pairs = patchtray::pair_endpoints_by_container({recording});
+    PT_REQUIRE(pairs.size() == 1 && pairs[0].kind == PairKind::capture_only);
+    PT_REQUIRE(pairs[0].capture.virtual_cable);
+    pairs = patchtray::pair_endpoints_by_container({playback});
+    PT_REQUIRE(pairs.size() == 1 && pairs[0].kind == PairKind::render_only);
+    PT_REQUIRE(pairs[0].render.virtual_cable);
+    using patchtray::is_virtual_cable_loop;
+    PT_REQUIRE(!is_virtual_cable_loop({recording}, "{cable-out}", "{cable-in}"));
+    PT_REQUIRE(!is_virtual_cable_loop({playback}, "{cable-out}", "{cable-in}"));
+}
+
+void test_22_two_cables_only_feed_themselves() {
+    const std::vector<EndpointIdentity> endpoints{
+        make_cable_end("{out-a}", EndpointDirection::capture, "CABLE Output"),
+        make_cable_end("{out-b}", EndpointDirection::capture, "2- CABLE Output",
+                       "ROOT\\MEDIA\\0001"),
+        make_cable_end("{in-a}", EndpointDirection::render, "CABLE Input",
+                       " root\\media\\0000"),
+        make_cable_end("{in-b}", EndpointDirection::render, "2- CABLE Input",
+                       "ROOT\\MEDIA\\0001"),
+    };
+    PT_REQUIRE(tally(patchtray::pair_endpoints_by_container(endpoints)).duplex == 0);
+    using patchtray::is_virtual_cable_loop;
+    PT_REQUIRE(is_virtual_cable_loop(endpoints, "{out-a}", "{in-a}"));
+    PT_REQUIRE(is_virtual_cable_loop(endpoints, "{out-b}", "{in-b}"));
+    PT_REQUIRE(!is_virtual_cable_loop(endpoints, "{out-a}", "{in-b}"));
+    PT_REQUIRE(!is_virtual_cable_loop(endpoints, "{out-b}", "{in-a}"));
+}
+
+void test_23_a_cable_that_is_not_known_keeps_the_usual_rules() {
+    // The same shape, and even the same names, without the hardware ID.
+    const std::vector<EndpointIdentity> endpoints{
+        make_endpoint("{cable-out}", EndpointDirection::capture,
+                      "CABLE Output (VB-Audio Virtual Cable)", kGenericContainer,
+                      "", "ROOT\\MEDIA\\0000", 2),
+        make_endpoint("{cable-in}", EndpointDirection::render,
+                      "CABLE Input (VB-Audio Virtual Cable)", kGenericContainer,
+                      "", "ROOT\\MEDIA\\0000", 2),
+    };
+    PT_REQUIRE(has_duplex(patchtray::pair_endpoints_by_container(endpoints),
+                          "{cable-out}", "{cable-in}"));
+    using patchtray::is_virtual_cable_loop;
+    PT_REQUIRE(!is_virtual_cable_loop(endpoints, "{cable-out}", "{cable-in}"));
+    PT_REQUIRE(!is_virtual_cable_loop({}, "{cable-out}", "{cable-in}"));
+}
+
+void test_24_the_loop_is_found_by_endpoint_id() {
+    const auto recording =
+        make_cable_end("{cable-out}", EndpointDirection::capture, "CABLE Output");
+    const auto playback =
+        make_cable_end("{cable-in}", EndpointDirection::render, "CABLE Input");
+    const auto usb = make_endpoint("{usb}", EndpointDirection::capture, "USB mic",
+                                   "{11111111-1111-1111-1111-111111111111}", "",
+                                   "USB\\VID_1\\7");
+    const auto phones = make_endpoint(
+        "{phones}", EndpointDirection::render, "Headphones",
+        "{22222222-2222-2222-2222-222222222222}", "", "USB\\VID_2\\8");
+    const std::vector<EndpointIdentity> endpoints{recording, usb, playback, phones};
+    using patchtray::is_virtual_cable_loop;
+    // The render end can be the main output or the extra output.
+    PT_REQUIRE(is_virtual_cable_loop(endpoints, "{cable-out}", "{cable-in}"));
+    PT_REQUIRE(!is_virtual_cable_loop(endpoints, "{usb}", "{cable-in}"));
+    PT_REQUIRE(!is_virtual_cable_loop(endpoints, "{cable-out}", "{phones}"));
+    // An ASIO route has no input endpoint.
+    PT_REQUIRE(!is_virtual_cable_loop(endpoints, "", "{cable-in}"));
+    PT_REQUIRE(!is_virtual_cable_loop(endpoints, "{cable-out}", ""));
+    PT_REQUIRE(!is_virtual_cable_loop(endpoints, "{cable-in}", "{cable-out}"));
+    PT_REQUIRE(!is_virtual_cable_loop(endpoints, "{cable-out}", "{gone}"));
+
+    // Which device they belong to could not be read: take the careful side.
+    auto lost = recording;
+    lost.device_parent.clear();
+    PT_REQUIRE(is_virtual_cable_loop(lost, playback));
+    PT_REQUIRE(!is_virtual_cable_loop(lost, phones));
+    PT_REQUIRE(!is_virtual_cable_loop(usb, phones));
+    // The hardware ID of one end could not be read, but its parent could.
+    auto unread = playback;
+    unread.virtual_cable = false;
+    PT_REQUIRE(is_virtual_cable_loop(recording, unread));
+    PT_REQUIRE(tally(patchtray::pair_endpoints_by_container({recording, unread}))
+                   .duplex == 0);
+}
+
+void test_25_hardware_ids_are_read_from_the_device_tree() {
+    PT_REQUIRE(patchtray::read_hardware_ids("").empty());
+    PT_REQUIRE(patchtray::read_hardware_ids("ROOT\\PATCHTRAY_NO_SUCH\\0000").empty());
+    // The volume manager is root-enumerated like a virtual cable, and every
+    // Windows has it. This reads its entry in the device tree and nothing else.
+    const auto ids = patchtray::read_hardware_ids("ROOT\\VOLMGR\\0000");
+#if defined(_WIN32)
+    // Skipped only where that device is not there. Where it is and nothing was
+    // read, no cable would be known either, and its two ends would be one device
+    // again.
+    DEVINST node = 0;
+    wchar_t path[] = L"ROOT\\VOLMGR\\0000";
+    if (CM_Locate_DevNodeW(&node, path, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
+        throw TestSkip("no volume manager in the device tree");
+    }
+    PT_REQUIRE_DETAIL(!ids.empty(),
+                      "the hardware IDs of ROOT\\VOLMGR\\0000 were not read");
+#else
+    if (ids.empty()) throw TestSkip("no device tree on this platform");
+#endif
+    PT_REQUIRE_DETAIL(ids.front() == "ROOT\\VOLMGR", ids.front());
+    PT_REQUIRE(!patchtray::is_virtual_cable(ids));
+}
+
+// For the computer that has VB-CABLE. Its ends are looked for by the name that its
+// driver gives them, which nothing else in the engine reads, and then the scan has
+// to know them by their hardware ID: all under one parent, and never as one device.
+// Skipped where there is no such name. Reads only.
+void test_26_an_installed_cable_is_known_by_the_scan() {
+    const EndpointScanResult scan = patchtray::scan_active_endpoints();
+    if (!scan.ok) throw TestSkip("scan unavailable: " + scan.error);
+    const auto by_name = [](const EndpointIdentity& endpoint) {
+        return endpoint.friendly_name.find("(VB-Audio Virtual Cable)") !=
+               std::string::npos;
+    };
+    std::vector<const EndpointIdentity*> captures;
+    std::vector<const EndpointIdentity*> renders;
+    for (const auto& endpoint : scan.endpoints) {
+        if (!by_name(endpoint) && !endpoint.virtual_cable) continue;
+        std::cout << "  "
+                  << patchtray::endpoint_scan_line(
+                         endpoint,
+                         patchtray::read_hardware_ids(endpoint.device_parent))
+                  << '\n';
+        (endpoint.direction == EndpointDirection::capture ? captures : renders)
+            .push_back(&endpoint);
+    }
+    if (captures.empty() && renders.empty()) {
+        throw TestSkip("no VB-CABLE on this computer");
+    }
+    for (const auto& endpoint : scan.endpoints) {
+        // An end that somebody renamed is still known. One that has the name
+        // and is not known is what this is here to find.
+        PT_REQUIRE_DETAIL(!by_name(endpoint) || endpoint.virtual_cable,
+                          endpoint.friendly_name);
+    }
+    // With more than one such device, the lines above are all there is to see.
+    if (captures.size() != 1) return;
+    const auto pairs = patchtray::pair_endpoints_by_container(scan.endpoints);
+    PT_REQUIRE(is_directional(pairs, captures[0]->endpoint_id));
+    for (const auto* render : renders) {
+        PT_REQUIRE_DETAIL(!render->device_parent.empty() &&
+                              captures[0]->device_parent == render->device_parent,
+                          captures[0]->device_parent + " / " +
+                              render->device_parent);
+        PT_REQUIRE(patchtray::is_virtual_cable_loop(
+            scan.endpoints, captures[0]->endpoint_id, render->endpoint_id));
+        PT_REQUIRE(is_directional(pairs, render->endpoint_id));
+    }
+}
+
+// The line of the log is how a cable is proved to be known on a computer that has
+// it, and where the ID of another one is read off.
+void test_27_the_log_shows_the_hardware_ids_themselves() {
+    using patchtray::endpoint_scan_line;
+    using patchtray::kLoggedHardwareIdLength;
+    using patchtray::kLoggedHardwareIds;
+    const auto cable = make_cable_end("{cable-out}", EndpointDirection::capture,
+                                      "CABLE Output (VB-Audio Virtual Cable)",
+                                      "ROOT\\MEDIA\\0002");
+    const std::string start =
+        "endpoint scan: name=\"CABLE Output (VB-Audio Virtual Cable)\" "
+        "flow=capture container={00000000-0000-0000-FFFF-FFFFFFFFFFFF} "
+        "parent=ROOT\\MEDIA\\0002 channels=2 ";
+    auto line = endpoint_scan_line(cable, {"VBAudioVACWDM"});
+    PT_REQUIRE_DETAIL(
+        line == start + "virtual_cable=1 hardware_ids=[VBAudioVACWDM]", line);
+
+    // Not known, and nothing that could be read.
+    line = endpoint_scan_line(
+        make_endpoint("{x}", EndpointDirection::render, "Speakers", ""), {});
+    PT_REQUIRE_DETAIL(line ==
+                          "endpoint scan: name=\"Speakers\" flow=render "
+                          "container=<none> parent=<none> channels=0 "
+                          "virtual_cable=0 hardware_ids=<none>",
+                      line);
+
+    // Bounded in length and count, and says when something was left out.
+    std::vector<std::string> many{std::string(kLoggedHardwareIdLength, 'A'),
+                                  std::string(5000, 'B'), "C\r\n\t\"\xC3\xA9"};
+    many.resize(kLoggedHardwareIds + 3, "D");
+    line = endpoint_scan_line(cable, many);
+    std::string expected = start + "virtual_cable=1 hardware_ids=[" +
+                           std::string(kLoggedHardwareIdLength, 'A') + "][" +
+                           std::string(kLoggedHardwareIdLength, 'B') +
+                           "...][C???\"\?\?]";
+    for (std::size_t i = 3; i < kLoggedHardwareIds; ++i) expected += "[D]";
+    PT_REQUIRE_DETAIL(line == expected + "+3", line);
+    PT_REQUIRE(endpoint_scan_line(cable, {""}).ends_with("hardware_ids=[]"));
+}
+
 struct NamedTest {
     const char* name;
     void (*function)();
@@ -786,7 +1118,7 @@ struct NamedTest {
 }  // namespace
 
 int patchtray_run_endpoint_identity_tests() {
-    const std::array<NamedTest, 18> tests{{
+    const std::array<NamedTest, 27> tests{{
         {"01 VT_CLSID byte fixtures parse to canonical GUID strings",
          test_01_vt_clsid_fixtures},
         {"02 GUID text normalization accepts/rejects the right forms",
@@ -823,6 +1155,24 @@ int patchtray_run_endpoint_identity_tests() {
          test_17_non_generic_container_ignores_parents},
         {"18 empty/failed parent under the generic container never pairs",
          test_18_generic_empty_parent_never_pairs},
+        {"19 a virtual cable is known by its hardware ID only",
+         test_19_a_cable_is_known_by_its_hardware_id_only},
+        {"20 the two ends of a virtual cable never pair",
+         test_20_the_two_ends_never_pair},
+        {"21 one active end stays a one-way device",
+         test_21_one_active_end_stays_a_one_way_device},
+        {"22 two virtual cables only feed themselves",
+         test_22_two_cables_only_feed_themselves},
+        {"23 a cable that is not known keeps the usual rules",
+         test_23_a_cable_that_is_not_known_keeps_the_usual_rules},
+        {"24 the loop is found by endpoint ID",
+         test_24_the_loop_is_found_by_endpoint_id},
+        {"25 hardware IDs are read from the device tree",
+         test_25_hardware_ids_are_read_from_the_device_tree},
+        {"26 an installed VB-CABLE is known by the scan (skips without it)",
+         test_26_an_installed_cable_is_known_by_the_scan},
+        {"27 the log shows the hardware IDs themselves",
+         test_27_the_log_shows_the_hardware_ids_themselves},
     }};
 
     int passed = 0;

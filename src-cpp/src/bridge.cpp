@@ -5,7 +5,11 @@
 #include "AudioEngine.h"
 
 // cxx-generated header.
+#ifdef PATCHTRAY_RUNE
+#include "patchtray/src-tauri/src/bridge.rs.h"
+#else
 #include "patchtray/src/bridge.rs.h"
+#endif
 
 #include <chrono>
 #include <cstdio>

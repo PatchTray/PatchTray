@@ -673,10 +673,9 @@ fn decode_hex_32(value: &str) -> Result<[u8; 32], String> {
         return Err("trusted lease key has the wrong length".into());
     }
     let mut bytes = [0u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (byte, pair) in bytes.iter_mut().zip(value.as_bytes().chunks(2)) {
         let text = std::str::from_utf8(pair).map_err(|_| "trusted lease key is not UTF-8")?;
-        bytes[index] =
-            u8::from_str_radix(text, 16).map_err(|_| "trusted lease key is not hexadecimal")?;
+        *byte = u8::from_str_radix(text, 16).map_err(|_| "trusted lease key is not hexadecimal")?;
     }
     Ok(bytes)
 }

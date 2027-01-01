@@ -74,6 +74,9 @@ struct EndpointIdentity {
     // ONLY to disambiguate 1:N / N:1 parent groups under the generic software
     // container; 0 never matches and degrades such a group to directional.
     int mix_format_channels = 0;
+    // An end of a virtual cable that is known: is_virtual_cable() over the
+    // hardware IDs of the parent devnode. Never derived from a name.
+    bool virtual_cable = false;
 };
 
 enum class PairKind : std::uint8_t {
@@ -119,9 +122,58 @@ struct EndpointScanResult {
 // that is not exactly 8-4-4-4-12 hex digits with hyphens.
 [[nodiscard]] std::string normalize_guid_string(const std::string& raw);
 
+// --- Virtual cables (no hardware, no COM) -------------------------------------
+//
+// One device with two sides. What is played into a render end comes out of its
+// capture end, where other programs record it.
+
+// The hardware IDs of the cables that are known, one line each. Such a device is
+// root-enumerated, so its instance path (ROOT\MEDIA\0002) does not contain the ID,
+// and its names say nothing: one driver is sold under several of them. The line
+// that scan_active_endpoints() logs for each endpoint shows the ID to add here.
+// Each has its own case in test 19 of EndpointIdentityTests.cpp.
+inline constexpr const char* kVirtualCableHardwareIds[] = {
+    "VBAudioVACWDM",  // VB-CABLE by VB-Audio. From driver databases (2026-12).
+};
+
+// True when one of a device's hardware IDs is exactly one of those, ignoring
+// ASCII case. Nothing looser counts, and no name is ever read.
+[[nodiscard]] bool is_virtual_cable(
+    const std::vector<std::string>& hardware_ids);
+
+// True when `capture` records what is played into `render`, because both are
+// ends of one virtual cable. A route over both would howl. The ends of two cables
+// do not feed each other. When both are known to be such ends and it is unknown
+// which device one of them belongs to, they are taken for the same one. An end
+// that was not recognised and has no known parent counts as another device:
+// taking it for the cable would refuse every route between the cable and a device
+// that Windows does not place.
+[[nodiscard]] bool is_virtual_cable_loop(const EndpointIdentity& capture,
+                                         const EndpointIdentity& render);
+
+// The same for two endpoint IDs of one scan. An ID that is empty or is not in
+// the scan makes no loop.
+[[nodiscard]] bool is_virtual_cable_loop(
+    const std::vector<EndpointIdentity>& endpoints,
+    const std::string& capture_id, const std::string& render_id);
+
+// What the log says about one endpoint of a scan. The hardware IDs of its parent
+// are there themselves, at most kLoggedHardwareIds of them and at most
+// kLoggedHardwareIdLength characters of each. They come last, so that a log that
+// cuts its lines keeps what was made of them.
+inline constexpr std::size_t kLoggedHardwareIds = 6;
+inline constexpr std::size_t kLoggedHardwareIdLength = 128;
+[[nodiscard]] std::string endpoint_scan_line(
+    const EndpointIdentity& endpoint,
+    const std::vector<std::string>& hardware_ids);
+
 // --- Pure pairing/correlation decisions (no hardware, no COM) ----------------
 
 // Container-equality pairing over one scan.
+//
+// The ends of a known virtual cable never pair, with each other or with anything
+// else, whatever the rules below say: they are one-way devices. A cable that is not
+// in the table above still follows the rules.
 //
 // NON-GENERIC containers: a capture and a render endpoint form a duplex pair
 // iff their NORMALIZED container IDs are equal and non-empty; container IDs
@@ -176,5 +228,12 @@ struct EndpointScanResult {
 // On non-Windows platforms this is a stub: it returns ok == false with an
 // explanatory error and no endpoints.
 [[nodiscard]] EndpointScanResult scan_active_endpoints();
+
+// The hardware IDs that Windows keeps for one device instance path, such as
+// ROOT\MEDIA\0000, most specific first. Reads the device tree and opens nothing.
+// Empty when there is no such device or on any failure. The scan above uses the
+// same reading for the parent of each endpoint.
+[[nodiscard]] std::vector<std::string> read_hardware_ids(
+    const std::string& device_instance_path);
 
 }  // namespace patchtray

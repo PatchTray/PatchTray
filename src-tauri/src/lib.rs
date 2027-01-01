@@ -1,6 +1,10 @@
 mod audio_config;
 mod bridge;
 mod commands;
+#[path = "../../src-core/controls.rs"]
+mod controls;
+mod midi_commands;
+use tauri::async_runtime as runtime;
 mod event_pump;
 mod graph_policy;
 mod license_manager;
@@ -324,6 +328,7 @@ pub fn run() {
                 device_capabilities: RwLock::new(None),
                 voicemeeter_observation: RwLock::new(None),
                 session_request: RwLock::new(None),
+                stream_stopped: std::sync::atomic::AtomicBool::new(false),
                 // WIN-11: apply correlation IDs start at one; zero is reserved
                 // for legacy/non-correlated commands.
                 next_command_id: std::sync::atomic::AtomicU64::new(1),
@@ -524,11 +529,11 @@ pub fn run() {
             commands::enumerate_devices,
             commands::list_midi_inputs,
             commands::midi_panic,
-            midi_control::set_midi_control_bindings,
-            midi_control::start_midi_learn,
-            midi_control::cancel_midi_learn,
-            midi_control::retry_midi_learn,
-            midi_control::set_node_runtime_control,
+            midi_commands::set_midi_control_bindings,
+            midi_commands::start_midi_learn,
+            midi_commands::cancel_midi_learn,
+            midi_commands::retry_midi_learn,
+            midi_commands::set_node_runtime_control,
             commands::close_device,
             commands::probe_device,
             commands::apply_audio_session,

@@ -27,7 +27,7 @@ MidiControlTargetState AudioEngine::Impl::resolve_midi_control_target(
     const CompiledMidiControlBinding& binding) {
     MidiControlTargetState result;
     std::lock_guard<std::mutex> lock(plugin_mutex);
-    if (!active_graph) {
+    if (!active_graph || midi_control.bindings_retired()) {
         result.error_code = "BIND_UNKNOWN_NODE";
         return result;
     }
@@ -92,8 +92,14 @@ MidiControlTargetState AudioEngine::Impl::resolve_midi_control_target(
         if (!std::isfinite(result.normalized_value)) {
             result.normalized_value = descriptor.defaultValueNormalized;
         }
-        result.normalized_value = std::clamp(result.normalized_value, 0.0, 1.0);
+        // From here on every change to the parameter is told apart by its
+        // origin. A value that is still on its way counts already.
+        auto& tracker = plugin->midi_parameters[binding.param_id];
+        tracker.seen_revision = tracker.revision;
+        result.normalized_value = std::clamp(
+            tracker.upcoming(result.normalized_value), 0.0, 1.0);
         result.boolean_value = result.normalized_value >= 0.5;
+        result.change_revision = tracker.revision;
         return result;
     }
     result.error_code = "BIND_PARAM_NOT_ELIGIBLE";
@@ -102,13 +108,35 @@ MidiControlTargetState AudioEngine::Impl::resolve_midi_control_target(
 
 void AudioEngine::Impl::dispatch_midi_control_parameter(
     const CompiledMidiControlBinding& binding, double value) {
+    MidiParameterWrite write;
+    write.minimum = binding.minimum;
+    write.maximum = binding.maximum;
+    if (binding.continuous) {
+        if (binding.mode == MidiControlMode::Absolute && binding.pickup) {
+            write.kind = MidiParameterWrite::Kind::Pickup;
+        }
+    } else if (binding.behavior == MidiControlBehavior::Toggle) {
+        write.kind = MidiParameterWrite::Kind::Toggle;
+    }
     dispatch_param_value(binding.node_id, binding.param_id,
-                         std::clamp(value, 0.0, 1.0), false);
+                         std::clamp(value, 0.0, 1.0), write);
+}
+
+void AudioEngine::Impl::dispatch_midi_control_step(
+    const CompiledMidiControlBinding& binding, double value, double step) {
+    MidiParameterWrite write;
+    write.kind = MidiParameterWrite::Kind::Step;
+    write.step = step;
+    write.minimum = binding.minimum;
+    write.maximum = binding.maximum;
+    dispatch_param_value(binding.node_id, binding.param_id,
+                         std::clamp(value, 0.0, 1.0), write);
 }
 
 void AudioEngine::Impl::dispatch_midi_runtime_control(
     const CompiledMidiControlBinding& binding, bool value) {
-    apply_node_runtime_control(binding.node_id, binding.action, value, true);
+    apply_node_runtime_control(binding.node_id, binding.action, value,
+                               RuntimeControlOrigin::Midi);
 }
 
 void AudioEngine::Impl::emit_midi_control_event(std::uint32_t kind,
@@ -123,6 +151,15 @@ void AudioEngine::Impl::set_node_runtime_control(const std::string& payload) {
         push_event(Event{EVENT_ERROR, 1,
                          "runtime MIDI control requires a JSON object"});
         return;
+    }
+    // Optional. A rejected request was handled too: nothing will follow it.
+    const auto request = object->getProperty("request_id");
+    if (request.isInt() || request.isInt64()) {
+        const auto id = static_cast<juce::int64>(request);
+        if (id > 0) {
+            runtime_control_request = std::max(
+                runtime_control_request, static_cast<std::uint64_t>(id));
+        }
     }
     const auto node = object->getProperty("node_id");
     const auto action = object->getProperty("action");
@@ -140,16 +177,85 @@ void AudioEngine::Impl::set_node_runtime_control(const std::string& payload) {
         node.toString().toStdString(),
         action.toString() == "bypass" ? MidiRuntimeAction::Bypass
                                        : MidiRuntimeAction::Mute,
-        static_cast<bool>(value), true);
+        static_cast<bool>(value), RuntimeControlOrigin::Application);
+}
+
+void AudioEngine::Impl::remember_runtime_switch_locked(
+    const std::string& node_id, const juce::String& path,
+    MidiRuntimeAction action, bool value) {
+    const auto generation = session_generation.load(std::memory_order_acquire);
+    // Only the latest switch of a node and action matters, and none of an
+    // older generation can be published any more. That also bounds the list.
+    std::erase_if(runtime_switches, [&](const RuntimeSwitch& entry) {
+        return entry.session_generation != generation ||
+               (entry.action == action && entry.node_id == node_id);
+    });
+    runtime_switches.push_back(
+        RuntimeSwitch{node_id, path, action, value, generation});
+}
+
+void AudioEngine::Impl::keep_runtime_switches_locked(
+    GraphSnapshot& graph, std::uint64_t expected_session_generation) const {
+    for (const auto& entry : runtime_switches) {
+        if (entry.session_generation != expected_session_generation) continue;
+        const auto found = graph.node_index.find(entry.node_id);
+        if (found == graph.node_index.end() ||
+            found->second >= graph.nodes.size()) {
+            continue;
+        }
+        auto& node = graph.nodes[found->second];
+        if (node.kind != NodeKind::Plugin || node.path != entry.path) continue;
+        // The graph is not live yet, so there is no final block to wait for.
+        if (entry.action == MidiRuntimeAction::Bypass) {
+            node.bypassed = entry.value;
+            node.bypass_active.store(entry.value, std::memory_order_release);
+        } else {
+            node.muted = entry.value;
+            node.mute_active.store(entry.value, std::memory_order_release);
+        }
+    }
+}
+
+void AudioEngine::Impl::emit_node_runtime_control(
+    const std::string& node_id, MidiRuntimeAction action, bool value,
+    RuntimeControlOrigin origin) {
+    auto event = make_object();
+    auto* object = event.getDynamicObject();
+    object->setProperty("node_id", jstr(node_id));
+    object->setProperty("action",
+                        action == MidiRuntimeAction::Bypass ? "bypass" : "mute");
+    object->setProperty("value", value);
+    object->setProperty("origin",
+                        origin == RuntimeControlOrigin::Midi ? "midi" : "ui");
+    object->setProperty("after_request",
+                        static_cast<juce::int64>(runtime_control_request));
+    // An apply leaves the registry before its result is queued. Queueing the
+    // event under the same lock puts it ahead of the result of any apply that
+    // it says is still in progress.
+    std::lock_guard<std::mutex> lock(in_flight_applies_mutex);
+    const auto generation = session_generation.load(std::memory_order_acquire);
+    const bool during_apply = std::any_of(
+        in_flight_applies.begin(), in_flight_applies.end(),
+        [&](const std::shared_ptr<ApplyTransaction>& transaction) {
+            return transaction->session_generation == generation;
+        });
+    object->setProperty("during_apply", during_apply);
+    push_event(Event{EVENT_MIDI_RUNTIME_CONTROL, 0,
+                     juce::JSON::toString(event, true).toStdString()});
 }
 
 void AudioEngine::Impl::apply_node_runtime_control(
     const std::string& node_id, MidiRuntimeAction action, bool value,
-    bool emit_event) {
+    RuntimeControlOrigin origin) {
     PluginHandle reset_plugin;
     bool found = false;
     {
         std::lock_guard<std::mutex> lock(plugin_mutex);
+        // Worked out just before another document's graph went live.
+        if (origin == RuntimeControlOrigin::Midi &&
+            midi_control.bindings_retired()) {
+            return;
+        }
         if (active_graph) {
             const auto entry = active_graph->node_index.find(node_id);
             if (entry != active_graph->node_index.end() &&
@@ -157,6 +263,8 @@ void AudioEngine::Impl::apply_node_runtime_control(
                 auto& node = active_graph->nodes[entry->second];
                 if (node.kind == NodeKind::Plugin) {
                     found = true;
+                    remember_runtime_switch_locked(node_id, node.path, action,
+                                                   value);
                     const bool midi_routed =
                         entry->second < active_graph->incoming_midi_routes.size() &&
                         !active_graph->incoming_midi_routes[entry->second].empty();
@@ -219,13 +327,15 @@ void AudioEngine::Impl::apply_node_runtime_control(
                 }
             }
         }
+        // Queued before another graph can go live, and so ahead of the result
+        // of the apply that brings it. Afterwards the application would take it
+        // for a switch of the new graph's node.
+        if (found) emit_node_runtime_control(node_id, action, value, origin);
     }
 
     if (!found) {
-        if (emit_event) {
-            push_event(Event{EVENT_ERROR, 1,
-                             "runtime MIDI control target unavailable"});
-        }
+        push_event(Event{EVENT_ERROR, 1,
+                         "runtime MIDI control target unavailable"});
         return;
     }
 
@@ -247,18 +357,6 @@ void AudioEngine::Impl::apply_node_runtime_control(
             if (manager->isThisTheMessageThread()) reset();
             else (void)engine_detail::safe_call_async(manager, std::move(reset));
         }
-    }
-
-    if (emit_event) {
-        auto event = make_object();
-        auto* object = event.getDynamicObject();
-        object->setProperty("node_id", jstr(node_id));
-        object->setProperty("action",
-                            action == MidiRuntimeAction::Bypass ? "bypass"
-                                                                : "mute");
-        object->setProperty("value", value);
-        push_event(Event{EVENT_MIDI_RUNTIME_CONTROL, 0,
-                         juce::JSON::toString(event, true).toStdString()});
     }
 }
 

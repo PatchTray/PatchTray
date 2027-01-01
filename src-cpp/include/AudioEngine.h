@@ -96,6 +96,13 @@ inline constexpr const char* kGraphApplyFailed = "graph_apply_failed";
 inline constexpr const char* kNativeApplyException = "native_apply_exception";
 // Engine shutdown cancelled the transaction before it completed.
 inline constexpr const char* kApplyCancelled = "apply_cancelled";
+// A graph edit was not applied, because the user has to look at the audio
+// device first. The message says why.
+inline constexpr const char* kDeviceReviewRequired = "device_review_required";
+// A live edit removes a plug-in that was muted after the edit was made. Its
+// graph can join the cables around that plug-in, which would open the route the
+// mute silences, so the old graph stays. A colon and the node's ID follow.
+inline constexpr const char* kRemovedPluginMuted = "removed_plugin_muted";
 }  // namespace apply_result_code
 
 // Event kind discriminants surfaced to the frontend event log.
@@ -131,6 +138,8 @@ enum EventKind : std::uint32_t {
     EVENT_MIDI_LEARN_CANDIDATE = 27,  // coalesced typed candidate (JSON)
     EVENT_MIDI_RUNTIME_CONTROL = 28,  // authoritative bypass/mute state (JSON)
     EVENT_MIDI_CONTROL_ACTIVITY = 29, // coalesced semantic activity (JSON)
+    EVENT_HEADPHONE_MONITOR = 30,     // headphone copy state (JSON, see HeadphoneMonitor.h)
+    EVENT_PLUGIN_FAULTS = 31,         // every plug-in that failed in the running graph (JSON)
 };
 
 // ---------------------------------------------------------------------------
@@ -174,13 +183,20 @@ struct DeviceDescriptor {
     std::string display_name;        // ASIO: exact driver name (identity)
     std::string input_endpoint_id;   // IMMDevice ID; split backends only
     std::string output_endpoint_id;
-    std::string container_id;        // PKEY_Device_ContainerId GUID
+    // PKEY_Device_ContainerId GUID, or an independent_route_container_id().
+    std::string container_id;
     std::string input_endpoint_name;  // presentation/current JUCE create token
     std::string output_endpoint_name;
     std::string input_direct_sound_guid;   // PKEY_AudioEndpoint_GUID correlation
     std::string output_direct_sound_guid;
+    // That side is an end of a known virtual cable (kVirtualCableHardwareIds). The
+    // input is where other programs record; the output is what feeds it.
+    bool input_virtual_cable = false;
+    bool output_virtual_cable = false;
     bool duplex = false;
-    std::string unavailable_reason;  // "" | "capture_only" | "render_only"
+    // "" | "capture_only" | "render_only" | "virtual_cable_loop". The last one
+    // has both endpoints, but its input records what its output plays.
+    std::string unavailable_reason;
 };
 
 // Lazily probed capabilities for one catalog entry (spec section 5.1).
@@ -268,6 +284,20 @@ inline constexpr const char* kSplitBridgeDrift = "V33";
 // session keeps running and its format is never rewritten automatically.
 // Native rate-limits this to one warning per actual sample-rate/buffer change.
 inline constexpr const char* kRuntimeCadenceFault = "V34";
+// Independent route (separate WASAPI shared input and output devices).
+// The two negotiated formats cannot be combined within the latency bound.
+inline constexpr const char* kIndependentRouteUnsupported =
+    "independent_route_unsupported";
+// Both devices opened, but the input device never delivered enough audio.
+inline constexpr const char* kInputStreamStalled = "input_stream_stalled";
+// Advisory, like V34: the session keeps running, but the input stream was
+// interrupted repeatedly. Emitted with status "Running".
+inline constexpr const char* kIndependentRouteUnstable =
+    "independent_route_unstable";
+// The input is the recording end of the same virtual cable that the main output or
+// the extra output plays into. Refused before a device is opened. Also an
+// unavailable_reason in the catalog.
+inline constexpr const char* kVirtualCableLoop = "virtual_cable_loop";
 inline constexpr const char* kSampleRateMismatch = "sample_rate_mismatch";
 inline constexpr const char* kStaleCapabilityRevision = "stale_capability_revision";
 inline constexpr const char* kProbeFailed = "probe_failed";
@@ -290,6 +320,31 @@ std::string split_catalog_id(const std::string& backend_wire_name,
                              const std::string& input_endpoint_id,
                              const std::string& output_endpoint_id,
                              const std::string& container_id);
+
+// --- Independent route identity ----------------------------------------------
+// A separately selected input and output have no shared Windows container. The
+// catalog advertises each such pair as an ordinary duplex descriptor whose
+// container_id is a tagged route ID derived from the ordered endpoint pair:
+//   "independent-route-v1:sha256:<lowercase hex>"
+// It is stable across restarts, unique per ordered pair, and can never equal a
+// Windows container, which is always a braced GUID. Consumers copy it verbatim.
+std::string independent_route_container_id(
+    const std::string& input_endpoint_id,
+    const std::string& output_endpoint_id);
+
+enum class EndpointRoute : std::uint8_t {
+    paired = 0,   // both endpoints must still share a real Windows container
+    independent,  // explicitly selected pair on separate clocks
+    // Carries the route tag, but the backend or the endpoint pair does not match
+    // it. Always rejected; never reinterpreted as one of the other two.
+    invalid,
+};
+
+// The single authority on which open path an endpoint pair may take.
+EndpointRoute classify_endpoint_route(DeviceBackend backend,
+                                      const std::string& input_endpoint_id,
+                                      const std::string& output_endpoint_id,
+                                      const std::string& container_id);
 
 // Affinity metadata covering directional counts and normalized (trimmed)
 // channel names; never a replacement for endpoint/container identity.

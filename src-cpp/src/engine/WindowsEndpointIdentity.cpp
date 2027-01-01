@@ -1,8 +1,11 @@
 #include "WindowsEndpointIdentity.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <cwchar>
 #include <map>
 #include <set>
+#include <string_view>
 #include <utility>
 
 #if defined(_WIN32)
@@ -162,13 +165,100 @@ std::string parent_group_key(const std::string& device_parent) {
     return key;
 }
 
+bool equal_ignoring_ascii_case(std::string_view a, std::string_view b) {
+    const auto upper = [](char c) {
+        return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+    };
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [&](char x, char y) { return upper(x) == upper(y); });
+}
+
 }  // namespace
+
+bool is_virtual_cable(const std::vector<std::string>& hardware_ids) {
+    return std::any_of(
+        hardware_ids.begin(), hardware_ids.end(), [](const std::string& id) {
+            return std::any_of(std::begin(kVirtualCableHardwareIds),
+                               std::end(kVirtualCableHardwareIds),
+                               [&id](const char* known) {
+                                   return equal_ignoring_ascii_case(id, known);
+                               });
+        });
+}
+
+bool is_virtual_cable_loop(const EndpointIdentity& capture,
+                           const EndpointIdentity& render) {
+    if (!capture.virtual_cable && !render.virtual_cable) {
+        return false;
+    }
+    const std::string from = parent_group_key(capture.device_parent);
+    const std::string to = parent_group_key(render.device_parent);
+    if (from.empty() || to.empty()) {
+        return capture.virtual_cable && render.virtual_cable;
+    }
+    // One recognised end is enough: the other has the same parent, and only the
+    // reading of its hardware IDs can have failed.
+    return from == to;
+}
+
+bool is_virtual_cable_loop(const std::vector<EndpointIdentity>& endpoints,
+                           const std::string& capture_id,
+                           const std::string& render_id) {
+    const auto find = [&endpoints](EndpointDirection direction,
+                                   const std::string& id) {
+        return std::find_if(endpoints.begin(), endpoints.end(),
+                            [&](const EndpointIdentity& endpoint) {
+                                return !id.empty() &&
+                                       endpoint.direction == direction &&
+                                       endpoint.endpoint_id == id;
+                            });
+    };
+    const auto capture = find(EndpointDirection::capture, capture_id);
+    const auto render = find(EndpointDirection::render, render_id);
+    return capture != endpoints.end() && render != endpoints.end() &&
+           is_virtual_cable_loop(*capture, *render);
+}
+
+std::string endpoint_scan_line(const EndpointIdentity& endpoint,
+                               const std::vector<std::string>& hardware_ids) {
+    const auto or_none = [](const std::string& text) {
+        return text.empty() ? std::string("<none>") : text;
+    };
+    std::string line =
+        "endpoint scan: name=\"" + endpoint.friendly_name +
+        "\" flow=" + endpoint_direction_name(endpoint.direction) +
+        " container=" + or_none(endpoint.container_id) +
+        " parent=" + or_none(endpoint.device_parent) +
+        " channels=" + std::to_string(endpoint.mix_format_channels) +
+        " virtual_cable=" + (endpoint.virtual_cable ? "1" : "0") +
+        " hardware_ids=";
+    // None for a parent that was found means that they were not read.
+    if (hardware_ids.empty()) return line + "<none>";
+    const std::size_t shown = std::min(hardware_ids.size(), kLoggedHardwareIds);
+    for (std::size_t i = 0; i < shown; ++i) {
+        const std::string& id = hardware_ids[i];
+        line += '[';
+        for (const char c : id.substr(0, kLoggedHardwareIdLength)) {
+            // They are plain text. Anything else must not break the line.
+            line += c >= ' ' && c <= '~' ? c : '?';
+        }
+        line += id.size() > kLoggedHardwareIdLength ? "...]" : "]";
+    }
+    if (hardware_ids.size() > shown) {
+        line += "+" + std::to_string(hardware_ids.size() - shown);
+    }
+    return line;
+}
 
 std::vector<EndpointPair> pair_endpoints_by_container(
     const std::vector<EndpointIdentity>& endpoints) {
     struct Entry {
         const EndpointIdentity* record;
         std::string container;  // normalized; "" never pairs
+        // An end of a known virtual cable stays out of both rules below.
+        [[nodiscard]] bool pairs() const {
+            return !container.empty() && !record->virtual_cable;
+        }
     };
     std::vector<Entry> captures;
     std::vector<Entry> renders;
@@ -200,11 +290,12 @@ std::vector<EndpointPair> pair_endpoints_by_container(
     // devnodes (Bluetooth A2DP+HFP, multi-interface USB audio).
     for (std::size_t c = 0; c < captures.size(); ++c) {
         const std::string& container = captures[c].container;
-        if (container.empty() || is_generic_software_container(container)) {
+        if (!captures[c].pairs() || is_generic_software_container(container)) {
             continue;  // empty never pairs; generic uses the group rule below
         }
         for (std::size_t r = 0; r < renders.size(); ++r) {
-            if (!render_matched[r] && renders[r].container == container) {
+            if (!render_matched[r] && renders[r].pairs() &&
+                renders[r].container == container) {
                 capture_match[c] = r;
                 render_matched[r] = true;
                 break;
@@ -218,7 +309,8 @@ std::vector<EndpointPair> pair_endpoints_by_container(
     std::map<std::string, std::vector<std::size_t>> generic_captures;
     std::map<std::string, std::vector<std::size_t>> generic_renders;
     for (std::size_t c = 0; c < captures.size(); ++c) {
-        if (!is_generic_software_container(captures[c].container)) {
+        if (!captures[c].pairs() ||
+            !is_generic_software_container(captures[c].container)) {
             continue;
         }
         const std::string key =
@@ -228,7 +320,8 @@ std::vector<EndpointPair> pair_endpoints_by_container(
         }
     }
     for (std::size_t r = 0; r < renders.size(); ++r) {
-        if (!is_generic_software_container(renders[r].container)) {
+        if (!renders[r].pairs() ||
+            !is_generic_software_container(renders[r].container)) {
             continue;
         }
         const std::string key =
@@ -367,7 +460,9 @@ const char* unavailable_reason_for(PairKind kind) {
     return nullptr;
 }
 
-#if defined(_WIN32)
+#if PATCHTRAY_SESSION_FIXTURE
+// tests/SessionFixtureDevice.cpp defines scan_active_endpoints().
+#elif defined(_WIN32)
 
 namespace {
 
@@ -538,49 +633,85 @@ std::wstring read_device_instance_id(IPropertyStore* store) {
     return std::wstring(prop.value.pwszVal);
 }
 
-// Walks from a device instance ID to its PARENT devnode's instance path
-// (e.g. "ROOT\MEDIA\0002") via cfgmgr32. DEVPKEY_Device_Parent is a devnode
-// property the endpoint IPropertyStore does not expose, so the parent is
-// recovered from the device tree instead. "" on any failure.
-std::string read_parent_instance_path(const std::wstring& instance_id) {
+// The devnode of a present device by its instance path. False on any failure.
+bool locate_devnode(const std::wstring& instance_id, DEVINST& devnode) {
     if (instance_id.empty()) {
-        return {};
+        return false;
     }
     // CM_Locate_DevNodeW takes a non-const DEVINSTID_W.
     std::wstring mutable_id = instance_id;
-    DEVINST devnode = 0;
-    if (CM_Locate_DevNodeW(&devnode, mutable_id.data(),
-                           CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
-        return {};
-    }
-    DEVINST parent = 0;
-    if (CM_Get_Parent(&parent, devnode, 0) != CR_SUCCESS) {
-        return {};
-    }
+    return CM_Locate_DevNodeW(&devnode, mutable_id.data(),
+                              CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS;
+}
+
+// Instance path of a devnode (e.g. "ROOT\MEDIA\0002"). "" on any failure.
+std::string read_instance_path(DEVINST devnode) {
     ULONG id_len = 0;  // characters, EXCLUDING the null terminator
-    if (CM_Get_Device_ID_Size(&id_len, parent, 0) != CR_SUCCESS) {
+    if (CM_Get_Device_ID_Size(&id_len, devnode, 0) != CR_SUCCESS) {
         return {};
     }
     std::wstring buffer(static_cast<std::size_t>(id_len) + 1, L'\0');
-    if (CM_Get_Device_IDW(parent, buffer.data(), id_len + 1, 0) != CR_SUCCESS) {
+    if (CM_Get_Device_IDW(devnode, buffer.data(), id_len + 1, 0) !=
+        CR_SUCCESS) {
         return {};
     }
     buffer.resize(id_len);  // drop the terminator wide_to_utf8 would skip
     return wide_to_utf8(buffer.c_str());
 }
 
-// Parent devnode instance path for an endpoint. Resolves the endpoint's PnP
-// device instance ID (PKEY_Device_InstanceId, falling back to the
-// "SWD\MMDEVAPI\<endpoint id>" devnode the MMDevice API registers) and walks
-// to its parent. "" on any failure — and an empty parent never pairs under
-// the generic software container.
-std::string read_device_parent(IPropertyStore* store,
-                               const std::string& endpoint_id) {
+// Hardware IDs of a devnode (REG_MULTI_SZ). Empty on any failure.
+std::vector<std::string> hardware_ids_of(DEVINST devnode) {
+    ULONG type = 0;
+    ULONG bytes = 0;
+    // This call only asks for the size. The type is looked at after the call that
+    // returns the data: a Windows that leaves it unset here must not lose the IDs.
+    if (CM_Get_DevNode_Registry_PropertyW(devnode, CM_DRP_HARDWAREID, &type,
+                                          nullptr, &bytes, 0) !=
+        CR_BUFFER_SMALL) {
+        return {};
+    }
+    // Two characters more than asked for end the list even when it was stored
+    // without its terminators.
+    std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 3, L'\0');
+    if (CM_Get_DevNode_Registry_PropertyW(devnode, CM_DRP_HARDWAREID, &type,
+                                          buffer.data(), &bytes,
+                                          0) != CR_SUCCESS ||
+        type != REG_MULTI_SZ) {
+        return {};
+    }
+    std::vector<std::string> ids;
+    for (const wchar_t* id = buffer.data(); *id != L'\0';
+         id += std::wcslen(id) + 1) {
+        ids.push_back(wide_to_utf8(id));
+    }
+    return ids;
+}
+
+// What the device tree says about the device behind an endpoint.
+struct ParentDevice {
+    std::string instance_path;  // "" never pairs in the generic container
+    std::vector<std::string> hardware_ids;
+};
+
+// Resolves the endpoint's PnP device instance ID (PKEY_Device_InstanceId,
+// falling back to the "SWD\MMDEVAPI\<endpoint id>" devnode the MMDevice API
+// registers) and walks to its PARENT devnode via cfgmgr32.
+// DEVPKEY_Device_Parent is a devnode property the endpoint IPropertyStore does
+// not expose, so the parent is recovered from the device tree instead. What
+// cannot be read stays empty.
+ParentDevice read_device_parent(IPropertyStore* store,
+                                const std::string& endpoint_id) {
     std::wstring instance_id = read_device_instance_id(store);
     if (instance_id.empty() && !endpoint_id.empty()) {
         instance_id = L"SWD\\MMDEVAPI\\" + utf8_to_wide(endpoint_id);
     }
-    return read_parent_instance_path(instance_id);
+    DEVINST devnode = 0;
+    DEVINST parent = 0;
+    if (!locate_devnode(instance_id, devnode) ||
+        CM_Get_Parent(&parent, devnode, 0) != CR_SUCCESS) {
+        return {};
+    }
+    return {read_instance_path(parent), hardware_ids_of(parent)};
 }
 
 // PKEY_AudioEngine_DeviceFormat (VT_BLOB) -> mix-format channel count, parsed
@@ -664,21 +795,14 @@ bool scan_one_direction(IMMDeviceEnumerator* enumerator, EDataFlow flow,
         }
         record.friendly_name = read_friendly_name(store.get());
         record.container_id = read_container_id(store.get());
-        record.device_parent =
-            read_device_parent(store.get(), record.endpoint_id);
+        auto parent = read_device_parent(store.get(), record.endpoint_id);
+        record.device_parent = std::move(parent.instance_path);
+        record.virtual_cable = is_virtual_cable(parent.hardware_ids);
         record.direct_sound_guid = read_direct_sound_guid(store.get());
         record.mix_format_channels = read_mix_format_channels(store.get());
-        // One evidence line per endpoint so a live rescan is verifiable.
-        engine_detail::dbg_logf(
-            "endpoint scan: name=\"%s\" flow=%s container=%s parent=%s "
-            "channels=%d",
-            record.friendly_name.c_str(),
-            endpoint_direction_name(record.direction),
-            record.container_id.empty() ? "<none>"
-                                        : record.container_id.c_str(),
-            record.device_parent.empty() ? "<none>"
-                                         : record.device_parent.c_str(),
-            record.mix_format_channels);
+        // One evidence line per endpoint so a live rescan is verifiable. Not
+        // through dbg_logf, whose buffer can be too short for it.
+        engine_detail::dbg_log(endpoint_scan_line(record, parent.hardware_ids));
         result.endpoints.push_back(std::move(record));
     }
     return true;
@@ -716,7 +840,18 @@ EndpointScanResult scan_active_endpoints() {
     return result;
 }
 
+std::vector<std::string> read_hardware_ids(
+    const std::string& device_instance_path) {
+    DEVINST devnode = 0;
+    if (!locate_devnode(utf8_to_wide(device_instance_path), devnode)) {
+        return {};
+    }
+    return hardware_ids_of(devnode);
+}
+
 #else  // !defined(_WIN32)
+
+std::vector<std::string> read_hardware_ids(const std::string&) { return {}; }
 
 EndpointScanResult scan_active_endpoints() {
     EndpointScanResult result;

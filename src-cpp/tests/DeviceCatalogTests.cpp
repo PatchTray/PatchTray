@@ -19,10 +19,13 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -63,13 +66,22 @@
 #include <windows.h>
 #endif
 
+namespace patchtray {
+// Part of our copy of JUCE's audio module (src/juce/WasapiEndpointIds.inl).
+bool juce_wasapi_endpoint_ids(const juce::AudioIODeviceType& type,
+                              bool want_input, juce::StringArray& ids);
+}  // namespace patchtray
+
 // Pure catalog-correlation helpers, defined with external linkage in
 // src/engine/AudioEngineDevice.cpp.
 namespace patchtray::engine_device {
-juce::StringArray number_duplicates_like_juce(const juce::StringArray& names);
-bool correlate_juce_wasapi_order(const juce::StringArray& raw_names,
-                                 const juce::StringArray& juce_names,
-                                 std::vector<int>& mapping_out);
+std::unordered_map<std::string, juce::String> wasapi_creation_tokens(
+    const juce::StringArray& names, const juce::StringArray& ids);
+std::vector<DeviceDescriptor> independent_route_descriptors(
+    const std::vector<EndpointIdentity>& endpoints,
+    const std::vector<EndpointPair>& pairs,
+    const std::unordered_map<std::string, juce::String>& capture_tokens,
+    const std::unordered_map<std::string, juce::String>& render_tokens);
 struct DirectSoundDevice {
     std::string guid;
     juce::String juce_name;
@@ -78,6 +90,12 @@ const DirectSoundDevice* find_direct_sound_device(
     const std::vector<DirectSoundDevice>& devices,
     const std::string& direct_sound_guid);
 }  // namespace patchtray::engine_device
+
+// JUCE's scan and createDevice() on fake Windows objects (JuceWasapiTests.cpp).
+void patchtray_test_juce_wasapi_omitted_direction();
+void patchtray_test_juce_wasapi_engine_devices();
+void patchtray_test_juce_wasapi_colliding_numbers();
+void patchtray_test_juce_wasapi_every_small_list();
 
 namespace {
 
@@ -430,6 +448,7 @@ void test_06_catalog_json_roundtrip() {
     split.input_endpoint_id = "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}";
     split.container_id = "";
     split.input_endpoint_name = "Mic \xE6\xBC\xA2";
+    split.input_virtual_cable = true;
     split.duplex = false;
     split.unavailable_reason = "capture_only";
     split.catalog_id = patchtray::split_catalog_id(
@@ -459,6 +478,10 @@ void test_06_catalog_json_roundtrip() {
     PT_REQUIRE(row0.getProperty("input_direct_sound_guid", {}).isVoid());
     PT_REQUIRE(static_cast<bool>(row0.getProperty("duplex", {})));
     PT_REQUIRE(row0.getProperty("unavailable_reason", {}).isVoid());
+    for (const char* side : {"input_virtual_cable", "output_virtual_cable"}) {
+        PT_REQUIRE(row0.getProperty(side, {}).isBool());
+        PT_REQUIRE(!static_cast<bool>(row0.getProperty(side, {})));
+    }
 
     const auto row1 = rows->getUnchecked(1);
     PT_REQUIRE(row1.getProperty("backend", {}).toString() == "wasapi_exclusive");
@@ -470,6 +493,8 @@ void test_06_catalog_json_roundtrip() {
     PT_REQUIRE(!static_cast<bool>(row1.getProperty("duplex", {})));
     PT_REQUIRE(row1.getProperty("unavailable_reason", {}).toString() ==
                "capture_only");
+    PT_REQUIRE(static_cast<bool>(row1.getProperty("input_virtual_cable", {})));
+    PT_REQUIRE(!static_cast<bool>(row1.getProperty("output_virtual_cable", {})));
     // Serialized JSON must itself be valid UTF-8 with no raw control chars.
     PT_REQUIRE(json.find('\t') == std::string::npos);
 }
@@ -666,58 +691,338 @@ void test_10_vm_profile_detection() {
     }
 }
 
-// --- 11: JUCE duplicate-name numbering replication ----------------------------------
-void test_11_duplicate_numbering() {
-    const auto numbered = patchtray::engine_device::number_duplicates_like_juce(
-        {"Mic", "Mic", "Spk", "Mic", "Spk"});
-    PT_REQUIRE(numbered.size() == 5);
-    PT_REQUIRE(numbered[0] == "Mic");
-    PT_REQUIRE(numbered[1] == "Mic (2)");
-    PT_REQUIRE(numbered[2] == "Spk");
-    PT_REQUIRE(numbered[3] == "Mic (3)");
-    PT_REQUIRE(numbered[4] == "Spk (2)");
-    PT_REQUIRE(patchtray::engine_device::number_duplicates_like_juce({})
-                   .isEmpty());
+// --- Windows Audio names and the endpoints behind them ------------------------
+
+struct ListedEndpoint {
+    std::string id;
+    juce::String name;
+    bool readable = true;
+};
+
+// One direction of the device list of JUCE's WASAPI type, built the way
+// WASAPIAudioIODeviceType::scan() does it in JUCE 8.0.14: endpoints that cannot
+// be read are skipped, the default one goes to the front, and only then are
+// repeated names numbered. JUCE as shipped can still repeat a name that way. Our
+// copy does not (cases 20 and 21), but the mapping must be safe either way.
+struct JuceList {
+    explicit JuceList(const std::vector<ListedEndpoint>& endpoints,
+                      const std::string& default_id = {}) {
+        for (const auto& endpoint : endpoints) {
+            if (!endpoint.readable) continue;
+            const int index = endpoint.id == default_id ? 0 : -1;
+            ids.insert(index, endpoint.id);
+            names.insert(index, endpoint.name);
+        }
+        names.appendNumbersToDuplicates(false, false);
+    }
+
+    // The endpoint that createDevice() opens for a name: its first occurrence.
+    std::string opened_by(const juce::String& name) const {
+        return ids[names.indexOf(name)].toStdString();
+    }
+
+    juce::StringArray names;
+    juce::StringArray ids;
+};
+
+std::unordered_map<std::string, juce::String> tokens_of(const JuceList& list) {
+    return patchtray::engine_device::wasapi_creation_tokens(list.names,
+                                                            list.ids);
 }
 
-// --- 12: WASAPI name-order correlation (pure) -----------------------------------------
-void test_12_wasapi_order_correlation() {
-    using patchtray::engine_device::correlate_juce_wasapi_order;
-    std::vector<int> mapping;
-
-    // No default move: identity order matches.
-    PT_REQUIRE(correlate_juce_wasapi_order({"A", "B", "C"}, {"A", "B", "C"},
-                                           mapping));
-    PT_REQUIRE((mapping == std::vector<int>{0, 1, 2}));
-
-    // Default endpoint moved to the front: raw [A, B], JUCE [B, A].
-    PT_REQUIRE(correlate_juce_wasapi_order({"A", "B"}, {"B", "A"}, mapping));
-    PT_REQUIRE((mapping == std::vector<int>{1, 0}));
-
-    // Duplicate names with an unambiguous default: raw [Mic, Spk, Mic2nd]
-    // where the SECOND Mic is the default -> JUCE [Mic, "Mic (2)", Spk].
-    // (d=2 yields reordered [Mic, Mic, Spk] -> numbered [Mic, "Mic (2)", Spk];
-    //  no other candidate reproduces it, so the mapping is accepted.)
-    PT_REQUIRE(correlate_juce_wasapi_order({"Mic", "Spk", "Mic"},
-                                           {"Mic", "Mic (2)", "Spk"}, mapping));
-    PT_REQUIRE((mapping == std::vector<int>{2, 0, 1}));
-
-    // Duplicate names with an AMBIGUOUS default: raw [Mic, Mic, Spk], JUCE
-    // ["Mic", "Mic (2)", "Spk"] — both "no move" and "second Mic first"
-    // reproduce the list with different mappings; must refuse to guess.
-    PT_REQUIRE(!correlate_juce_wasapi_order({"Mic", "Mic", "Spk"},
-                                            {"Mic", "Mic (2)", "Spk"}, mapping));
-
-    // Raced scans (size mismatch) never map.
-    PT_REQUIRE(!correlate_juce_wasapi_order({"A", "B"}, {"A"}, mapping));
-
-    // Empty direction maps trivially.
-    PT_REQUIRE(correlate_juce_wasapi_order({}, {}, mapping));
-    PT_REQUIRE(mapping.empty());
+void require_opens_itself(const JuceList& list, const std::string& id) {
+    const auto tokens = tokens_of(list);
+    const auto found = tokens.find(id);
+    PT_REQUIRE_DETAIL(found != tokens.end(), id + " has no token");
+    PT_REQUIRE_DETAIL(list.opened_by(found->second) == id,
+                      id + " opens " + list.opened_by(found->second));
 }
 
-// --- 13: DirectSound GUID correlation helper (pure) -------------------------------------
-void test_13_direct_sound_lookup() {
+// --- 11: two identical outputs ---------------------------------------------------
+void test_11_identical_outputs_stay_available() {
+    const std::vector<ListedEndpoint> outputs{{"hdmi-a", "HDMI"},
+                                              {"hdmi-b", "HDMI"},
+                                              {"speakers", "Speakers"},
+                                              {"headset", "Headset"}};
+    // Every device is offered and opens itself, whichever one is the default.
+    for (const char* default_id :
+         {"", "hdmi-a", "hdmi-b", "speakers", "headset"}) {
+        const JuceList list(outputs, default_id);
+        PT_REQUIRE(tokens_of(list).size() == outputs.size());
+        for (const auto& output : outputs) require_opens_itself(list, output.id);
+    }
+
+    // Why the names alone cannot tell: they are the same for either default,
+    // while each of them opens the other device.
+    const JuceList first(outputs, "hdmi-a");
+    const JuceList second(outputs, "hdmi-b");
+    PT_REQUIRE(first.names == second.names);
+    PT_REQUIRE(tokens_of(first).at("hdmi-a") == "HDMI");
+    PT_REQUIRE(tokens_of(first).at("hdmi-b") == "HDMI (2)");
+    PT_REQUIRE(tokens_of(second).at("hdmi-a") == "HDMI (2)");
+    PT_REQUIRE(tokens_of(second).at("hdmi-b") == "HDMI");
+
+    // Each of them gets a route of its own.
+    using patchtray::EndpointDirection;
+    using patchtray::EndpointIdentity;
+    std::vector<EndpointIdentity> endpoints;
+    const auto add = [&endpoints](const std::string& id,
+                                  EndpointDirection direction,
+                                  const std::string& name) {
+        EndpointIdentity endpoint;
+        endpoint.endpoint_id = id;
+        endpoint.direction = direction;
+        endpoint.friendly_name = name;
+        endpoints.push_back(std::move(endpoint));
+    };
+    add("mic", EndpointDirection::capture, "Mic");
+    for (const auto& output : outputs) {
+        add(output.id, EndpointDirection::render, output.name.toStdString());
+    }
+    const auto routes = patchtray::engine_device::independent_route_descriptors(
+        endpoints, patchtray::pair_endpoints_by_container(endpoints),
+        tokens_of(JuceList({{"mic", "Mic"}})), tokens_of(second));
+    PT_REQUIRE(routes.size() == outputs.size());
+    std::set<std::string> catalog_ids;
+    for (const auto& route : routes) {
+        PT_REQUIRE(second.opened_by(juce::String(route.output_endpoint_name)) ==
+                   route.output_endpoint_id);
+        catalog_ids.insert(route.catalog_id);
+    }
+    PT_REQUIRE(catalog_ids.size() == routes.size());
+}
+
+// --- 12: names that already look numbered ----------------------------------------
+void test_12_numbered_names_never_open_another_device() {
+    // The number JUCE adds to the last device repeats the first one's own name,
+    // which createDevice() finds first. Only the last device is lost.
+    const JuceList hidden({{"own", "HDMI (2)"}, {"a", "HDMI"}, {"b", "HDMI"}});
+    PT_REQUIRE((hidden.names ==
+                juce::StringArray{"HDMI (2)", "HDMI", "HDMI (2)"}));
+    PT_REQUIRE(tokens_of(hidden).size() == 2);
+    require_opens_itself(hidden, "own");
+    require_opens_itself(hidden, "a");
+    PT_REQUIRE(!tokens_of(hidden).contains("b"));
+
+    // The other way round JUCE numbers it once more, and all three work.
+    const JuceList cascade({{"a", "HDMI"}, {"b", "HDMI"}, {"own", "HDMI (2)"}});
+    PT_REQUIRE((cascade.names ==
+                juce::StringArray{"HDMI", "HDMI (2)", "HDMI (2) (2)"}));
+    for (const char* id : {"a", "b", "own"}) require_opens_itself(cascade, id);
+
+    // An empty name means "no device" to createDevice(), and an endpoint
+    // without an ID cannot be identified. Neither affects the others.
+    const JuceList nameless({{"x", ""}, {"", "Line"}, {"speakers", "Speakers"}});
+    PT_REQUIRE(tokens_of(nameless).size() == 1);
+    require_opens_itself(nameless, "speakers");
+
+    // Lists that do not belong together are not used at all.
+    PT_REQUIRE(patchtray::engine_device::wasapi_creation_tokens({"A", "B"}, {"a"})
+                   .empty());
+    PT_REQUIRE(patchtray::engine_device::wasapi_creation_tokens({}, {}).empty());
+}
+
+// --- 13: unreadable endpoints and changes between scans --------------------------
+void test_13_unreadable_and_changed_endpoints() {
+    // JUCE could not read one of the twins. The name "HDMI" now belongs to the
+    // other one alone, and the unreadable one is not replaced by it.
+    std::vector<ListedEndpoint> outputs{{"hdmi-a", "HDMI", false},
+                                        {"hdmi-b", "HDMI"},
+                                        {"speakers", "Speakers"}};
+    for (const char* default_id : {"", "hdmi-a", "hdmi-b", "speakers"}) {
+        const JuceList list(outputs, default_id);
+        PT_REQUIRE(tokens_of(list).size() == 2);
+        PT_REQUIRE(!tokens_of(list).contains("hdmi-a"));
+        require_opens_itself(list, "hdmi-b");
+        require_opens_itself(list, "speakers");
+    }
+
+    // A saved route follows its endpoint through every change: a new default, a
+    // twin that arrives in front, another device that leaves.
+    outputs = {{"hdmi-b", "HDMI"}, {"speakers", "Speakers"}};
+    require_opens_itself(JuceList(outputs, "speakers"), "hdmi-b");
+    outputs = {{"hdmi-a", "HDMI"}, {"hdmi-b", "HDMI"}, {"speakers", "Speakers"}};
+    require_opens_itself(JuceList(outputs, "speakers"), "hdmi-b");
+    require_opens_itself(JuceList(outputs, "hdmi-b"), "hdmi-b");
+    outputs = {{"hdmi-a", "HDMI"}, {"hdmi-b", "HDMI"}};
+    require_opens_itself(JuceList(outputs, "hdmi-a"), "hdmi-b");
+
+    // Replaced by an identical device: same name, other endpoint, no token.
+    outputs = {{"hdmi-c", "HDMI"}, {"speakers", "Speakers"}};
+    PT_REQUIRE(!tokens_of(JuceList(outputs)).contains("hdmi-b"));
+    require_opens_itself(JuceList(outputs), "speakers");
+}
+
+// --- 14: every list of up to four outputs ----------------------------------------
+void test_14_every_small_device_list() {
+    const std::array<juce::String, 4> names{"HDMI", "HDMI (2)", "HDMI (2) (2)",
+                                            "Speakers"};
+    int lists = 0;
+    int left_out = 0;
+    for (int count = 0; count <= 4; ++count) {
+        // Four names, readable or not, for each endpoint.
+        for (int code = 0; code < 1 << (3 * count); ++code) {
+            std::vector<ListedEndpoint> outputs;
+            for (int i = 0; i < count; ++i) {
+                const int bits = code >> (3 * i);
+                outputs.push_back({"id" + std::to_string(i),
+                                   names[static_cast<std::size_t>(bits & 3)],
+                                   (bits & 4) != 0});
+            }
+            for (int default_index = -1; default_index < count; ++default_index) {
+                const JuceList list(outputs,
+                                    "id" + std::to_string(default_index));
+                const auto tokens = tokens_of(list);
+                ++lists;
+                for (const auto& output : outputs) {
+                    const int position = list.ids.indexOf(output.id);
+                    // Reachable: listed, and no earlier device has the name.
+                    const bool reachable =
+                        position >= 0 &&
+                        list.names.indexOf(list.names[position]) == position;
+                    PT_REQUIRE(tokens.contains(output.id) == reachable);
+                    if (reachable) {
+                        PT_REQUIRE(list.opened_by(tokens.at(output.id)) ==
+                                   output.id);
+                    } else if (position >= 0) {
+                        ++left_out;
+                    }
+                }
+            }
+        }
+    }
+    PT_REQUIRE(lists == 1 + 8 * 2 + 64 * 3 + 512 * 4 + 4096 * 5);
+    PT_REQUIRE(left_out > 0);
+}
+
+// --- 15: reading the endpoint IDs out of JUCE's type -----------------------------
+
+// Has names only, like the device types of the other tests.
+class NamesOnlyType : public juce::AudioIODeviceType {
+public:
+    NamesOnlyType() : juce::AudioIODeviceType("Windows Audio") {}
+    void scanForDevices() override {}
+    juce::StringArray getDeviceNames(bool input) const override {
+        return input ? juce::StringArray{} : outputs;
+    }
+    int getDefaultDeviceIndex(bool) const override { return 0; }
+    int getIndexOfDevice(juce::AudioIODevice*, bool) const override { return -1; }
+    bool hasSeparateInputsAndOutputs() const override { return true; }
+    juce::AudioIODevice* createDevice(const juce::String&,
+                                      const juce::String&) override {
+        return nullptr;
+    }
+    juce::StringArray outputs;
+};
+
+// The production function, compiled against a stand-in for JUCE's class. The
+// real one can only be filled by a scan of the user's devices.
+namespace stand_in {
+namespace juce {
+using ::juce::AudioIODeviceType;
+using ::juce::ignoreUnused;
+using ::juce::StringArray;
+namespace WasapiClasses {
+class WASAPIAudioIODeviceType final : public NamesOnlyType {
+public:
+    struct Devices {
+        StringArray outputDeviceNames, outputDeviceIds;
+        StringArray inputDeviceNames, inputDeviceIds;
+    };
+    Devices devices;
+};
+}  // namespace WasapiClasses
+}  // namespace juce
+#include "../src/juce/WasapiEndpointIds.inl"
+}  // namespace stand_in
+
+void test_15_endpoint_ids_of_juce_type() {
+    juce::StringArray ids;
+    {
+        stand_in::juce::WasapiClasses::WASAPIAudioIODeviceType type;
+        type.devices.outputDeviceIds = {"out-a", "out-b"};
+        type.devices.inputDeviceIds = {"in-a"};
+        using stand_in::patchtray::juce_wasapi_endpoint_ids;
+        PT_REQUIRE(juce_wasapi_endpoint_ids(type, false, ids));
+        PT_REQUIRE((ids == juce::StringArray{"out-a", "out-b"}));
+        PT_REQUIRE(juce_wasapi_endpoint_ids(type, true, ids));
+        PT_REQUIRE((ids == juce::StringArray{"in-a"}));
+    }
+    // JUCE's own types are recognised in every mode the engine uses. They are
+    // not asked to scan, so they list nothing.
+    for (const auto mode : {juce::WASAPIDeviceMode::shared,
+                            juce::WASAPIDeviceMode::exclusive,
+                            juce::WASAPIDeviceMode::sharedLowLatency}) {
+        const std::unique_ptr<juce::AudioIODeviceType> type(
+            juce::AudioIODeviceType::createAudioIODeviceType_WASAPI(mode));
+        PT_REQUIRE(type != nullptr);
+        for (const bool input : {false, true}) {
+            ids = {"stale"};
+            PT_REQUIRE(patchtray::juce_wasapi_endpoint_ids(*type, input, ids));
+            PT_REQUIRE(ids.isEmpty());
+        }
+    }
+    const NamesOnlyType other;
+    PT_REQUIRE(!patchtray::juce_wasapi_endpoint_ids(other, false, ids));
+}
+
+// --- 16: a saved output in the engine --------------------------------------------
+void test_16_saved_output_is_never_replaced() {
+    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+    auto& impl = *engine.impl_;
+    NamesOnlyType type;
+    std::vector<ListedEndpoint> present;
+    impl.test_render_scan_hook = [&](juce::AudioIODeviceType*& used) {
+        used = &type;
+        patchtray::EndpointScanResult scan;
+        scan.ok = true;
+        for (const auto& output : present) {
+            patchtray::EndpointIdentity endpoint;
+            endpoint.endpoint_id = output.id;
+            endpoint.direction = patchtray::EndpointDirection::render;
+            endpoint.friendly_name = output.name.toStdString();
+            scan.endpoints.push_back(std::move(endpoint));
+        }
+        return scan;
+    };
+    const auto refused_with = [&impl](const char* id) {
+        const auto target = impl.resolve_shared_render_endpoint(id);
+        PT_REQUIRE(!target.outcome.success);
+        PT_REQUIRE(target.device_type == nullptr && target.render_token.isEmpty());
+        return target.outcome.error_code;
+    };
+    const auto name_of = [&impl](const char* id) {
+        const auto target = impl.resolve_shared_render_endpoint(id);
+        PT_REQUIRE_DETAIL(target.outcome.success, target.outcome.error_message);
+        return target.render_token;
+    };
+    using namespace patchtray::device_error_code;
+
+    // This type cannot say which twin is which. Both are refused, and the
+    // other device still opens.
+    present = {{"hdmi-a", "HDMI"}, {"hdmi-b", "HDMI"}, {"speakers", "Speakers"}};
+    type.outputs = {"HDMI", "HDMI (2)", "Speakers"};
+    PT_REQUIRE(refused_with("hdmi-a") == kEndpointMappingChanged);
+    PT_REQUIRE(refused_with("hdmi-b") == kEndpointMappingChanged);
+    PT_REQUIRE(name_of("speakers") == "Speakers");
+
+    // JUCE lists one device less, or one more, than the other scan.
+    type.outputs = {"Speakers"};
+    PT_REQUIRE(refused_with("hdmi-a") == kEndpointMappingChanged);
+    PT_REQUIRE(name_of("speakers") == "Speakers");
+    type.outputs = {"New", "Speakers", "HDMI", "HDMI (2)"};
+    PT_REQUIRE(name_of("speakers") == "Speakers");
+
+    // Unplugged: the remaining twin has the same name, but is not opened.
+    present = {{"hdmi-b", "HDMI"}, {"speakers", "Speakers"}};
+    type.outputs = {"HDMI", "Speakers"};
+    PT_REQUIRE(refused_with("hdmi-a") == kDeviceNotFound);
+    PT_REQUIRE(name_of("hdmi-b") == "HDMI");
+    impl.test_render_scan_hook = nullptr;
+}
+
+// --- 17: DirectSound GUID correlation helper (pure) -------------------------------------
+void test_17_direct_sound_lookup() {
     using patchtray::engine_device::DirectSoundDevice;
     using patchtray::engine_device::find_direct_sound_device;
     const std::vector<DirectSoundDevice> devices{
@@ -746,7 +1051,7 @@ struct NamedTest {
 }  // namespace
 
 int patchtray_run_device_catalog_tests() {
-    const std::array<NamedTest, 13> tests{{
+    const std::array<NamedTest, 21> tests{{
         {"01 backend <-> exact JUCE type-name mapping",
          test_01_backend_type_mapping},
         {"02 per-backend request construction without name identity",
@@ -767,12 +1072,28 @@ int patchtray_run_device_catalog_tests() {
          test_09_layout_fingerprint},
         {"10 VoiceMeeter Insert profile detection",
          test_10_vm_profile_detection},
-        {"11 JUCE duplicate-name numbering replication",
-         test_11_duplicate_numbering},
-        {"12 WASAPI name-order correlation incl. ambiguity refusal",
-         test_12_wasapi_order_correlation},
-        {"13 DirectSound GUID correlation helper",
-         test_13_direct_sound_lookup},
+        {"11 identical outputs are all offered and open themselves",
+         test_11_identical_outputs_stay_available},
+        {"12 numbered names never open another device",
+         test_12_numbered_names_never_open_another_device},
+        {"13 unreadable and changed endpoints affect no other device",
+         test_13_unreadable_and_changed_endpoints},
+        {"14 every list of up to four outputs maps exactly",
+         test_14_every_small_device_list},
+        {"15 endpoint IDs are read from JUCE's own device type",
+         test_15_endpoint_ids_of_juce_type},
+        {"16 a saved output is refused, never replaced",
+         test_16_saved_output_is_never_replaced},
+        {"17 DirectSound GUID correlation helper",
+         test_17_direct_sound_lookup},
+        {"18 JUCE leaves out a direction that was not requested",
+         patchtray_test_juce_wasapi_omitted_direction},
+        {"19 headphone copy and independent route open nothing else",
+         patchtray_test_juce_wasapi_engine_devices},
+        {"20 numbers that collide with a device's own name",
+         patchtray_test_juce_wasapi_colliding_numbers},
+        {"21 every small device list through JUCE's own scan",
+         patchtray_test_juce_wasapi_every_small_list},
     }};
 
     int passed = 0;

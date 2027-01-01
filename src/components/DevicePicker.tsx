@@ -25,7 +25,6 @@ import type {
   VoiceMeeterObservation,
 } from "../types";
 import {
-  V3_MESSAGE,
   availableFirst,
   backendLabel,
   backendNote,
@@ -41,6 +40,7 @@ import {
   parseIpcError,
   requiresExplicitSampleRate,
   summarizeCapabilities,
+  unavailableMessage,
 } from "../audio/deviceCatalog";
 import { voiceMeeterRateMismatchMessage } from "../audio/voicemeeterPreflight";
 import {
@@ -856,7 +856,7 @@ function DeviceRow({ descriptor, selected, probing, inUse, showTag, onSelect }: 
         </span>
         {disabled && (
           <span className="font-mono text-label leading-snug tracking-normal text-[#a0a0a5]">
-            // {V3_MESSAGE}
+            // {unavailableMessage(descriptor)}
           </span>
         )}
       </div>

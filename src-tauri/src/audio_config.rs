@@ -198,6 +198,9 @@ impl DeviceBackend {
 pub enum UnavailableReason {
     CaptureOnly,
     RenderOnly,
+    /// Both ends of one virtual cable: the input records what the output plays.
+    /// Such a row has both endpoints, and it can never be opened.
+    VirtualCableLoop,
 }
 
 /// VoiceMeeter Insert profile resolved from capabilities (spec §5.1).
@@ -244,6 +247,13 @@ pub struct DeviceDescriptor {
     /// `PKEY_AudioEndpoint_GUID` correlation for DirectSound, else `None`.
     pub input_direct_sound_guid: Option<String>,
     pub output_direct_sound_guid: Option<String>,
+    /// The input is the recording end of a virtual cable, such as VB-CABLE. The
+    /// engine knows it by the hardware ID of its driver. A name never says so.
+    #[serde(default)]
+    pub input_virtual_cable: bool,
+    /// The output is a playback end of such a cable.
+    #[serde(default)]
+    pub output_virtual_cable: bool,
     pub duplex: bool,
     pub unavailable_reason: Option<UnavailableReason>,
 }
@@ -287,6 +297,144 @@ pub struct VoiceMeeterObservation {
     pub observation_generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LatencyProfile {
+    Balanced,
+    Safe,
+}
+
+pub fn is_independent(backend: DeviceBackend, container: Option<&str>) -> bool {
+    backend == DeviceBackend::WasapiShared
+        && container.is_some_and(|v| v.starts_with("independent-route-v1:sha256:"))
+}
+
+/// Whether this input records what this output plays, because both are ends of
+/// one virtual cable. Only the engine can tell. It lists each such
+/// combination as a row of its own, and this looks for it.
+pub fn is_virtual_cable_loop(
+    rows: &[DeviceDescriptor],
+    input_endpoint_id: Option<&str>,
+    output_endpoint_id: Option<&str>,
+) -> bool {
+    let (Some(input), Some(output)) = (input_endpoint_id, output_endpoint_id) else {
+        return false;
+    };
+    let same = |id: &Option<String>, other: &str| {
+        id.as_deref()
+            .is_some_and(|id| !id.is_empty() && id.eq_ignore_ascii_case(other))
+    };
+    rows.iter().any(|row| {
+        row.unavailable_reason == Some(UnavailableReason::VirtualCableLoop)
+            && same(&row.input_endpoint_id, input)
+            && same(&row.output_endpoint_id, output)
+    })
+}
+
+/// The tagged group of a separately selected input and output. This must stay
+/// byte for byte the same as the native `independent_route_container_id`.
+pub fn independent_route_container_id(input_endpoint_id: &str, output_endpoint_id: &str) -> String {
+    let mut preimage = String::new();
+    push_preimage_field(&mut preimage, "patchtray-independent-route-v1");
+    push_preimage_field(&mut preimage, input_endpoint_id);
+    push_preimage_field(&mut preimage, output_endpoint_id);
+    format!("independent-route-v1:{}", sha256_prefixed(&preimage))
+}
+
+/// Two exact IMMDevice IDs opened through shared Windows Audio.
+///
+/// Enabling or disabling a sibling endpoint can turn a matched pair into an
+/// independent route, or back, so `container_id` says how the two endpoints
+/// open today and not which hardware they are. Every other backend can only
+/// open a matched pair, so there the container stays part of the identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedRoute<'a> {
+    input: &'a str,
+    output: &'a str,
+}
+
+impl<'a> SharedRoute<'a> {
+    /// `None` unless this is a complete shared Windows Audio identity.
+    fn new(
+        backend: DeviceBackend,
+        juce_type_name: &str,
+        input: &'a Option<String>,
+        output: &'a Option<String>,
+        container: &Option<String>,
+    ) -> Option<Self> {
+        if backend != DeviceBackend::WasapiShared
+            || juce_type_name != backend.juce_type_name()
+            || !non_empty(input)
+            || !non_empty(output)
+            || !non_empty(container)
+        {
+            return None;
+        }
+        Some(Self {
+            input: input.as_deref()?,
+            output: output.as_deref()?,
+        })
+    }
+
+    /// The same for both groupings. An independent row already has this ID.
+    pub fn id(self) -> String {
+        let backend = DeviceBackend::WasapiShared;
+        split_catalog_id(
+            backend,
+            backend.juce_type_name(),
+            self.input,
+            self.output,
+            &independent_route_container_id(self.input, self.output),
+        )
+    }
+
+    /// The one selectable row for these endpoints, however they are grouped.
+    /// Ambiguous rows need a deliberate choice by the user.
+    pub fn find(self, rows: &[DeviceDescriptor]) -> Option<&DeviceDescriptor> {
+        let mut found = rows.iter().filter(|row| row.shared_route() == Some(self));
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
+}
+
+impl DeviceDescriptor {
+    /// Only for a row that can be opened, never for half of a pair.
+    pub fn shared_route(&self) -> Option<SharedRoute<'_>> {
+        SharedRoute::new(
+            self.backend,
+            &self.juce_type_name,
+            &self.input_endpoint_id,
+            &self.output_endpoint_id,
+            &self.container_id,
+        )
+        .filter(|_| self.duplex)
+    }
+}
+
+impl AudioDeviceConfig {
+    pub fn shared_route(&self) -> Option<SharedRoute<'_>> {
+        SharedRoute::new(
+            self.backend,
+            &self.juce_type_name,
+            &self.input_endpoint_id,
+            &self.output_endpoint_id,
+            &self.container_id,
+        )
+    }
+}
+
+impl DeviceAffinity {
+    pub fn shared_route(&self) -> Option<SharedRoute<'_>> {
+        SharedRoute::new(
+            self.backend,
+            &self.juce_type_name,
+            &self.input_endpoint_id,
+            &self.output_endpoint_id,
+            &self.container_id,
+        )
+    }
+}
+
 /// The persisted `audio_device` object of settings v2 (spec §5.2). `None` at
 /// the settings level means no device is configured. Rate/buffer `None` means
 /// the device-default policy (spec §3.5).
@@ -306,6 +454,8 @@ pub struct AudioDeviceConfig {
     pub buffer_size_samples: Option<u32>,
     pub auto_reconnect: bool,
     pub last_layout_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_profile: Option<LatencyProfile>,
 }
 
 /// The persisted `device_affinity` object of graph v2 (spec §5.3). Affinity
@@ -467,6 +617,7 @@ pub fn validate_descriptor_for_apply(descriptor: &DeviceDescriptor) -> Result<()
         let reason = match descriptor.unavailable_reason {
             Some(UnavailableReason::CaptureOnly) => "capture-only",
             Some(UnavailableReason::RenderOnly) => "render-only",
+            Some(UnavailableReason::VirtualCableLoop) => "a loop through a virtual cable",
             None => "not full-duplex",
         };
         return Err(ValidationError::new(
@@ -515,6 +666,14 @@ pub fn validate_config_structure(config: &AudioDeviceConfig) -> Result<(), Valid
 /// Apply-time gate for a persisted config (V2 + V4).
 pub fn validate_config_for_apply(config: &AudioDeviceConfig) -> Result<(), ValidationError> {
     validate_config_structure(config)?;
+    if config.latency_profile == Some(LatencyProfile::Safe)
+        && !is_independent(config.backend, config.container_id.as_deref())
+    {
+        return Err(ValidationError::new(
+            codes::V4,
+            "Extra buffering requires separate Windows Audio endpoints.",
+        ));
+    }
     if config.backend.is_split() {
         if !non_empty(&config.input_endpoint_id) || !non_empty(&config.output_endpoint_id) {
             return Err(ValidationError::new(
@@ -564,7 +723,7 @@ pub fn validate_binding_shape(binding: &DeviceBinding) -> Result<(), ValidationE
         }
         BindingMode::Stereo => {
             let adjacent_pair = binding.channels.len() == 2
-                && binding.channels[0] % 2 == 0
+                && binding.channels[0] & 1 == 0
                 && binding.channels[1] == binding.channels[0] + 1;
             if !adjacent_pair {
                 return Err(ValidationError::new(
@@ -629,6 +788,7 @@ pub fn audio_config_from_legacy_selected_device(
         buffer_size_samples: None,
         auto_reconnect: true,
         last_layout_fingerprint: None,
+        latency_profile: None,
     })
 }
 
@@ -714,6 +874,8 @@ mod tests {
             output_endpoint_name: Some(asio_driver_name().to_string()),
             input_direct_sound_guid: None,
             output_direct_sound_guid: None,
+            input_virtual_cable: false,
+            output_virtual_cable: false,
             duplex: true,
             unavailable_reason: None,
         }
@@ -741,6 +903,8 @@ mod tests {
             output_endpoint_name: Some("Speakers (USB Audio Device)".to_string()),
             input_direct_sound_guid: Some("{44444444-4444-4444-4444-444444444444}".to_string()),
             output_direct_sound_guid: Some("{55555555-5555-5555-5555-555555555555}".to_string()),
+            input_virtual_cable: false,
+            output_virtual_cable: false,
             duplex: true,
             unavailable_reason: None,
         }
@@ -768,6 +932,7 @@ mod tests {
             buffer_size_samples: Some(256),
             auto_reconnect: true,
             last_layout_fingerprint: None,
+            latency_profile: None,
         }
     }
 
@@ -968,6 +1133,35 @@ mod tests {
             let err = validate_descriptor_for_apply(&descriptor).expect_err("V3 at apply");
             assert_eq!(err.code, codes::V3);
         }
+    }
+
+    /// The engine alone says which two endpoints are a loop. What the ends are
+    /// called, and that both are known to be a virtual cable's, is not enough: they
+    /// can be ends of two of them.
+    #[test]
+    fn a_virtual_cable_loop_is_a_row_that_the_engine_calls_one() {
+        let mut row = split_descriptor(DeviceBackend::WasapiShared);
+        row.input_virtual_cable = true;
+        row.output_virtual_cable = true;
+        let ends = [&row.input_endpoint_id, &row.output_endpoint_id].map(Clone::clone);
+        let [input, output] = ends.each_ref().map(|id| id.as_deref());
+        assert!(!is_virtual_cable_loop(&[row.clone()], input, output));
+
+        let mut wire = serde_json::to_value(&row).unwrap();
+        wire["duplex"] = false.into();
+        wire["unavailable_reason"] = "virtual_cable_loop".into();
+        let row: DeviceDescriptor = serde_json::from_value(wire).unwrap();
+        assert!(row.input_virtual_cable && row.output_virtual_cable);
+        let rows = [asio_descriptor(), row];
+        assert!(is_virtual_cable_loop(&rows, input, output));
+        let lower = input.unwrap().to_lowercase();
+        assert!(is_virtual_cable_loop(&rows, Some(&lower), output));
+        assert!(!is_virtual_cable_loop(&rows, output, input));
+        assert!(!is_virtual_cable_loop(&rows, input, input));
+        assert!(!is_virtual_cable_loop(&rows, None, None));
+        assert!(!is_virtual_cable_loop(&rows, None, output));
+        let error = validate_descriptor_for_apply(&rows[1]).unwrap_err();
+        assert_eq!(error.code, codes::V3);
     }
 
     #[test]
@@ -1176,6 +1370,60 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for code in codes::ALL {
             assert!(seen.insert(code), "duplicate code {code}");
+        }
+    }
+
+    #[test]
+    fn a_shared_route_has_one_id_for_both_groupings() {
+        // Computed outside of this crate from the native preimage. The engine
+        // rejects a route whose tagged container differs by a single byte.
+        let (mic, phones) = ("{0.0.1.00000000}.{mic}", "{0.0.0.00000000}.{phones}");
+        let container = independent_route_container_id(mic, phones);
+        assert_eq!(
+            container,
+            "independent-route-v1:sha256:eba8173b4f64429886433ff514dfa5e05bd5ca698082bae06509f52e7c485b86"
+        );
+        assert_ne!(container, independent_route_container_id(phones, mic));
+
+        let mut paired = split_descriptor(DeviceBackend::WasapiShared);
+        paired.input_endpoint_id = Some(mic.to_string());
+        paired.output_endpoint_id = Some(phones.to_string());
+        paired.catalog_id = descriptor_catalog_id(&paired);
+        let mut independent = paired.clone();
+        independent.container_id = Some(container);
+        independent.catalog_id = descriptor_catalog_id(&independent);
+        assert_eq!(
+            independent.catalog_id,
+            "sha256:220e46eda3a2f6fec3c0c78c1bbe8004203db96f7b01d02c35077ccf080d2fe7"
+        );
+        let route = paired.shared_route().expect("a complete pair");
+        assert_eq!(independent.shared_route(), Some(route));
+        assert_eq!(route.id(), independent.catalog_id);
+        assert_ne!(route.id(), paired.catalog_id);
+        let rows = [independent.clone()];
+        assert_eq!(route.find(&rows), Some(&independent));
+        assert_eq!(route.find(&[independent.clone(), paired.clone()]), None);
+        independent.duplex = false;
+        assert_eq!(independent.shared_route(), None);
+    }
+
+    #[test]
+    fn only_complete_shared_windows_endpoints_can_be_regrouped() {
+        for backend in DeviceBackend::ALL {
+            let shared = backend == DeviceBackend::WasapiShared;
+            assert_eq!(descriptor_for(backend).shared_route().is_some(), shared);
+            assert_eq!(config_for(backend).shared_route().is_some(), shared);
+        }
+        let whole = config_for(DeviceBackend::WasapiShared);
+        for field in 0..4 {
+            let mut config = whole.clone();
+            match field {
+                0 => config.input_endpoint_id = None,
+                1 => config.output_endpoint_id = Some(String::new()),
+                2 => config.container_id = None,
+                _ => config.juce_type_name = "DirectSound".to_string(),
+            }
+            assert_eq!(config.shared_route(), None);
         }
     }
 }

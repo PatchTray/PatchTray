@@ -1,0 +1,144 @@
+{
+  "description": "License files copied without changes from upstream projects whose code or data is in PatchTray.exe or its bundled Voice effect, where Rune or JUCE ships no copy of them.",
+  "retrieved": "2026-12-22",
+  "projects": [
+    {
+      "id": "rnnoise",
+      "name": "Xiph RNNoise",
+      "repository": "https://github.com/xiph/rnnoise",
+      "commit": "70f1d256acd4b34a572f999a05c87bf00b67730d",
+      "version": "Little, model 0a8755f8",
+      "retrieved": "2026-12-25",
+      "basis": "Source revision in src-voice/cmake/RNNoise.cmake. The per-file notices are read from the verified build inputs in RNNoise.sha256.",
+      "files": [
+        {
+          "path": "COPYING",
+          "url": "https://raw.githubusercontent.com/xiph/rnnoise/70f1d256acd4b34a572f999a05c87bf00b67730d/COPYING",
+          "gitBlob": "59d7d09c80c17e60a972bf730caf6a3e005b17b1",
+          "sha256": "45d37ca1cdb278c088e1aa85e0e65ca3a534ed86a28dcc96ca16810248a61d35",
+          "bytes": 1612
+        }
+      ]
+    },
+    {
+      "id": "accesskit",
+      "name": "AccessKit",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "commit": "f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "version": "accesskit_windows 0.35.2",
+      "basis": "The commit recorded in .cargo_vcs_info.json of the accesskit_windows copy that Rune replaced with rune-a11y (Rune commit 62f3cd957).",
+      "files": [
+        {
+          "path": "AUTHORS",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/AUTHORS",
+          "gitBlob": "432f1b7bb779a9082fd10a4ef1e4f29c44b512c3",
+          "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+          "bytes": 346
+        },
+        {
+          "path": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-APACHE",
+          "gitBlob": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "bytes": 9723
+        },
+        {
+          "path": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-MIT",
+          "gitBlob": "31aa79387f27e730e33d871925e152e35e428031",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "bytes": 1023
+        },
+        {
+          "path": "LICENSE.chromium",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE.chromium",
+          "gitBlob": "a32e00ce6be3620adca152e53734f7de8fda38cf",
+          "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+          "bytes": 1559
+        }
+      ]
+    },
+    {
+      "id": "kurbo",
+      "name": "kurbo",
+      "repository": "https://github.com/linebender/kurbo",
+      "commit": "da6747a941c96494e5a4a16962024045da4b5982",
+      "version": "0.13.2",
+      "basis": "Rune does not name a version. These three files are the same in every byte in kurbo 0.8.0 (5ebb454c3680a13ce650dc76cf93c08dcce3ca38).",
+      "files": [
+        {
+          "path": "AUTHORS",
+          "url": "https://raw.githubusercontent.com/linebender/kurbo/da6747a941c96494e5a4a16962024045da4b5982/AUTHORS",
+          "gitBlob": "b4fa084dd6e3728eae432a75ea4014b081bbba3d",
+          "sha256": "8f9f482ad41072440caa8398ad25cb8309ac550f00c7d804005969d2ac1f4801",
+          "bytes": 308
+        },
+        {
+          "path": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/linebender/kurbo/da6747a941c96494e5a4a16962024045da4b5982/LICENSE-APACHE",
+          "gitBlob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "bytes": 11358
+        },
+        {
+          "path": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/linebender/kurbo/da6747a941c96494e5a4a16962024045da4b5982/LICENSE-MIT",
+          "gitBlob": "f3d84348c630b4725940ca6a7ac2d73f9904cc5e",
+          "sha256": "23c23145f6eac25c28cdcc03d38506a5712a9a8cffb5bd5301457f6173ea696e",
+          "bytes": 1055
+        }
+      ]
+    },
+    {
+      "id": "harfbuzz",
+      "name": "HarfBuzz",
+      "repository": "https://github.com/harfbuzz/harfbuzz",
+      "commit": "9ef44a2d67ac870c1f7f671f6dc98d08a2579865",
+      "version": "10.1.0",
+      "basis": "The HarfBuzz version in JUCE 8.0.14 (hb-version.h). JUCE leaves out this file, which covers the Microsoft tables used for hb-ot-shaper-use-table.hh.",
+      "files": [
+        {
+          "path": "src/ms-use/COPYING",
+          "url": "https://raw.githubusercontent.com/harfbuzz/harfbuzz/9ef44a2d67ac870c1f7f671f6dc98d08a2579865/src/ms-use/COPYING",
+          "gitBlob": "9e841e7a26e4eb057b24511e7b92d42b257a80e5",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+          "bytes": 1141
+        }
+      ]
+    },
+    {
+      "id": "cldr",
+      "name": "Unicode CLDR",
+      "repository": "https://github.com/unicode-org/cldr",
+      "commit": "11299982335beb974c1c63c45265184e759c0f41",
+      "version": "release-48-2",
+      "basis": "Rune names CLDR / ICU 78 in rune-core/src/locale/week.rs, without a CLDR release. This is the latest CLDR 48 release tag.",
+      "files": [
+        {
+          "path": "LICENSE",
+          "url": "https://raw.githubusercontent.com/unicode-org/cldr/11299982335beb974c1c63c45265184e759c0f41/LICENSE",
+          "gitBlob": "983eebc494da4ddae2c11d0876cfd4b60a3fbcd7",
+          "sha256": "b49d0e9f8ead51ca8b7df6fec89cc3ae6809198b4b9d43c74216da0118f23f5b",
+          "bytes": 2033
+        }
+      ]
+    },
+    {
+      "id": "unicode",
+      "name": "www.unicode.org,",
+      "repository": "https://www.unicode.org/license.txt",
+      "commit": null,
+      "version": "Last-Modified 2026-01-05T15:17:23Z",
+      "basis": "The address that Rune names for its Unicode tables. The page has no versioned address, so its date and hash are recorded.",
+      "files": [
+        {
+          "path": "license.txt",
+          "url": "https://www.unicode.org/license.txt",
+          "gitBlob": "56da58912807030b451a4700687d5bd02c72d6ed",
+          "sha256": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96",
+          "bytes": 1995
+        }
+      ]
+    }
+  ]
+}

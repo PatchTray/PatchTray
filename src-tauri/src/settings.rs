@@ -55,11 +55,57 @@ pub fn default_plugin_directories() -> Vec<String> {
     vec!["C:\\Program Files\\Common Files\\VST3".to_string()]
 }
 
+/// Levels belong to one physical route and channel layout. The identity uses
+/// endpoint IDs (or the ASIO driver identity) and never a friendly label.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RememberedRoute {
+    pub id: String,
+    pub layout: String,
+    pub input_gain_tenths: i32,
+    pub output_gain_tenths: i32,
+}
+
+/// Native desktop options. Older files do not opt into opening a microphone
+/// unattended. A saved route is confirmed by endpoint identity, not its label.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NativePreferences {
+    pub strong_contrast: bool,
+    /// Check the Rune release feed at launch and every four hours. Never
+    /// downloads an installer or opens it in the background.
+    pub check_for_updates: bool,
+    pub minimap: bool,
+    /// Whether the dashes of live cables hold still. They move by default, also
+    /// for a file from before there was this choice.
+    pub still_cables: bool,
+    /// Whether a selection leaves the inspector closed. It opens it by default,
+    /// also for a file from before there was this choice.
+    pub quiet_selection: bool,
+    pub confirmed_route: String,
+    pub confirmed_layout: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_routes: Vec<RememberedRoute>,
+    pub resume_audio: bool,
+    pub resume_needs_start: bool,
+    pub resume_needs_preset: bool,
+    pub input_gain_tenths: i32,
+    pub output_gain_tenths: i32,
+    /// Remember the endpoint choice, never permission to open a second
+    /// playback device. Every new session starts with the copy disabled.
+    pub headphone_endpoint: String,
+    pub headphone_name: String,
+    pub headphone_safe_buffer: bool,
+}
+
 /// Nested preference flags under `preferences` in settings.json.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Preferences {
-    /// UI scale percent (75–150). Applied via webview zoom.
+    /// Always include this section, including for default values. Its presence
+    /// identifies files that already use the Rune-compatible settings format.
+    pub native: NativePreferences,
+    /// UI scale percent (75–150).
     pub ui_scale: u32,
     pub start_with_windows: bool,
     pub minimize_to_system_tray: bool,
@@ -81,6 +127,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             ui_scale: UI_SCALE_DEFAULT,
+            native: NativePreferences::default(),
             start_with_windows: false,
             minimize_to_system_tray: true,
             hardware_acceleration: true,
@@ -116,7 +163,41 @@ pub struct TutorialState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
     pub skipped: bool,
+    /// Of the older edition, whose steps are others.
     pub current_step: u32,
+    /// Only the Rune edition writes this. Without it there is no place to go on from, and
+    /// nobody to offer the guide to.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_guide"
+    )]
+    pub guide: Option<GuideState>,
+}
+/// The most steps that the quick guide has.
+const GUIDE_STEPS: u32 = 5;
+/// Where the quick guide of the Rune edition stands, under `tutorial.guide`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GuideState {
+    /// This profile was new, and has not had the offer answered yet. It comes with the
+    /// first start of audio, however often the program starts before that.
+    pub offer: bool,
+    /// Where somebody has left it: 0 = nowhere, 1-5 = that step.
+    pub step: u32,
+}
+/// Reads it so that nothing in it can fail. A field that does fails the whole file, and
+/// this one is not worth the devices, the folders and the preferences. What is not
+/// understood counts as not there.
+fn read_guide<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<GuideState>, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    let step = |step: &serde_json::Value| u32::try_from(step.as_u64()?).ok();
+    Ok(value.as_object().map(|guide| GuideState {
+        offer: guide
+            .get("offer")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_default(),
+        step: guide.get("step").and_then(step).unwrap_or_default(),
+    }))
 }
 
 /// One editable keybinding under `keybindings` in settings.json. Each command
@@ -443,6 +524,31 @@ pub fn clamp_ui_scale(value: u32) -> u32 {
 
 /// Normalize fields that have safe defaults (clamp, trim, dedupe).
 pub fn normalize_settings(settings: &mut AppSettings) {
+    let native = &mut settings.preferences.native;
+    native.input_gain_tenths = native.input_gain_tenths.clamp(-600, 120);
+    native.output_gain_tenths = native.output_gain_tenths.clamp(-600, 120);
+    if native.headphone_endpoint.len() > 1024
+        || native.headphone_endpoint.contains('\0')
+        || native.headphone_name.len() > 2048
+    {
+        native.headphone_endpoint.clear();
+        native.headphone_name.clear();
+    }
+    if native.confirmed_route.len() > 512 || native.confirmed_layout.len() > 512 {
+        native.confirmed_route.clear();
+        native.confirmed_layout.clear();
+        native.resume_audio = false;
+    }
+    native.recent_routes.retain_mut(|route| {
+        route.input_gain_tenths = route.input_gain_tenths.clamp(-600, 120);
+        route.output_gain_tenths = route.output_gain_tenths.clamp(-600, 120);
+        !route.id.is_empty()
+            && !route.layout.is_empty()
+            && route.id.len() <= 512
+            && route.layout.len() <= 512
+            && route.id != native.confirmed_route
+    });
+    native.recent_routes.truncate(7);
     // Always pin the canonical schema URL so editors resolve the repo schema.
     settings.schema = settings_schema_url();
     // Saves always serialize the current schema version (spec §5.2 rule 4).
@@ -480,6 +586,9 @@ pub fn normalize_settings(settings: &mut AppSettings) {
         "default".to_string()
     };
     settings.tutorial.current_step = settings.tutorial.current_step.clamp(0, 5);
+    if let Some(guide) = &mut settings.tutorial.guide {
+        guide.step = guide.step.min(GUIDE_STEPS);
+    }
 
     let mut seen = std::collections::HashSet::new();
     let mut dirs = Vec::new();
@@ -744,6 +853,14 @@ pub fn validate_settings(settings: &AppSettings) -> Result<(), String> {
             settings.tutorial.current_step
         ));
     }
+    if let Some(guide) = &settings.tutorial.guide {
+        if guide.step > GUIDE_STEPS {
+            return Err(format!(
+                "tutorial.guide.step must be between 0 and {GUIDE_STEPS} (got {})",
+                guide.step
+            ));
+        }
+    }
 
     if settings.plugin_directories.len() > PLUGIN_DIRS_MAX {
         return Err(format!(
@@ -800,6 +917,9 @@ fn migrate_missing_tutorial_key(raw_value: &serde_json::Value, settings: &mut Ap
 /// the V32 condition (spec §6): start with no device and preserve the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsLoadIssue {
+    /// A file was present but could not be read. Do not replace it with
+    /// defaults if the file becomes readable again later in the session.
+    Unreadable,
     /// The file was not valid JSON or not a recognizable settings document.
     /// The original content was preserved beside settings.json as
     /// `settings.corrupt-<UTC timestamp>.json` (best-effort).
@@ -831,6 +951,8 @@ pub struct SettingsLoadReport {
     /// True when the on-disk document was schema v1 and was migrated in
     /// memory (the file itself is only rewritten on the next save).
     pub migrated_from_v1: bool,
+    /// A usable file from a build that did not store native preferences.
+    pub pre_rune: bool,
 }
 
 impl SettingsLoadReport {
@@ -839,6 +961,7 @@ impl SettingsLoadReport {
             settings,
             issues: Vec::new(),
             migrated_from_v1,
+            pre_rune: migrated_from_v1,
         }
     }
 }
@@ -848,6 +971,7 @@ struct ParseOutcome {
     settings: Option<AppSettings>,
     issue: Option<SettingsLoadIssue>,
     migrated_from_v1: bool,
+    pre_rune: bool,
 }
 
 impl ParseOutcome {
@@ -856,6 +980,7 @@ impl ParseOutcome {
             settings: Some(settings),
             issue: None,
             migrated_from_v1,
+            pre_rune: migrated_from_v1,
         }
     }
 
@@ -864,6 +989,7 @@ impl ParseOutcome {
             settings: None,
             issue: None,
             migrated_from_v1: false,
+            pre_rune: false,
         }
     }
 }
@@ -881,6 +1007,7 @@ fn parse_settings_document(raw: &str) -> ParseOutcome {
                 settings: Some(AppSettings::default()),
                 issue: Some(SettingsLoadIssue::UnsupportedSchemaVersion { found }),
                 migrated_from_v1: false,
+                pre_rune: false,
             };
         }
         // Current version: direct parse; audio_device is native v2.
@@ -889,7 +1016,11 @@ fn parse_settings_document(raw: &str) -> ParseOutcome {
                 migrate_missing_setup_key(&value, &mut settings);
                 migrate_missing_tutorial_key(&value, &mut settings);
                 normalize_settings(&mut settings);
-                return ParseOutcome::ok(settings, false);
+                let mut parsed = ParseOutcome::ok(settings, false);
+                parsed.pre_rune = !value
+                    .pointer("/preferences/native")
+                    .is_some_and(serde_json::Value::is_object);
+                return parsed;
             }
             return ParseOutcome::corrupt();
         }
@@ -938,8 +1069,19 @@ fn parse_settings_json(raw: &str) -> AppSettings {
 /// Load settings with full diagnostics. Never fails: missing/corrupt/future
 /// files yield defaults (audio stopped) plus a surfacing issue.
 pub fn load_settings_report(path: &Path) -> SettingsLoadReport {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return SettingsLoadReport::clean(AppSettings::default(), false);
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return SettingsLoadReport::clean(AppSettings::default(), false)
+        }
+        Err(_) => {
+            return SettingsLoadReport {
+                settings: AppSettings::default(),
+                issues: vec![SettingsLoadIssue::Unreadable],
+                migrated_from_v1: false,
+                pre_rune: false,
+            }
+        }
     };
     let outcome = parse_settings_document(&raw);
     let Some(settings) = outcome.settings else {
@@ -958,6 +1100,7 @@ pub fn load_settings_report(path: &Path) -> SettingsLoadReport {
             settings: AppSettings::default(),
             issues: vec![SettingsLoadIssue::Corrupt { preserved_as }],
             migrated_from_v1: false,
+            pre_rune: false,
         };
     };
     if let Some(issue) = &outcome.issue {
@@ -968,13 +1111,14 @@ pub fn load_settings_report(path: &Path) -> SettingsLoadReport {
                     audio_config::codes::V32
                 );
             }
-            SettingsLoadIssue::Corrupt { .. } => {}
+            SettingsLoadIssue::Corrupt { .. } | SettingsLoadIssue::Unreadable => {}
         }
     }
     SettingsLoadReport {
         settings,
         issues: outcome.issue.into_iter().collect(),
         migrated_from_v1: outcome.migrated_from_v1,
+        pre_rune: outcome.pre_rune,
     }
 }
 
@@ -1083,7 +1227,16 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<AppSettings,
 
     // Fail closed (rule 5): never overwrite a document from a schema version
     // this build does not understand.
-    if let Ok(existing) = fs::read_to_string(path) {
+    let existing = match fs::read_to_string(path) {
+        Ok(existing) => Some(existing),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!(
+                "Cannot read the existing settings file. Resolve this before saving. {error}"
+            ))
+        }
+    };
+    if let Some(existing) = existing {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&existing) {
             if let Some(found) = value.get("schema_version").and_then(|v| v.as_u64()) {
                 if found != 1 && found != u64::from(SETTINGS_SCHEMA_VERSION) {
@@ -1395,10 +1548,16 @@ mod tests {
                 completed_at: Some("2026-07-08T12:00:00Z".into()),
                 skipped: false,
                 current_step: 4,
+                guide: Some(GuideState {
+                    offer: true,
+                    step: 2,
+                }),
             },
             ..Default::default()
         };
         let saved = save_settings(&path, &s).expect("save");
+        assert_eq!(saved.tutorial.guide, s.tutorial.guide);
+        assert_eq!(load_settings(&path).tutorial, s.tutorial);
         assert!(saved.tutorial.completed);
         assert_eq!(saved.tutorial.current_step, 4);
         let loaded = load_settings(&path);
@@ -1409,6 +1568,76 @@ mod tests {
             Some("2026-07-08T12:00:00Z")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Any shape of it that is not understood counts as not there, and so does each part.
+    /// The rest of the file is what it would be without it.
+    #[test]
+    fn a_guide_that_is_not_understood_costs_nothing_else() {
+        let some = |offer, step| Some(GuideState { offer, step });
+        let shapes = [
+            ("null", None),
+            ("\"x\"", None),
+            ("3", None),
+            ("true", None),
+            ("[true, 3]", None),
+            ("{}", some(false, 0)),
+            (r#"{"offer":"yes"}"#, some(false, 0)),
+            (r#"{"offer":null}"#, some(false, 0)),
+            (r#"{"step":"3"}"#, some(false, 0)),
+            (r#"{"step":null}"#, some(false, 0)),
+            (r#"{"step":-1}"#, some(false, 0)),
+            (r#"{"step":3.5}"#, some(false, 0)),
+            (r#"{"step":3.0}"#, some(false, 0)),
+            (r#"{"step":4294967296}"#, some(false, 0)),
+            (r#"{"step":[3]}"#, some(false, 0)),
+            // The part that is understood counts.
+            (r#"{"offer":true,"step":"3"}"#, some(true, 0)),
+            (r#"{"offer":{},"step":2,"other":1}"#, some(false, 2)),
+            (r#"{"offer":true,"step":4}"#, some(true, 4)),
+            (r#"{"offer":false,"step":9}"#, some(false, GUIDE_STEPS)),
+        ];
+        // Of this version, and of the first one.
+        for version in [2, 1] {
+            let file = |guide: &str| {
+                format!(
+                    r#"{{"schema_version":{version},"preferences":{{"ui_scale":125}},"plugin_directories":["D:/Effects"],"setup":{{"completed":true,"skipped":false}},"tutorial":{{"completed":false,"skipped":true,"current_step":4{guide}}}}}"#
+                )
+            };
+            let mut without = parse_settings_document(&file("")).settings.unwrap();
+            assert_eq!(without.preferences.ui_scale, 125);
+            assert_eq!(without.plugin_directories, ["D:/Effects"]);
+            assert!(without.setup.completed && without.tutorial.skipped);
+            for (guide, read) in &shapes {
+                let all = parse_settings_document(&file(&format!(r#","guide":{guide}"#)));
+                without.tutorial.guide = read.clone();
+                assert!(all.issue.is_none(), "{version} {guide}");
+                assert_eq!(all.settings.as_ref(), Some(&without), "{version} {guide}");
+            }
+        }
+        // Any other field is read as before.
+        let raw = r#"{"schema_version":2,"tutorial":{"current_step":"4"}}"#;
+        assert!(parse_settings_document(raw).settings.is_none());
+    }
+
+    /// A file of today has no place of this guide and is not offered it. Nothing of that
+    /// is written before there is something to say.
+    #[test]
+    fn a_file_without_a_guide_gets_none() {
+        let raw = r#"{"schema_version":2,"tutorial":{"completed":false,"skipped":false,"current_step":4}}"#;
+        let settings = parse_settings_json(raw);
+        assert_eq!(settings.tutorial.current_step, 4);
+        assert_eq!(settings.tutorial.guide, None);
+        let saved = serde_json::to_value(&settings).expect("JSON");
+        assert!(saved["tutorial"].get("guide").is_none());
+
+        let schema = include_str!("../../json_schema/settings.schema.json");
+        let schema: serde_json::Value = serde_json::from_str(schema).expect("JSON");
+        let known = &schema["$defs"]["tutorial"]["properties"]["guide"];
+        let guide = serde_json::to_value(GuideState::default()).expect("JSON");
+        for name in guide.as_object().expect("an object").keys() {
+            assert!(!known["properties"][name].is_null(), "{name}");
+        }
     }
 
     #[test]
@@ -1487,6 +1716,85 @@ mod tests {
         }"#;
         let s = parse_settings_json(raw);
         assert_eq!(s.active_preset, "");
+    }
+
+    #[test]
+    fn cables_move_until_told_otherwise_and_the_choice_is_saved() {
+        assert!(!AppSettings::default().preferences.native.still_cables);
+        // As every version before this choice wrote it.
+        let old = |native: &str| {
+            parse_settings_json(&format!(
+                r#"{{
+                  "selected_device": "Driver",
+                  "preferences": {{
+                    "ui_scale": 110,
+                    "start_with_windows": false,
+                    "minimize_to_system_tray": true,
+                    "hardware_acceleration": true
+                    {native}
+                  }},
+                  "plugin_directories": ["D:/VST3"]
+                }}"#
+            ))
+        };
+        let native = r#", "native": { "strong_contrast": true, "minimap": true }"#;
+        let s = old(native);
+        assert_eq!(s.preferences.ui_scale, 110);
+        assert!(s.preferences.native.strong_contrast && s.preferences.native.minimap);
+        assert!(!s.preferences.native.still_cables);
+        assert!(!old("").preferences.native.still_cables);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        for still in [true, false] {
+            let mut s = old(native);
+            s.preferences.native.still_cables = still;
+            save_settings(&path, &s).expect("save");
+            let loaded = load_settings(&path);
+            assert_eq!(loaded.preferences.native, s.preferences.native);
+        }
+    }
+
+    #[test]
+    fn a_selection_opens_the_inspector_until_told_otherwise() {
+        let mut settings = AppSettings::default();
+        assert!(!settings.preferences.native.quiet_selection);
+        settings.preferences.native.strong_contrast = true;
+        // As the last version before this choice wrote it.
+        let mut file = serde_json::to_value(&settings).expect("JSON");
+        let native = file.pointer_mut("/preferences/native").expect("native");
+        let native = native.as_object_mut().expect("an object");
+        assert!(native.remove("quiet_selection").is_some());
+        let old = parse_settings_json(&file.to_string());
+        assert!(old.preferences.native.strong_contrast);
+        assert!(!old.preferences.native.quiet_selection);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        for quiet in [true, false] {
+            settings.preferences.native.quiet_selection = quiet;
+            save_settings(&path, &settings).expect("save");
+            let loaded = load_settings(&path);
+            assert_eq!(loaded.preferences.native, settings.preferences.native);
+        }
+    }
+
+    /// The schema allows no other field, and a check validates saved files by it.
+    #[test]
+    fn the_schema_has_every_native_preference() {
+        let schema = include_str!("../../json_schema/settings.schema.json");
+        let schema: serde_json::Value = serde_json::from_str(schema).expect("JSON");
+        let known = &schema["$defs"]["nativePreferences"];
+        assert_eq!(known["additionalProperties"], false);
+        let native = NativePreferences {
+            // Left out of the file while it is empty.
+            recent_routes: vec![RememberedRoute::default()],
+            ..Default::default()
+        };
+        let native = serde_json::to_value(native).expect("JSON");
+        for name in native.as_object().expect("an object").keys() {
+            assert!(!known["properties"][name].is_null(), "{name}");
+        }
     }
 
     // ---- Schema v2 / General Device I/O (Phase 0) ----
@@ -1747,6 +2055,7 @@ mod tests {
                 buffer_size_samples: Some(256),
                 auto_reconnect: true,
                 last_layout_fingerprint: None,
+                latency_profile: None,
             }),
             ..Default::default()
         };
@@ -1944,6 +2253,7 @@ mod tests {
             buffer_size_samples: None,
             auto_reconnect: true,
             last_layout_fingerprint: None,
+            latency_profile: None,
         });
         let prior_keybindings = binding_map(vec![
             ("a", binding(Some("KeyA"), None, None, None)),
@@ -1960,18 +2270,27 @@ mod tests {
         assert_eq!(merged.active_preset, "My Preset");
     }
 
+    fn settings_with_bindings(keybindings: HashMap<String, Vec<KeyBinding>>) -> AppSettings {
+        AppSettings {
+            keybindings,
+            ..AppSettings::default()
+        }
+    }
+
     #[test]
     fn rejects_binding_with_both_code_and_key() {
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![("a", binding(Some("KeyA"), Some("a"), None, None))]);
+        let s = settings_with_bindings(binding_map(vec![(
+            "a",
+            binding(Some("KeyA"), Some("a"), None, None),
+        )]));
         let err = validate_settings(&s).unwrap_err();
         assert!(err.contains("exactly one of `code` or `key`"), "got {err}");
     }
 
     #[test]
     fn rejects_binding_without_code_or_key() {
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![("a", binding(None, None, Some(1), None))]);
+        let s =
+            settings_with_bindings(binding_map(vec![("a", binding(None, None, Some(1), None))]));
         let err = validate_settings(&s).unwrap_err();
         assert!(err.contains("exactly one of `code` or `key`"), "got {err}");
     }
@@ -1979,22 +2298,28 @@ mod tests {
     #[test]
     fn rejects_code_outside_allowlist() {
         for bad in ["Key A", "key-a", "1Key", "Key.A", "Space!", ""] {
-            let mut s = AppSettings::default();
-            s.keybindings = binding_map(vec![("a", binding(Some(bad), None, None, None))]);
+            let s = settings_with_bindings(binding_map(vec![(
+                "a",
+                binding(Some(bad), None, None, None),
+            )]));
             assert!(validate_settings(&s).is_err(), "code {bad:?} accepted");
         }
         // Valid KeyboardEvent.code shapes pass.
         for good in ["KeyA", "Digit1", "F5", "Space", "NumpadAdd", "ShiftLeft"] {
-            let mut s = AppSettings::default();
-            s.keybindings = binding_map(vec![("a", binding(Some(good), None, None, None))]);
+            let s = settings_with_bindings(binding_map(vec![(
+                "a",
+                binding(Some(good), None, None, None),
+            )]));
             assert!(validate_settings(&s).is_ok(), "code {good:?} rejected");
         }
     }
 
     #[test]
     fn rejects_key_with_control_characters() {
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![("a", binding(None, Some("bad\nkey"), None, None))]);
+        let s = settings_with_bindings(binding_map(vec![(
+            "a",
+            binding(None, Some("bad\nkey"), None, None),
+        )]));
         let err = validate_settings(&s).unwrap_err();
         assert!(err.contains("control characters"), "got {err}");
     }
@@ -2002,15 +2327,19 @@ mod tests {
     #[test]
     fn rejects_modifier_out_of_range() {
         for bad in [16u32, u32::MAX] {
-            let mut s = AppSettings::default();
-            s.keybindings = binding_map(vec![("a", binding(Some("KeyA"), None, Some(bad), None))]);
+            let s = settings_with_bindings(binding_map(vec![(
+                "a",
+                binding(Some("KeyA"), None, Some(bad), None),
+            )]));
             let err = validate_settings(&s).unwrap_err();
             assert!(err.contains("bitmask"), "got {err}");
         }
         // 0..=15 (all four bits) are valid.
         for good in [0u32, 1, 4, 15] {
-            let mut s = AppSettings::default();
-            s.keybindings = binding_map(vec![("a", binding(Some("KeyA"), None, Some(good), None))]);
+            let s = settings_with_bindings(binding_map(vec![(
+                "a",
+                binding(Some("KeyA"), None, Some(good), None),
+            )]));
             assert!(validate_settings(&s).is_ok(), "mod {good} rejected");
         }
     }
@@ -2018,39 +2347,35 @@ mod tests {
     #[test]
     fn rejects_shift_modifier_conflict() {
         // shift: true but mod lacks the Shift bit.
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![(
+        let s = settings_with_bindings(binding_map(vec![(
             "a",
             binding(Some("KeyA"), None, Some(1), Some(true)),
-        )]);
+        )]));
         let err = validate_settings(&s).unwrap_err();
         assert!(err.contains("conflicts"), "got {err}");
 
         // shift: false but mod has the Shift bit.
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![(
+        let s = settings_with_bindings(binding_map(vec![(
             "a",
             binding(Some("KeyA"), None, Some(4), Some(false)),
-        )]);
+        )]));
         assert!(validate_settings(&s).is_err());
 
         // Consistent combinations pass.
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![
+        let s = settings_with_bindings(binding_map(vec![
             ("a", binding(Some("KeyA"), None, Some(4), Some(true))),
             ("b", binding(Some("KeyB"), None, Some(0), Some(false))),
             ("c", binding(Some("KeyC"), None, None, Some(true))),
-        ]);
+        ]));
         assert!(validate_settings(&s).is_ok());
     }
 
     #[test]
     fn rejects_duplicate_chords() {
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![
+        let s = settings_with_bindings(binding_map(vec![
             ("a", binding(Some("KeyA"), None, Some(1), None)),
             ("b", binding(Some("KeyA"), None, Some(1), None)),
-        ]);
+        ]));
         let err = validate_settings(&s).unwrap_err();
         assert!(err.contains("conflicts"), "got {err}");
     }
@@ -2058,68 +2383,68 @@ mod tests {
     #[test]
     fn duplicate_chord_detection_folds_shift_into_mod() {
         // `shift: true` and `mod: 4` are the same chord.
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![
+        let s = settings_with_bindings(binding_map(vec![
             ("a", binding(Some("KeyA"), None, Some(4), None)),
             ("b", binding(Some("KeyA"), None, None, Some(true))),
-        ]);
+        ]));
         assert!(validate_settings(&s).is_err());
 
         // Different modifier sets are different chords.
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![
+        let s = settings_with_bindings(binding_map(vec![
             ("a", binding(Some("KeyA"), None, Some(1), None)),
             ("b", binding(Some("KeyA"), None, Some(2), None)),
-        ]);
+        ]));
         assert!(validate_settings(&s).is_ok());
 
         // Physical code and logical key namespaces are distinct chords.
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![
+        let s = settings_with_bindings(binding_map(vec![
             ("a", binding(Some("KeyA"), None, None, None)),
             ("b", binding(None, Some("a"), None, None)),
-        ]);
+        ]));
         assert!(validate_settings(&s).is_ok());
     }
 
     #[test]
     fn rejects_too_many_keybindings() {
-        let mut s = AppSettings::default();
-        s.keybindings = (0..=KEYBINDINGS_MAX)
-            .map(|i| {
-                (
-                    format!("cmd.{i}"),
-                    vec![binding(Some("KeyA"), None, None, None)],
-                )
-            })
-            .collect();
+        let s = settings_with_bindings(
+            (0..=KEYBINDINGS_MAX)
+                .map(|i| {
+                    (
+                        format!("cmd.{i}"),
+                        vec![binding(Some("KeyA"), None, None, None)],
+                    )
+                })
+                .collect(),
+        );
         let err = validate_settings(&s).unwrap_err();
         assert!(err.contains("exceeds max"), "got {err}");
 
-        let mut s = AppSettings::default();
-        s.keybindings = (0..KEYBINDINGS_MAX)
-            .map(|i| {
-                (
-                    format!("cmd.{i}"),
-                    vec![binding(Some(&format!("Key{i}")), None, None, None)],
-                )
-            })
-            .collect();
+        let s = settings_with_bindings(
+            (0..KEYBINDINGS_MAX)
+                .map(|i| {
+                    (
+                        format!("cmd.{i}"),
+                        vec![binding(Some(&format!("Key{i}")), None, None, None)],
+                    )
+                })
+                .collect(),
+        );
         assert!(validate_settings(&s).is_ok());
     }
 
     #[test]
     fn rejects_oversized_or_control_command_ids() {
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![(
+        let s = settings_with_bindings(binding_map(vec![(
             &"x".repeat(KEYBINDING_COMMAND_MAX_LEN + 1),
             binding(Some("KeyA"), None, None, None),
-        )]);
+        )]));
         let err = validate_settings(&s).unwrap_err();
         assert!(err.contains("command id too long"), "got {err}");
 
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![("bad\nid", binding(Some("KeyA"), None, None, None))]);
+        let s = settings_with_bindings(binding_map(vec![(
+            "bad\nid",
+            binding(Some("KeyA"), None, None, None),
+        )]));
         let err = validate_settings(&s).unwrap_err();
         assert!(err.contains("control characters"), "got {err}");
     }
@@ -2128,11 +2453,10 @@ mod tests {
     fn unknown_command_ids_are_forward_compatible() {
         // Deliberate: command ids are not allowlisted so newer frontends can
         // bind new commands against an older backend without data loss.
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map(vec![(
+        let s = settings_with_bindings(binding_map(vec![(
             "future.command.not.known.to.this.build",
             binding(None, Some("F24"), None, None),
-        )]);
+        )]));
         assert!(validate_settings(&s).is_ok());
     }
 
@@ -2140,9 +2464,10 @@ mod tests {
     fn empty_binding_vector_means_explicitly_unbound() {
         // An explicit empty array is valid and distinct from a missing entry:
         // it unbinds the command instead of leaving the app default in place.
-        let mut s = AppSettings::default();
-        s.keybindings =
-            HashMap::from([("graph.toggle_bypass".to_string(), Vec::<KeyBinding>::new())]);
+        let s = settings_with_bindings(HashMap::from([(
+            "graph.toggle_bypass".to_string(),
+            Vec::<KeyBinding>::new(),
+        )]));
         assert!(validate_settings(&s).is_ok());
 
         // And it round-trips through save/load as an explicit empty array.
@@ -2158,29 +2483,27 @@ mod tests {
 
     #[test]
     fn rejects_more_than_two_bindings_per_command() {
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map_multi(vec![(
+        let s = settings_with_bindings(binding_map_multi(vec![(
             "graph.toggle_bypass",
             vec![
                 binding(Some("KeyB"), None, None, None),
                 binding(None, Some("b"), None, None),
                 binding(Some("KeyC"), None, None, None),
             ],
-        )]);
+        )]));
         let err = validate_settings(&s).unwrap_err();
         assert!(err.contains("exceeds max of 2 bindings"), "got {err}");
     }
 
     #[test]
     fn allows_up_to_two_bindings_per_command() {
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map_multi(vec![(
+        let s = settings_with_bindings(binding_map_multi(vec![(
             "graph.toggle_bypass",
             vec![
                 binding(Some("KeyB"), None, Some(KEYBINDING_MOD_CTRL), None),
                 binding(Some("KeyB"), None, Some(KEYBINDING_MOD_ALT), None),
             ],
-        )]);
+        )]));
         assert!(validate_settings(&s).is_ok());
     }
 
@@ -2188,28 +2511,26 @@ mod tests {
     fn rejects_duplicate_chord_within_one_command() {
         // The same chord bound twice in one command is a conflict, not an
         // alternate binding.
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map_multi(vec![(
+        let s = settings_with_bindings(binding_map_multi(vec![(
             "graph.toggle_bypass",
             vec![
                 binding(Some("KeyB"), None, Some(1), None),
                 binding(Some("KeyB"), None, Some(1), None),
             ],
-        )]);
+        )]));
         let err = validate_settings(&s).unwrap_err();
         assert!(err.contains("conflicts"), "got {err}");
     }
 
     #[test]
     fn distinct_chords_within_one_command_are_allowed() {
-        let mut s = AppSettings::default();
-        s.keybindings = binding_map_multi(vec![(
+        let s = settings_with_bindings(binding_map_multi(vec![(
             "graph.toggle_bypass",
             vec![
                 binding(Some("KeyB"), None, None, None),
                 binding(None, Some("b"), None, None),
             ],
-        )]);
+        )]));
         assert!(validate_settings(&s).is_ok());
     }
 

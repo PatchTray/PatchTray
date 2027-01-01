@@ -1,4 +1,5 @@
 #include "AudioEngineCallback.h"
+#include "../../src-voice/src/VoiceRouting.h"
 
 #include <algorithm>
 #include <array>
@@ -137,6 +138,15 @@ void meter_channel(const float* data, int numSamples, double& peak, double& rms)
     }
 
     rms = std::sqrt(sum_squares / static_cast<double>(numSamples));
+}
+
+// Linear ramp over `length` samples, continued from `position`.
+void apply_fade_in(float* data, int numSamples, int position,
+                   int length) noexcept {
+    if (data == nullptr) return;
+    for (int i = 0; i < numSamples; ++i) {
+        data[i] *= static_cast<float>(position + i) / static_cast<float>(length);
+    }
 }
 
 void apply_gain(float* data, int numSamples, float gain) noexcept {
@@ -305,6 +315,49 @@ bool AudioEngineCallback::session_ready() const noexcept {
     return session_ready_.load(std::memory_order_seq_cst);
 }
 
+bool AudioEngineCallback::make_session_live(
+    std::uint64_t expected_start_generation) noexcept {
+    const auto still_running = [&] {
+        return device_accepted_.load(std::memory_order_seq_cst) &&
+               !stopped_called_.load(std::memory_order_seq_cst) &&
+               start_generation_.load(std::memory_order_seq_cst) ==
+                   expected_start_generation;
+    };
+    if (!still_running()) return false;
+    session_ready_.store(true, std::memory_order_seq_cst);
+    // audioDeviceStopped() mutes again after it has published the stop. Either
+    // that store follows the one above, or the stop is visible here.
+    if (still_running()) {
+        live_start_generation_.store(expected_start_generation,
+                                     std::memory_order_release);
+        live_count_.fetch_add(1, std::memory_order_acq_rel);
+        return true;
+    }
+    session_ready_.store(false, std::memory_order_seq_cst);
+    return false;
+}
+
+void AudioEngineCallback::set_required_device(const juce::String& type_name,
+                                              const juce::String& name) {
+    // A Windows device may be starting on another thread. Its routes never
+    // change the requirement, so do not write either.
+    if (required_device_type_ == type_name && required_device_name_ == name) return;
+    required_device_type_ = type_name;
+    required_device_name_ = name;
+}
+
+bool AudioEngineCallback::device_accepted() const noexcept {
+    return device_accepted_.load(std::memory_order_acquire);
+}
+
+std::uint64_t AudioEngineCallback::live_count() const noexcept {
+    return live_count_.load(std::memory_order_acquire);
+}
+
+std::uint64_t AudioEngineCallback::live_start_generation() const noexcept {
+    return live_start_generation_.load(std::memory_order_acquire);
+}
+
 bool AudioEngineCallback::wait_until_quiescent(
     std::chrono::milliseconds timeout) const noexcept {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -313,6 +366,25 @@ bool AudioEngineCallback::wait_until_quiescent(
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return true;
+}
+
+void AudioEngineCallback::attach_post_fader_tap(PostFaderTap& tap) noexcept {
+    post_fader_tap_.store(&tap, std::memory_order_seq_cst);
+}
+
+bool AudioEngineCallback::detach_post_fader_tap(
+    std::chrono::milliseconds timeout) noexcept {
+    post_fader_tap_.store(nullptr, std::memory_order_seq_cst);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!post_fader_tap_idle()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+bool AudioEngineCallback::post_fader_tap_idle() const noexcept {
+    return post_fader_tap_users_.load(std::memory_order_seq_cst) == 0;
 }
 
 void AudioEngineCallback::set_device_layout(const DeviceIoLayout& layout) noexcept {
@@ -325,6 +397,17 @@ void AudioEngineCallback::set_device_layout(const DeviceIoLayout& layout) noexce
 }
 
 void AudioEngineCallback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
+    const bool accepted =
+        required_device_name_.isEmpty() ||
+        (device != nullptr && device->getTypeName() == required_device_type_ &&
+         device->getName() == required_device_name_);
+    device_accepted_.store(accepted, std::memory_order_seq_cst);
+    if (!accepted) {
+        session_ready_.store(false, std::memory_order_seq_cst);
+        dbg_logf("audioDeviceAboutToStart: \"%s\" is not the device of this "
+                 "session; it stays muted",
+                 device != nullptr ? device->getName().toRawUTF8() : "");
+    }
     reset_midi_timing(graph_snapshot_.load(std::memory_order_acquire));
     transport_sample_position_ = 0;
     const double sr = device != nullptr ? device->getCurrentSampleRate() : 0.0;
@@ -335,6 +418,15 @@ void AudioEngineCallback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
                             std::memory_order_release);
     output_channels_.store(device != nullptr ? device->getActiveOutputChannels().countNumberOfSetBits() : 0,
                              std::memory_order_release);
+    live_ = false;
+    fade_in_position_ = 0;
+    fade_in_length_ = std::isfinite(sr) && sr > 0.0
+                          ? static_cast<int>(std::llround(sr * kFadeInSeconds))
+                          : 0;
+    device_.store(device, std::memory_order_release);
+    device_xruns_.store(device != nullptr ? device->getXRunCount() : -1,
+                        std::memory_order_release);
+    device_playing_.store(device != nullptr, std::memory_order_release);
     xrun_count_.store(0, std::memory_order_release);
     device_error_.store(false, std::memory_order_release);
     last_callback_time_ms_.store(static_cast<std::uint64_t>(juce::Time::currentTimeMillis()),
@@ -373,25 +465,15 @@ void AudioEngineCallback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
     arrival_.set_expected_period(expected_period_ticks);
     arrival_.reset();
 
-    // --- Opt-in MMCSS experiment (DEFAULT OFF). ----------------------------
-    // The environment is parsed HERE — a non-RT lifecycle point, never in the
-    // callback — exactly once, and gated to ASIO devices only. The published
-    // status/error are reset coherently so the session reports disabled/0
-    // until the first requested callback latches a real outcome. The callback
-    // consumes only the latched requested flag and touches the thread_local
-    // gate only when it is true.
-    const char* const rt_boost_env = std::getenv("PATCHTRAY_RT_MMCSS");
-    const bool rt_boost_env_on = rt_boost_env_enabled(rt_boost_env);
-    const bool rt_boost_asio =
-        device != nullptr &&
-        rt_boost_applies_to_type(device->getTypeName().toRawUTF8());
-    const bool rt_boost_wanted = rt_boost_env_on && rt_boost_asio;
+    // Select scheduling outside processing. A WASAPI driver uses JUCE's
+    // own registration. Never change the scheduler from inside a plug-in.
+    const bool rt_boost_wanted = accepted && device != nullptr &&
+        rt_boost_prepare(device->getTypeName().toRawUTF8(),
+                         std::getenv("PATCHTRAY_RT_MMCSS"));
     rt_boost_requested_.store(rt_boost_wanted, std::memory_order_release);
     rt_boost_status_.store(RtBoostStatus::disabled, std::memory_order_release);
     rt_boost_error_.store(0, std::memory_order_release);
-    dbg_logf("rt_boost: requested=%d (env affirmative=%d asio_type=%d)",
-             rt_boost_wanted ? 1 : 0, rt_boost_env_on ? 1 : 0,
-             rt_boost_asio ? 1 : 0);
+    dbg_logf("rt_boost: requested=%d", rt_boost_wanted ? 1 : 0);
 }
 
 void AudioEngineCallback::audioDeviceStopped() {
@@ -402,6 +484,10 @@ void AudioEngineCallback::audioDeviceStopped() {
     // The message thread explicitly re-enables the session only after every
     // hosted instance has completed its in-place reprepare.
     session_ready_.store(false, std::memory_order_seq_cst);
+    with_post_fader_tap([](PostFaderTap& tap) { tap.on_stream_stopped(); });
+    device_playing_.store(false, std::memory_order_release);
+    device_xruns_.store(-1, std::memory_order_release);
+    device_.store(nullptr, std::memory_order_release);
     reset_midi_timing(graph_snapshot_.load(std::memory_order_acquire));
     sample_rate_.store(0.0, std::memory_order_release);
     buffer_size_.store(0, std::memory_order_release);
@@ -414,7 +500,10 @@ void AudioEngineCallback::audioDeviceStopped() {
     // could run. Log the callback_count so we can see how many times the
     // callback actually fired before the stop.
     const auto cb = callback_count_.load(std::memory_order_relaxed);
-    stopped_called_.store(true, std::memory_order_release);
+    stopped_called_.store(true, std::memory_order_seq_cst);
+    // Pairs with make_session_live(): undoes an unmute that passed its last
+    // check just before the line above.
+    session_ready_.store(false, std::memory_order_seq_cst);
     dbg_logf("audioDeviceStopped: stream torn down (callback fired %llu times total)",
              static_cast<unsigned long long>(cb));
 }
@@ -424,6 +513,7 @@ void AudioEngineCallback::audioDeviceError(const juce::String&) {
     // watchdog observes it. Apply the same immediate transition mute as the
     // normal stopped lifecycle.
     session_ready_.store(false, std::memory_order_seq_cst);
+    with_post_fader_tap([](PostFaderTap& tap) { tap.on_stream_stopped(); });
     reset_midi_timing(graph_snapshot_.load(std::memory_order_acquire));
     device_error_.store(true, std::memory_order_release);
 }
@@ -458,13 +548,8 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     // health/reconnect/cadence decision.
     arrival_.observe_entry(static_cast<CallbackArrivalTracker::Tick>(start));
 
-    // --- Opt-in MMCSS registration (experiment, DEFAULT OFF). --------------
-    // Baseline (default-off) sessions never touch the thread_local gate:
-    // this is a single relaxed load of the requested flag and nothing else —
-    // no TLS initialization, no latching. When requested, the first callback
-    // on this OS thread performs at most one registration via the thread_local
-    // RtBoostGate; failures latch a status and never retry or log.
-    // Bit-identical audio behavior either way.
+    // Register once on the actual driver thread, including the muted
+    // startup period. Subsequent callbacks read the latched result.
     if (rt_boost_requested_.load(std::memory_order_relaxed)) {
         const auto rt_boost_status = rt_boost_callback_entry(true);
         if (rt_boost_status_.load(std::memory_order_relaxed) != rt_boost_status) {
@@ -486,6 +571,9 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     const auto n = callback_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
     last_callback_time_ms_.store(static_cast<std::uint64_t>(juce::Time::currentTimeMillis()),
                                  std::memory_order_relaxed);
+    if (const auto* device = device_.load(std::memory_order_acquire)) {
+        device_xruns_.store(device->getXRunCount(), std::memory_order_relaxed);
+    }
 
     // Keep one continuous live-host timeline across graph publications and
     // transaction-muted blocks. Reset only at the authoritative device-start
@@ -517,11 +605,14 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
     // through to the legacy no-graph passthrough would expose live hardware
     // while the snapshot and dense callback layout disagree.
     if (!session_ready_.load(std::memory_order_seq_cst)) {
+        live_ = false;
         for (int ch = 0; ch < numOutputChannels; ++ch) {
             if (auto* out = outputChannelData != nullptr ? outputChannelData[ch] : nullptr) {
                 juce::FloatVectorOperations::clear(out, numSamples);
             }
         }
+        with_post_fader_tap(
+            [&](PostFaderTap& tap) { tap.on_silent_block(numSamples); });
         // While muted the callback uses no graph; advance the completed
         // generation so retired graphs published during a muted window can
         // drain instead of accumulating toward the kRetiredGraphs cap.
@@ -669,12 +760,24 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
         completed_graph_generation_.store(graph_generation, std::memory_order_release);
     }
 
+    // The outputs were silent until now, so a graph that starts mid-signal would
+    // click. Ramp up once per mute; every later block is left untouched.
+    if (!live_) {
+        live_ = true;
+        fade_in_position_ = 0;
+    }
+    const int fade_from = fade_in_position_;
+    const int fade_frames =
+        std::clamp(numSamples, 0, fade_in_length_ - fade_from);
+    fade_in_position_ += fade_frames;
+
     double out_peak_l = 0.0;
     double out_peak_r = 0.0;
     double out_rms_l = 0.0;
     double out_rms_r = 0.0;
     for (int ch = 0; ch < numOutputChannels; ++ch) {
         auto* out = outputChannelData != nullptr ? outputChannelData[ch] : nullptr;
+        apply_fade_in(out, fade_frames, fade_from, fade_in_length_);
         if (ch == 0) {
             apply_gain_and_meter(out, numSamples, output_gain, out_peak_l, out_rms_l);
         } else if (ch == 1) {
@@ -690,6 +793,17 @@ void AudioEngineCallback::audioDeviceIOCallbackWithContext(const float* const* i
                              static_cast<float>(peak), static_cast<float>(rms), peak >= 1.0};
         }
     }
+
+    // The main output is final here; the tap only copies it. Its time counts
+    // towards the load measured below.
+    with_post_fader_tap([&](PostFaderTap& tap) {
+        const int channels =
+            outputChannelData != nullptr
+                ? std::min(numOutputChannels, output_absolute_count_)
+                : 0;
+        tap.on_block(outputChannelData, output_absolute_channels_.data(),
+                     channels, numSamples);
+    });
 
     const auto end = juce::Time::getHighResolutionTicks();
     const double elapsed_seconds =
@@ -754,6 +868,18 @@ bool AudioEngineCallback::consume_device_error() noexcept {
     return device_error_.exchange(false, std::memory_order_acq_rel);
 }
 
+bool AudioEngineCallback::device_error_pending() const noexcept {
+    return device_error_.load(std::memory_order_acquire);
+}
+
+bool AudioEngineCallback::device_playing() const noexcept {
+    return device_playing_.load(std::memory_order_acquire);
+}
+
+int AudioEngineCallback::device_xruns() const noexcept {
+    return device_xruns_.load(std::memory_order_acquire);
+}
+
 std::uint64_t AudioEngineCallback::last_callback_time_ms() const noexcept {
     return last_callback_time_ms_.load(std::memory_order_acquire);
 }
@@ -777,7 +903,7 @@ std::uint64_t AudioEngineCallback::arrival_late_count() const noexcept {
     return arrival_.late_count();
 }
 
-// --- Opt-in MMCSS experiment (default off; telemetry only) ----------------
+// --- Callback scheduling diagnostics -------------------------------------
 bool AudioEngineCallback::rt_boost_requested() const noexcept {
     return rt_boost_requested_.load(std::memory_order_acquire);
 }
@@ -1097,16 +1223,19 @@ void AudioEngineCallback::process_graph(GraphSnapshot& graph,
                 node.mute_pending.load(std::memory_order_acquire);
             const bool bypass_pending =
                 node.bypass_pending.load(std::memory_order_acquire);
-            if (!node.mute_active.load(std::memory_order_acquire) ||
-                mute_pending) {
+            const bool muted = node.mute_active.load(std::memory_order_acquire) && !mute_pending;
+            const bool bypassed = node.bypass_active.load(std::memory_order_acquire) && !bypass_pending;
+            const bool available = !node.failed.load(std::memory_order_acquire) && node.plugin != nullptr;
+            // Voice's delay line must advance through canvas bypass. Its own ID 7 and
+            // the canvas switch remain independent. Mute discards pending microphone audio.
+            const bool delayed_voice = available && node.voice_routing != nullptr &&
+                node.voice_routing->routeBlock(bypassed, muted, start_generation());
+            if (!muted) {
                 const int copy_channels = std::min(in_buf.getNumChannels(), out_buf.getNumChannels());
                 for (int ch = 0; ch < copy_channels; ++ch) {
                     out_buf.copyFrom(ch, 0, in_buf, ch, 0, workSamples);
                 }
-                if ((!node.bypass_active.load(std::memory_order_acquire) ||
-                     bypass_pending) &&
-                    !node.failed.load(std::memory_order_acquire) &&
-                    node.plugin != nullptr && !node.plugin->isSuspended()) {
+                if ((!bypassed || delayed_voice) && available && !node.plugin->isSuspended()) {
                     try {
                         if (node.midi_panic_required.exchange(
                                 false, std::memory_order_acq_rel)) {

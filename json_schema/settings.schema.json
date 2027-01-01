@@ -184,6 +184,10 @@
           "type": "boolean",
           "description": "Reconnect automatically when the device reappears (v1 migration sets this true)."
         },
+        "latency_profile": {
+          "enum": ["balanced", "safe", null],
+          "description": "Buffer policy for two independent Windows Audio devices. Omit to use the balanced profile."
+        },
         "last_layout_fingerprint": {
           "type": ["string", "null"],
           "maxLength": 128,
@@ -238,6 +242,39 @@
         }
       ]
     },
+    "rememberedRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "layout": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "input_gain_tenths": { "type": "integer", "minimum": -600, "maximum": 120 },
+        "output_gain_tenths": { "type": "integer", "minimum": -600, "maximum": 120 }
+      },
+      "required": ["id", "layout", "input_gain_tenths", "output_gain_tenths"]
+    },
+    "nativePreferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "strong_contrast": { "type": "boolean" },
+        "check_for_updates": { "type": "boolean", "default": false },
+        "minimap": { "type": "boolean" },
+        "still_cables": { "type": "boolean", "default": false },
+        "quiet_selection": { "type": "boolean", "default": false },
+        "confirmed_route": { "type": "string", "maxLength": 512 },
+        "confirmed_layout": { "type": "string", "maxLength": 512 },
+        "recent_routes": { "type": "array", "maxItems": 7, "items": { "$ref": "#/$defs/rememberedRoute" } },
+        "resume_audio": { "type": "boolean", "default": false },
+        "resume_needs_start": { "type": "boolean" },
+        "resume_needs_preset": { "type": "boolean" },
+        "input_gain_tenths": { "type": "integer", "minimum": -600, "maximum": 120 },
+        "output_gain_tenths": { "type": "integer", "minimum": -600, "maximum": 120 },
+        "headphone_endpoint": { "type": "string", "maxLength": 1024 },
+        "headphone_name": { "type": "string", "maxLength": 2048 },
+        "headphone_safe_buffer": { "type": "boolean" }
+      }
+    },
     "preferences": {
       "type": "object",
       "additionalProperties": false,
@@ -248,6 +285,7 @@
         "hardware_acceleration"
       ],
       "properties": {
+        "native": { "$ref": "#/$defs/nativePreferences" },
         "ui_scale": {
           "type": "integer",
           "minimum": 75,
@@ -342,6 +380,25 @@
           "maximum": 5,
           "default": 0,
           "description": "0 = not in progress; 1-5 = last active step"
+        },
+        "guide": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The quick guide of the Rune edition. Optional; missing key → no place to go on from, and it is not offered.",
+          "properties": {
+            "offer": {
+              "type": "boolean",
+              "default": false,
+              "description": "True for a new profile until the offer at the first start of audio is answered."
+            },
+            "step": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5,
+              "default": 0,
+              "description": "0 = nowhere; 1-5 = the step it was left at"
+            }
+          }
         }
       }
     },

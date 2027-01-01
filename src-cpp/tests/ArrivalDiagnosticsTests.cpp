@@ -1,6 +1,5 @@
 // Hardware-free, sleep-free tests for the advisory callback-arrival
-// diagnostics and the opt-in MMCSS boost gate (Phases A and B of the
-// real-time-audio mitigation).
+// diagnostics and the Windows callback scheduling policy.
 //
 // Every case is deterministic: synthetic tick streams classify arrival gaps
 // exactly (no sleeps), the env policy is parsed from literal strings, and
@@ -174,12 +173,11 @@ void test_07_out_of_order_entry_is_zero_gap() {
 }
 
 // =================================================================================
-// 08: env policy defaults off and enables only affirmative values, ASCII
-//     case-insensitively for arbitrary mixed case
+// 08: default on, opt-out and explicit affirmative values
 // =================================================================================
-void test_08_env_policy_affirmative_only() {
+void test_08_env_policy() {
     using patchtray::rt_boost_env_enabled;
-    PT_REQUIRE(rt_boost_env_enabled(nullptr) == false);
+    PT_REQUIRE(rt_boost_env_enabled(nullptr) == true);
     PT_REQUIRE(rt_boost_env_enabled("") == false);
     PT_REQUIRE(rt_boost_env_enabled("0") == false);
     PT_REQUIRE(rt_boost_env_enabled("false") == false);
@@ -209,9 +207,9 @@ void test_08_env_policy_affirmative_only() {
 }
 
 // =================================================================================
-// 09: the boost request applies only to ASIO devices, ASCII case-insensitive
+// 09: only driver callbacks without built-in JUCE MMCSS handling are eligible
 // =================================================================================
-void test_09_only_asio_type_is_eligible() {
+void test_09_eligible_devices() {
     using patchtray::rt_boost_applies_to_type;
     PT_REQUIRE(rt_boost_applies_to_type("ASIO") == true);
     PT_REQUIRE(rt_boost_applies_to_type("asio") == true);
@@ -222,7 +220,13 @@ void test_09_only_asio_type_is_eligible() {
     PT_REQUIRE(rt_boost_applies_to_type("WASAPI") == false);
     PT_REQUIRE(rt_boost_applies_to_type("wasapi") == false);
     PT_REQUIRE(rt_boost_applies_to_type("Wasapi") == false);
-    PT_REQUIRE(rt_boost_applies_to_type("DirectSound") == false);
+    PT_REQUIRE(rt_boost_applies_to_type("Windows Audio") == false);
+    PT_REQUIRE(rt_boost_applies_to_type("Windows Audio (Low Latency Mode)") == false);
+    PT_REQUIRE(rt_boost_applies_to_type("Windows Audio (Exclusive Mode)") == false);
+    PT_REQUIRE(rt_boost_applies_to_type("DirectSound"));
+    PT_REQUIRE(rt_boost_applies_to_type("dIrEcTsOuNd"));
+    PT_REQUIRE(!rt_boost_applies_to_type("DirectSound driver"));
+    PT_REQUIRE(!rt_boost_applies_to_type("ASIO "));
     PT_REQUIRE(rt_boost_applies_to_type("MME") == false);
     PT_REQUIRE(rt_boost_applies_to_type("") == false);
     PT_REQUIRE(rt_boost_applies_to_type(nullptr) == false);
@@ -231,8 +235,7 @@ void test_09_only_asio_type_is_eligible() {
 // =================================================================================
 // 10: RtBoostGate unit semantics: wanted=false latches disabled and never
 //     touches the registrar. (The generic gate keeps this one-shot path for
-//     unit testing; production NEVER calls entry(false) — the default-off
-//     callback path skips the gate entirely.)
+//     unit testing. Opted-out sessions skip the gate entirely.)
 // =================================================================================
 namespace fake_state {
 int register_calls = 0;
@@ -405,6 +408,29 @@ void test_18_registration_failure_classification() {
     PT_REQUIRE(rt_boost_classify_register_failure(5) == RtBoostStatus::failed);
 }
 
+// Device setup and inline callbacks must never register the control thread.
+void test_19_device_start_policy() {
+    using patchtray::rt_boost_prepare;
+    using patchtray::rt_boost_callback_entry;
+    PT_REQUIRE(!rt_boost_prepare(nullptr, nullptr));
+    PT_REQUIRE(!rt_boost_prepare("Windows Audio", "1"));
+    PT_REQUIRE(!rt_boost_prepare("ASIO", "0"));
+    PT_REQUIRE(!rt_boost_prepare("DirectSound", "off"));
+    PT_REQUIRE(!rt_boost_prepare("ASIO", "yes"));
+    PT_REQUIRE(rt_boost_callback_entry(false) == RtBoostStatus::disabled);
+#if defined(_WIN32)
+    PT_REQUIRE(rt_boost_prepare("ASIO", nullptr));
+    PT_REQUIRE(rt_boost_prepare("DirectSound", nullptr));
+    PT_REQUIRE(rt_boost_prepare("ASIO", "ON"));
+    PT_REQUIRE(rt_boost_callback_entry(true) == RtBoostStatus::disabled);
+    PT_REQUIRE(patchtray::rt_boost_last_error() == 0);
+#else
+    PT_REQUIRE(!rt_boost_prepare("ASIO", nullptr));
+    PT_REQUIRE(!rt_boost_prepare("DirectSound", "on"));
+    PT_REQUIRE(rt_boost_callback_entry(true) == RtBoostStatus::disabled);
+#endif
+}
+
 }  // namespace
 
 int patchtray_run_arrival_diagnostics_tests() {
@@ -420,8 +446,8 @@ int patchtray_run_arrival_diagnostics_tests() {
         {"05 reset clears and re-arms", test_05_reset_clears_and_rearms},
         {"06 unknown expected period never late", test_06_unknown_expected_period_never_late},
         {"07 out-of-order entry is zero gap", test_07_out_of_order_entry_is_zero_gap},
-        {"08 env policy affirmative only", test_08_env_policy_affirmative_only},
-        {"09 only ASIO type is eligible", test_09_only_asio_type_is_eligible},
+        {"08 default and explicit scheduling settings", test_08_env_policy},
+        {"09 ASIO and DirectSound are eligible", test_09_eligible_devices},
         {"10 not wanted never registers", test_10_not_wanted_never_registers},
         {"11 one-shot registration and latch", test_11_one_shot_registration_and_latch},
         {"12 failure latches status and error", test_12_failure_latches_status_and_error},
@@ -431,6 +457,7 @@ int patchtray_run_arrival_diagnostics_tests() {
         {"16 status strings are stable", test_16_status_strings_are_stable},
         {"17 no policy signal escaping", test_17_no_policy_signal_escaping},
         {"18 registration failure classification", test_18_registration_failure_classification},
+        {"19 device-start policy and control thread exclusion", test_19_device_start_policy},
     };
 
     int passed = 0;

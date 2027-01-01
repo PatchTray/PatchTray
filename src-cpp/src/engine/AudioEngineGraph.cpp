@@ -2,6 +2,8 @@
 #include "Diagnostics.h"
 #include "JsonUtils.h"
 #include "MessageThreadHelpers.h"
+#include "QueuedParameters.h"
+#include <pluginterfaces/vst/ivstcomponent.h>
 
 #include <algorithm>
 #include <chrono>
@@ -53,6 +55,15 @@ public:
     const char* what() const noexcept override {
         return "the apply transaction was cancelled before publication";
     }
+};
+
+// See apply_result_code::kRemovedPluginMuted.
+class RemovedPluginMuted final : public std::runtime_error {
+public:
+    explicit RemovedPluginMuted(std::string id)
+        : std::runtime_error("a removed plug-in was muted before publication"),
+          node_id(std::move(id)) {}
+    std::string node_id;
 };
 
 class AtomicFlagReset final {
@@ -486,6 +497,7 @@ public:
             case Step::configure: return "configure_plugin";
             case Step::prepare: return "prepare_plugin";
             case Step::activate: return "activate_plugin";
+            case Step::voice: return "voice_routing";
             case Step::finished: return "plugin_created";
         }
         return "unknown";
@@ -556,6 +568,21 @@ public:
                 break;
             case Step::activate:
                 hosted_->instance->suspendProcessing(false);
+                step_ = hosted_->description->name == "PatchTray Voice" ? Step::voice : Step::finished;
+                break;
+            case Step::voice:
+                // The name only limits probing. An effect must implement the private
+                // interface to opt into delayed bypass and setup-only mode changes.
+                if (auto* client = hosted_->instance->getVST3Client()) {
+                    if (auto* component = client->getIComponentPtr()) {
+                        void* routing = nullptr;
+                        if (component->queryInterface(voice::IVoiceRouting::iid, &routing) == Steinberg::kResultOk) {
+                            hosted_->voice_routing = static_cast<voice::IVoiceRouting*>(routing);
+                            hosted_->latency_samples.store(hosted_->instance->getLatencySamples(),
+                                                           std::memory_order_release);
+                        }
+                    }
+                }
                 step_ = Step::finished;
                 break;
             case Step::finished:
@@ -579,7 +606,7 @@ public:
 private:
     enum class Step {
         describe, create, accepts_midi, produces_midi, midi_effect, mpe,
-        configure, prepare, activate, finished,
+        configure, prepare, activate, voice, finished,
     };
     juce::AudioPluginFormatManager& formats_;
     std::mutex& factory_mutex_;
@@ -603,8 +630,9 @@ public:
                   bool preserve_plugin_instances,
                   std::shared_ptr<AudioEngine::Impl::ApplyTransaction> transaction,
                   std::vector<MidiSourceRequest> previous_midi_requests,
-                  Completion completion)
-        : engine_(&engine), alive_(engine.alive),
+                  Completion completion,
+                  std::optional<AudioEngine::Impl::StreamFormat> stream)
+        : engine_(&engine), alive_(engine.alive), stream_(stream),
           graph_json_(std::move(graph_json)),
           max_plugin_nodes_(max_plugin_nodes),
           expected_session_generation_(expected_session_generation),
@@ -637,6 +665,11 @@ public:
         if (cancelled_.load(std::memory_order_acquire)) {
             throw GraphApplyCancelled{};
         }
+    }
+
+    // A live edit of the open document, rather than another document.
+    bool preserves_plugin_instances() const noexcept {
+        return preserve_plugin_instances_;
     }
 
     void mark_published(std::uint64_t graph_generation) noexcept {
@@ -678,6 +711,7 @@ private:
         reset_old_plugin,
         finalize_candidate,
         finished,
+        prepare_reused_plugin,
     };
 
     static const char* stage_name(Stage stage) noexcept {
@@ -693,6 +727,7 @@ private:
             case Stage::reset_old_plugin: return "reset_old_plugin";
             case Stage::finalize_candidate: return "finalize_candidate";
             case Stage::finished: return "finished";
+            case Stage::prepare_reused_plugin: return "prepare_reused_plugin";
         }
         return "unknown";
     }
@@ -794,6 +829,9 @@ private:
             case RestoreStep::prepare:
                 checked_vendor_call(
                     [&] { instance->prepareToPlay(sample_rate, block_size); });
+                if (current_handle_->voice_routing)
+                    current_handle_->latency_samples.store(instance->getLatencySamples(),
+                                                           std::memory_order_release);
                 current_handle_->prepared_sample_rate.store(
                     sample_rate, std::memory_order_release);
                 current_handle_->prepared_block_size.store(
@@ -826,7 +864,11 @@ private:
         current_reset_done_ = false;
         restore_step_ = RestoreStep::suspend;
 
-        if (!validated.has_state || preserve_plugin_instances_) {
+        // An explicit document load starts from the saved state or the
+        // plug-in's factory defaults. A missing blob cannot authorize reuse
+        // of an unrelated live instance carrying the same node id.
+        bool prepare_required = false;
+        if (preserve_plugin_instances_) {
             std::lock_guard<std::mutex> lock(engine_->plugin_mutex);
             const auto existing = engine_->plugin_cache.find(current_key_);
             if (existing != engine_->plugin_cache.end() &&
@@ -837,21 +879,41 @@ private:
                 existing->second.plugin->num_outputs ==
                     validated.node.num_outputs) {
                 current_handle_ = existing->second.plugin;
-                if (!validated.node.bypassed && engine_->active_graph) {
+                prepare_required =
+                    stream_ && AudioEngine::Impl::needs_preparing(
+                                   *current_handle_, *stream_);
+                // Preparing includes a reset, and a suspended instance is not in
+                // a state to be reset.
+                if (!prepare_required &&
+                    !current_handle_->instance->isSuspended() &&
+                    !validated.node.bypassed && engine_->active_graph) {
                     const auto old_node =
                         engine_->active_graph->node_index.find(current_key_);
                     current_reset_required_ =
                         old_node != engine_->active_graph->node_index.end() &&
                         old_node->second < engine_->active_graph->nodes.size() &&
-                        engine_->active_graph->nodes[old_node->second].bypassed;
+                        engine_->active_graph->nodes[old_node->second].bypassed &&
+                        !engine_->active_graph->nodes[old_node->second].delayed_voice();
                 }
             }
         }
 
-        stage_ = current_handle_
-            ? (current_reset_required_ ? Stage::reset_plugin
-                                       : Stage::insert_node)
-            : Stage::create_plugin;
+        stage_ = !current_handle_         ? Stage::create_plugin
+                 : prepare_required       ? Stage::prepare_reused_plugin
+                 : current_reset_required_ ? Stage::reset_plugin
+                                           : Stage::insert_node;
+        post_next();
+    }
+
+    // One instance per turn, and complete within it: a build that is replaced
+    // here leaves every plug-in ready for one format or the other. A plug-in
+    // that fails is reused all the same and is out of the signal path.
+    void prepare_reused_plugin() {
+        checked_vendor_call([&] {
+            std::lock_guard<std::mutex> lock(engine_->plugin_mutex);
+            engine_->prepare_plugin_locked(current_handle_, *stream_);
+        });
+        stage_ = Stage::insert_node;
         post_next();
     }
 
@@ -1178,6 +1240,9 @@ private:
                 case Stage::reset_plugin:
                     reset_current_plugin();
                     return;
+                case Stage::prepare_reused_plugin:
+                    prepare_reused_plugin();
+                    return;
                 case Stage::insert_node:
                     insert_current_plugin();
                     return;
@@ -1242,6 +1307,7 @@ private:
 
     AudioEngine::Impl* engine_{};
     std::shared_ptr<std::atomic_bool> alive_;
+    std::optional<AudioEngine::Impl::StreamFormat> stream_;
     std::string graph_json_;
     std::uint32_t max_plugin_nodes_{};
     std::uint64_t expected_session_generation_{};
@@ -1395,6 +1461,30 @@ void AudioEngine::Impl::set_graph_internal(
             throw std::runtime_error("graph connection limit exceeded");
         }
 
+        // The plug-ins that a live edit removes and that were not muted when it
+        // was made. src-rune/app/audio.rs adds this to the request, never to a
+        // document, and it means nothing for another document.
+        std::vector<std::string> removed_unmuted;
+        const auto* const apply_job =
+            continuation_job != nullptr ? continuation_job : validation_target;
+        if (apply_job != nullptr && apply_job->preserves_plugin_instances()) {
+            const auto listed = property(parsed, "removed_unmuted");
+            const auto* const ids = listed.getArray();
+            if (!listed.isVoid() &&
+                (ids == nullptr || static_cast<std::size_t>(ids->size()) >
+                                       safety_limits::kGraphNodes)) {
+                throw std::runtime_error("invalid removed_unmuted list");
+            }
+            if (ids != nullptr) {
+                for (const auto& id : *ids) {
+                    if (!id.isString()) {
+                        throw std::runtime_error("invalid removed_unmuted list");
+                    }
+                    removed_unmuted.push_back(id.toString().toStdString());
+                }
+            }
+        }
+
         std::vector<ValidatedNode> validated_nodes;
         validated_nodes.reserve(static_cast<std::size_t>(nodes_array->size()));
         std::unordered_map<std::string, std::size_t> validated_index;
@@ -1520,8 +1610,10 @@ void AudioEngine::Impl::set_graph_internal(
                     throw std::runtime_error("plugin state must be a base64 string");
                 }
                 node.state = state_value.toString();
-                // Preserve compatibility with existing presets: an empty state
-                // string means no explicit state and therefore permits reuse.
+                // Existing presets may hold an empty state string. Like an
+                // absent one, it means the document has no saved state: a new
+                // instance starts at the plug-in's defaults, and only a live
+                // edit may keep the running instance.
                 validated.has_state = node.state.isNotEmpty();
                 if (validated.has_state && node.kind != NodeKind::Plugin) {
                     throw std::runtime_error("only plugin nodes may contain state");
@@ -1890,8 +1982,7 @@ void AudioEngine::Impl::set_graph_internal(
                     handle = prepared->second.plugin;
                     lifecycle_prepared = true;
                 }
-                if (!handle && (!validated.has_state ||
-                    preserve_existing_plugin_instances_for_apply)) {
+                if (!handle && preserve_existing_plugin_instances_for_apply) {
                     std::lock_guard<std::mutex> lock(plugin_mutex);
                     const auto existing = plugin_cache.find(key);
                     if (existing != plugin_cache.end() && existing->second.plugin &&
@@ -1904,7 +1995,8 @@ void AudioEngine::Impl::set_graph_internal(
                             reset_after_bypass =
                                 old_node != active_graph->node_index.end() &&
                                 old_node->second < active_graph->nodes.size() &&
-                                active_graph->nodes[old_node->second].bypassed;
+                                active_graph->nodes[old_node->second].bypassed &&
+                                !active_graph->nodes[old_node->second].delayed_voice();
                         }
                     }
                 }
@@ -1943,6 +2035,11 @@ void AudioEngine::Impl::set_graph_internal(
                 }
 
                 node.plugin = handle->instance.get();
+                node.voice_routing = handle->voice_routing.get();
+                // A suspended instance could not be prepared for the stream. The
+                // callback skips it in this graph too, so this graph says so.
+                node.failed.store(handle->instance->isSuspended(),
+                                  std::memory_order_release);
                 node.accepts_midi = handle->accepts_midi;
                 node.produces_midi = handle->produces_midi;
                 node.is_midi_effect = handle->is_midi_effect;
@@ -2204,6 +2301,17 @@ void AudioEngine::Impl::set_graph_internal(
             const bool active_now =
                 audio_callback_registered.load(std::memory_order_acquire);
             if (active_graph) {
+                // Every switch is made under this lock. A mute is either seen
+                // here, whether it came before or after this apply was accepted,
+                // or it no longer finds the plug-in.
+                for (const auto& id : removed_unmuted) {
+                    const auto live = active_graph->node_index.find(id);
+                    if (live != active_graph->node_index.end() &&
+                        live->second < active_graph->nodes.size() &&
+                        active_graph->nodes[live->second].muted) {
+                        throw RemovedPluginMuted{id};
+                    }
+                }
                 if (active_now) {
                     if (retired_graphs.size() >= safety_limits::kRetiredGraphs) {
                         throw std::runtime_error(
@@ -2219,6 +2327,19 @@ void AudioEngine::Impl::set_graph_internal(
             // mutex it uses for its final exact-handle check.  No stale poll
             // can update a reused handle between publication and invalidation.
             param_poll_generation.fetch_add(1, std::memory_order_acq_rel);
+            // Switches made since this apply was accepted are missing from its
+            // graph. Another document always opens as it was saved.
+            if (expected_session_generation && continuation_job != nullptr &&
+                continuation_job->preserves_plugin_instances()) {
+                keep_runtime_switches_locked(*candidate,
+                                             *expected_session_generation);
+            }
+            // Until here, the MIDI bindings of the document that is replaced
+            // went on working, as they still do if the apply fails.
+            if (continuation_job != nullptr &&
+                !continuation_job->preserves_plugin_instances()) {
+                midi_control.retire_bindings();
+            }
             active_graph = std::move(candidate);
             plugin_cache.swap(candidate_cache);
             refresh_all_closed_editor_parameter_indices_locked();
@@ -2319,6 +2440,9 @@ void AudioEngine::Impl::set_graph_internal(
             // maintenance pass retries the current latency snapshot.
             latency_dirty.store(true, std::memory_order_release);
         }
+        // Faults of the graph just replaced end here, before the app is told
+        // that the new one is live.
+        publish_plugin_faults();
         push_event(Event{EVENT_ACK, 0, "graph snapshot applied"});
         midi_registry.set_required_sources(candidate_midi_requests);
         publish_midi_catalog_and_states();
@@ -2344,6 +2468,20 @@ void AudioEngine::Impl::set_graph_internal(
             }
         }
         dbg_logf("set_graph: candidate superseded before publication: %s",
+                 error.what());
+    } catch (const RemovedPluginMuted& error) {
+        // No error event: the host corrects its patch when it gets the result.
+        last_graph_error_code =
+            std::string{apply_result_code::kRemovedPluginMuted} + ":" +
+            error.node_id;
+        last_graph_error_message = error.what();
+        if (midi_registry_reconciled) {
+            try {
+                midi_registry.set_required_sources(previous_midi_requests);
+            } catch (...) {
+            }
+        }
+        dbg_logf("set_graph: candidate refused before publication: %s",
                  error.what());
     } catch (const std::exception& error) {
         const std::string message = error.what();
@@ -2391,7 +2529,8 @@ void AudioEngine::Impl::set_graph_async(
     std::uint64_t expected_session_generation,
     bool preserve_plugin_instances,
     std::shared_ptr<ApplyTransaction> transaction,
-    std::function<void(GraphApplyOutcome)> completion) {
+    std::function<void(GraphApplyOutcome)> completion,
+    std::optional<StreamFormat> stream) {
     auto* message_manager = juce::MessageManager::getInstanceWithoutCreating();
     jassert(message_manager != nullptr &&
             message_manager->isThisTheMessageThread());
@@ -2410,7 +2549,7 @@ void AudioEngine::Impl::set_graph_async(
         *this, std::move(graph_json), max_plugin_nodes,
         expected_session_generation, preserve_plugin_instances,
         std::move(transaction), std::move(previous_midi_requests),
-        std::move(completion));
+        std::move(completion), stream);
     active_graph_build_job = job;
     job->start();
 }
@@ -2430,6 +2569,10 @@ void AudioEngine::Impl::get_graph() {
         std::size_t total_state_bytes = 0;
 
         if (active_graph) {
+            engine_detail::deliver_queued_parameters(
+                audio_callback,
+                audio_callback_registered.load(std::memory_order_acquire),
+                active_graph->nodes);
             for (std::size_t i = 0; i < active_graph->nodes.size(); ++i) {
                 const auto& node = active_graph->nodes[i];
                 auto node_value = make_object();
@@ -2637,7 +2780,7 @@ void AudioEngine::Impl::midi_panic(const std::string& payload) {
                 auto& node = active_graph->nodes[index];
                 if (node.kind != NodeKind::Plugin) continue;
                 if (node.id.toStdString() == node_id) {
-                    if ((node.bypassed || node.muted ||
+                    if (((node.bypassed && !node.delayed_voice()) || node.muted ||
                          node.failed.load(std::memory_order_acquire)) &&
                         node.plugin != nullptr) {
                         node.plugin->reset();

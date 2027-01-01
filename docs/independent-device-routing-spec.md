@@ -1,5 +1,7 @@
 # Independent Audio Routing and Headphone Monitoring Specification
 
+> [The Rune preview](rune.md#device-support) implements a subset of this design. It supports independent Windows shared endpoints and a secondary shared playback device behind Windows shared audio or ASIO. The proposed Mixer schema and arbitrary backend combinations below remain design work.
+
 **Status:** reviewed design; implementation and qualification pending. **Revised:** 2026-09-07.
 **Baseline:** settings v2, preset v4, JUCE 8.0.14.
 

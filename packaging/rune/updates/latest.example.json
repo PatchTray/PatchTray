@@ -1,0 +1,17 @@
+{
+  "version": "0.5.8",
+  "notes": "PatchTray 0.5.8",
+  "pub_date": "2026-01-01T00:00:00.000Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "<keep the existing entry of the older edition>",
+      "url": "https://github.com/PatchTray/PatchTray/releases/download/v0.5.8/PatchTraySetup.exe"
+    },
+    "windows-x86_64-rune": {
+      "version": "0.6.0",
+      "notes": "What changed in this release, as plain text.",
+      "signature": "<contents of PatchTray-0.6.0-windows-x64-setup.exe.sig>",
+      "url": "https://github.com/PatchTray/PatchTray/releases/download/v0.6.0/PatchTray-0.6.0-windows-x64-setup.exe"
+    }
+  }
+}

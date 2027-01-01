@@ -105,6 +105,36 @@ std::vector<std::uint32_t> boundedUniqueParamIds(
     return bounded;
 }
 
+// Detail is gathered from scratch, so that nothing left by an earlier pass is
+// taken for an answer to this one.
+void clearDetail(ParamDescriptor& descriptor) {
+    descriptor.discreteOptions.clear();
+    descriptor.plainMinimum.clear();
+    descriptor.plainMaximum.clear();
+    descriptor.currentValuePlain.clear();
+}
+
+// The plug-in's own text for a normalized value, such as "80", "-6.0 dB" or
+// "Off". Empty when it has none; plainNumber stands in then. One vendor call.
+juce::String plainText(Steinberg::Vst::IEditController& controller,
+                       Steinberg::Vst::ParamID id, double normalized) {
+    Steinberg::Vst::String128 buf{};
+    if (controller.getParamStringByValue(id, normalized, buf) !=
+        Steinberg::kResultOk) {
+        return {};
+    }
+    const auto text = fromString128(buf);
+    return text.containsNonWhitespaceChars() ? text : juce::String();
+}
+
+// A normalized value as a plain number, or empty if it is not finite. It cannot
+// tell that the plug-in calls the value "Off". One vendor call.
+juce::String plainNumber(Steinberg::Vst::IEditController& controller,
+                         Steinberg::Vst::ParamID id, double normalized) {
+    const auto plain = controller.normalizedParamToPlain(id, normalized);
+    return std::isfinite(plain) ? juce::String(plain) : juce::String();
+}
+
 // Returns a scoped IEditController reference for a hosted VST3 plugin. VST3's
 // queryInterface increments the reference count, so OPtr adopts that exact
 // reference and releases it on every return path, including exceptions.
@@ -479,7 +509,7 @@ void hydrateWithController(juce::AudioPluginInstance* plugin,
         if (descriptor.isHydrated) {
             continue;
         }
-        descriptor.discreteOptions.clear();
+        clearDetail(descriptor);
 
         auto* param = (index < params.size()) ? params[index] : nullptr;
         const auto vst3Id = static_cast<Steinberg::Vst::ParamID>(id);
@@ -545,25 +575,21 @@ void hydrateWithController(juce::AudioPluginInstance* plugin,
             }
         }
 
-        // --- Plain-domain endpoints and current value (hydration-only) ---
+        // --- Text for both ends and the current value (hydration-only) ---
         if (controller != nullptr) {
-            if (descriptor.plainMinimum.isEmpty()) {
-                const auto plain = controller->normalizedParamToPlain(vst3Id, 0.0);
-                if (std::isfinite(plain)) {
-                    descriptor.plainMinimum = juce::String(plain);
+            const auto describe = [&](double normalized, juce::String& plain) {
+                const auto text = plainText(*controller, vst3Id, normalized);
+                if (text.isNotEmpty()) {
+                    plain = text;
+                } else if (plain.isEmpty()) {
+                    // The taper probe has not left the number already.
+                    plain = plainNumber(*controller, vst3Id, normalized);
                 }
-            }
-            if (descriptor.plainMaximum.isEmpty()) {
-                const auto plain = controller->normalizedParamToPlain(vst3Id, 1.0);
-                if (std::isfinite(plain)) {
-                    descriptor.plainMaximum = juce::String(plain);
-                }
-            }
-            const auto plain = controller->normalizedParamToPlain(
-                vst3Id, descriptor.currentValueNormalized);
-            if (std::isfinite(plain)) {
-                descriptor.currentValuePlain = juce::String(plain);
-            }
+            };
+            describe(0.0, descriptor.plainMinimum);
+            describe(1.0, descriptor.plainMaximum);
+            describe(descriptor.currentValueNormalized,
+                     descriptor.currentValuePlain);
         } else if (param != nullptr) {
             descriptor.plainMinimum = param->getText(0.0f, 1024);
             descriptor.plainMaximum = param->getText(1.0f, 1024);
@@ -981,7 +1007,10 @@ void ParameterDiscoveryJob::run_slice() noexcept {
                 run_hydration_slice(slice_started);
                 break;
             case Phase::Done:
-                if (drain_pending_ids()) phase_ = Phase::Hydrate;
+                // After submission the worker's JSON describes an earlier set of IDs.
+                // Leave late requests for deferCommitForPendingIds() under plugin_mutex.
+                // It discards that JSON and queues a new result including the late IDs.
+                if (!metadata_work_submitted_ && drain_pending_ids()) phase_ = Phase::Hydrate;
                 break;
         }
         if (finished_.load(std::memory_order_acquire)) return;
@@ -1391,7 +1420,7 @@ void ParameterDiscoveryJob::run_hydration_slice(
                 auto& descriptor = descriptors_.getReference(found->second);
                 normalizeDescriptorMetadata(descriptor);
                 if (descriptor.isHydrated) continue;  // already hydrated
-                descriptor.discreteOptions.clear();
+                clearDetail(descriptor);
                 current_ = HydrationCursor{};
                 current_.id = id;
                 current_.descriptor_index = found->second;
@@ -1487,7 +1516,9 @@ bool ParameterDiscoveryJob::advance_current(
             // 101-point lying-discrete probe, resumable across slices; the
             // early exits (failure, empty string, >20 unique strings) match
             // probeLyingDiscrete exactly.
-            while (current_.sub_index <= 100) {
+            // The answer can come just as a slice ends, so an aborted probe must
+            // stay aborted in the next one instead of asking on.
+            while (!current_.probe_aborted && current_.sub_index <= 100) {
                 if (over_budget()) return false;
                 const double v = static_cast<double>(current_.sub_index) / 100.0;
                 Steinberg::Vst::String128 buf{};
@@ -1511,7 +1542,6 @@ bool ParameterDiscoveryJob::advance_current(
                     }
                 }
                 if (!record_call()) return false;
-                if (current_.probe_aborted) break;
             }
             if (!current_.probe_aborted && current_.sub_index > 100) {
                 // Complete 101-point pass with <=20 unique strings: the
@@ -1565,6 +1595,7 @@ bool ParameterDiscoveryJob::advance_current(
                         std::abs(current_.taper_mid - expected_mid) > range * 0.1
                     ? TaperType::Log
                     : TaperType::Linear;
+            // Stand-ins, kept only where the plug-in has no text of its own.
             if (std::isfinite(current_.taper_low)) {
                 descriptor.plainMinimum = juce::String(current_.taper_low);
             }
@@ -1572,7 +1603,7 @@ bool ParameterDiscoveryJob::advance_current(
                 descriptor.plainMaximum = juce::String(current_.taper_high);
             }
             current_.step = Step::Text;
-            current_.sub_index = 2;
+            current_.sub_index = 0;
             return true;
         }
         case Step::Text: {
@@ -1580,40 +1611,38 @@ bool ParameterDiscoveryJob::advance_current(
                 current_.step = Step::Done;
                 return true;
             }
-            while (current_.sub_index < 3) {
+            // Two positions each for the minimum, the maximum and the current
+            // value: the even one asks for the plug-in's text, the odd one for
+            // the number that stands in when it has none. Each is one vendor
+            // call, so the budget is checked before a stand-in as well.
+            constexpr int kPositions = 6;
+            while (current_.sub_index < kPositions) {
                 if (over_budget()) return false;
+                const int which = current_.sub_index / 2;
+                auto& plain = which == 0 ? descriptor.plainMinimum
+                    : which == 1 ? descriptor.plainMaximum
+                    : descriptor.currentValuePlain;
+                const double normalized = which == 0 ? 0.0
+                    : which == 1 ? 1.0
+                    : descriptor.currentValueNormalized;
+                int next = (which + 1) * 2;
                 const auto vendor_started = std::chrono::steady_clock::now();
-                if (controller != nullptr) {
-                    const auto normalized = current_.sub_index == 0 ? 0.0
-                        : current_.sub_index == 1 ? 1.0
-                        : descriptor.currentValueNormalized;
-                    const auto plain =
-                        controller->normalizedParamToPlain(vst3Id, normalized);
-                    if (std::isfinite(plain)) {
-                        if (current_.sub_index == 0) {
-                            descriptor.plainMinimum = juce::String(plain);
-                        } else if (current_.sub_index == 1) {
-                            descriptor.plainMaximum = juce::String(plain);
-                        } else {
-                            descriptor.currentValuePlain = juce::String(plain);
-                        }
-                    }
+                if (controller == nullptr) {
+                    plain = param->getText(static_cast<float>(normalized), 1024);
+                } else if (current_.sub_index % 2 != 0) {
+                    plain = plainNumber(*controller, vst3Id, normalized);
                 } else {
-                    const auto normalized = current_.sub_index == 0 ? 0.0f
-                        : current_.sub_index == 1 ? 1.0f
-                        : static_cast<float>(descriptor.currentValueNormalized);
-                    const auto plain = param->getText(normalized, 1024);
-                    if (current_.sub_index == 0) {
-                        descriptor.plainMinimum = plain;
-                    } else if (current_.sub_index == 1) {
-                        descriptor.plainMaximum = plain;
-                    } else {
-                        descriptor.currentValuePlain = plain;
+                    const auto text = plainText(*controller, vst3Id, normalized);
+                    if (text.isNotEmpty()) {
+                        plain = text;
+                    } else if (plain.isEmpty()) {
+                        // The taper probe has not left the number already.
+                        next = current_.sub_index + 1;
                     }
                 }
                 record_vendor_call("hydrate-text", vendor_started);
-                ++current_.sub_index;
-                if (current_.sub_index == 3) current_.step = Step::Done;
+                current_.sub_index = next;
+                if (next == kPositions) current_.step = Step::Done;
                 if (!record_call()) return false;
             }
             return true;

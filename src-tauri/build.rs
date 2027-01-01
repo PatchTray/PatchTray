@@ -7,7 +7,12 @@ fn main() {
         .expect("src-tauri has a parent")
         .join("src-cpp");
 
-    let dst = cmake::Config::new(&cpp_root)
+    let mut config = cmake::Config::new(&cpp_root);
+    println!("cargo:rerun-if-env-changed=PATCHTRAY_JUCE_DIR");
+    if let Some(juce) = std::env::var_os("PATCHTRAY_JUCE_DIR") {
+        config.define("FETCHCONTENT_SOURCE_DIR_JUCE", PathBuf::from(juce));
+    }
+    let dst = config
         // Force C++ to link /MD (non-debug dynamic CRT) to prevent MSVC dynamic CRT mismatch LNK2038.
         .define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreadedDLL")
         .profile("Release")
@@ -38,7 +43,7 @@ fn main() {
         for lib in [
             "ole32", "oleaut32", "uuid", "winmm", "wininet", "ws2_32", "wsock32", "shlwapi",
             "version", "rpcrt4", "user32", "gdi32", "kernel32", "advapi32", "shell32", "comdlg32",
-            "imm32", "avrt",
+            "imm32", "avrt", "cfgmgr32",
         ] {
             println!("cargo:rustc-link-lib=dylib={lib}");
         }

@@ -514,8 +514,16 @@ export interface DeviceDescriptor {
   output_endpoint_name: string | null;
   input_direct_sound_guid: string | null;
   output_direct_sound_guid: string | null;
+  /** The end is one of a virtual cable, by its driver's hardware ID. */
+  input_virtual_cable: boolean;
+  output_virtual_cable: boolean;
   duplex: boolean;
-  unavailable_reason: "capture_only" | "render_only" | null;
+  /** `virtual_cable_loop`: both ends of one virtual cable; never opened. */
+  unavailable_reason:
+    | "capture_only"
+    | "render_only"
+    | "virtual_cable_loop"
+    | null;
 }
 
 /** Last native catalog event retained by the app for picker remounts. */
