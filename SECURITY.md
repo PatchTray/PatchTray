@@ -4,7 +4,7 @@
 
 Please don't open a public issue or pull request for a suspected security or privacy problem.
 
-Report it privately through [PatchTray support](https://patchtray.io/support). Choose **security or privacy** as the topic and include:
+Report it privately by email to [support@patchtray.io](mailto:support@patchtray.io), with the word **security** in the subject. Include:
 
 - the PatchTray version, or the commit if you built it yourself
 - what the problem lets somebody do
