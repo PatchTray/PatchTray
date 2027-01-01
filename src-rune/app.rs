@@ -9,11 +9,10 @@ use crate::{
     graph::{self, Graph, Kind},
     levels::{Binding, Levels},
     library::{self, Plugin},
-    license_manager::LicenseInfo,
     mapping,
     parameters::Parameters,
     plugin_probe::PluginQuarantineRecord,
-    preset_policy, runtime,
+    runtime,
     settings::AppSettings,
     shell::{self, ShellHandle, ShellRequest},
     state::{self, ApplyAudioSessionRequest, MidiInputDescriptor},
@@ -68,7 +67,6 @@ mod startup;
 pub(crate) mod steady;
 pub(crate) mod support;
 pub use edit::PAGE;
-pub(crate) mod account;
 mod events;
 mod faults;
 mod files;
@@ -104,7 +102,6 @@ pub enum Dialog {
     Rename,
     Delete,
     Discard,
-    License,
     Quarantine,
     Shortcuts,
     Learn,
@@ -346,15 +343,8 @@ pub struct State {
     pub(crate) handle: Option<door::Door>,
     pub shell: Option<ShellHandle>,
     pub settings: AppSettings,
-    pub license: LicenseInfo,
-    pub account: account::AccountExtras,
     pub updates: crate::updates::Updates,
     pub support: support::Support,
-    pub key: TextEdit,
-    pub email: TextEdit,
-    pub code: TextEdit,
-    pub recovering: bool,
-    pub licensing: bool,
     pub picker: Picker,
     /// The audio system, input and output that the user has chosen in the setup.
     pub(crate) setup_chosen: [Option<String>; 3],
@@ -447,17 +437,10 @@ impl Default for State {
             handle: None,
             shell: None,
             settings: AppSettings::default(),
-            license: LicenseInfo::free(),
-            account: Default::default(),
             updates: Default::default(),
             support: Default::default(),
-            key: TextEdit::new("").secure(),
-            email: TextEdit::new(""),
-            code: TextEdit::new("").secure(),
             input_search: TextEdit::new(""),
             output_search: TextEdit::new(""),
-            recovering: false,
-            licensing: false,
             picker: Picker::default(),
             setup_chosen: Default::default(),
             device_page: Default::default(),
@@ -630,6 +613,20 @@ impl State {
             sh.hide_to_tray();
         }
     }
+    /// Opens a page in the default browser. If that fails, somebody can still go there.
+    pub(crate) fn browse(&mut self, url: &'static str, tx: &mut Tx) {
+        let queued = tx.open_url_then(url, move |s: &mut State, result, _| {
+            if result.is_err() {
+                s.browser_failed(url);
+            }
+        });
+        if queued.is_err() {
+            self.browser_failed(url);
+        }
+    }
+    pub(crate) fn browser_failed(&mut self, url: &str) {
+        self.fail(format!("Your browser did not open. Visit {url} instead."));
+    }
     pub fn panel(&mut self, panel: Panel) {
         // Whoever asks for the library wants its plug-ins, not only its head.
         self.plugins |= panel == Panel::Library;
@@ -669,12 +666,7 @@ impl State {
             self.param_search = TextEdit::new("");
         }
         if dialog == Dialog::Save {
-            let preferred = self.files.current.clone().or_else(|| {
-                (!self.license.is_pro)
-                    .then(|| self.files.presets.first().cloned())
-                    .flatten()
-            });
-            self.files.name = TextEdit::new(preferred.unwrap_or_default());
+            self.files.name = TextEdit::new(self.files.current.clone().unwrap_or_default());
         }
     }
     pub fn dismiss(&mut self) {
@@ -693,11 +685,6 @@ impl State {
             self.files.held_save = None;
         }
         self.uncaptured = None;
-        if self.dialog == Dialog::License {
-            self.account.close();
-            self.key = TextEdit::new("").secure();
-            self.code = TextEdit::new("").secure();
-        }
         if self.dialog == Dialog::Learn {
             self.close_learn();
         }

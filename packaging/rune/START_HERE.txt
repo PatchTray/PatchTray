@@ -1,6 +1,10 @@
 PatchTray for Windows x64 | Rune preview
 ========================================
 
+PatchTray is free and open source under the GNU AGPL v3, without warranty.
+The file LICENSE has the terms. The source code is at
+https://github.com/PatchTray/PatchTray
+
 Before you start
 ----------------
 Quit any older copy from the system tray. For the portable version, extract
@@ -38,10 +42,6 @@ Hear your first route
    and MIDI controls together. Choose "guide" at the bottom of the window
    or press F1 for the quick guide. The shortcuts are on the Keyboard tab
    of the settings.
-
-Free includes one saved preset, one input node, one output node and up to
-four effects. PatchTray Voice counts as one. Extra output uses no effect
-slot or additional output node.
 
 Use the processed sound in a call
 ---------------------------------

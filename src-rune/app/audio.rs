@@ -419,7 +419,7 @@ impl State {
         mapped
             .as_ref()
             .unwrap_or(graph)
-            .validate(self.license.is_pro, Some(caps))
+            .validate(Some(caps))
             .map_err(|e| graph::error_message(&e))?;
         Ok(mapped)
     }
@@ -719,7 +719,6 @@ impl State {
             return;
         };
         let state = host.state.clone();
-        let license = host.license.clone();
         let previous = self.running();
         let same_live = previous && same_stream(self.session.device.as_ref(), &device);
         let changing_device = !same_stream(self.settings.audio_device.as_ref(), &device);
@@ -776,7 +775,6 @@ impl State {
                         request,
                         Some(scope),
                         &state,
-                        &license,
                         preserve,
                         Some(&cancelled),
                     )

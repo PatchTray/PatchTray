@@ -5,7 +5,6 @@ import type { DialogOptions } from "../../components/AppDialog";
 import type { ToastOptions } from "../../components/AppToast";
 import type { ContextMenuItem } from "../../components/ContextMenu";
 import type { SettingsTab } from "../../components/SettingsDialog";
-import { FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION } from "../../constants";
 import type { PatchNodeData, PluginLibraryItem } from "../../types";
 import type { GraphCommandId } from "../graphCommands";
 import type { FlowPosition, GraphContextMenuState } from "../types";
@@ -23,9 +22,9 @@ type ContextMenuActions = {
   toggleBypass: (id: string) => void;
   deletePlugin: (id: string) => void;
   deleteIoNode: (id: string) => void;
-  addIoNode: (kind: "input" | "output", position: FlowPosition) => void | Promise<void>;
+  addIoNode: (kind: "input" | "output", position: FlowPosition) => void;
   addMidiInput: (position: FlowPosition) => void | Promise<void>;
-  addPluginByPath: (name: string, path: string, position?: FlowPosition) => void | Promise<unknown>;
+  addPluginByPath: (name: string, path: string, position?: FlowPosition) => void;
   togglePluginDisabled: (path: string) => void | Promise<void>;
   retryPluginLoad: (path: string) => void | Promise<void>;
   fitView: () => void;
@@ -48,7 +47,6 @@ type ContextMenuActions = {
 type UseContextMenuItemsOptions = {
   contextMenu: GraphContextMenuState | null;
   filteredPlugins: PluginLibraryItem[];
-  isProActive: boolean;
   selectedPreset: string;
   showMiniMap: boolean;
   reactFlowInstance: ReactFlowInstance<Node<PatchNodeData>, Edge> | null;
@@ -67,7 +65,6 @@ type UseContextMenuItemsOptions = {
 export function useContextMenuItems({
   contextMenu,
   filteredPlugins,
-  isProActive,
   selectedPreset,
   showMiniMap,
   reactFlowInstance,
@@ -279,7 +276,7 @@ export function useContextMenuItems({
               ? filteredPlugins.map((plugin) => ({
                   label: `${plugin.name.toLowerCase()} (${plugin.developer.toLowerCase()})`,
                   onClick: () => {
-                    void actions.addPluginByPath(plugin.name, plugin.path, {
+                    actions.addPluginByPath(plugin.name, plugin.path, {
                       x: contextMenu.flowPosition.x - 104,
                       y: contextMenu.flowPosition.y - 68,
                     });
@@ -288,28 +285,20 @@ export function useContextMenuItems({
               : [{ label: "no plugins available", disabled: true }],
           },
           {
-            label: `add device input${
-              !isProActive && nodes.filter((node) => node.data.type === "input").length >= FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION
-                ? " [pro]"
-                : ""
-            }`,
+            label: "add device input",
             shortcut: hints["add-device-input"][0],
             onClick: () => {
-              void actions.addIoNode("input", {
+              actions.addIoNode("input", {
                 x: contextMenu.flowPosition.x - 96,
                 y: contextMenu.flowPosition.y - 60,
               });
             },
           },
           {
-            label: `add device output${
-              !isProActive && nodes.filter((node) => node.data.type === "output").length >= FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION
-                ? " [pro]"
-                : ""
-            }`,
+            label: "add device output",
             shortcut: hints["add-device-output"][0],
             onClick: () => {
-              void actions.addIoNode("output", {
+              actions.addIoNode("output", {
                 x: contextMenu.flowPosition.x - 96,
                 y: contextMenu.flowPosition.y - 60,
               });
@@ -368,7 +357,7 @@ export function useContextMenuItems({
                 });
                 centerPosition = { x: flowPosition.x - 104, y: flowPosition.y - 68 };
               }
-              void actions.addPluginByPath(plugin.name, plugin.path, centerPosition);
+              actions.addPluginByPath(plugin.name, plugin.path, centerPosition);
             },
           },
           {
@@ -385,7 +374,6 @@ export function useContextMenuItems({
     filteredPlugins,
     hasInMemoryClipboard,
     hints,
-    isProActive,
     reactFlowInstance,
     selectedPreset,
     setActiveTab,

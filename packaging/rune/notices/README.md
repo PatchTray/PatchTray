@@ -45,8 +45,10 @@ To replace a file, download it from the pinned address in its project, then upda
 
 The script repeats these from the project and does not check or change them:
 
-- JUCE is used under the commercial JUCE 8 license, according to `src/data/licenses.curated.json`. The notices show this on a line that starts with `PatchTray:`.
-- No decision is recorded for ASIO. Its license offers the Steinberg ASIO License or the GPLv3. To record one, add an entry with `ASIO` in its name and the statement in `note` to `src/data/licenses.curated.json`; the notices then quote it.
+- JUCE is used under the AGPLv3, the license of PatchTray itself. The packages include its text as `LICENSE`.
+- The ASIO SDK is used under the GPLv3. `THIRD_PARTY_NOTICES.txt` in the packages has its text.
+
+Both come from the `note` fields in `src/data/licenses.curated.json`. The notices show them on a line that starts with `PatchTray:`.
 
 Voice uses only the MIT-licensed VST3 SDK from the JUCE checkout. The script warns if the build log shows anything else from that checkout in Voice.
 
@@ -56,7 +58,6 @@ Warnings name facts that a person must check. They do not stop the script, and t
 
 ## Open items
 
-- `licenses.curated.json` credits JUCE to PACE Anti-Piracy Inc.; the JUCE 8.0.14 sources say Raw Material Software Limited. The notices use the sources.
 - Rune names neither the kurbo version it adapted nor an exact CLDR release. `sources.json` says how the versions here were chosen.
 - In December 2026 Rune replaced its copies of winit, wgpu, naga, parley, usvg and resvg with its own code. It does not say whether parts were kept, so the notices do not either.
 

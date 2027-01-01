@@ -437,39 +437,30 @@ fn the_step_to_compare_follows_the_effect() {
 /// step says so.
 #[test]
 fn the_step_to_save_says_what_the_button_will_do() {
-    const FREE: &str = " // free includes 1 preset — upgrade for unlimited.";
-    let texts = |rt: &Runtime<State>, line: &str, pro: bool| {
-        let free = if pro { "" } else { FREE };
-        assert_eq!(reads(rt)[0], format!("{line}{free}"));
+    let start = |name: Option<&'static str>| {
+        let mut rt = driver("coach-save", SIZES[1]);
+        rt.update(move |s, _| s.files.current = name.map(Into::into));
+        settle(&mut rt);
+        rt
     };
-    for pro in [false, true] {
-        let start = |name: Option<&'static str>| {
-            let mut rt = driver("coach-save", SIZES[1]);
-            rt.update(move |s, _| {
-                s.license.is_pro = pro;
-                s.files.current = name.map(Into::into);
-            });
-            settle(&mut rt);
-            rt
-        };
-        let mut rt = start(None);
-        texts(&rt, "name this patch with [ save ].", pro);
-        assert!(says(&rt).starts_with("Choose Save preset in the title bar and name the patch."));
-        click(&mut rt, "save");
-        assert_eq!((rt.state.dialog, at(&rt)), (Dialog::Save, Some(4)));
-        save_as(&mut rt, "Voice");
-        assert_eq!(rt.state.dialog, Dialog::None);
+    let mut rt = start(None);
+    assert_eq!(reads(&rt)[0], "name this patch with [ save ].");
+    let words = "Choose Save preset in the title bar and name the patch.";
+    assert_eq!(says(&rt), words);
+    click(&mut rt, "save");
+    assert_eq!((rt.state.dialog, at(&rt)), (Dialog::Save, Some(4)));
+    save_as(&mut rt, "Voice");
+    assert_eq!(rt.state.dialog, Dialog::None);
 
-        // The name is kept, and nothing is asked.
-        let mut rt = start(Some("Call"));
-        texts(&rt, "keep these changes with [ save ].", pro);
-        let words = "Choose Save preset in the title bar to keep the changes to Call.";
-        assert!(says(&rt).starts_with(words), "{}", says(&rt));
-        click(&mut rt, "save");
-        assert_eq!(rt.state.dialog, Dialog::None);
-        saved(&mut rt, "Call", Overwrite::OwnVersion);
-        assert_eq!(rt.state.files.current.as_deref(), Some("Call"));
-    }
+    // The name is kept, and nothing is asked.
+    let mut rt = start(Some("Call"));
+    assert_eq!(reads(&rt)[0], "keep these changes with [ save ].");
+    let words = "Choose Save preset in the title bar to keep the changes to Call.";
+    assert_eq!(says(&rt), words);
+    click(&mut rt, "save");
+    assert_eq!(rt.state.dialog, Dialog::None);
+    saved(&mut rt, "Call", Overwrite::OwnVersion);
+    assert_eq!(rt.state.files.current.as_deref(), Some("Call"));
 }
 /// Gives the patch a name in the dialog for that.
 #[track_caller]

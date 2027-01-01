@@ -1,6 +1,6 @@
 # Evergreen Online Installer Specification
 
-**Status:** Proposed
+**Status:** Implemented and in use; the public URL serves launcher generation 2
 
 **Target:** Windows x64 (Windows 10 Version 21H2 Build 19044 or newer; ARM64 excluded for v1)
 
@@ -1387,7 +1387,9 @@ A scheduled production workflow runs at least every 30 days. It:
 
 It must not rebuild, edit, timestamp, or re-sign the bundle or launcher. If
 verification fails, the workflow halts, raises an alert, and does not extend
-the current feed's expiry.
+the current feed's expiry. A feed that has already expired fails a scheduled
+run too, so that it is noticed. Only a run that somebody starts by hand may
+renew it, after checking everything except its age.
 
 ### 14.4 Launcher freeze workflow
 
@@ -1530,7 +1532,7 @@ defense in depth.
 This service belongs in this repository under `infra/downloads/`. The installer
 protocol, release publisher, and serving behavior can then change in one
 reviewed repository while infrastructure credentials remain outside source.
-It must not be coupled to the website deployment or the license-service Worker.
+It must not be coupled to the website deployment.
 
 ### 14.7 R2 object namespace and retention
 
@@ -1675,12 +1677,16 @@ maximum size is 4 KiB and its schema is:
   "feed_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "version": "0.5.6",
   "promoted_at": "2026-08-09T18:35:00Z",
-  "source_repository": "PatchTray/PatchTray-Source",
+  "source_repository": "PatchTray/PatchTray",
   "source_commit": "0123456789abcdef0123456789abcdef01234567",
   "github_run_id": "1234567890",
   "github_run_attempt": 1
 }
 ```
+
+`source_repository` names this repository. Pointers and promotion records written
+before it was renamed say `PatchTray/PatchTray-Source`. Readers accept both
+names; writers use only the current one.
 
 The pointer is not a cryptographic trust object. Compromise of it can select an
 already stored feed, but the launcher still requires a valid feed signature,
@@ -1715,14 +1721,17 @@ against GitHub's issuer and current JWKS and requires all of:
 
 - exact issuer and audience chosen for PatchTray release publication;
 - valid signature, `nbf`, `iat`, and `exp`;
-- the immutable repository owner and repository IDs in the dedicated
-  `repository_owner_id` and `repository_id` claims;
+- the repository name in the `repository` claim, and the immutable repository
+  owner and repository IDs in the dedicated `repository_owner_id` and
+  `repository_id` claims;
 - the exact GitHub environment in the `environment` claim where one is used;
-- an allowlisted `job_workflow_ref` (immutable
+- an allowlisted `workflow_ref` for the calling workflow and
+  `job_workflow_ref` for the called one (immutable
   `owner/repo/.github/workflows/name@ref` form), event, `ref_type`, and `ref`;
-  each requested role is bound to the allowed workflow, ref, and environment
+  each requested role is bound to the allowed workflows, ref, and environment
   for that role, so no role can be requested from an unapproved workflow or
-  ref;
+  ref. Both workflow claims count because the repository is public, and any
+  repository can call its reusable workflows;
 - a stable semver tag for an app release or the default branch for a scheduled
   feed refresh, as appropriate; and
 - a requested role, bucket, prefixes, object keys, and TTL allowed for that
@@ -1984,13 +1993,13 @@ workflows collectively:
    tests against staging-only data.
 3. Produce separate reviewed diffs of routes, bindings, compatibility dates,
    bucket-lock policy, broker claim allowlists, and requested action scopes.
-4. On the private repository's GitHub Free plan, require a fresh manual
-   `workflow_dispatch` from the designated release owner's immutable GitHub
-   actor ID on `main` before each production deployment. Production reruns and
-   every other actor, event, or ref fail closed. This is a single-owner manual
-   authorization rather than an independently enforced environment review; if
-   PatchTray later requires independent approval, move this gate to a platform
-   that supports required reviewers for private repositories.
+4. Require a fresh manual `workflow_dispatch` from the designated release
+   owner's immutable GitHub actor ID on `main` before each production
+   deployment. Production reruns and every other actor, event, or ref fail
+   closed. This is a single-owner manual authorization rather than an
+   independently enforced environment review; if PatchTray later requires
+   independent approval, add required reviewers to the two infrastructure
+   environments named above.
 5. Deploy each Worker with a pinned Wrangler version and its own narrowly
    scoped Cloudflare token.
 6. Run production `GET`, `HEAD`, feed-pair, range, cache, TLS, and negative
@@ -2555,15 +2564,13 @@ onward.
   handoff are covered by the launcher suite. Local verification passed 275 tests
   with two intentional environmental tests ignored, and launcher CI run
   `31913108328` passed.
-- Live signed Burn/UAC/ARP qualification is deferred only by the disabled Azure
-  subscription. The Artifact Signing account/profile and profile-scoped signer
-  role remain valid, but rehearsal run `31913226398` received HTTP 403 at the
-  signing step. The related invoice is paid with no balance due; Azure documents
-  that reactivation can take up to 24 hours.
+- Live signed Burn/UAC/ARP qualification was deferred because Azure Artifact
+  Signing was unavailable: rehearsal run `31913226398` received HTTP 403 at the
+  signing step.
 - Azure Artifact Signing was restored on 2026-08-16; release run `31926323298`
   and launcher-candidate run `31922127479` completed signing successfully. The
   remaining live gate is the reduced Windows 11 25H2 smoke qualification in
-  section 18.5; no Azure support case is required.
+  section 18.5.
 
 ### Phase 3 — Feed and release automation
 

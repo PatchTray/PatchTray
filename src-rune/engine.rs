@@ -5,7 +5,7 @@ use crate::{
     graph::Graph,
     plugin_probe,
     settings::{self, AppSettings},
-    state::{self, cmd_kind, AppLicenseState, EngineState, MainWindowActivityState},
+    state::{self, cmd_kind, EngineState, MainWindowActivityState},
 };
 use serde_json::Value;
 use std::{
@@ -13,7 +13,7 @@ use std::{
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex, RwLock},
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -339,7 +339,6 @@ impl Inbox {
 
 pub struct Host {
     pub state: Arc<EngineState>,
-    pub license: Arc<AppLicenseState>,
     pub activity: Arc<MainWindowActivityState>,
     pub profile: Arc<Profile>,
     /// Windows may bypass Rune's asynchronous quit hook at logoff.
@@ -353,13 +352,6 @@ impl Host {
         fs::create_dir_all(&presets_dir)
             .and_then(|_| fs::create_dir_all(&profile.local))
             .map_err(|e| format!("Could not prepare your PatchTray folders. {e}"))?;
-        let license_path = profile.local.join("license.dat");
-        let license = Arc::new(AppLicenseState {
-            state: RwLock::new(
-                crate::license_manager::load_local_license(&license_path).unwrap_or_default(),
-            ),
-            license_path,
-        });
         let engine = ffi::new_audio_engine();
         if engine.is_null() {
             return Err("Could not create the JUCE audio engine.".into());
@@ -413,7 +405,6 @@ impl Host {
         *state.event_pump.lock().map_err(|e| e.to_string())? = Some(handle);
         let host = Self {
             state,
-            license,
             activity,
             profile: Arc::new(profile),
             exit_prefs: None,

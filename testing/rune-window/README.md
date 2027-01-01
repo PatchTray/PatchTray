@@ -83,7 +83,7 @@ without a window.
   also blocks the clipboard, display settings and system settings. Windows can refuse those extra
   limits when the test already runs in another job. The output then says `"ui_limits":false`.
 - **No app start-up:** the child does not run PatchTray's setup, single-instance shell, tray icon,
-  audio engine, plug-ins, license check, presets or updates.
+  audio engine, plug-ins, presets or updates.
 - **Temporary files:** `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP` point to a temporary folder that
   is deleted afterwards. GPU drivers may still use their own shader caches.
 - **No input or capture:** it sends no keys or clicks, takes no screenshots and does not move the

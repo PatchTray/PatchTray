@@ -11,17 +11,15 @@ import type {
   AudioDeviceConfig,
   DeviceAffinity,
   DeviceCapabilities,
-  LicenseInfo,
   MidiControlBindingRecord,
 } from "../types";
 import { DEFAULT_APP_SETTINGS } from "../types";
-import { FREE_TIER_VST3_NODE_LIMIT } from "../constants";
 import { V1_MESSAGE } from "../audio/deviceCatalog";
 import { getGraphSnapshot } from "../stores/graphStore";
 import { serializeGraph } from "../utils/graphUtils";
 import { DevicePicker } from "./DevicePicker";
 
-const TOTAL_STEPS = 5;
+const TOTAL_STEPS = 4;
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -40,8 +38,6 @@ export type SetupWizardDraft = {
   startWithWindows: boolean;
   minimizeToTray: boolean;
   hardwareAcceleration: boolean;
-  licenseTier: "free" | "pro";
-  licenseKey: string;
   /** True if user skipped any step or used skip-all path. */
   skippedAny: boolean;
 };
@@ -58,16 +54,10 @@ export type SetupWizardProps = {
   initialStartWithWindows: boolean;
   initialMinimizeToTray: boolean;
   initialHardwareAcceleration: boolean;
-  licenseInfo: LicenseInfo;
   /** Soft validation toast (e.g. select a driver or skip). */
   onSoftToast?: (message: string) => void;
   /** Live zoom preview while choosing scale (parent applies webview zoom). */
   onUiScalePreview?: (scale: number) => void;
-  /**
-   * Optional license activation. Failures must not block finish.
-   * Returns true on success.
-   */
-  onActivateLicense?: (licenseKey: string) => Promise<boolean>;
   /**
    * Called when user finishes or skip-alls.
    * Parent persists settings + setup.completed (may be async).
@@ -81,7 +71,6 @@ const STEP_TITLES = [
   "audio device",
   "ui scale",
   "window behaviour",
-  "license",
   "finish",
 ] as const;
 
@@ -94,19 +83,14 @@ export function SetupWizard({
   initialStartWithWindows,
   initialMinimizeToTray,
   initialHardwareAcceleration,
-  licenseInfo,
   onSoftToast,
   onUiScalePreview,
-  onActivateLicense,
   onComplete,
 }: SetupWizardProps) {
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
   const [step, setStep] = useState(1);
   const [closing, setClosing] = useState(false);
-  const [activating, setActivating] = useState(false);
-  const [activateError, setActivateError] = useState<string | null>(null);
-  const [proActiveLocal, setProActiveLocal] = useState(licenseInfo.is_pro);
   /**
    * Device confirmed in the picker's first-run step. The picker persists and
    * applies the complete typed session; the display-name draft is presentation
@@ -128,14 +112,8 @@ export function SetupWizard({
     startWithWindows: initialStartWithWindows,
     minimizeToTray: initialMinimizeToTray,
     hardwareAcceleration: initialHardwareAcceleration,
-    licenseTier: licenseInfo.is_pro ? "pro" : "free",
-    licenseKey: "",
     skippedAny: false,
   }));
-
-  useEffect(() => {
-    setProActiveLocal(licenseInfo.is_pro);
-  }, [licenseInfo.is_pro]);
 
   const patchDraft = useCallback((patch: Partial<SetupWizardDraft>) => {
     setDraft((prev) => ({ ...prev, ...patch }));
@@ -267,25 +245,6 @@ export function SetupWizard({
     onUiScalePreview?.(value);
   };
 
-  const handleActivate = async () => {
-    if (!onActivateLicense || !draft.licenseKey.trim()) return;
-    setActivating(true);
-    setActivateError(null);
-    try {
-      const ok = await onActivateLicense(draft.licenseKey.trim());
-      if (ok) {
-        setProActiveLocal(true);
-        patchDraft({ licenseTier: "pro", licenseKey: "" });
-      } else {
-        setActivateError("// activation failed — check key and network");
-      }
-    } catch {
-      setActivateError("// activation failed — check key and network");
-    } finally {
-      setActivating(false);
-    }
-  };
-
   const stepLabel = STEP_TITLES[step - 1] ?? "setup";
   // Finish step uses forked buttons with literal labels; non-finish uses "next".
   const primaryLabel = "next";
@@ -411,29 +370,8 @@ export function SetupWizard({
               />
             )}
             {step === 4 && (
-              <StepLicense
-                tier={draft.licenseTier}
-                licenseKey={draft.licenseKey}
-                proActive={proActiveLocal}
-                activating={activating}
-                activateError={activateError}
-                onTierChange={(tier) => {
-                  setActivateError(null);
-                  patchDraft({ licenseTier: tier });
-                }}
-                onLicenseKeyChange={(key) => {
-                  setActivateError(null);
-                  patchDraft({ licenseKey: key });
-                }}
-                onActivate={() => {
-                  void handleActivate();
-                }}
-              />
-            )}
-            {step === 5 && (
               <StepFinish
                 draft={draft}
-                proActive={proActiveLocal}
                 audioDeviceName={appliedDevice?.display_name ?? null}
               />
             )}
@@ -518,8 +456,6 @@ function stepHelp(step: number): string {
     case 3:
       return "configure startup, tray, and gpu rendering preferences.";
     case 4:
-      return `free tier allows basic routing with ${FREE_TIER_VST3_NODE_LIMIT} vst3 nodes. pro unlocks unlimited nodes and presets.`;
-    case 5:
       return "review your choices, then open the routing canvas.";
     default:
       return "";
@@ -726,151 +662,17 @@ function WizardToggleRow({
   );
 }
 
-/* ─── Step 4: License ──────────────────────────────────────────────── */
-
-function StepLicense({
-  tier,
-  licenseKey,
-  proActive,
-  activating,
-  activateError,
-  onTierChange,
-  onLicenseKeyChange,
-  onActivate,
-}: {
-  tier: "free" | "pro";
-  licenseKey: string;
-  proActive: boolean;
-  activating: boolean;
-  activateError: string | null;
-  onTierChange: (tier: "free" | "pro") => void;
-  onLicenseKeyChange: (key: string) => void;
-  onActivate: () => void;
-}) {
-  const freeSelected = tier === "free" && !proActive;
-  const proSelected = tier === "pro" || proActive;
-
-  return (
-    <div className="flex flex-col gap-3">
-      <button
-        type="button"
-        onClick={() => {
-          onTierChange("free");
-        }}
-        className={`flex w-full items-center justify-between border p-3.5 text-left transition-colors duration-100 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] ${
-          freeSelected
-            ? "border-[#ff6600] bg-[#0a090d]/80"
-            : "border-[#e5e5e5]/15 bg-[#0a090d]/30 hover:border-[#e5e5e5]/30"
-        }`}
-      >
-        <div className="flex flex-col gap-1">
-          <span className="font-mono text-label lowercase tracking-normal text-[#e5e5e5]">
-            free
-          </span>
-          <span className="text-label text-[#b2b2b2] lowercase">
-            stereo routing · {FREE_TIER_VST3_NODE_LIMIT} vst3 node slots
-          </span>
-        </div>
-        <span
-          className={`font-mono text-label lowercase tracking-normal shrink-0 ml-3 ${
-            freeSelected ? "text-[#ff6600]" : "text-[#b2b2b2]/60"
-          }`}
-        >
-          {freeSelected ? "[ selected ]" : "[ standby ]"}
-        </span>
-      </button>
-
-      <div
-        className={`flex flex-col gap-3 border p-3.5 transition-colors duration-100 ${
-          proSelected
-            ? "border-[#ff6600] bg-[#0a090d]/80"
-            : "border-[#e5e5e5]/15 bg-[#0a090d]/30"
-        }`}
-      >
-        <button
-          type="button"
-          onClick={() => {
-            onTierChange("pro");
-          }}
-          className="flex w-full items-center justify-between text-left cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
-        >
-          <div className="flex flex-col gap-1">
-            <span className="font-mono text-label lowercase tracking-normal text-[#e5e5e5]">
-              pro
-            </span>
-            <span className="text-label text-[#b2b2b2] lowercase">
-              unlimited nodes · presets · full routing
-            </span>
-          </div>
-          <span
-            className={`font-mono text-label lowercase tracking-normal shrink-0 ml-3 ${
-              proActive
-                ? "text-[#00ff66]"
-                : proSelected
-                  ? "text-[#ff6600]"
-                  : "text-[#b2b2b2]/60"
-            }`}
-          >
-            {proActive ? "[ pro active ]" : proSelected ? "[ selected ]" : "[ standby ]"}
-          </span>
-        </button>
-
-        {proSelected && !proActive && (
-          <div className="flex flex-col gap-2 border-t border-[#e5e5e5]/10 pt-3">
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={licenseKey}
-                onChange={(e) => {
-                  onLicenseKeyChange(e.target.value);
-                }}
-                placeholder="pt-xxxx-xxxx-xxxx-xxxx"
-                autoComplete="off"
-                spellCheck={false}
-                aria-label="license key"
-                className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-label tracking-normal text-[#e5e5e5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-100 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px]"
-              />
-              <button
-                type="button"
-                disabled={!licenseKey.trim() || activating}
-                onClick={onActivate}
-                className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-100 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-label tracking-normal"
-              >
-                {activating ? "[ … ]" : "[ activate ]"}
-              </button>
-            </div>
-            {activateError && (
-              <p
-                role="status"
-                aria-live="polite"
-                className="font-mono text-label tracking-normal text-[#ef4444] lowercase"
-              >
-                {activateError}
-              </p>
-            )}
-            <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
-              // failed activation does not block the canvas — fix later in settings
-            </p>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/* ─── Step 5: Finish receipt ───────────────────────────────────────── */
+/* ─── Step 4: Finish receipt ───────────────────────────────────────── */
 
 function StepFinish({
   draft,
-  proActive,
   audioDeviceName,
 }: {
   draft: SetupWizardDraft;
-  proActive: boolean;
   /** Display name of the device confirmed in step 1, if any. */
   audioDeviceName: string | null;
 }) {
-  const rows: { label: string; value: string; accent?: "orange" | "green" }[] = useMemo(
+  const rows: { label: string; value: string }[] = useMemo(
     () => [
       {
         label: "audio device",
@@ -896,13 +698,8 @@ function StepFinish({
         label: "animated signal flow",
         value: draft.hardwareAcceleration ? "on" : "off",
       },
-      {
-        label: "license",
-        value: proActive ? "[ pro ]" : "[ free ]",
-        accent: proActive ? "orange" : undefined,
-      },
     ],
-    [draft, proActive, audioDeviceName],
+    [draft, audioDeviceName],
   );
 
   return (
@@ -914,17 +711,7 @@ function StepFinish({
         {rows.map((row) => (
           <div key={row.label} className="flex justify-between gap-4">
             <span className="lowercase shrink-0">{row.label}:</span>
-            <span
-              className={`text-right lowercase ${
-                row.accent === "orange"
-                  ? "text-[#ff6600]"
-                  : row.accent === "green"
-                    ? "text-[#00ff66]"
-                    : "text-[#e5e5e5]"
-              }`}
-            >
-              {row.value}
-            </span>
+            <span className="text-right lowercase text-[#e5e5e5]">{row.value}</span>
           </div>
         ))}
       </div>
@@ -945,8 +732,6 @@ export function defaultSetupDraft(): SetupWizardDraft {
     startWithWindows: DEFAULT_APP_SETTINGS.preferences.start_with_windows,
     minimizeToTray: DEFAULT_APP_SETTINGS.preferences.minimize_to_system_tray,
     hardwareAcceleration: DEFAULT_APP_SETTINGS.preferences.hardware_acceleration,
-    licenseTier: "free",
-    licenseKey: "",
     skippedAny: false,
   };
 }

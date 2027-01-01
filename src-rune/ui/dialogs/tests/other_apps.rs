@@ -531,9 +531,9 @@ fn the_address_opens_in_the_browser_or_says_where_to_go() {
         assert!(!rt.state.error, "{view:?}");
 
         // A device that is gone has a message as well, and this one is newer.
-        rt.update(|s, tx| {
+        rt.update(|s, _| {
             s.picker.error = Some("Device not found.".into());
-            s.browser_failed(SITE, tx);
+            s.browser_failed(SITE);
         });
         rest(&mut rt);
         let error = find(&rt, "dialog-error-text").unwrap();

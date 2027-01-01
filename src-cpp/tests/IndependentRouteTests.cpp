@@ -62,7 +62,6 @@
 
 #include "FakeAudioDevice.h"
 #include "JsonUtils.h"
-#include "SafetyLimits.h"
 #include "WindowsEndpointIdentity.h"
 #include "../src/engine/AudioEngineImpl.h"
 #include "../src/engine/AudioEngineSplitDuplex.h"
@@ -1170,9 +1169,7 @@ struct ApplyHarness {
 
     std::uint64_t submit(const RouteRequest& request) {
         const auto id = next_request++;
-        impl.apply_audio_session(
-            id, apply_payload(request),
-            static_cast<std::uint32_t>(patchtray::safety_limits::kGraphNodes));
+        impl.apply_audio_session(id, apply_payload(request));
         return id;
     }
 

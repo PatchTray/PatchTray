@@ -1,5 +1,6 @@
 import { expect, test, emitMockEvent } from "../fixtures/browser.fixture";
 import type { Page } from "@playwright/test";
+import { getMockInvokeLog } from "../mocks/tauri-ipc";
 
 const descriptor = {
   catalog_id: "multi-io-device",
@@ -61,6 +62,46 @@ async function configureDevice(page: Page, channelCount = 6) {
 async function openPaneMenu(page: Page, x: number, y: number) {
   await page.locator(".react-flow__pane").click({ button: "right", position: { x, y } });
 }
+
+/** Channels of every node of one kind in the last session sent to the engine. */
+async function sentChannels(page: Page, kind: "input" | "output") {
+  const sessions = (await getMockInvokeLog(page)).filter(({ cmd }) => cmd === "apply_audio_session");
+  const nodes: any[] = sessions.at(-1)?.args.request.graph.nodes ?? [];
+  return nodes.filter((node) => node.type === kind).map((node) => node.device_binding.channels);
+}
+
+test("inputs and outputs can be added for as long as the device has channels", async ({ page }) => {
+  await configureDevice(page, 6);
+  const inputNodes = page.locator(".react-flow__node").filter({ hasText: /device input/i });
+  const outputNodes = page.locator(".react-flow__node").filter({ hasText: /device output/i });
+  await expect(inputNodes).toHaveCount(1);
+  await expect(outputNodes).toHaveCount(1);
+
+  // Every spot is empty canvas until the node added on it covers it.
+  await openPaneMenu(page, 90, 60);
+  await page.getByRole("button", { name: "add device input" }).click();
+  await expect(inputNodes).toHaveCount(2);
+  await openPaneMenu(page, 400, 60);
+  await page.getByRole("button", { name: "add device input" }).click();
+  await expect(inputNodes).toHaveCount(3);
+  await openPaneMenu(page, 700, 60);
+  await page.getByRole("button", { name: "add device output" }).click();
+  await expect(outputNodes).toHaveCount(2);
+  await openPaneMenu(page, 400, 330);
+  await page.getByRole("button", { name: "add device output" }).click();
+  await expect(outputNodes).toHaveCount(3);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // Inputs may read the same channels; every output gets a pair of its own.
+  await expect.poll(() => sentChannels(page, "output")).toEqual([[0, 1], [2, 3], [4, 5]]);
+  expect(await sentChannels(page, "input")).toHaveLength(3);
+
+  // Six channels are three stereo pairs, so a fourth output has none left.
+  await openPaneMenu(page, 400, 560);
+  await page.getByRole("button", { name: "add device output" }).click();
+  await expect(page.getByText("all available output channels are already owned")).toBeVisible();
+  await expect(outputNodes).toHaveCount(3);
+});
 
 test("multiple I/O nodes enforce binding ownership and apply one mask edit once", async ({ page }) => {
   await configureDevice(page);

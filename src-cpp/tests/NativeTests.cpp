@@ -88,12 +88,6 @@ namespace limits = patchtray::safety_limits;
 constexpr std::uint32_t kPing = 1;
 constexpr std::uint32_t kApplyAudioSession = 19;
 
-// The entitlement limit a Pro installation authorizes: the native safety cap.
-// Tests that are not about entitlement pass this so the tier check never
-// shadows the validation failure they are actually asserting.
-constexpr std::uint32_t kUnlimitedPlugins =
-    static_cast<std::uint32_t>(limits::kGraphNodes);
-
 static_assert(limits::kGraphJsonBytes == 16u * limits::kMiB);
 static_assert(limits::kGraphNodes == 128);
 static_assert(limits::kGraphConnections == 512);
@@ -813,7 +807,7 @@ void test_01_transactional_graph_failure() {
     const auto original_count = handle.use_count();
     // A live edit: the candidate must reach publication holding this instance.
     impl.preserve_existing_plugin_instances_for_apply = true;
-    impl.set_graph(plugin_graph("missing://reusable", false), kUnlimitedPlugins);
+    impl.set_graph(plugin_graph("missing://reusable", false));
 
     PT_REQUIRE(impl.active_graph.get() == original_graph);
     PT_REQUIRE(impl.active_graph->generation == original_generation);
@@ -852,7 +846,7 @@ void test_02_state_uses_fresh_unpublished_instance() {
             impl.plugin_cache.at("p").plugin == old &&
             &replacement != old_raw;
     };
-    impl.set_graph(plugin_graph(plugin_path.toStdString(), true), kUnlimitedPlugins);
+    impl.set_graph(plugin_graph(plugin_path.toStdString(), true));
     PT_REQUIRE(impl.active_graph.get() != original_graph);
     PT_REQUIRE(impl.plugin_cache.at("p").plugin != old);
     PT_REQUIRE(old_raw->set_state_calls.load() == 0);
@@ -1071,12 +1065,12 @@ void test_05_retirement_generations_and_cap() {
             PT_REQUIRE_DETAIL(false, "graph A callback did not reach processBlock");
         }
 
-        impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
+        impl.set_graph(valid_io_graph());
         auto* const graph_b_raw = impl.active_graph.get();
         const bool b_published = graph_b_raw != nullptr &&
                                  graph_b_raw != graph_a_raw &&
                                  graph_b_raw->generation == 2;
-        impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
+        impl.set_graph(valid_io_graph());
         auto* const graph_c_raw = impl.active_graph.get();
         const bool c_published = graph_c_raw != nullptr &&
                                  graph_c_raw != graph_b_raw &&
@@ -1142,7 +1136,7 @@ void test_05_retirement_generations_and_cap() {
     impl.audio_callback.completed_graph_generation_.store(0,
                                                            std::memory_order_release);
     impl.audio_callback_registered.store(true, std::memory_order_release);
-    impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
+    impl.set_graph(valid_io_graph());
     impl.audio_callback_registered.store(false, std::memory_order_release);
     PT_REQUIRE(impl.active_graph.get() == active_before);
     PT_REQUIRE(impl.retired_graphs.size() == limits::kRetiredGraphs);
@@ -1416,12 +1410,11 @@ void test_10_json_roundtrip_and_nul_policy() {
     AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     std::string raw_nul = valid_io_graph();
     raw_nul.insert(raw_nul.begin() + 2, '\0');
-    engine.impl_->set_graph(raw_nul, kUnlimitedPlugins);
+    engine.impl_->set_graph(raw_nul);
     auto events = drain_events(engine);
     PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, "embedded NUL byte"));
     engine.impl_->set_graph(
-        R"({"nodes":[{"id":"bad\u0000id","type":"input","num_inputs":0,"num_outputs":1}],"connections":[]})",
-        kUnlimitedPlugins);
+        R"({"nodes":[{"id":"bad\u0000id","type":"input","num_inputs":0,"num_outputs":1}],"connections":[]})");
     events = drain_events(engine);
     PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR,
                               "embedded U+0000 value"));
@@ -1460,7 +1453,7 @@ std::string oversized_state_graph() {
 void test_11_graph_validation_precedes_plugin_creation() {
     AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     PT_REQUIRE(engine.start());
-    engine.impl_->set_graph(valid_io_graph(), kUnlimitedPlugins);
+    engine.impl_->set_graph(valid_io_graph());
     (void) require_event(engine, patchtray::EVENT_ACK, "graph snapshot applied");
 
     struct InvalidGraph {
@@ -1585,7 +1578,7 @@ void test_11_graph_validation_precedes_plugin_creation() {
     std::uint64_t id = 10;
     for (const auto& item : invalid) {
         ++id;
-        engine.impl_->set_graph(item.json, kUnlimitedPlugins);
+        engine.impl_->set_graph(item.json);
         const auto event = require_event(engine, patchtray::EVENT_ERROR,
                                          item.expected);
         PT_REQUIRE_DETAIL(event.message.find("plugin node failed") == std::string::npos,
@@ -1598,7 +1591,7 @@ void test_11_graph_validation_precedes_plugin_creation() {
     }
     PT_REQUIRE(!engine.send_command(Command{
         kApplyAudioSession, id,
-        std::string(limits::kGraphJsonBytes + 1, ' '), kUnlimitedPlugins}));
+        std::string(limits::kGraphJsonBytes + 1, ' ')}));
     engine.stop();
 }
 
@@ -1792,61 +1785,75 @@ struct NamedTest {
     void (*function)();
 };
 
-// A graph of `count` plug-in nodes pointing at a path that must never be
-// openable.  The entitlement check runs before any instantiation, so an
-// over-limit graph must be rejected without this path ever being touched.
+// `count` plug-ins next to each other, without cables.
 std::string plugin_count_graph(std::size_t count) {
     std::string json = R"({"nodes":[)";
     for (std::size_t i = 0; i < count; ++i) {
         if (i != 0) json += ',';
         json += R"({"id":"p)" + std::to_string(i) +
-                R"(","type":"plugin","path":"Z:\\PATCHTRAY_MUST_NOT_OPEN\\limit.vst3","num_inputs":1,"num_outputs":1})";
+                R"(","type":"plugin","path":"fake://p","num_inputs":2,"num_outputs":2})";
     }
     json += R"(],"connections":[]})";
     return json;
 }
 
-// The entitlement limit decided by the licensing layer is revalidated natively,
-// independently of the absolute safety cap.
-void test_14_authorized_plugin_node_limit() {
-    AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
-    auto& impl = *engine.impl_;
-    const std::string limit_error = "authorized plugin node limit exceeded";
+// Nothing but the engine's own limits bounds a graph. The synchronous compiler
+// and the continuation the application uses check them before they create a
+// plug-in, and a graph past them leaves the live one alone.
+void test_14_only_the_native_limits_bound_a_graph() {
+    for (const bool async : {true, false}) {
+        AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
+        auto& impl = *engine.impl_;
+        auto format = std::make_unique<TestPluginFormat>();
+        auto* format_raw = format.get();
+        impl.plugin_format_manager.addFormat(std::move(format));
 
-    // An IO-only graph is unaffected by the entitlement limit, even at zero.
-    impl.set_graph(valid_io_graph(), 0);
-    auto events = drain_events(engine);
-    PT_REQUIRE(contains_event(events, patchtray::EVENT_ACK, "graph snapshot applied"));
-    PT_REQUIRE(!contains_event(events, patchtray::EVENT_ERROR, limit_error));
+        const auto apply = [&](const std::string& json) {
+            if (!async) {
+                impl.set_graph(json);
+                return impl.last_graph_apply_succeeded;
+            }
+            std::optional<patchtray::GraphApplyOutcome> outcome;
+            impl.set_graph_async(
+                json, impl.session_generation.load(std::memory_order_acquire),
+                false, nullptr, [&](patchtray::GraphApplyOutcome result) {
+                    outcome.emplace(std::move(result));
+                });
+            PT_REQUIRE(pump_messages_until(
+                [&] { return outcome.has_value(); }, 5000ms));
+            return outcome->succeeded;
+        };
 
-    // Free tier authorizes four plug-in nodes: four clears the entitlement gate
-    // (it fails afterwards, at instantiation, which is not what this asserts).
-    impl.set_graph(plugin_count_graph(4), 4);
-    events = drain_events(engine);
-    PT_REQUIRE(!contains_event(events, patchtray::EVENT_ERROR, limit_error));
+        // A handful of plug-ins, and as many as there can be nodes.
+        for (const std::size_t count : {std::size_t{5}, limits::kGraphNodes}) {
+            format_raw->created.clear();
+            PT_REQUIRE_DETAIL(apply(plugin_count_graph(count)),
+                              impl.last_graph_error_message);
+            PT_REQUIRE(format_raw->created.size() == count);
+            PT_REQUIRE(impl.active_graph->nodes.size() == count);
+        }
 
-    // Five does not, and is rejected before any plug-in is created.
-    impl.set_graph(plugin_count_graph(5), 4);
-    events = drain_events(engine);
-    PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, limit_error));
-    PT_REQUIRE(!contains_event(events, patchtray::EVENT_ERROR, "plugin node failed"));
-
-    // Zero is fail-closed: a graph that arrived without authorization hosts
-    // nothing at all.
-    impl.set_graph(plugin_count_graph(1), 0);
-    events = drain_events(engine);
-    PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, limit_error));
-
-    // The gate is entitlement, not the safety cap: Pro's limit admits five.
-    impl.set_graph(plugin_count_graph(5), kUnlimitedPlugins);
-    events = drain_events(engine);
-    PT_REQUIRE(!contains_event(events, patchtray::EVENT_ERROR, limit_error));
-
-    // An entitlement claim above the native cap cannot raise it.
-    impl.set_graph(plugin_count_graph(limits::kGraphNodes + 1),
-                   std::numeric_limits<std::uint32_t>::max());
-    events = drain_events(engine);
-    PT_REQUIRE(contains_event(events, patchtray::EVENT_ERROR, "graph node limit exceeded"));
+        struct Excess {
+            std::string json;
+            const char* expected;
+        };
+        auto* const live = impl.active_graph.get();
+        format_raw->created.clear();
+        for (const auto& excess :
+             {Excess{plugin_count_graph(limits::kGraphNodes + 1),
+                     "graph node limit exceeded"},
+              Excess{many_connections_graph(limits::kGraphConnections + 1),
+                     "graph connection limit exceeded"}}) {
+            (void) drain_events(engine);
+            PT_REQUIRE_DETAIL(!apply(excess.json), excess.expected);
+            PT_REQUIRE_DETAIL(contains_event(drain_events(engine),
+                                             patchtray::EVENT_ERROR,
+                                             excess.expected),
+                              excess.expected);
+            PT_REQUIRE_DETAIL(format_raw->created.empty(), excess.expected);
+            PT_REQUIRE_DETAIL(impl.active_graph.get() == live, excess.expected);
+        }
+    }
 }
 
 void test_15_noncontiguous_absolute_slots_and_session_gate() {
@@ -2577,7 +2584,7 @@ void test_18_compiled_device_bindings_reach_plugin_and_output() {
           {"source":"input","source_channel":1,"target":"gain","target_channel":1},
           {"source":"gain","source_channel":0,"target":"output","target_channel":0},
           {"source":"gain","source_channel":1,"target":"output","target_channel":1}]})";
-    impl.set_graph(graph_json, kUnlimitedPlugins);
+    impl.set_graph(graph_json);
 
     PT_REQUIRE(impl.active_graph != nullptr);
     PT_REQUIRE(impl.active_graph->nodes.size() == 3);
@@ -2613,10 +2620,10 @@ void test_18_compiled_device_bindings_reach_plugin_and_output() {
           {"source":"gain","source_channel":1,"target":"output","target_channel":1}]})";
     // Toggling bypass edits the running document, so its instance is kept.
     impl.preserve_existing_plugin_instances_for_apply = true;
-    impl.set_graph(bypassed_graph_json, kUnlimitedPlugins);
+    impl.set_graph(bypassed_graph_json);
     PT_REQUIRE(format_raw->created.size() == 1);
     PT_REQUIRE(routed_plugin->reset_calls.load() == 0);
-    impl.set_graph(graph_json, kUnlimitedPlugins);
+    impl.set_graph(graph_json);
     PT_REQUIRE(format_raw->created.size() == 1);
     PT_REQUIRE(format_raw->created.front() == routed_plugin);
     PT_REQUIRE(routed_plugin->reset_calls.load() == 1);
@@ -4057,7 +4064,7 @@ void test_30_midi_graph_rejects_capabilities_and_invalid_filters() {
         ],
         "connections":[{"kind":"midi","source":"m","target":"p"}]
     })";
-    impl.set_graph(incompatible, kUnlimitedPlugins);
+    impl.set_graph(incompatible);
     auto events = drain_events(engine);
     PT_REQUIRE(!impl.last_graph_apply_succeeded);
     PT_REQUIRE(impl.last_graph_error_code == "MIDI-03");
@@ -4071,7 +4078,7 @@ void test_30_midi_graph_rejects_capabilities_and_invalid_filters() {
         ],
         "connections":[{"kind":"midi","source":"m","target":"p","filter":{"channels":[17]}}]
     })";
-    impl.set_graph(invalid_filter, kUnlimitedPlugins);
+    impl.set_graph(invalid_filter);
     events = drain_events(engine);
     PT_REQUIRE(!impl.last_graph_apply_succeeded);
     PT_REQUIRE(impl.last_graph_error_code == "MIDI-04");
@@ -6204,14 +6211,14 @@ void test_38_probe_contract_and_stale_graph_publication_guard() {
     // the immutable live graph, ownership cache, or graph generation.
     AudioEngine engine{patchtray::AudioEngine::MessageThread::current_for_tests};
     auto& impl = *engine.impl_;
-    impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
+    impl.set_graph(valid_io_graph());
     (void) drain_events(engine);
     auto* const original_graph = impl.active_graph.get();
     const auto original_generation = impl.active_graph->generation;
     const auto next_generation = impl.next_graph_generation;
     impl.session_generation.store(12, std::memory_order_release);
 
-    impl.set_graph(valid_io_graph(), kUnlimitedPlugins, 11);
+    impl.set_graph(valid_io_graph(), 11);
 
     PT_REQUIRE(!impl.last_graph_apply_succeeded);
     PT_REQUIRE(impl.last_graph_apply_superseded);
@@ -6251,8 +6258,8 @@ void test_40_graph_build_continuation_yields_and_cancels_after_vendor_call() {
     transaction->session_generation = 41;
     std::optional<patchtray::GraphApplyOutcome> outcome;
     impl.set_graph_async(
-        graph("p", "fake://continuation"), kUnlimitedPlugins, 41, false,
-        transaction, [&](patchtray::GraphApplyOutcome result) {
+        graph("p", "fake://continuation"), 41, false, transaction,
+        [&](patchtray::GraphApplyOutcome result) {
             outcome.emplace(std::move(result));
         });
     PT_REQUIRE(pump_messages_until([&] { return outcome.has_value(); }));
@@ -6299,8 +6306,8 @@ void test_40_graph_build_continuation_yields_and_cancels_after_vendor_call() {
     };
     std::optional<patchtray::GraphApplyOutcome> cancelled_outcome;
     impl.set_graph_async(
-        graph("q", "fake://cancel-after-state"), kUnlimitedPlugins, 41,
-        false, cancelled, [&](patchtray::GraphApplyOutcome result) {
+        graph("q", "fake://cancel-after-state"), 41, false, cancelled,
+        [&](patchtray::GraphApplyOutcome result) {
             cancelled_outcome.emplace(std::move(result));
         });
     PT_REQUIRE(pump_messages_until(
@@ -6338,7 +6345,7 @@ void test_41_graph_build_supersedes_at_every_yield_stage() {
         auto& impl = *engine.impl_;
         impl.plugin_format_manager.addFormat(
             std::make_unique<TestPluginFormat>());
-        impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
+        impl.set_graph(valid_io_graph());
         (void) drain_events(engine);
         auto* const original_graph = impl.active_graph.get();
         const auto original_graph_generation = impl.active_graph->generation;
@@ -6367,7 +6374,7 @@ void test_41_graph_build_supersedes_at_every_yield_stage() {
         transaction->session_generation = 41;
         std::optional<patchtray::GraphApplyOutcome> outcome;
         impl.set_graph_async(
-            candidate, kUnlimitedPlugins, 41, false, transaction,
+            candidate, 41, false, transaction,
             [&](patchtray::GraphApplyOutcome result) {
                 outcome.emplace(std::move(result));
             });
@@ -6391,7 +6398,7 @@ void test_live_plugin_description_avoids_reprobing_loaded_modules() {
     auto format = std::make_unique<TestPluginFormat>();
     auto* observed = format.get();
     impl.plugin_format_manager.addFormat(std::move(format));
-    impl.set_graph(plugin_graph("fake://live-description", true), kUnlimitedPlugins);
+    impl.set_graph(plugin_graph("fake://live-description", true));
     PT_REQUIRE(impl.last_graph_apply_succeeded);
     const auto original = impl.plugin_cache.at("p").plugin;
     PT_REQUIRE(observed->description_scans == 1);
@@ -6399,8 +6406,8 @@ void test_live_plugin_description_avoids_reprobing_loaded_modules() {
 
     impl.session_generation.store(41);
     std::optional<patchtray::GraphApplyOutcome> outcome;
-    impl.set_graph_async(plugin_graph("fake://live-description", true), kUnlimitedPlugins,
-        41, false, nullptr, [&](auto result) { outcome.emplace(std::move(result)); });
+    impl.set_graph_async(plugin_graph("fake://live-description", true), 41, false, nullptr,
+        [&](auto result) { outcome.emplace(std::move(result)); });
     PT_REQUIRE(pump_messages_until([&] { return outcome.has_value(); }));
     PT_REQUIRE(outcome->succeeded);
     PT_REQUIRE(impl.plugin_cache.at("p").plugin != original);
@@ -6408,17 +6415,17 @@ void test_live_plugin_description_avoids_reprobing_loaded_modules() {
     PT_REQUIRE(impl.plugin_cache.at("p").plugin->description->uniqueId ==
                original->description->uniqueId);
 
-    impl.set_graph(valid_io_graph(), kUnlimitedPlugins);
+    impl.set_graph(valid_io_graph());
     PT_REQUIRE(impl.last_graph_apply_succeeded);
     PT_REQUIRE(!impl.live_plugin_description("fake://live-description"));
-    impl.set_graph(plugin_graph("fake://live-description", true), kUnlimitedPlugins);
+    impl.set_graph(plugin_graph("fake://live-description", true));
     PT_REQUIRE(impl.last_graph_apply_succeeded);
     PT_REQUIRE(observed->description_scans == 2);
     outcome.reset();
     impl.set_graph_async(R"({"nodes":[
         {"id":"p","type":"plugin","path":"fake://new-batch","num_inputs":2,"num_outputs":2},
         {"id":"q","type":"plugin","path":"fake://new-batch","num_inputs":2,"num_outputs":2}
-        ],"connections":[]})", kUnlimitedPlugins, 41, false, nullptr,
+        ],"connections":[]})", 41, false, nullptr,
         [&](auto result) { outcome.emplace(std::move(result)); });
     PT_REQUIRE(pump_messages_until([&] { return outcome.has_value(); }));
     PT_REQUIRE(outcome->succeeded);
@@ -6528,7 +6535,7 @@ void test_dedicated_juce_thread_keeps_host_dispatching_during_vendor_stalls() {
                 }
             };
             impl.set_graph_async(plugin_graph(editor_open ? "fake://open" : "fake://closed", true),
-                kUnlimitedPlugins, 41, false, nullptr, [&](auto outcome) {
+                41, false, nullptr, [&](auto outcome) {
                     if (outcome.succeeded) applied.set_value();
                     else applied.set_exception(std::make_exception_ptr(std::runtime_error("graph failed")));
                 });
@@ -6590,8 +6597,8 @@ void test_plugin_work_queue_services_native_timers_and_releases_on_shutdown() {
         std::this_thread::sleep_for(8ms);
     };
     std::optional<patchtray::GraphApplyOutcome> outcome;
-    impl.set_graph_async(plugin_graph("fake://timer-yield", true), kUnlimitedPlugins,
-        41, false, nullptr, [&](auto result) { outcome.emplace(std::move(result)); });
+    impl.set_graph_async(plugin_graph("fake://timer-yield", true), 41, false, nullptr,
+        [&](auto result) { outcome.emplace(std::move(result)); });
     PT_REQUIRE(pump_messages_until([&] { return outcome.has_value(); }));
     PT_REQUIRE(outcome->succeeded);
     PT_REQUIRE(heartbeat_at_creation >= 0);
@@ -6629,7 +6636,7 @@ void test_42_replacement_jobs_share_the_stable_midi_rollback_baseline() {
             "\"connections\":[]}";
     };
 
-    impl.set_graph(midi_graph("old", "midi-old"), kUnlimitedPlugins);
+    impl.set_graph(midi_graph("old", "midi-old"));
     PT_REQUIRE(impl.last_graph_apply_succeeded);
     auto* const original_graph = impl.active_graph.get();
     auto required = impl.midi_registry.required_sources();
@@ -6655,8 +6662,8 @@ void test_42_replacement_jobs_share_the_stable_midi_rollback_baseline() {
                 // union. The replacement must inherit the stable old-only
                 // rollback baseline before cancelling the first job.
                 impl.set_graph_async(
-                    midi_graph("b", "midi-b"), kUnlimitedPlugins, 41, false,
-                    second, [&](patchtray::GraphApplyOutcome result) {
+                    midi_graph("b", "midi-b"), 41, false, second,
+                    [&](patchtray::GraphApplyOutcome result) {
                         second_outcome.emplace(std::move(result));
                     });
             } else if (request_id == second->request_id) {
@@ -6664,7 +6671,7 @@ void test_42_replacement_jobs_share_the_stable_midi_rollback_baseline() {
             }
         };
     impl.set_graph_async(
-        midi_graph("a", "midi-a"), kUnlimitedPlugins, 41, false, first,
+        midi_graph("a", "midi-a"), 41, false, first,
         [&](patchtray::GraphApplyOutcome result) {
             first_outcome.emplace(std::move(result));
         });
@@ -6736,7 +6743,7 @@ void test_43_old_midi_plugin_resets_yield_one_per_ui_turn() {
         };
     std::optional<patchtray::GraphApplyOutcome> cancelled_outcome;
     impl.set_graph_async(
-        valid_io_graph(), kUnlimitedPlugins, 77, false, cancelled,
+        valid_io_graph(), 77, false, cancelled,
         [&](patchtray::GraphApplyOutcome result) {
             cancelled_outcome.emplace(std::move(result));
         });
@@ -6781,7 +6788,7 @@ void test_43_old_midi_plugin_resets_yield_one_per_ui_turn() {
 
     std::optional<patchtray::GraphApplyOutcome> outcome;
     impl.set_graph_async(
-        valid_io_graph(), kUnlimitedPlugins, 77, false, transaction,
+        valid_io_graph(), 77, false, transaction,
         [&](patchtray::GraphApplyOutcome result) {
             outcome.emplace(std::move(result));
         });
@@ -6869,7 +6876,7 @@ void test_44_superseded_postpublication_cleanup_skips_reused_handles() {
             transaction->cancel_requested.store(true,
                                                  std::memory_order_release);
             impl.session_generation.store(92, std::memory_order_release);
-            impl.set_graph(graph_with_reused_handle(), kUnlimitedPlugins, 92);
+            impl.set_graph(graph_with_reused_handle(), 92);
             PT_REQUIRE(impl.last_graph_apply_succeeded);
             PT_REQUIRE(impl.active_graph);
             const auto node =
@@ -6884,8 +6891,8 @@ void test_44_superseded_postpublication_cleanup_skips_reused_handles() {
 
     std::optional<patchtray::GraphApplyOutcome> outcome;
     impl.set_graph_async(
-        graph_with_reused_handle(), kUnlimitedPlugins, 91, true,
-        transaction, [&](patchtray::GraphApplyOutcome result) {
+        graph_with_reused_handle(), 91, true, transaction,
+        [&](patchtray::GraphApplyOutcome result) {
             outcome.emplace(std::move(result));
         });
     PT_REQUIRE(pump_messages_until([&] { return outcome.has_value(); }));
@@ -6907,8 +6914,7 @@ patchtray::GraphApplyOutcome apply_graph_async(AudioEngine::Impl& impl,
                                                bool preserve_plugin_instances) {
     std::optional<patchtray::GraphApplyOutcome> outcome;
     impl.set_graph_async(
-        json, kUnlimitedPlugins,
-        impl.session_generation.load(std::memory_order_acquire),
+        json, impl.session_generation.load(std::memory_order_acquire),
         preserve_plugin_instances, nullptr,
         [&](patchtray::GraphApplyOutcome result) {
             outcome.emplace(std::move(result));
@@ -6951,7 +6957,7 @@ void test_document_replacement_starts_fresh_and_live_edits_keep_instances() {
                 PT_REQUIRE_DETAIL(outcome.succeeded, outcome.error_message);
             } else {
                 impl.preserve_existing_plugin_instances_for_apply = preserve;
-                impl.set_graph(json, kUnlimitedPlugins);
+                impl.set_graph(json);
                 PT_REQUIRE_DETAIL(impl.last_graph_apply_succeeded,
                                   impl.last_graph_error_message);
             }
@@ -7126,7 +7132,7 @@ void test_capture_delivers_queued_parameters_without_racing_the_callback() {
         {"id":"bypassed","type":"plugin","path":"fake://bypassed","num_inputs":2,"num_outputs":2,"bypassed":true},
         {"id":"muted","type":"plugin","path":"fake://muted","num_inputs":2,"num_outputs":2,"muted":true},
         {"id":"failed","type":"plugin","path":"fake://failed","num_inputs":2,"num_outputs":2}
-        ],"connections":[]})", kUnlimitedPlugins);
+        ],"connections":[]})");
     PT_REQUIRE_DETAIL(impl.last_graph_apply_succeeded,
                       impl.last_graph_error_message);
     const auto hosted = [&](const char* id) -> TestPlugin& {
@@ -7233,7 +7239,7 @@ void test_reload_delivers_queued_parameters_but_never_reenters_a_faulted_plugin(
     impl.set_graph(R"({"nodes":[
         {"id":"live","type":"plugin","path":"fake://live","num_inputs":2,"num_outputs":2},
         {"id":"bypassed","type":"plugin","path":"fake://bypassed","num_inputs":2,"num_outputs":2,"bypassed":true}
-        ],"connections":[]})", kUnlimitedPlugins);
+        ],"connections":[]})");
     PT_REQUIRE_DETAIL(impl.last_graph_apply_succeeded,
                       impl.last_graph_error_message);
     const auto index = [&](const char* id) {
@@ -8056,9 +8062,11 @@ struct FormatHarness {
     FormatHarness(const FormatHarness&) = delete;
     FormatHarness& operator=(const FormatHarness&) = delete;
 
-    // The document. "p" is what the tests are about, "s" stands next to it.
+    // The document. "p" is what the tests are about, "s" stands next to it, and
+    // `others` more fill the graph up.
     bool with_plugin{true};
     bool with_second{};
+    std::size_t others{};
     bool bypassed{};
     int channels{2};
     std::string path{"fake://p"};
@@ -8080,6 +8088,9 @@ struct FormatHarness {
         };
         if (with_plugin) host("p", path, channels, bypassed);
         if (with_second) host("s", "fake://s", 2, false);
+        for (std::size_t i = 0; i < others; ++i) {
+            host("o" + std::to_string(i), "fake://o", 2, false);
+        }
         if (!buildable) host("q", "missing://q", 2, false);
         return R"({"nodes":[)" + nodes +
                R"({"id":"out","type":"output","num_inputs":2,"num_outputs":0}],)" +
@@ -8097,12 +8108,11 @@ struct FormatHarness {
                 R"(,"buffer_size_samples":)" + std::to_string(next.block) +
                 R"(},"preserve_plugin_instances":)" +
                 (preserve ? "true" : "false") + R"(,"graph":)" +
-                graph(buildable) + "}",
-            kUnlimitedPlugins);
+                graph(buildable) + "}");
         patchtray::ApplyResult result;
         PT_REQUIRE(pump_messages_until([&] {
             return engine.poll_apply_result(result) && result.request_id == id;
-        }));
+        }, 5000ms));
         return result;
     }
     void apply(StreamFormat next, bool preserve = true) {
@@ -8189,8 +8199,7 @@ void test_a_late_mute_stops_the_edit_that_removes_its_plugin() {
                 (joined ? R"({"source":"in","source_channel":0,
                               "target":"out","target_channel":0})"
                         : "") +
-                "]}}",
-            kUnlimitedPlugins);
+                "]}}");
         patchtray::ApplyResult result;
         PT_REQUIRE(pump_messages_until([&] {
             return host.engine.poll_apply_result(result) &&
@@ -8560,6 +8569,54 @@ void test_a_failed_start_leaves_a_plugin_that_the_next_one_prepares() {
     }
 }
 
+// --- Graph size in a session ----------------------------------------------
+
+// A live edit and another document, on the open device and on one that has to be
+// opened first: the engine's own limits are the only bound on their graph. One
+// that is too large is refused before a plug-in is created for it, and the
+// session that was playing goes on.
+void test_a_session_takes_every_graph_within_the_native_limits() {
+    for (const bool preserve : {true, false}) {
+        for (const bool reopens : {false, true}) {
+            FormatHarness host;
+            auto& impl = host.impl;
+            // "p" and both device nodes stand next to the others.
+            for (const std::size_t others :
+                 {std::size_t{4}, limits::kGraphNodes - 3}) {
+                host.others = others;
+                host.apply(FormatHarness::kFirst, preserve);
+                PT_REQUIRE(impl.active_graph->nodes.size() == others + 3);
+                PT_REQUIRE(host.renders());
+            }
+
+            const auto* const live = impl.active_graph.get();
+            const auto original = host.handle();
+            const auto created = host.format->created.size();
+            const int opens = host.opens;
+            (void) drain_events(host.engine);
+            ++host.others;
+            const auto refused = host.start(
+                reopens ? StreamFormat{96'000.0, 1024} : FormatHarness::kFirst,
+                preserve);
+            PT_REQUIRE(refused.status == patchtray::ApplyResultStatus::failed);
+            PT_REQUIRE(contains_event(drain_events(host.engine),
+                                      patchtray::EVENT_ERROR,
+                                      "graph node limit exceeded"));
+            PT_REQUIRE(host.format->created.size() == created);
+
+            // Once for the refused graph and once to go back.
+            PT_REQUIRE(host.opens == opens + (reopens ? 2 : 0));
+            PT_REQUIRE(refused.rollback_succeeded == reopens);
+            PT_REQUIRE(refused.active_session_available);
+            PT_REQUIRE(impl.active_graph.get() == live);
+            PT_REQUIRE(host.handle() == original);
+            PT_REQUIRE(impl.audio_callback.session_ready());
+            PT_REQUIRE(host.prepared_for(FormatHarness::kFirst) &&
+                       host.renders());
+        }
+    }
+}
+
 // --- Plug-in faults (EVENT_PLUGIN_FAULTS) ---------------------------------
 
 // The app matches on this number.
@@ -8912,7 +8969,7 @@ struct RecoveryHarness {
 
         (void) drain_events(engine);
         const auto id = next_request++;
-        impl.apply_audio_session(id, payload, kUnlimitedPlugins);
+        impl.apply_audio_session(id, payload);
         patchtray::ApplyResult result;
         PT_REQUIRE(pump_messages_until([&] {
             return engine.poll_apply_result(result) && result.request_id == id;
@@ -9431,7 +9488,7 @@ void test_a_new_format_leaves_plugins_alone_that_the_graph_does_not_reuse() {
 }  // namespace
 
 int patchtray_run_native_tests() {
-    const std::array<NamedTest, 84> tests{{
+    const std::array<NamedTest, 85> tests{{
         {"parameter metadata includes late inspector requests",
          test_late_controls_rebuild_the_parameter_metadata},
         {"01 graph-build failure preserves old graph and reusable owners",
@@ -9460,8 +9517,8 @@ int patchtray_run_native_tests() {
          test_12_compiled_routing_matches_reference},
         {"13 parameter maintenance is budgeted and emits no empty/unchanged event",
          test_13_parameter_budget_and_no_empty_events},
-        {"14 authorized plug-in node limit is revalidated natively",
-         test_14_authorized_plugin_node_limit},
+        {"14 only the native limits bound a graph",
+         test_14_only_the_native_limits_bound_a_graph},
         {"15 non-contiguous absolute channels compile to dense slots and transitions mute",
          test_15_noncontiguous_absolute_slots_and_session_gate},
         {"16 format reprepare preserves instance identity and captures no state",
@@ -9582,6 +9639,8 @@ int patchtray_run_native_tests() {
          test_a_refused_format_recovers_by_reload_or_another_format},
         {"plugin format: a new format leaves plug-ins alone that the graph does not reuse",
          test_a_new_format_leaves_plugins_alone_that_the_graph_does_not_reuse},
+        {"graph size: a session takes every graph within the native limits",
+         test_a_session_takes_every_graph_within_the_native_limits},
         {"plugin faults: a plug-in that throws is reported once and audio goes on",
          test_a_plugin_that_throws_is_reported_once_and_audio_goes_on},
         {"plugin faults: reload reports recovery and a repeated fault",

@@ -32,8 +32,8 @@ Prefer NanaZip. 7-Zip 19.00 and 26.01 misread part of this installer's script an
    and both match. Other `PatchTray-*` files in the folder cause a warning.
 2. The zip is intact, and every file is in its `PatchTray` folder under a safe, unique name and is not
    empty.
-3. The zip has `PatchTray.exe`, `PatchTray Voice.vst3`, `START_HERE.txt`, `THIRD_PARTY_NOTICES.txt` and
-   `THIRD_PARTY_NOTICES_NATIVE.*`.
+3. The zip has `PatchTray.exe`, `PatchTray Voice.vst3`, `START_HERE.txt`, `LICENSE`,
+   `THIRD_PARTY_NOTICES.txt` and `THIRD_PARTY_NOTICES_NATIVE.*`.
 4. The programs and DLLs are x64, and every Visual C++ runtime DLL they link to is in the zip.
 5. `PatchTray.exe` contains the SHA-256 of `PatchTray Voice.vst3`. Without it the app hides the effect.
 6. The setup is an NSIS installer of the same version with one `Uninstall.exe`.

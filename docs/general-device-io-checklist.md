@@ -126,7 +126,7 @@ verification.
 - [x] UI-03 — **PASS:** aggregate I/O meters include every active channel.
 - [x] UI-04 — **PASS:** clip indicators latch on clipping and clear when clicked.
 - [x] UI-05 — **PASS:** muted/reconnecting state is understandable without logs.
-- [x] UI-06 — **PASS:** Copy Diagnostics includes device and VoiceMeeter state without license keys or other secrets.
+- [x] UI-06 — **PASS:** Copy Diagnostics includes device and VoiceMeeter state and no secrets.
 - [x] UI-07 — **PASS:** common status, telemetry, latency, and settings wording is backend-neutral.
 - [x] UI-09 — **PASS:** usable devices sort first; unavailable rows are hidden by default and can be revealed with the session-local toggle.
 
@@ -159,7 +159,7 @@ Keep these invariants covered when changing device/session code:
 4. Windows endpoint pairs use one full-duplex JUCE device and one engine callback; the retired split FIFO/V33 bridge must not return.
 5. WASAPI Exclusive cadence never rejects, blacklists, substitutes, mutes, or rewrites settings. V34 is advisory and rate-limited once per format residency.
 6. VoiceMeeter Remote data improves diagnostics but is never a hard dependency for generic ASIO or Windows audio.
-7. Free/Pro multi-I/O limits are enforced by backend authority, not only by frontend controls.
+7. Graph limits and I/O rules are enforced by backend authority, not only by frontend controls.
 
 ## Last recorded automated verification
 

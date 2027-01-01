@@ -12,9 +12,9 @@ Microphone -> VST3 -> cable + headphones is one example, including native ASIO
 input feeding a Windows Audio output.
 
 [General Device I/O](general-device-io-plan.md) remains authoritative for the
-existing Direct path, its same-container validation, channel bindings, licensing,
-transaction safety and reconnect behavior. This specification permits independent
-endpoints only in the explicitly selected Mixer route defined below.
+existing Direct path, its same-container validation, channel bindings, transaction
+safety and reconnect behavior. This specification permits independent endpoints
+only in the explicitly selected Mixer route defined below.
 [Direct/Mixer architecture](direct-mixer-mode-spec.md) describes the broader future
 product. Its custom driver, arbitrary endpoint-slot registry and full mixer feature
 set are not prerequisites for this delivery. Where its proposed schemas or release
@@ -45,14 +45,13 @@ PatchTray-owned driver is required.
 | Channels | Up to two distinct active channels per role; shared ASIO sessions open the union of role masks. Existing mono/stereo nodes and absolute indices remain; native direction counts retain the 64-channel bound. |
 | Rates | Each session uses a driver-supported rate within 8-384 kHz, independently of other sessions. 44.1/48/96 kHz is the baseline matrix, not an endpoint allowlist. Graph rate defaults to 48 kHz with 44.1/48/96 choices and fixed 128-frame quantum. |
 | Monitoring | Simultaneous processed-output mirror to headphones, with independent gain, mute, channel mapping, status, buffering, SRC, and reconnect. |
-| Graph | Existing processing, MIDI, controls, gains, metering, and entitlements. No new mix buses, plugin isolation, independent monitor effects chain, or graph-wide latency compensation in this milestone. |
+| Graph | Existing processing, MIDI, controls, gains, and metering. No new mix buses, plugin isolation, independent monitor effects chain, or graph-wide latency compensation in this milestone. |
 | Distribution | Reference device is user-installed VB-CABLE. No bundling, automated installation, Windows default-device changes, or per-app settings automation. |
 
 USB microphone/interface input -> cable + wired headphones is the qualification
 path. Bluetooth/network devices require separate testing before advertisement.
-No new paid gate is introduced. Monitoring mirrors existing output channels; it
-requires neither a second graph output node nor an I/O-node entitlement change.
-It cannot create an independently processed graph destination.
+Monitoring mirrors existing output channels; it needs no second graph output node
+and cannot create an independently processed graph destination.
 
 ### 1.1 Backend freedom and its meaning
 
@@ -550,11 +549,10 @@ Retain established ASIO V16 handling where it fits; use native error details for
 other backend failures. Do not reject a request merely because its backends differ.
 
 Startup, settings, graph sync, presets, remaps, monitor controls and reconnect
-all traverse trusted Rust/native policy. Reject frontend-supplied license limits;
-native gets trusted `max_plugin_nodes` and revalidates actual opens/layouts,
+all traverse trusted Rust/native policy. Native revalidates actual opens/layouts,
 registered ASIO identities and coalesced ownership. Do not accept a claimed shared
-clock, arbitrary CLSID, DirectSound GUID or entitlement from the frontend as proof.
-Preserve MIDI-control validation/publication ordering; no second coordinator or
+clock, arbitrary CLSID or DirectSound GUID from the frontend as proof. Preserve
+MIDI-control validation/publication ordering; no second coordinator or
 unauthenticated monitor command family.
 
 ## 7. Apply, loss, rate changes, and recovery
@@ -674,7 +672,7 @@ do not establish low-latency monitoring or a measured end-to-end guarantee.
 | Graph ownership | Instrumented VST processes once per canonical quantum without concurrency; worker acknowledges graph retirement/quiescence. Empty/disconnected graphs are silent. Correct MIDI/playhead across batched wakes, two outputs, clock changes and suspend/resume, including held-note panic. |
 | Monitor isolation | Independent monitor changes do not disturb cable audio. Same-ASIO-session gain/mute/map within existing masks is also seamless; mask/format changes follow the disclosed shared-session transition with no duplicated opens. Mono duplication and stereo selection work. |
 | Transactions | Fail each independent session open/SRC allocation, ASIO union-mask change, prime, supersede/Stop, format change and rollback; exactly-once result, active plus staged resource bounds, and instance retention. Empty/gated render callbacks still advance demand; graph/control updates work on a degraded committed route. |
-| Persistence/trust | v1-v4 preserve Direct/MIDI; tagged identities, requests and the shared configuration shape round-trip. Reject arbitrary CLSIDs, forged endpoint GUIDs, unexpected Mixer type/identity fields, conflicting shared requests/masks, invalid maps/gain, stale revisions, future-file rewrite and entitlement bypass. Retain legacy backend/type checks; stale disabled-monitor availability does not block primary changes. |
+| Persistence/trust | v1-v4 preserve Direct/MIDI; tagged identities, requests and the shared configuration shape round-trip. Reject arbitrary CLSIDs, forged endpoint GUIDs, unexpected Mixer type/identity fields, conflicting shared requests/masks, invalid maps/gain, stale revisions and future-file rewrite. Retain legacy backend/type checks; stale disabled-monitor availability does not block primary changes. |
 | UI/E2E | Each role independently offers five backends. Selecting ASIO never filters Windows outputs; shared-ASIO settings/conflict impact, independent rates/profiles/status, monitor controls, native errors and persistence use accurate IPC mocks. |
 | RT audit | PatchTray callback/worker processing and selected SRC: no allocation/locks, IPC/filesystem/COM discovery or plugin lifecycle during steady state, ratio changes, wrap and fault handling. Include worst supported ratios and active plus staged memory. Audit JUCE/vendor behavior separately as below. |
 | Physical route | VoiceMeeter stopped: mic->nontrivial VST->VB-CABLE->recorder/communications app while listening on headphones. Both processed, correct channels, no raw feed/doubled processing. |
@@ -754,12 +752,12 @@ seams for the bounded session collection; keep Direct's single-session fast path
 Preserve build support for all existing backend type factories. Update
 `e2e/mocks/tauri-ipc.ts`; reuse existing test runners.
 
-Implement shipping v3/v5 JSON schemas and mirror byte-for-byte to public
-PatchTray/PatchTray. If adding qualified SRC, pin in CMake, check license and
+Implement shipping v3/v5 JSON schemas in `json_schema/`; saved files point to that
+folder on `main`. If adding qualified SRC, pin in CMake, check license and
 regenerate notices with existing scripts. No dependency/runtime change in this
-documentation task. Follow AGENTS.md's Node 22/build/unit/E2E/Cargo/CTest commands
-during implementation. Keep Rust/C++ IDs aligned, trusted zero plugin limit
-fail-closed, completion on `engine_poll_apply_result`, and `bridge.cpp` out of CMake.
+documentation task. Run the build, unit, E2E, Cargo and CTest checks during
+implementation. Keep Rust/C++ IDs aligned, completion on `engine_poll_apply_result`,
+and `bridge.cpp` out of CMake.
 
 Release requires A-D, including cross-backend routing, simultaneous monitoring
 and nominal conversion. ASIO-to-Windows, Windows-to-ASIO and different-ASIO-driver

@@ -38,14 +38,10 @@ pub mod controls;
 pub mod event_pump;
 #[path = "../src-tauri/src/graph_policy.rs"]
 pub mod graph_policy;
-#[path = "../src-tauri/src/license_manager.rs"]
-pub mod license_manager;
 #[path = "../src-tauri/src/midi_control.rs"]
 pub mod midi_control;
 #[path = "../src-tauri/src/plugin_probe.rs"]
 pub mod plugin_probe;
-#[path = "../src-tauri/src/preset_policy.rs"]
-pub mod preset_policy;
 #[path = "../src-tauri/src/presets.rs"]
 pub mod presets;
 #[path = "../src-tauri/src/settings.rs"]

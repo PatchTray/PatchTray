@@ -6,11 +6,14 @@ import path from "node:path";
 import test from "node:test";
 import { writeChecksums } from "./write-checksums.mjs";
 
-test("writes deterministic checksums for every staged asset", async () => {
+test("writes deterministic checksums for every file of the GitHub release", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "patchtray-sums-"));
   try {
     await writeFile(path.join(directory, "b.sig"), "signature");
     await writeFile(path.join(directory, "a.exe"), "bundle");
+    for (const name of ["SHA256SUMS.txt", "release-record.json", "r2-publication-plan.json"]) {
+      await writeFile(path.join(directory, name), "not in the release");
+    }
     await writeChecksums(directory);
     const line = (name, bytes) => `${createHash("sha256").update(bytes).digest("hex")}  ${name}`;
     assert.equal(

@@ -1209,7 +1209,7 @@ mod tests {
   "publisherPolicy": {
     "authenticodeTrustAction": "WINTRUST_ACTION_GENERIC_VERIFY_V2",
     "durableIdentityEku": "1.3.6.1.4.1.311.97.1848567.365787176.772005326.780433704",
-    "normalizedSubjectDiagnosticOnly": "CN=Ethan Bacurio, O=Ethan Bacurio, L=Denver, S=CO, C=US, PostalCode=80231",
+    "normalizedSubjectDiagnosticOnly": "CN=Ethan Bacurio, O=Ethan Bacurio",
     "evidence": "installer/trust-fixtures/artifact-signing-evidence.json",
     "manufacturerDecision": {
       "burnValue": "CyR1en",

@@ -160,7 +160,7 @@ fn a_pressed_tab_has_focus_and_closing_gives_it_back() {
     rt.frame(0.6);
     assert_eq!(rt.state.dialog, Dialog::Preferences);
     assert_eq!(focus(&rt).0.as_deref(), Some("scale-100"));
-    for tab in ["tab-keyboard", "tab-license", "tab-about"] {
+    for tab in ["tab-keyboard", "tab-updates", "tab-about"] {
         let at = rt.find(tab).unwrap();
         click(&mut rt, at);
         rt.frame(0.016);
@@ -245,7 +245,8 @@ fn every_control_of_the_settings_can_be_reached() {
             let all = rt.elements().into_iter();
             let all = all.filter(|e| e.focusable && e.path.contains(&pane));
             let all: Vec<_> = all.filter_map(|e| e.key).collect();
-            assert!(all.len() > 9, "{all:?}");
+            // More than the tabs and the way out.
+            assert!(all.len() > TABS.len() + 1, "{all:?}");
             for key in all.iter().filter(|key| *key != "dialog-scroll") {
                 let to = key.clone();
                 rt.update(move |_, tx| focus_in_view(tx, to, &[], true));
@@ -267,7 +268,7 @@ fn every_control_of_the_settings_can_be_reached() {
 
 // ---- Questions ----
 
-const ASKED: [(&str, fn(&mut State)); 11] = [
+const ASKED: [(&str, fn(&mut State)); 10] = [
     ("Save", |s| s.open(Dialog::Save)),
     ("Rename", |s| s.open(Dialog::Rename)),
     ("Delete", |s| s.open(Dialog::Delete)),
@@ -276,11 +277,6 @@ const ASKED: [(&str, fn(&mut State)); 11] = [
     ("OpenOffline", |s| s.open(Dialog::OpenOffline)),
     ("Discard", |s| s.open(Dialog::Discard)),
     ("Quit", |s| s.open(Dialog::Quit)),
-    ("License", |s| {
-        s.license.is_pro = true;
-        s.open(Dialog::License);
-        s.account.confirming = true;
-    }),
     ("Overwrite", |s| open_scene(s, "file-changed")),
     ("PartialEdit", |s| s.open(Dialog::PartialEdit)),
 ];
@@ -355,8 +351,7 @@ fn an_answer_that_loses_something_is_red() {
         (ASKED[4].1, "save-partial"),
         (ASKED[6].1, "discard"),
         (ASKED[7].1, "exit"),
-        (ASKED[8].1, "license-deactivate-now"),
-        (ASKED[10].1, "edit-partial"),
+        (ASKED[9].1, "edit-partial"),
     ] {
         ask(&mut rt, open);
         let ink = element(&rt, key).unwrap().border_color.unwrap();
@@ -394,24 +389,18 @@ fn a_long_name_stays_in_the_question_about_it() {
     });
 }
 
-/// The same for paths and an address, each beside something else.
+/// The same for paths, each beside something else.
 #[test]
-fn a_long_path_or_address_stays_in_its_column() {
+fn a_long_path_stays_in_its_column() {
     in_every(&VIEWS, |view| {
         let mut rt = window(view, |s| {
             s.settings.plugin_directories = vec![format!("C:/{}", "folder".repeat(30))];
             s.files.quarantine = vec![blocked(format!("C:/{}.vst3", "plug-in".repeat(30)))];
-            s.license.is_pro = true;
-            s.license.customer_email = Some(format!("{}@example.com", "name".repeat(30)));
+            s.open(Dialog::Quarantine);
         });
-        for (dialog, words) in [
-            (Dialog::Quarantine, "folderfolder"),
-            (Dialog::Quarantine, "plug-inplug-in"),
-            (Dialog::License, "namename"),
-        ] {
-            rt.update(|s, _| s.open(dialog));
-            rt.frame(0.016);
-            let all = rt.elements();
+        rt.frame(0.016);
+        let all = rt.elements();
+        for words in ["folderfolder", "plug-inplug-in"] {
             let text = all
                 .iter()
                 .find(|e| e.text.as_deref().is_some_and(|text| text.contains(words)));
@@ -419,7 +408,7 @@ fn a_long_path_or_address_stays_in_its_column() {
             let wide = text.text_size.unwrap()[0];
             assert!(
                 wide <= text.rect[2] + 0.6,
-                "{dialog:?} in {view:?}: {wide} of {:?}",
+                "{words} in {view:?}: {wide} of {:?}",
                 text.rect
             );
         }
@@ -466,79 +455,6 @@ fn all_of_a_long_error_can_be_read() {
             );
         }
     });
-}
-
-// ---- What a license asks for ----
-
-#[test]
-fn a_free_license_offers_pro_until_a_key_is_typed() {
-    let mut rt = window(VIEWS[0], |s| s.open(Dialog::License));
-    let main = |rt: &Runtime<State>, key: &str| {
-        let ink = element(rt, key).unwrap().border_color.unwrap();
-        (ink.r, ink.g, ink.b) == (ORANGE.r, ORANGE.g, ORANGE.b)
-    };
-    assert_eq!(
-        (main(&rt, "license-buy"), main(&rt, "license-activate")),
-        (true, false)
-    );
-    // All of its card, but for the space around.
-    let buy = rect(&rt, "license-buy");
-    let panel = rect(&rt, "license-panel");
-    assert_eq!(buy[2], panel[2] - 32.);
-    rt.update(|s, _| s.key = TextEdit::new("PT-1234").secure());
-    rt.frame(0.016);
-    assert_eq!(
-        (main(&rt, "license-buy"), main(&rt, "license-activate")),
-        (false, true)
-    );
-}
-
-#[test]
-fn the_answers_of_a_license_are_in_the_foot_and_side_by_side() {
-    for view in [VIEWS[0], VIEWS[1]] {
-        let mut rt = window(view, |_| ());
-        type Page = (fn(&mut State), &'static [&'static str]);
-        let pages: [Page; 5] = [
-            (
-                |s| s.license.is_pro = true,
-                &["license-refresh", "license-deactivate"],
-            ),
-            (
-                |s| s.license.status = Some("expired".into()),
-                &["license-refresh"],
-            ),
-            (
-                |s| s.recovering = true,
-                &["license-recovery-cancel", "license-send"],
-            ),
-            (
-                |s| {
-                    s.recovering = true;
-                    s.account.sent = Some("A code is on its way.".into());
-                },
-                &[
-                    "license-recovery-cancel",
-                    "license-other-email",
-                    "license-resend",
-                    "license-replace",
-                ],
-            ),
-            (ASKED[8].1, &["license-keep", "license-deactivate-now"]),
-        ];
-        for (ix, (open, answers)) in pages.into_iter().enumerate() {
-            ask(&mut rt, |s| s.open(Dialog::License));
-            rt.update(move |s, _| open(s));
-            rt.frame(0.016);
-            let pane = rect(&rt, "dialog-License");
-            let text = rect(&rt, "dialog-scroll");
-            let tops: Vec<_> = answers.iter().map(|key| rect(&rt, key)).collect();
-            for answer in &tops {
-                let below = pane[1] + pane[3] - answer[1] - answer[3];
-                assert_eq!(below, 15., "page {ix} in {view:?}");
-                assert!(answer[1] >= text[1] + text[3], "page {ix} in {view:?}");
-            }
-        }
-    }
 }
 
 // ---- A dialog with less to show ----

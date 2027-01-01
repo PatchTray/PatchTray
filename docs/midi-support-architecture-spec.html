@@ -331,7 +331,7 @@
         <a href="#references"><span class="nav-index">16</span><span>References</span></a>
       </nav>
       <div class="rail-foot">
-        Status: proposal<br>
+        Status: MIDI input is built, the rest is proposed<br>
         Date: 2026-08-05<br>
         Target: post-0.5.4<br>
         Format: self-contained HTML
@@ -419,7 +419,7 @@
 
             <div class="callout">
               <div class="callout-title">Architecture consequence</div>
-              <p>Do not replace the custom snapshot engine with <code>juce::AudioProcessorGraph</code> merely to obtain MIDI routing. PatchTray’s graph publication, session generations, entitlement validation, latency reporting, plugin reuse, and retired-snapshot lifetime rules are already product-critical. MIDI should extend those invariants.</p>
+              <p>Do not replace the custom snapshot engine with <code>juce::AudioProcessorGraph</code> merely to obtain MIDI routing. PatchTray’s graph publication, session generations, graph validation, latency reporting, plugin reuse, and retired-snapshot lifetime rules are already product-critical. MIDI should extend those invariants.</p>
             </div>
           </div>
         </div>
@@ -1283,10 +1283,9 @@ struct GraphSnapshot {
                   <tr><td>O2</td><td>Timestamp conversion when <code>hostTimeNs</code> is absent</td><td>Mirror collector-style monotonic anchoring over the lock-free queue and verify jitter empirically on ASIO/WASAPI/DirectSound.</td><td>Native ingress finalization</td></tr>
                   <tr><td>O3</td><td>One queue per physical device versus per graph node</td><td>One shared device queue/source buffer; drain once and fan out. Duplicate UI nodes share the source handle.</td><td>Source-handle shape</td></tr>
                   <tr><td>O4</td><td>Keep MIDI devices open while audio is stopped</td><td>Close when unreferenced; keep open only when an enabled host binding needs the device.</td><td>Lifecycle/settings policy</td></tr>
-                  <tr><td>O5</td><td>Free/Pro entitlement for multiple MIDI inputs/routes</td><td>Do not overload audio-I/O entitlement. Decide from product packaging separately.</td><td>Rust policy/UI copy</td></tr>
-                  <tr><td>O6</td><td>Mapping persistence scope</td><td>Host-action bindings should be preset-scoped first, with an explicit future global layer rather than implicit cross-preset leakage.</td><td>Phase 2 only</td></tr>
-                  <tr><td>O7</td><td>When to adopt UMP internally</td><td>Keep schema and interfaces protocol-neutral; adopt UMP only after Windows/JUCE compatibility tests justify the extra conversion layer.</td><td>MIDI 2.0 / complete SysEx</td></tr>
-                  <tr><td>O8</td><td>Instrument/generator product scope</td><td>Separate proposal covering bus negotiation, generator graphs, playhead/tempo, and output layouts.</td><td>Phase 3+</td></tr>
+                  <tr><td>O5</td><td>Mapping persistence scope</td><td>Host-action bindings should be preset-scoped first, with an explicit future global layer rather than implicit cross-preset leakage.</td><td>Phase 2 only</td></tr>
+                  <tr><td>O6</td><td>When to adopt UMP internally</td><td>Keep schema and interfaces protocol-neutral; adopt UMP only after Windows/JUCE compatibility tests justify the extra conversion layer.</td><td>MIDI 2.0 / complete SysEx</td></tr>
+                  <tr><td>O7</td><td>Instrument/generator product scope</td><td>Separate proposal covering bus negotiation, generator graphs, playhead/tempo, and output layouts.</td><td>Phase 3+</td></tr>
                 </tbody>
               </table>
             </div>

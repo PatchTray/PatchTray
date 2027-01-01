@@ -108,8 +108,8 @@ fn found(s: &State, cable: Option<&Cable>, width: f32) -> Step {
     let value = if let Some(cable) = cable {
         name(Some(cable.name), true)
     } else {
-        // As the button for the prices: the arrow says to the eye what its name says. The
-        // smallest window has just the room for the two without their signs.
+        // The arrow says to the eye what the name of the button says. The smallest window
+        // has just the room for the two without their signs.
         let (drawn, price) = if width < BESIDE {
             (ADDRESS.to_owned(), PRICE.to_owned())
         } else {

@@ -326,8 +326,7 @@ void AudioEngine::Impl::begin_exclusive_cadence_apply_qualification(
     std::shared_ptr<ApplyTransaction> transaction,
     std::shared_ptr<ApplySessionSnapshot> snapshot,
     DeviceOpenParams params, std::string graph_json,
-    std::uint32_t max_plugin_nodes, bool preserve_plugin_instances,
-    std::uint64_t generation,
+    bool preserve_plugin_instances, std::uint64_t generation,
     ExclusiveCadenceQualificationKey qualification_key,
     ExclusiveCadenceProbeTarget target,
     std::uint32_t default_buffer_size_samples,
@@ -337,7 +336,6 @@ void AudioEngine::Impl::begin_exclusive_cadence_apply_qualification(
     pending->snapshot = std::move(snapshot);
     pending->params = std::move(params);
     pending->graph_json = std::move(graph_json);
-    pending->max_plugin_nodes = max_plugin_nodes;
     pending->preserve_plugin_instances = preserve_plugin_instances;
     pending->generation = generation;
     pending->qualification_key = qualification_key;
@@ -412,8 +410,8 @@ void AudioEngine::Impl::finish_exclusive_cadence_apply_qualification(
     if (decision.kind == CadenceQualificationDecisionKind::safe) {
         apply_audio_session_on_message_thread(
             pending->transaction, pending->params, pending->graph_json,
-            pending->max_plugin_nodes, pending->preserve_plugin_instances,
-            pending->generation, pending->snapshot);
+            pending->preserve_plugin_instances, pending->generation,
+            pending->snapshot);
         return;
     }
 
@@ -551,9 +549,9 @@ std::string AudioEngine::Impl::keep_format_for_graph_edit(
 
 void AudioEngine::Impl::apply_audio_session_on_message_thread(
     std::shared_ptr<ApplyTransaction> transaction, DeviceOpenParams params,
-    std::string graph_json, std::uint32_t max_plugin_nodes,
-    bool preserve_plugin_instances, std::uint64_t generation,
-    std::shared_ptr<ApplySessionSnapshot> snapshot, ApplyScope scope) {
+    std::string graph_json, bool preserve_plugin_instances,
+    std::uint64_t generation, std::shared_ptr<ApplySessionSnapshot> snapshot,
+    ApplyScope scope) {
     // WIN-11 (spec A7.3): a generation mismatch at entry means a newer apply
     // was accepted before this work ran. Complete superseded exactly once and
     // touch no state — the newer transaction owns final state.
@@ -672,10 +670,10 @@ void AudioEngine::Impl::apply_audio_session_on_message_thread(
     }
 
     audio_callback.set_session_ready(false);
-    ApplyWork work{std::move(transaction), std::move(snapshot),
-                   std::move(params),      std::move(graph_json),
-                   max_plugin_nodes,       preserve_plugin_instances,
-                   generation,             scope};
+    ApplyWork work{std::move(transaction),    std::move(snapshot),
+                   std::move(params),         std::move(graph_json),
+                   preserve_plugin_instances, generation,
+                   scope};
     if (layout_unchanged) {
         // Recovery may have opened this session a moment ago.
         publish_split_open_state();
@@ -771,7 +769,7 @@ void AudioEngine::Impl::start_apply_graph(ApplyWork work,
     // checks each instance that the new graph reuses, and no other.
     const auto transaction = work.transaction;
     set_graph_async(
-        std::move(work.graph_json), work.max_plugin_nodes, work.generation,
+        std::move(work.graph_json), work.generation,
         work.preserve_plugin_instances, transaction,
         [alive = this->alive, this, transaction, snapshot = work.snapshot,
          params = std::move(work.params), generation = work.generation,

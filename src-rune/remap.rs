@@ -202,7 +202,8 @@ impl Plan {
     /// the plan is worked out again, with the checks it was made with, to make
     /// sure its choices still hold.
     ///
-    /// Entitlement is not checked here; run `Graph::validate` as for any edit.
+    /// The rest of the graph is not checked here; run `Graph::validate` as for
+    /// any edit.
     pub fn apply(&self, graph: &Graph, caps: &DeviceCapabilities) -> Result<Graph, String> {
         let mut fresh = Plan::build(graph, caps, self.check);
         for (row, reviewed) in fresh.rows.iter_mut().zip(&self.rows) {
@@ -657,7 +658,7 @@ mod tests {
         expected.set_binding(&output, stereo(0)).unwrap();
         let next = plan.apply(&graph, &caps).unwrap();
         assert_eq!(next, expected, "plug-in, state and cables are unchanged");
-        next.validate(false, Some(&caps)).unwrap();
+        next.validate(Some(&caps)).unwrap();
     }
 
     #[test]
@@ -672,7 +673,7 @@ mod tests {
         assert_eq!(pairs(&next, &input, &plugin), [(0, 0), (0, 1)]);
         assert_eq!(pairs(&next, &plugin, &output), [(0, 0), (1, 1)]);
         assert_eq!(next.node(&plugin), graph.node(&plugin));
-        next.validate(false, Some(&caps)).unwrap();
+        next.validate(Some(&caps)).unwrap();
     }
 
     #[test]
@@ -912,7 +913,7 @@ mod tests {
         let mut expected = graph.clone();
         expected.set_binding(&input, stereo(0)).unwrap();
         assert_eq!(next, expected);
-        next.validate(false, Some(&caps)).unwrap();
+        next.validate(Some(&caps)).unwrap();
         assert!(Plan::for_switch(&next, &caps, None).is_empty());
 
         // Nothing to review without a path to an output.

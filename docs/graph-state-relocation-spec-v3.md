@@ -100,7 +100,7 @@ These re-derive when graph membership/connectivity, node `data`, or selection ch
 | --- | --- |
 | `useIoNodes` | `validateIoBindings(nodes, deviceCapabilities)` |
 | `useTutorialBridge` | `findInsertPlugin(nodes, edges)`, edge signature, plugin/input/output id sets |
-| `useContextMenuItems` | `nodes.find`, `edges.find` / `edges.some`, and free-tier counts by `data.type` |
+| `useContextMenuItems` | `nodes.find`, `edges.find` / `edges.some`, and node counts by `data.type` |
 | `useGraphViewport` | Tutorial-framing effect uses node ids and `data.type`; its sibling effects already use `reactFlowInstance.getNodes()` |
 | `useGraphEditor` — routing effect | Uses node ids/data and edge connectivity; currently keyed by `routingNodeData` and `edges` |
 | `useGraphEditor` — plugin-callback attachment effect | Uses node `data`; currently keyed on the full `nodes` array and bails by identity |

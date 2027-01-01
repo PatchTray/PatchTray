@@ -98,7 +98,7 @@ VST3 processors, and outputs are visible nodes connected by explicit cables.
    never concurrently process the graph.
 6. **G6 — Explicit arbitrary routing.** Any compatible source channel may feed
    any graph path and any compatible physical or virtual sink, subject to graph
-   acyclicity, channel-shape validation, and entitlements.
+   acyclicity and channel-shape validation.
 7. **G7 — Persistent virtual mixer.** Hiding or closing the editor window does
    not stop audio. Device loss degrades only affected endpoints whenever the
    remaining graph can continue safely.
@@ -546,8 +546,7 @@ new graph schema or regenerate existing IDs.
 
 ### 10.2 Driver boundary
 
-- The virtual audio driver contains no graph, VST, licensing, preset, or UI
-  logic.
+- The virtual audio driver contains no graph, VST, preset, or UI logic.
 - Audio transport between driver and engine uses bounded shared memory or an
   equivalent nonblocking kernel/user boundary with explicit sequence numbers,
   stream generation, format, channel count, and frame position.
@@ -811,16 +810,16 @@ unauthorized parallel path:
 }
 ```
 
-The Rust layer supplies entitlement limits from trusted license state, validates
-settings/preset shape, resolves endpoint slots against current catalog evidence,
-and forwards the complete candidate. The frontend cannot assert its own plugin,
-device-session, virtual-bus, or channel limits.
+The Rust layer applies the limits of section 15, validates settings/preset shape,
+resolves endpoint slots against current catalog evidence, and forwards the
+complete candidate. The frontend cannot assert its own plugin, device-session,
+virtual-bus, or channel limits.
 
 Candidate apply order:
 
 1. Parse and structurally validate the complete payload with size limits.
 2. Revalidate every physical identity, capability revision, direction, channel,
-   requested format, virtual bus, canonical format, and entitlement.
+   requested format, virtual bus, and canonical format.
 3. Compile the candidate graph and bounded memory plan without publishing it.
 4. Determine reusable device sessions and plugin instances.
 5. Quiesce only the resources that must change; maintain a rollback snapshot.
@@ -1200,15 +1199,13 @@ Exit: all section 19 criteria pass and Mixer Mode can leave beta.
    slots are enabled in the first installer.
 2. Virtual driver implementation framework and the exact signed distribution
    workflow.
-3. Whether Mixer Mode or additional buses are paid entitlements. Enforcement
-   must remain in the existing Rust/native chokepoints regardless of pricing.
-4. The maximum compensable graph delay and aggregate delay-memory ceiling after
+3. The maximum compensable graph delay and aggregate delay-memory ceiling after
    benchmarks.
-5. Which additional ASIO driver combinations graduate from experimental to
+4. Which additional ASIO driver combinations graduate from experimental to
    supported.
-6. Whether the per-user audio engine becomes a separate executable after the
+5. Whether the per-user audio engine becomes a separate executable after the
    first release. The editor-hidden lifetime is required either way.
-7. A future per-application Windows session-assignment UI. It is additive and
+6. A future per-application Windows session-assignment UI. It is additive and
    not required for the virtual endpoint/audio engine contract.
 
 ## 22. Settled decisions

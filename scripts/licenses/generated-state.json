@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "inputHash": "e417add06734cc0ca3e2b7c3f4c2412ad8bbb68475bd84eee152e31e293201c3",
+  "inputHash": "2417be48d5b4a5f9890723a219a27fe40232945f715bca30f9f390f5f688a7ea",
   "outputHashes": {
-    "src/data/licenses.generated.ts": "b8c1a040924f27639b080bd2e3201feb1c75c350cd21a5f09c67c48810d48a8c",
-    "THIRD_PARTY_NOTICES.txt": "10cfe2baa9cc65dc864c02137419410dcdb10b714718634598a1789215cc871e"
+    "src/data/licenses.generated.ts": "3bdffb093167b7caf053c19dcbc072ab740ac6a462accb103680ac0b2e2e2f15",
+    "THIRD_PARTY_NOTICES.txt": "3ae248370016bb01cf9fcd388b3aed917362c9f9a8bb2f69907913122dc257f5"
   }
 }

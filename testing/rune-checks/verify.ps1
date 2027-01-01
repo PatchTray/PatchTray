@@ -251,6 +251,7 @@ $WorkDir = $WorkDir ?
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDir) : (Join-Path $target 'rune-checks')
 if (-not $DryRun) { New-Item -ItemType Directory -Force $WorkDir | Out-Null }
 $previousJuce = $env:PATCHTRAY_JUCE_DIR
+$previousGenerator = $env:CMAKE_GENERATOR
 $juce = Resolve-Juce
 Write-Host ('{0,-8}{1}' -f 'JUCE', $juce)
 Write-Host ('{0,-8}{1}' -f 'work', $WorkDir)
@@ -261,6 +262,9 @@ $results = [ordered]@{}
 Push-Location -LiteralPath $repo
 try {
     $env:PATCHTRAY_JUCE_DIR = $juce
+    # Without a choice, cargo builds the engine with Visual Studio, and CMake then refuses a folder
+    # that an earlier build has made with Ninja.
+    if (-not $env:CMAKE_GENERATOR) { $env:CMAKE_GENERATOR = 'Ninja' }
     # A fixed order, so that Native can reuse the plug-in Release has built.
     foreach ($name in 'Rust', 'Release', 'Native', 'Session' | Where-Object { $_ -in $Check }) {
         Write-Host "`n== $name =="
@@ -270,6 +274,7 @@ try {
     }
 } finally {
     $env:PATCHTRAY_JUCE_DIR = $previousJuce
+    $env:CMAKE_GENERATOR = $previousGenerator
     Pop-Location
 }
 

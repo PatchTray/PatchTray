@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
-  "repository": "PatchTray/PatchTray-Source",
+  "repository": "PatchTray/PatchTray",
   "branch": "main",
   "node_version": "22.23.2",
   "automatic_build_path_includes": [
     ".cloudflare-manual-deploy-only/**"
   ],
-  "automatic_build_policy": "The deliberately unmatched include suppresses push-triggered deployments. Environment-scoped GitHub secrets invoke per-Worker Deploy Hooks; production additionally requires a fresh owner-triggered workflow_dispatch from the immutable release-owner actor ID on main.",
+  "automatic_build_policy": "The deliberately unmatched include suppresses push-triggered deployments. Never merge a file under that path, and never push an empty commit, 20 or more commits, or 3,000 or more changed files to main at once: Cloudflare builds those pushes regardless, which deploys every Worker without the owner gate. Environment-scoped GitHub secrets invoke per-Worker Deploy Hooks; production additionally requires a fresh owner-triggered workflow_dispatch from the immutable release-owner actor ID on main.",
   "build_token_policy": {
     "applies_to": [
       "patchtray-downloads-staging-build",

@@ -5,7 +5,7 @@ export type LicenseEntry = {
   copyright: string;
   license: string; // short badge label, e.g. "mit license"
   note?: string; // optional extra attribution line
-  text?: string; // full license body; omit for proprietary entries
+  text?: string; // full license body, unless `note` says where it is
 };
 
 /**
@@ -20,7 +20,7 @@ export type LicenseGroup = {
 };
 
 /**
- * Curated entries for components no tool can detect (C++ SDKs, commercial
+ * Curated entries for components no tool can detect (C++ SDKs and
  * libraries). npm packages and Rust crates are generated into
  * licenses.generated.ts by `npm run generate:licenses`.
  */

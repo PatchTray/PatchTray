@@ -780,11 +780,6 @@ fn ok_escape_and_the_first_enter_are_the_answer_that_changes_nothing() {
             });
             after.push(outcome(&rt.state));
         }
-        // Escape also closes the page of the license, which keeps it too.
-        if name == "deactivate" {
-            assert!(rt.state.license.is_pro && !rt.state.account.confirming);
-            continue;
-        }
         assert!(after.iter().all(|a| *a == after[0]), "{name}: {after:#?}");
     }
 }
@@ -795,10 +790,8 @@ fn ok_escape_and_the_first_enter_are_the_answer_that_changes_nothing() {
 type Scene = (&'static str, fn(&mut State));
 fn dialogs(few: bool) -> Vec<Vec<Scene>> {
     // Those of the finding, and what can come up in their place.
-    const FEW: [&str; 22] = [
+    const FEW: [&str; 20] = [
         "preferences",
-        "account",
-        "account-code",
         "setup-error",
         "devices-error",
         "devices-no-match",
@@ -1170,12 +1163,7 @@ fn b16_a_hint_that_comes_and_goes_moves_no_mapping() {
 fn tab_order() {
     in_every(&[VIEWS[0], VIEWS[6]], |view| {
         let mut rt = window(view, |_| ());
-        for dialog in [
-            Dialog::Preferences,
-            Dialog::License,
-            Dialog::Updates,
-            Dialog::About,
-        ] {
+        for dialog in [Dialog::Preferences, Dialog::Updates, Dialog::About] {
             for shift in [false, true] {
                 scene(&mut rt, known);
                 rt.update(move |s, _| {

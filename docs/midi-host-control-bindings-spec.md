@@ -583,7 +583,7 @@ Traceable to the four user requirements (§5). All MUST hold for release.
 
 ---
 
-## 14. Deferred work and open product decisions
+## 14. Deferred work and open product decision
 
 **Deferred (explicitly out of v1):**
 
@@ -596,9 +596,8 @@ Traceable to the four user requirements (§5). All MUST hold for release.
 - Gain bindings and Performance Mode bindings (roadmap §1.1, later phases).
 - Automatic rebinding by display name (explicitly prohibited in v1 and SHOULD remain prohibited).
 
-**Open product decisions (do not block implementation):**
+**Open product decision (does not block implementation):**
 
-- **Free/Pro entitlement** for host-control bindings may remain open. It MUST NOT weaken any safety limit, budget, or fail-closed behavior in §9; an entitlement gate, if any, is purely a UI-level affordance layered on top of this contract.
 - Whether an optional "also route to plugin" shortcut appears in the conflict warning (§6.4) — the warning itself is required, the shortcut is not.
 
 ---

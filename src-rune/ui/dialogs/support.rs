@@ -1,4 +1,3 @@
-use super::account::outcome;
 use super::*;
 use rune::TextCase;
 
@@ -13,7 +12,10 @@ pub(super) fn about(s: &State) -> El {
             col()
                 .w_full()
                 .gap(4.)
-                .child(own("© 2026 CyR1en (Ethan Bacurio). All rights reserved."))
+                .child(own(
+                    "© 2026 CyR1en (Ethan Bacurio). Free and open source under the GNU AGPL v3, without warranty.",
+                ))
+                .child(own("Source code: github.com/PatchTray/PatchTray"))
                 .child(own(
                     "VST is a registered trademark of Steinberg Media Technologies GmbH.",
                 )),
@@ -25,7 +27,7 @@ pub(super) fn about(s: &State) -> El {
         )))
         .child(intro(
             "Diagnostic snapshot",
-            "No names, file paths or account details. Nothing is sent.",
+            "No names or file paths. Nothing is sent.",
         ))
         .child(snapshot(s))
 }

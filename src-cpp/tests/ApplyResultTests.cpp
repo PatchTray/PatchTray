@@ -47,7 +47,6 @@
 #include "AudioEngineCallback.h"
 #undef private
 
-#include "SafetyLimits.h"
 #include "../src/engine/AudioEngineImpl.h"
 
 namespace {
@@ -74,9 +73,6 @@ public:
     do { if (!(expression)) fail(#expression, __FILE__, __LINE__, (detail)); } while (false)
 
 using Impl = patchtray::AudioEngine::Impl;
-
-constexpr std::uint32_t kUnlimitedPlugins =
-    static_cast<std::uint32_t>(patchtray::safety_limits::kGraphNodes);
 
 // --- Payload builders ---------------------------------------------------------
 
@@ -199,7 +195,7 @@ void test_01_failed_b_rolls_back_a_before_result() {
     auto& impl = h.impl;
 
     // Start fake session A through a real successful apply transaction.
-    impl.apply_audio_session(100, apply_payload("DeviceA"), kUnlimitedPlugins);
+    impl.apply_audio_session(100, apply_payload("DeviceA"));
     const auto a_result = require_result(h.engine, 100);
     PT_REQUIRE(a_result.status == patchtray::ApplyResultStatus::applied);
     PT_REQUIRE(impl.active_device_identity.display_name == "DeviceA");
@@ -212,7 +208,7 @@ void test_01_failed_b_rolls_back_a_before_result() {
         "fake B open failure", true);
     h.open_order.clear();
     h.queue_size_on_open.clear();
-    impl.apply_audio_session(101, apply_payload("DeviceB"), kUnlimitedPlugins);
+    impl.apply_audio_session(101, apply_payload("DeviceB"));
 
     // Rollback ordering: B was attempted, then A was reopened, and the result
     // was queued only AFTER the rollback open ran (queue empty at that point).
@@ -254,7 +250,7 @@ void test_02_first_apply_failure_leaves_no_session_or_reconnect_target() {
         patchtray::device_error_code::kDeviceOpenFailed,
         "fake first-ever failure", true);
 
-    impl.apply_audio_session(101, apply_payload("DeviceB"), kUnlimitedPlugins);
+    impl.apply_audio_session(101, apply_payload("DeviceB"));
 
     const auto result = require_result(h.engine, 101);
     PT_REQUIRE(result.status == patchtray::ApplyResultStatus::failed);
@@ -276,7 +272,7 @@ void test_03_success_result_after_graph_publication_and_unmute() {
     Harness h;
     auto& impl = h.impl;
 
-    impl.apply_audio_session(102, apply_payload("DeviceC"), kUnlimitedPlugins);
+    impl.apply_audio_session(102, apply_payload("DeviceC"));
 
     // No result may be queued while the candidate open runs: applied completes
     // only after set_graph succeeded and session_ready was set.
@@ -306,7 +302,7 @@ void test_04_graph_failure_rolls_back_before_failed_result() {
     Harness h;
     auto& impl = h.impl;
 
-    impl.apply_audio_session(103, apply_payload("DeviceA"), kUnlimitedPlugins);
+    impl.apply_audio_session(103, apply_payload("DeviceA"));
     const auto a_result = require_result(h.engine, 103);
     PT_REQUIRE(a_result.status == patchtray::ApplyResultStatus::applied);
 
@@ -314,8 +310,7 @@ void test_04_graph_failure_rolls_back_before_failed_result() {
     h.queue_size_on_open.clear();
     // B opens successfully but its graph has no connections array: apply-time
     // parsing accepts it, set_graph rejects it on the message thread.
-    impl.apply_audio_session(104, apply_payload("DeviceB", false),
-                             kUnlimitedPlugins);
+    impl.apply_audio_session(104, apply_payload("DeviceB", false));
     const auto result = require_result(h.engine, 104);
 
     // B was opened, then the transaction closed B and reopened A BEFORE the
@@ -344,22 +339,21 @@ void test_05_superseded_apply_completes_exactly_once_without_state_restore() {
     auto& impl = h.impl;
 
     // Commit A first.
-    impl.apply_audio_session(200, apply_payload("DeviceA"), kUnlimitedPlugins);
+    impl.apply_audio_session(200, apply_payload("DeviceA"));
     const auto a_result = require_result(h.engine, 200);
     PT_REQUIRE(a_result.status == patchtray::ApplyResultStatus::applied);
 
     // Submit 201 from a helper thread so it is QUEUED as a callAsync lambda
     // (the control-thread path), without executing it.
     std::thread poster([&] {
-        impl.apply_audio_session(201, apply_payload("DeviceB"),
-                                 kUnlimitedPlugins);
+        impl.apply_audio_session(201, apply_payload("DeviceB"));
     });
     poster.join();
 
     // 202 runs inline on the message thread and bumps the generation past
     // 201's captured value, making 201 stale at the exact silent-return
     // landmark (now the superseded completion).
-    impl.apply_audio_session(202, apply_payload("DeviceC"), kUnlimitedPlugins);
+    impl.apply_audio_session(202, apply_payload("DeviceC"));
     const auto c_result = require_result(h.engine, 202);
     PT_REQUIRE(c_result.status == patchtray::ApplyResultStatus::applied);
 
@@ -415,7 +409,7 @@ void test_06_mid_open_supersession_completes_without_state_restore() {
     Harness h;
     auto& impl = h.impl;
 
-    impl.apply_audio_session(200, apply_payload("DeviceA"), kUnlimitedPlugins);
+    impl.apply_audio_session(200, apply_payload("DeviceA"));
     const auto a_result = require_result(h.engine, 200);
     PT_REQUIRE(a_result.status == patchtray::ApplyResultStatus::applied);
 
@@ -428,7 +422,7 @@ void test_06_mid_open_supersession_completes_without_state_restore() {
         impl.session_generation.fetch_add(1, std::memory_order_acq_rel);
         return Impl::DeviceOpenOutcome::ok();
     };
-    impl.apply_audio_session(201, apply_payload("DeviceB"), kUnlimitedPlugins);
+    impl.apply_audio_session(201, apply_payload("DeviceB"));
 
     // Superseded after the open, with NO rollback open attempt.
     const auto result = require_result(h.engine, 201);
@@ -447,7 +441,7 @@ void test_06_mid_open_supersession_completes_without_state_restore() {
         h.open_order.push_back(params.display_name);
         return Impl::DeviceOpenOutcome::ok();
     };
-    impl.apply_audio_session(202, apply_payload("DeviceC"), kUnlimitedPlugins);
+    impl.apply_audio_session(202, apply_payload("DeviceC"));
     const auto c_result = require_result(h.engine, 202);
     PT_REQUIRE(c_result.status == patchtray::ApplyResultStatus::applied);
     PT_REQUIRE(impl.active_device_identity.display_name == "DeviceC");
@@ -461,7 +455,7 @@ void test_07_cached_cadence_verdict_is_advisory_only() {
     auto& impl = h.impl;
 
     // Commit A first.
-    impl.apply_audio_session(200, apply_payload("DeviceA"), kUnlimitedPlugins);
+    impl.apply_audio_session(200, apply_payload("DeviceA"));
     const auto a_result = require_result(h.engine, 200);
     PT_REQUIRE(a_result.status == patchtray::ApplyResultStatus::applied);
 
@@ -522,7 +516,7 @@ void test_07_cached_cadence_verdict_is_advisory_only() {
         "]}}";
 
     h.open_order.clear();
-    impl.apply_audio_session(201, payload, kUnlimitedPlugins);
+    impl.apply_audio_session(201, payload);
 
     // The user selection opens exactly once and commits without coercion.
     const auto result = require_result(h.engine, 201);
@@ -561,7 +555,7 @@ void test_08_apply_result_survives_general_event_queue_saturation() {
 
     // Complete an apply; its result travels the dedicated queue and must be
     // pollable exactly once through the PUBLIC engine wrapper.
-    impl.apply_audio_session(201, apply_payload("DeviceA"), kUnlimitedPlugins);
+    impl.apply_audio_session(201, apply_payload("DeviceA"));
     const auto result = require_result(h.engine, 201);
     PT_REQUIRE(result.status == patchtray::ApplyResultStatus::applied);
     PT_REQUIRE(result.request_id == 201);
@@ -639,7 +633,7 @@ void test_09_validation_failures_each_complete_exactly_once() {
     std::uint64_t id = 300;
     for (const auto& item : cases) {
         ++id;
-        impl.apply_audio_session(id, item.payload, kUnlimitedPlugins);
+        impl.apply_audio_session(id, item.payload);
         const auto result = require_result(h.engine, id);
         PT_REQUIRE_DETAIL(result.status == patchtray::ApplyResultStatus::failed,
                           item.name);
@@ -658,7 +652,7 @@ void test_09_validation_failures_each_complete_exactly_once() {
     ++id;
     const std::string stale_revision_payload =
         "{" + valid_device + R"("capability_revision":5,)" + valid_graph;
-    impl.apply_audio_session(id, stale_revision_payload, kUnlimitedPlugins);
+    impl.apply_audio_session(id, stale_revision_payload);
     {
         const auto result = require_result(h.engine, id);
         PT_REQUIRE(result.status == patchtray::ApplyResultStatus::failed);
@@ -753,7 +747,7 @@ void test_12_prepublication_supersession_preserves_graph_without_rollback() {
     Harness h;
     auto& impl = h.impl;
 
-    impl.apply_audio_session(601, apply_payload("DeviceA"), kUnlimitedPlugins);
+    impl.apply_audio_session(601, apply_payload("DeviceA"));
     const auto initial = require_result(h.engine, 601);
     PT_REQUIRE(initial.status == patchtray::ApplyResultStatus::applied);
     auto* const graph_a = impl.active_graph.get();
@@ -770,7 +764,7 @@ void test_12_prepublication_supersession_preserves_graph_without_rollback() {
         impl.session_generation.fetch_add(1, std::memory_order_acq_rel);
     };
 
-    impl.apply_audio_session(602, apply_payload("DeviceB"), kUnlimitedPlugins);
+    impl.apply_audio_session(602, apply_payload("DeviceB"));
     const auto result = require_result(h.engine, 602);
     impl.before_graph_publication_for_test = {};
     PT_REQUIRE(superseded_at_commit);
@@ -797,7 +791,7 @@ void test_13_prepublication_cancellation_rolls_back_once() {
     Harness h;
     auto& impl = h.impl;
 
-    impl.apply_audio_session(701, apply_payload("DeviceA"), kUnlimitedPlugins);
+    impl.apply_audio_session(701, apply_payload("DeviceA"));
     const auto initial = require_result(h.engine, 701);
     PT_REQUIRE(initial.status == patchtray::ApplyResultStatus::applied);
     auto* const graph_a = impl.active_graph.get();
@@ -805,7 +799,7 @@ void test_13_prepublication_cancellation_rolls_back_once() {
 
     h.open_order.clear();
     h.queue_size_on_open.clear();
-    impl.apply_audio_session(702, apply_payload("DeviceB"), kUnlimitedPlugins);
+    impl.apply_audio_session(702, apply_payload("DeviceB"));
 
     // Device open is indivisible and has returned, while graph validation is a
     // queued continuation quantum. Cancellation must win before publication.
@@ -865,7 +859,7 @@ void test_15_preregistration_cancellation_completes_before_work() {
 
     PT_REQUIRE(h.engine.cancel_apply(704) ==
                patchtray::ApplyCancellationOutcome::cancellation_requested);
-    impl.apply_audio_session(704, apply_payload("DeviceB"), kUnlimitedPlugins);
+    impl.apply_audio_session(704, apply_payload("DeviceB"));
 
     const auto result = require_result(h.engine, 704);
     PT_REQUIRE(result.status == patchtray::ApplyResultStatus::failed);

@@ -625,7 +625,6 @@ public:
     using Completion = std::function<void(GraphApplyOutcome)>;
 
     GraphBuildJob(AudioEngine::Impl& engine, std::string graph_json,
-                  std::uint32_t max_plugin_nodes,
                   std::uint64_t expected_session_generation,
                   bool preserve_plugin_instances,
                   std::shared_ptr<AudioEngine::Impl::ApplyTransaction> transaction,
@@ -634,7 +633,6 @@ public:
                   std::optional<AudioEngine::Impl::StreamFormat> stream)
         : engine_(&engine), alive_(engine.alive), stream_(stream),
           graph_json_(std::move(graph_json)),
-          max_plugin_nodes_(max_plugin_nodes),
           expected_session_generation_(expected_session_generation),
           preserve_plugin_instances_(preserve_plugin_instances),
           transaction_(std::move(transaction)), completion_(std::move(completion)),
@@ -1150,8 +1148,8 @@ private:
     void finish_candidate() {
         checkpoint();
         engine_->set_graph_internal(
-            graph_json_, max_plugin_nodes_, expected_session_generation_,
-            &prepared_plugins_, nullptr, this);
+            graph_json_, expected_session_generation_, &prepared_plugins_,
+            nullptr, this);
 
         GraphApplyOutcome outcome;
         outcome.succeeded = engine_->last_graph_apply_succeeded;
@@ -1191,8 +1189,8 @@ private:
             switch (stage_) {
                 case Stage::validate:
                     engine_->set_graph_internal(
-                        graph_json_, max_plugin_nodes_,
-                        expected_session_generation_, nullptr, this, nullptr);
+                        graph_json_, expected_session_generation_, nullptr,
+                        this, nullptr);
                     if (!validation_succeeded_) {
                         GraphApplyOutcome outcome;
                         outcome.superseded =
@@ -1309,7 +1307,6 @@ private:
     std::shared_ptr<std::atomic_bool> alive_;
     std::optional<AudioEngine::Impl::StreamFormat> stream_;
     std::string graph_json_;
-    std::uint32_t max_plugin_nodes_{};
     std::uint64_t expected_session_generation_{};
     bool preserve_plugin_instances_{};
     std::shared_ptr<AudioEngine::Impl::ApplyTransaction> transaction_;
@@ -1394,14 +1391,14 @@ PluginHandle AudioEngine::Impl::create_plugin_instance(const juce::String& path,
 }
 
 void AudioEngine::Impl::set_graph(
-    const std::string& graph_json, std::uint32_t max_plugin_nodes,
+    const std::string& graph_json,
     std::optional<std::uint64_t> expected_session_generation) {
-    set_graph_internal(graph_json, max_plugin_nodes,
-                       expected_session_generation, nullptr, nullptr, nullptr);
+    set_graph_internal(graph_json, expected_session_generation, nullptr,
+                       nullptr, nullptr);
 }
 
 void AudioEngine::Impl::set_graph_internal(
-    const std::string& graph_json, std::uint32_t max_plugin_nodes,
+    const std::string& graph_json,
     std::optional<std::uint64_t> expected_session_generation,
     const std::unordered_map<std::string, PluginCacheEntry>* prepared_plugins,
     GraphBuildJob* validation_target, GraphBuildJob* continuation_job) {
@@ -1453,6 +1450,9 @@ void AudioEngine::Impl::set_graph_internal(
         if (nodes_array == nullptr || connections_array == nullptr) {
             throw std::runtime_error("graph requires nodes and connections arrays");
         }
+        // The engine's own limits, on the far side of the FFI boundary: they
+        // hold for every graph, whatever the Rust side has already checked, and
+        // before any plug-in is created.
         if (static_cast<std::size_t>(nodes_array->size()) > safety_limits::kGraphNodes) {
             throw std::runtime_error("graph node limit exceeded");
         }
@@ -1490,7 +1490,6 @@ void AudioEngine::Impl::set_graph_internal(
         std::unordered_map<std::string, std::size_t> validated_index;
         validated_index.reserve(static_cast<std::size_t>(nodes_array->size()));
         std::size_t total_state_bytes = 0;
-        std::size_t plugin_node_count = 0;
         std::size_t midi_input_node_count = 0;
 
         for (const auto& node_value : *nodes_array) {
@@ -1655,11 +1654,7 @@ void AudioEngine::Impl::set_graph_internal(
                 }
             }
 
-            if (node.kind == NodeKind::Plugin) {
-                ++plugin_node_count;
-            } else if (node.kind == NodeKind::MidiInput) {
-                ++midi_input_node_count;
-            }
+            if (node.kind == NodeKind::MidiInput) ++midi_input_node_count;
 
             validated_index.emplace(key, validated_nodes.size());
             validated_nodes.push_back(std::move(validated));
@@ -1699,16 +1694,6 @@ void AudioEngine::Impl::set_graph_internal(
         (void)output_nodes;
         if (midi_input_node_count > safety_limits::kMidiInputNodes) {
             throw std::runtime_error("MIDI input node limit exceeded");
-        }
-
-        // The entitlement limit is re-checked here, on the far side of the FFI
-        // boundary, so a graph that reached the engine without authorization
-        // cannot host plug-ins even if the Rust-side check were bypassed. The
-        // native safety cap still applies independently of entitlement.
-        const auto authorized_plugin_nodes = std::min<std::size_t>(
-            static_cast<std::size_t>(max_plugin_nodes), safety_limits::kGraphNodes);
-        if (plugin_node_count > authorized_plugin_nodes) {
-            throw std::runtime_error("authorized plugin node limit exceeded");
         }
 
         std::vector<Connection> validated_connections;
@@ -2525,8 +2510,7 @@ void AudioEngine::Impl::set_graph_internal(
 }
 
 void AudioEngine::Impl::set_graph_async(
-    std::string graph_json, std::uint32_t max_plugin_nodes,
-    std::uint64_t expected_session_generation,
+    std::string graph_json, std::uint64_t expected_session_generation,
     bool preserve_plugin_instances,
     std::shared_ptr<ApplyTransaction> transaction,
     std::function<void(GraphApplyOutcome)> completion,
@@ -2546,10 +2530,9 @@ void AudioEngine::Impl::set_graph_async(
         active_graph_build_job->cancel();
     }
     auto job = std::make_shared<GraphBuildJob>(
-        *this, std::move(graph_json), max_plugin_nodes,
-        expected_session_generation, preserve_plugin_instances,
-        std::move(transaction), std::move(previous_midi_requests),
-        std::move(completion), stream);
+        *this, std::move(graph_json), expected_session_generation,
+        preserve_plugin_instances, std::move(transaction),
+        std::move(previous_midi_requests), std::move(completion), stream);
     active_graph_build_job = job;
     job->start();
 }

@@ -46,5 +46,5 @@ Program Files.
 
 - Audio devices and preset files on disk. The engine's graph, its callback and saved plug-in state
   have their own opt-in test: see [engine-roundtrip.md](engine-roundtrip.md).
-- The plug-in picker, editor windows, licensing and the quarantine file.
+- The plug-in picker, editor windows and the quarantine file.
 - A plug-in that crashes or hangs, and 64-bit samples, MIDI, or layouts other than stereo.

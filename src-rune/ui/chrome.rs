@@ -377,7 +377,6 @@ struct Header {
     save_words: bool,
     word: bool,
     settings_words: bool,
-    plan: bool,
     tray: bool,
     copy_words: bool,
     edit: bool,
@@ -386,9 +385,6 @@ struct Header {
     save_more: bool,
 }
 impl Header {
-    /// The sign that hides the window is a little narrower than the others. A
-    /// window of 1280 pixels at 150% has room for it then.
-    const TRAY: f32 = 24.;
     /// What the preset takes to show a name of an ordinary length whole, also
     /// with the star of unsaved edits.
     const NAME: f32 = 114.;
@@ -430,11 +426,10 @@ impl Header {
                 boxed("save") - ICON,
                 8. + 68.,
                 boxed("settings") - ICON,
-                gap + 42.,
-                Self::TRAY + gap,
+                ICON + gap,
                 boxed("extra output") - ICON,
                 boxed("rename") + boxed("del") + 2. * gap,
-                boxed("to tray") - Self::TRAY,
+                boxed("to tray") - ICON,
                 Self::ARROW,
             ],
         );
@@ -464,12 +459,11 @@ impl Header {
             save_words: more[1],
             word: more[2],
             settings_words: more[3],
-            plan: more[4],
-            tray: more[5],
-            copy_words: more[6],
-            edit: more[7],
-            tray_words: more[8],
-            save_more: more[9],
+            tray: more[4],
+            copy_words: more[5],
+            edit: more[6],
+            tray_words: more[7],
+            save_more: more[8],
         }
     }
 }
@@ -512,9 +506,6 @@ pub(super) fn title(s: &State, w: f32, h: f32) -> El {
                         .then(|| label("patchtray").a11y_value("PatchTray").font(HEAD)),
                 ),
         );
-    }
-    if fit.plan {
-        head = head.child(license(s.license.is_pro));
     }
     let more = [!edit, !fit.save];
     head = head.children(between()).child(preset(s, fit.name, more));
@@ -579,7 +570,6 @@ pub(super) fn title(s: &State, w: f32, h: f32) -> El {
             command("to-tray", "Hide to tray", "to tray", State::hide_to_tray).help(help)
         } else {
             tool("to-tray", "Hide to tray", TRAY, State::hide_to_tray)
-                .w(Header::TRAY)
                 .help(format!("Hide to tray. {help}"))
                 .description(help)
         });
@@ -609,36 +599,6 @@ pub(super) fn title(s: &State, w: f32, h: f32) -> El {
                 Tx::request_user_close,
             )),
     )
-}
-
-/// The badge beside the app's name, which opens the licence.
-fn license(pro: bool) -> El {
-    let (plan, ink, edge) = if pro {
-        ("pro", ORANGE, border_color(ORANGE.alpha(0.6)))
-    } else {
-        // As quiet as the frames of the buttons. The word says what it is.
-        ("free", MUTED, border_color(LINE))
-    };
-    let name = if pro {
-        "Pro license and account"
-    } else {
-        "Free license and account"
-    };
-    control("license", name, |s| s.open(Dialog::License))
-        .h(24.)
-        .px(2.)
-        .border(1., Color::TRANSPARENT)
-        .hover_fill(Color::TRANSPARENT)
-        .hover_border(Color::TRANSPARENT)
-        .child(
-            el().h(17.)
-                .px(5.)
-                .center()
-                .border(1., edge)
-                .group_border(if pro { ORANGE } else { INK })
-                .child(tiny(plan).color(ink))
-                .a11y_hidden(),
-        )
 }
 
 /// The space between the strip's items. A column of its font is `COLUMN`.
@@ -2663,9 +2623,6 @@ fn answer(s: &State, short: bool) -> Option<(El, &'static str)> {
         Some((open, word))
     };
     let msg = s.message.to_lowercase();
-    // How this program words what a license is needed for. "free " alone would also
-    // be in a message about disk space.
-    const LICENSE: [&str; 4] = ["pro license", "patchtray pro", "free tier", "free includes"];
     // An effect that crashed is not tried again. What it wrote is in the message.
     let failed = s.session.failed_plugin.as_ref();
     let crashed = failed.is_some_and(|(_, path, error)| {
@@ -2678,8 +2635,6 @@ fn answer(s: &State, short: bool) -> Option<(El, &'static str)> {
             "blocked",
             Dialog::Quarantine,
         )
-    } else if LICENSE.iter().any(|words| msg.contains(words)) {
-        open("review-license", "License", "license", Dialog::License)
     } else if s.session.status == Status::Lost || msg.contains("device") || msg.contains("driver") {
         open("review-devices", "Devices", "devices", Dialog::Devices)
     } else {
@@ -4174,13 +4129,7 @@ mod tests {
     #[test]
     fn the_header_fits_and_holds_still_at_every_width() {
         let engine: [Scene; 6] = [nothing, starting, live, edited, stuck, lost];
-        let patch: [&[Scene]; 5] = [
-            &[],
-            &[unsaved],
-            &[saved],
-            &[lengthy, unsaved],
-            &[lengthy, |s| s.license.is_pro = true],
-        ];
+        let patch: [&[Scene]; 5] = [&[], &[unsaved], &[saved], &[lengthy, unsaved], &[lengthy]];
         let mut issues = vec![];
         // Where each control is with nothing open and the audio stopped.
         let mut places: Vec<Vec<(String, [f32; 4])>> = vec![];
@@ -4214,15 +4163,14 @@ mod tests {
                             found.push("a long name hides that it is unsaved".into());
                         }
                     }
-                    // Also those that are off. The licence is as wide as its plan.
+                    // Also those that are off.
                     let controls = all.iter().filter(|e| e.role == "button");
                     let place: Vec<_> = controls
-                        .filter(|e| e.key.as_deref() != Some("license"))
                         .map(|e| (e.key.clone().unwrap_or_default(), e.rect))
                         .collect();
                     if places.len() <= k {
                         places.push(place);
-                    } else if !rt.state.license.is_pro && places[k] != place {
+                    } else if places[k] != place {
                         found.push("a control moved".into());
                     }
                     issues.extend(found.into_iter().map(|it| format!("{i}.{j}/{w}: {it}")));
@@ -4324,7 +4272,6 @@ mod tests {
                 text("[ save ]"),
                 text("patchtray"),
                 text("[ settings ]"),
-                find(&all, "license").is_some(),
                 find(&all, "to-tray").is_some(),
                 text("[ extra output ]"),
                 text("[ rename ]") && text("[ del ]"),
@@ -4335,8 +4282,8 @@ mod tests {
             assert!(parts[..count].iter().all(|shown| *shown), "{w}: {parts:?}");
             assert!(count >= before, "{w}: {parts:?}");
             before = count;
-            assert!(w < 853. || count >= 5, "{w}: {parts:?}");
-            assert!(w < 1280. || count == 9, "{w}: {parts:?}");
+            assert!(w < 853. || count >= 4, "{w}: {parts:?}");
+            assert!(w < 1280. || count == 8, "{w}: {parts:?}");
             if let Some(tray) = find(&all, "to-tray") {
                 assert_eq!(tray.label.as_deref(), Some("Hide to tray"));
                 // Without a tray icon the window is minimised, not hidden.
@@ -4613,30 +4560,12 @@ mod tests {
         assert_eq!(key(&at("stop-unconfirmed")), Some("retry"));
         assert_eq!(key(&at("lost")), Some("devices"));
         assert_eq!(key(&at("settings-offer")), Some("settings"));
-        // A license helps with its limits. The word "free" alone is not about one.
-        let io = crate::graph_policy::FREE_TIER_IO_UPSELL_MESSAGE;
-        for (message, word) in [
-            (
-                "Free includes one preset. Upgrade for more.",
-                Some("license"),
-            ),
-            (io, Some("license")),
-            ("This preset needs PatchTray Pro.", Some("license")),
-            (
-                "Check that folder's permissions and free space, then try again.",
-                None,
-            ),
-        ] {
-            let mut s = at("editor");
-            s.fail(message);
-            assert_eq!(key(&s), word, "{message}");
-        }
     }
 
     #[test]
     fn a_notice_has_room_for_its_words_and_its_answer_at_every_width() {
         const LONG: &str = "The driver of the audio device did not answer in time. Another app may be using the device in exclusive mode. Close it, or choose another device, and start again.";
-        let cases: [(&str, Option<&str>, Scene); 7] = [
+        let cases: [(&str, Option<&str>, Scene); 6] = [
             ("system // info", None, |s| s.notice("Preset saved.")),
             ("system // warning", Some("startup-settings"), |s| {
                 s.notice("Settings imported. Audio starts manually.");
@@ -4649,9 +4578,6 @@ mod tests {
             }),
             ("system // error", Some("review-blocked"), |s| {
                 s.fail("The plug-in is blocked.")
-            }),
-            ("system // error", Some("review-license"), |s| {
-                s.fail("This needs PatchTray Pro.")
             }),
             ("system // error", Some("review-devices"), |s| s.fail(LONG)),
         ];

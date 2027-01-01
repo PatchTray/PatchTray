@@ -281,6 +281,43 @@ test("context-menu copy on a selected node copies the whole selection; paste kee
   ).toBe(true);
 });
 
+test("duplicate and paste keep working on a graph with many plugins", async ({ page }) => {
+  await bootWithPreset(
+    page,
+    [
+      { id: "preset-input", type: "input", x: 40, y: 200 },
+      { id: "preset-plugin-a", type: "plugin", x: 400, y: 200, path: REAEQ_PATH, pluginLabel: "ReaEQ" },
+      { id: "preset-plugin-b", type: "plugin", x: 850, y: 200, path: REACOMP_PATH, pluginLabel: "ReaComp" },
+      { id: "preset-plugin-c", type: "plugin", x: 400, y: 600, path: REAEQ_PATH, pluginLabel: "ReaEQ" },
+      { id: "preset-plugin-d", type: "plugin", x: 850, y: 600, path: REACOMP_PATH, pluginLabel: "ReaComp" },
+      { id: "preset-output", type: "output", x: 1300, y: 200 },
+    ],
+    [
+      { source: "preset-plugin-a", target: "preset-plugin-b" },
+      { source: "preset-plugin-c", target: "preset-plugin-d" },
+    ],
+  );
+  await node(page, "preset-plugin-d").waitFor({ state: "visible" });
+
+  // Select-all also takes the I/O nodes, which duplicate and copy leave out.
+  await page.keyboard.press("Control+A");
+  await page.keyboard.press("Control+D");
+  await expect.poll(() => pluginCount(page)).toBe(8);
+  await expect(page.locator(".react-flow__edge")).toHaveCount(4);
+
+  // The four copies are the selection now, so this adds four more.
+  await page.keyboard.press("Control+C");
+  await page.keyboard.press("Control+V");
+  await expect.poll(() => pluginCount(page)).toBe(12);
+  await expect(page.locator(".react-flow__edge")).toHaveCount(6);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  await page.keyboard.press("Control+Z");
+  await expect.poll(() => pluginCount(page)).toBe(8);
+  await page.keyboard.press("Control+Z");
+  await expect.poll(() => pluginCount(page)).toBe(4);
+});
+
 test("cut removes selected plugins and undo restores them", async ({ page }) => {
   const graph = singlePluginGraph();
   await bootWithPreset(page, graph.nodes, graph.connections);

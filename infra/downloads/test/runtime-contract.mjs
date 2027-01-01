@@ -51,18 +51,25 @@ try {
   await releases.put(`feeds/v1/${feedId}/manifest.json.sig`, "fixture-signature", {
     customMetadata: { sha256: createHash("sha256").update("fixture-signature").digest("hex") },
   });
-  await channels.put("stable/v1.json", JSON.stringify({
+  const promoteFrom = (sourceRepository) => channels.put("stable/v1.json", JSON.stringify({
     schema_version: 1,
     channel: "stable",
     feed_id: feedId,
     version: "0.5.6",
     promoted_at: "2026-08-13T00:00:00Z",
-    source_repository: "PatchTray/PatchTray-Source",
+    source_repository: sourceRepository,
     source_commit: "a".repeat(40),
     github_run_id: "1",
     github_run_attempt: 1,
   }));
+  for (const [sourceRepository, expected] of [["PatchTray/PatchTray-Source", 200], ["CyR1en/PatchTray", 503]]) {
+    await promoteFrom(sourceRepository);
+    const response = await mf.dispatchFetch("https://download-staging.patchtray.io/installer/v1/manifest.json");
+    assert(response.status === expected, `manifest status ${response.status} for a pointer from ${sourceRepository}`);
+    await response.arrayBuffer();
+  }
 
+  await promoteFrom("PatchTray/PatchTray");
   const manifest = await mf.dispatchFetch("https://download-staging.patchtray.io/installer/v1/manifest.json");
   assert(manifest.status === 200, `manifest status ${manifest.status}`);
   assert(manifest.headers.get("x-patchtray-deployment-commit") === "runtime-contract", "deployment commit header");

@@ -1,11 +1,11 @@
-//! Entitlement policy for routing graphs.
+//! Validation policy for routing graphs.
 //!
 //! Every graph that reaches the C++ engine must first be authorized here, and
-//! the resulting effective plugin-node limit travels with the command so the
-//! engine can validate it a second time. There is exactly one way to enqueue a
-//! complete-session command — `state::apply_authorized_session` — and any future graph
-//! source (import, migration, scripting) must go through it rather than
-//! reaching for `state::enqueue_engine_command` directly.
+//! the engine then checks it against its own limits a second time. There is
+//! exactly one way to enqueue a complete-session command —
+//! `state::apply_authorized_session` — and any future graph source (import,
+//! migration, scripting) must go through it rather than reaching for
+//! `state::enqueue_engine_command` directly.
 
 use crate::audio_config::{self, DeviceBinding, DeviceCapabilities};
 use crate::presets;
@@ -13,16 +13,8 @@ use crate::state;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Free tier may host at most four VST3 plug-ins in a graph.
-pub const FREE_TIER_VST3_NODE_LIMIT: u32 = 4;
-
-/// Free tier may bind one graph endpoint in each device direction.
-pub const FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION: usize = 1;
-pub const FREE_TIER_IO_UPSELL_MESSAGE: &str =
-    "Free tier includes 1 device input node and 1 device output node. Unlock Pro to add additional I/O nodes.";
-
-/// Mirrors `patchtray::safety_limits::kGraphNodes` (src-cpp/include/SafetyLimits.h).
-/// Pro is bounded by the native safety limit rather than by entitlement.
+/// Mirror `patchtray::safety_limits::kGraphNodes` and `kGraphConnections`
+/// (src-cpp/include/SafetyLimits.h).
 pub const NATIVE_GRAPH_NODE_LIMIT: u32 = 128;
 pub const NATIVE_GRAPH_CONNECTION_LIMIT: usize = 512;
 
@@ -32,36 +24,6 @@ pub const MAX_MIDI_CONNECTIONS: usize = 256;
 
 pub const MIDI_03: &str = "MIDI-03";
 pub const MIDI_04: &str = "MIDI-04";
-
-/// The maximum number of plug-in nodes the current entitlement permits.
-pub fn effective_plugin_node_limit(is_pro: bool) -> u32 {
-    if is_pro {
-        NATIVE_GRAPH_NODE_LIMIT
-    } else {
-        FREE_TIER_VST3_NODE_LIMIT
-    }
-}
-
-/// Validates a graph against the current entitlement and returns the effective
-/// plug-in node limit to hand to the engine. Rejects by UTF-8 byte length before
-/// parsing so an oversized request never spends time in semantic parsing.
-#[allow(dead_code)]
-pub fn authorize_graph(graph_json: &str, is_pro: bool) -> Result<u32, String> {
-    state::validate_engine_command_payload_size(graph_json.len())?;
-    let limit = effective_plugin_node_limit(is_pro);
-    let count = presets::vst3_node_count(graph_json)?;
-    if count as u64 > limit as u64 {
-        if is_pro {
-            return Err(format!(
-                "graph contains {count} plug-in nodes; the maximum is {limit}"
-            ));
-        }
-        return Err(format!(
-            "Free tier is limited to {FREE_TIER_VST3_NODE_LIMIT} VST3 nodes. Please purchase PatchTray Pro."
-        ));
-    }
-    Ok(limit)
-}
 
 fn rule_error(code: &str, message: impl Into<String>) -> String {
     serde_json::json!({ "code": code, "message": message.into() }).to_string()
@@ -230,13 +192,12 @@ fn binding_for_node(node: &Value) -> Result<DeviceBinding, String> {
     Ok(binding)
 }
 
-/// Phase 2 policy for a complete session. This validates entitlement and every
-/// blocking graph rule before CMD_APPLY_AUDIO_SESSION can cross FFI.
+/// Phase 2 policy for a complete session. This validates every blocking graph
+/// rule before CMD_APPLY_AUDIO_SESSION can cross FFI.
 pub fn authorize_session_graph(
     graph: &Value,
-    is_pro: bool,
     capabilities: Option<&DeviceCapabilities>,
-) -> Result<u32, String> {
+) -> Result<(), String> {
     let encoded = serde_json::to_string(graph).map_err(|e| e.to_string())?;
     state::validate_engine_command_payload_size(encoded.len())?;
     let root = graph.as_object().ok_or_else(|| {
@@ -290,21 +251,6 @@ pub fn authorize_session_graph(
                 "The routing graph is invalid: a graph may contain at most {NATIVE_GRAPH_CONNECTION_LIMIT} connections."
             ),
         ));
-    }
-
-    let limit = effective_plugin_node_limit(is_pro);
-    let plugin_count = nodes
-        .iter()
-        .filter(|node| node.get("type").and_then(Value::as_str) == Some("plugin"))
-        .count();
-    if plugin_count as u64 > limit as u64 {
-        if is_pro {
-            return Err(format!(
-                "graph contains {plugin_count} plug-in nodes; the maximum is {limit}"
-            ));
-        }
-        return Err(format!(
-            "Free tier is limited to {FREE_TIER_VST3_NODE_LIMIT} VST3 nodes. Please purchase PatchTray Pro."));
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,12 +418,6 @@ pub fn authorize_session_graph(
             inputs,
             outputs,
         });
-    }
-    if !is_pro
-        && (input_count > FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION
-            || output_count > FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION)
-    {
-        return Err(FREE_TIER_IO_UPSELL_MESSAGE.to_string());
     }
     if input_count == 0 || output_count == 0 {
         return Err(rule_error(
@@ -653,76 +593,85 @@ pub fn authorize_session_graph(
             "The routing graph is invalid: graph contains a cycle.",
         ));
     }
-    Ok(limit)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn graph_with_plugins(count: usize) -> String {
-        let nodes: Vec<String> = (0..count)
-            .map(|i| format!(r#"{{"id":"p{i}","type":"plugin","path":"c:/p{i}.vst3"}}"#))
-            .collect();
-        format!(
-            r#"{{"nodes":[{{"id":"in","type":"input"}},{},{{"id":"out","type":"output"}}],"connections":[]}}"#,
-            nodes.join(",")
-        )
+    /// An input, an output and `count` plug-ins, not connected to each other.
+    fn graph_with_plugins(count: usize) -> Value {
+        let mut nodes = vec![
+            io_node("in", "input", &[0, 1]),
+            io_node("out", "output", &[0, 1]),
+        ];
+        nodes.extend((0..count).map(|i| {
+            serde_json::json!({
+                "id": format!("p{i}"), "type": "plugin", "path": format!("c:/p{i}.vst3")
+            })
+        }));
+        serde_json::json!({ "nodes": nodes, "connections": [] })
     }
 
     #[test]
-    fn free_tier_allows_four_vst3_nodes_and_rejects_five() {
-        assert_eq!(
-            authorize_graph(&graph_with_plugins(4), false).unwrap(),
-            FREE_TIER_VST3_NODE_LIMIT
-        );
-        let error = authorize_graph(&graph_with_plugins(5), false).unwrap_err();
-        assert!(error.contains("Free tier is limited to 4 VST3 nodes"));
-    }
-
-    #[test]
-    fn pro_is_bounded_by_the_native_safety_limit() {
-        assert_eq!(
-            authorize_graph(&graph_with_plugins(5), true).unwrap(),
-            NATIVE_GRAPH_NODE_LIMIT
-        );
-        assert_eq!(
-            authorize_graph(&graph_with_plugins(NATIVE_GRAPH_NODE_LIMIT as usize), true).unwrap(),
-            NATIVE_GRAPH_NODE_LIMIT
-        );
-        let error = authorize_graph(
-            &graph_with_plugins(NATIVE_GRAPH_NODE_LIMIT as usize + 1),
-            true,
-        )
-        .unwrap_err();
-        assert!(error.contains("129 plug-in nodes"));
-    }
-
-    #[test]
-    fn effective_limit_matches_the_tier() {
-        assert_eq!(effective_plugin_node_limit(false), 4);
-        assert_eq!(effective_plugin_node_limit(true), 128);
+    fn plugins_are_bounded_only_by_the_native_node_limit() {
         // Pinned against patchtray::safety_limits::kGraphNodes. If the native
         // limit changes, update SafetyLimits.h and this constant together.
         assert_eq!(NATIVE_GRAPH_NODE_LIMIT, 128);
+
+        authorize_session_graph(&graph_with_plugins(5), None).expect("five plug-ins");
+        // The input and the output count towards the limit too.
+        let most = NATIVE_GRAPH_NODE_LIMIT as usize - 2;
+        authorize_session_graph(&graph_with_plugins(most), None).expect("a full graph");
+        let error = authorize_session_graph(&graph_with_plugins(most + 1), None).unwrap_err();
+        assert!(error.contains("\"code\":\"V25\""));
+        assert!(error.contains("at most 128 nodes"));
     }
 
     #[test]
-    fn non_plugin_nodes_are_not_counted() {
-        let io_only = r#"{"nodes":[{"id":"in","type":"input"},{"id":"out","type":"output"}],"connections":[]}"#;
-        assert!(authorize_graph(io_only, false).is_ok());
+    fn connections_are_bounded_by_the_native_limit() {
+        // Pinned against patchtray::safety_limits::kGraphConnections.
+        assert_eq!(NATIVE_GRAPH_CONNECTION_LIMIT, 512);
+
+        let connected = |count: usize| {
+            let mut graph = graph_with_plugins(2);
+            graph["nodes"][2]["num_outputs"] = 64.into();
+            graph["nodes"][3]["num_inputs"] = 64.into();
+            graph["connections"] = (0..count)
+                .map(|i| {
+                    serde_json::json!({
+                        "source": "p0", "source_channel": i % 64,
+                        "target": "p1", "target_channel": i / 64
+                    })
+                })
+                .collect();
+            graph
+        };
+        let most = NATIVE_GRAPH_CONNECTION_LIMIT;
+        authorize_session_graph(&connected(most), None).expect("a full graph");
+        let error = authorize_session_graph(&connected(most + 1), None).unwrap_err();
+        assert!(error.contains("\"code\":\"V25\""));
+        assert!(error.contains("at most 512 connections"));
     }
 
     #[test]
     fn malformed_graph_is_rejected_before_reaching_the_engine() {
-        assert!(authorize_graph("not json", false).is_err());
-        assert!(authorize_graph("not json", true).is_err());
+        for graph in [
+            serde_json::json!("not a graph"),
+            serde_json::json!({ "connections": [] }),
+            serde_json::json!({ "nodes": [] }),
+        ] {
+            assert!(authorize_session_graph(&graph, None)
+                .unwrap_err()
+                .contains("\"code\":\"V25\""));
+        }
     }
 
     #[test]
-    fn oversized_graph_is_rejected_without_parsing() {
-        let oversized = "x".repeat(state::MAX_ENGINE_COMMAND_PAYLOAD_BYTES + 1);
-        let error = authorize_graph(&oversized, true).unwrap_err();
+    fn oversized_graph_is_rejected_before_its_rules_are_checked() {
+        let oversized = Value::from("x".repeat(state::MAX_ENGINE_COMMAND_PAYLOAD_BYTES + 1));
+        let error = authorize_session_graph(&oversized, None).unwrap_err();
         assert!(error.contains("engine command payload"));
     }
 
@@ -751,7 +700,7 @@ mod tests {
             ],
             "connections": []
         });
-        authorize_session_graph(&allowed, true, None).expect("duplicate input fan-out");
+        authorize_session_graph(&allowed, None).expect("duplicate input fan-out");
 
         let rejected = serde_json::json!({
             "nodes": [
@@ -761,54 +710,13 @@ mod tests {
             ],
             "connections": []
         });
-        let error = authorize_session_graph(&rejected, true, None).unwrap_err();
+        let error = authorize_session_graph(&rejected, None).unwrap_err();
         assert!(error.contains("\"code\":\"V9\""));
         assert!(error.contains("Output channel 3 is already owned"));
     }
 
     #[test]
-    fn free_tier_allows_one_io_node_per_direction_and_rejects_more() {
-        let allowed = serde_json::json!({
-            "nodes": [
-                io_node("in", "input", &[0,1]),
-                io_node("out", "output", &[0,1])
-            ],
-            "connections": []
-        });
-        assert_eq!(
-            authorize_session_graph(&allowed, false, None).unwrap(),
-            FREE_TIER_VST3_NODE_LIMIT
-        );
-
-        let too_many_inputs = serde_json::json!({
-            "nodes": [
-                io_node("in-a", "input", &[0,1]),
-                io_node("in-b", "input", &[2,3]),
-                io_node("out", "output", &[0,1])
-            ],
-            "connections": []
-        });
-        assert_eq!(
-            authorize_session_graph(&too_many_inputs, false, None).unwrap_err(),
-            FREE_TIER_IO_UPSELL_MESSAGE
-        );
-
-        let too_many_outputs = serde_json::json!({
-            "nodes": [
-                io_node("in", "input", &[0,1]),
-                io_node("out-a", "output", &[0,1]),
-                io_node("out-b", "output", &[2,3])
-            ],
-            "connections": []
-        });
-        assert_eq!(
-            authorize_session_graph(&too_many_outputs, false, None).unwrap_err(),
-            FREE_TIER_IO_UPSELL_MESSAGE
-        );
-    }
-
-    #[test]
-    fn pro_tier_allows_multiple_io_nodes_per_direction() {
+    fn session_allows_multiple_io_nodes_per_direction() {
         let graph = serde_json::json!({
             "nodes": [
                 io_node("in-a", "input", &[0,1]),
@@ -818,10 +726,7 @@ mod tests {
             ],
             "connections": []
         });
-        assert_eq!(
-            authorize_session_graph(&graph, true, None).unwrap(),
-            NATIVE_GRAPH_NODE_LIMIT
-        );
+        authorize_session_graph(&graph, None).expect("two inputs and two outputs");
     }
 
     #[test]
@@ -833,7 +738,7 @@ mod tests {
             ],
             "connections": []
         });
-        assert!(authorize_session_graph(&invalid_pair, true, None)
+        assert!(authorize_session_graph(&invalid_pair, None)
             .unwrap_err()
             .contains("\"code\":\"V6\""));
 
@@ -847,7 +752,7 @@ mod tests {
                 {"source":"in","source_channel":0,"target":"out","target_channel":0}
             ]
         });
-        assert!(authorize_session_graph(&duplicate_edge, true, None)
+        assert!(authorize_session_graph(&duplicate_edge, None)
             .unwrap_err()
             .contains("\"code\":\"V24\""));
     }
@@ -886,7 +791,7 @@ mod tests {
 
     #[test]
     fn midi_session_accepts_saved_binding_without_hardware_lookup() {
-        authorize_session_graph(&midi_session(), true, None)
+        authorize_session_graph(&midi_session(), None)
             .expect("saved hardware identity is representable while disconnected");
     }
 
@@ -900,7 +805,7 @@ mod tests {
         ] {
             let mut graph = midi_session();
             graph["nodes"][1]["midi_binding"] = binding;
-            assert!(authorize_session_graph(&graph, true, None)
+            assert!(authorize_session_graph(&graph, None)
                 .unwrap_err()
                 .contains("\"code\":\"MIDI-04\""));
         }
@@ -909,19 +814,19 @@ mod tests {
         graph["nodes"][2]["midi_binding"] = serde_json::json!({
             "identifier": "id", "name": "Controller", "protocol": "midi1"
         });
-        assert!(authorize_session_graph(&graph, true, None)
+        assert!(authorize_session_graph(&graph, None)
             .unwrap_err()
             .contains("\"code\":\"MIDI-04\""));
 
         let mut extra_binding_field = midi_session();
         extra_binding_field["nodes"][1]["midi_binding"]["device_index"] = 7.into();
-        assert!(authorize_session_graph(&extra_binding_field, true, None)
+        assert!(authorize_session_graph(&extra_binding_field, None)
             .unwrap_err()
             .contains("\"code\":\"MIDI-04\""));
 
         let mut audio_channels = midi_session();
         audio_channels["nodes"][1]["num_outputs"] = "two".into();
-        assert!(authorize_session_graph(&audio_channels, true, None)
+        assert!(authorize_session_graph(&audio_channels, None)
             .unwrap_err()
             .contains("\"code\":\"MIDI-04\""));
     }
@@ -933,24 +838,22 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("source_channel");
-        assert!(authorize_session_graph(&missing_audio_channel, true, None)
+        assert!(authorize_session_graph(&missing_audio_channel, None)
             .unwrap_err()
             .contains("require a source channel"));
 
         let mut midi_with_audio_channel = midi_session();
         midi_with_audio_channel["connections"][1]["source_channel"] = 0.into();
-        assert!(
-            authorize_session_graph(&midi_with_audio_channel, true, None)
-                .unwrap_err()
-                .contains("\"code\":\"MIDI-04\"")
-        );
+        assert!(authorize_session_graph(&midi_with_audio_channel, None)
+            .unwrap_err()
+            .contains("\"code\":\"MIDI-04\""));
 
         let mut v3_without_kind = midi_session();
         v3_without_kind["connections"][0]
             .as_object_mut()
             .unwrap()
             .remove("kind");
-        assert!(authorize_session_graph(&v3_without_kind, true, None)
+        assert!(authorize_session_graph(&v3_without_kind, None)
             .unwrap_err()
             .contains("\"code\":\"MIDI-04\""));
 
@@ -962,11 +865,11 @@ mod tests {
                 "target": "out", "target_channel": 0
             }]
         });
-        authorize_session_graph(&legacy, true, None).expect("legacy audio discriminant");
+        authorize_session_graph(&legacy, None).expect("legacy audio discriminant");
 
         let mut legacy_midi = midi_session();
         legacy_midi["schema_version"] = 2.into();
-        assert!(authorize_session_graph(&legacy_midi, true, None)
+        assert!(authorize_session_graph(&legacy_midi, None)
             .unwrap_err()
             .contains("\"code\":\"MIDI-04\""));
     }
@@ -975,7 +878,7 @@ mod tests {
     fn midi_filters_are_bounded_unique_channel_sets() {
         let mut all_channels = midi_session();
         all_channels["connections"][1]["filter"]["channels"] = serde_json::json!([]);
-        authorize_session_graph(&all_channels, true, None)
+        authorize_session_graph(&all_channels, None)
             .expect("an empty list has the same all-channel meaning as an omitted filter");
 
         for channels in [
@@ -986,7 +889,7 @@ mod tests {
         ] {
             let mut graph = midi_session();
             graph["connections"][1]["filter"]["channels"] = channels;
-            assert!(authorize_session_graph(&graph, true, None)
+            assert!(authorize_session_graph(&graph, None)
                 .unwrap_err()
                 .contains("\"code\":\"MIDI-04\""));
         }
@@ -996,32 +899,32 @@ mod tests {
     fn midi_endpoint_direction_capability_and_duplicates_use_stable_codes() {
         let mut unknown = midi_session();
         unknown["connections"][1]["source"] = "missing".into();
-        assert!(authorize_session_graph(&unknown, true, None)
+        assert!(authorize_session_graph(&unknown, None)
             .unwrap_err()
             .contains("\"code\":\"MIDI-04\""));
 
         let mut wrong_source = midi_session();
         wrong_source["connections"][1]["source"] = "plugin".into();
-        assert!(authorize_session_graph(&wrong_source, true, None)
+        assert!(authorize_session_graph(&wrong_source, None)
             .unwrap_err()
             .contains("\"code\":\"MIDI-04\""));
 
         let mut wrong_target = midi_session();
         wrong_target["connections"][1]["target"] = "out".into();
-        assert!(authorize_session_graph(&wrong_target, true, None)
+        assert!(authorize_session_graph(&wrong_target, None)
             .unwrap_err()
             .contains("\"code\":\"MIDI-03\""));
 
         let mut rejects_midi = midi_session();
         rejects_midi["nodes"][2]["accepts_midi"] = false.into();
-        let error = authorize_session_graph(&rejects_midi, true, None).unwrap_err();
+        let error = authorize_session_graph(&rejects_midi, None).unwrap_err();
         assert!(error.contains("\"code\":\"MIDI-03\""));
         assert!(error.contains("Synth"));
 
         let mut duplicate = midi_session();
         let route = duplicate["connections"][1].clone();
         duplicate["connections"].as_array_mut().unwrap().push(route);
-        assert!(authorize_session_graph(&duplicate, true, None)
+        assert!(authorize_session_graph(&duplicate, None)
             .unwrap_err()
             .contains("\"code\":\"MIDI-04\""));
     }
@@ -1041,7 +944,7 @@ mod tests {
                 }
             }));
         }
-        assert!(authorize_session_graph(&too_many_nodes, true, None)
+        assert!(authorize_session_graph(&too_many_nodes, None)
             .unwrap_err()
             .contains("at most 32 MIDI input nodes"));
 
@@ -1080,7 +983,7 @@ mod tests {
                     "target": format!("plugin-{}", route / 32)
                 }));
         }
-        assert!(authorize_session_graph(&too_many_routes, true, None)
+        assert!(authorize_session_graph(&too_many_routes, None)
             .unwrap_err()
             .contains("at most 256 MIDI connections"));
     }
@@ -1089,7 +992,7 @@ mod tests {
     fn unsupported_midi_node_kind_uses_midi_04() {
         let mut graph = midi_session();
         graph["nodes"][1]["type"] = "midi_output".into();
-        assert!(authorize_session_graph(&graph, true, None)
+        assert!(authorize_session_graph(&graph, None)
             .unwrap_err()
             .contains("\"code\":\"MIDI-04\""));
     }

@@ -686,7 +686,6 @@ fn delete_after_an_edit_on_the_board_removes_what_the_edit_selected() {
 
         // A new input, asked for while the effect has focus.
         let mut rt = driver(editor, w, h);
-        change(&mut rt, |s| s.license.is_pro = true);
         let id = effect_id(&rt);
         let before = rt.state.editor.graph.nodes.len();
         focus(&mut rt, &format!("node-{id}"));

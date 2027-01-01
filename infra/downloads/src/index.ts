@@ -10,6 +10,9 @@ const MAX_FEED_MANIFEST_BYTES = 64 * 1024;
 const MAX_SIGNATURE_BYTES = 8 * 1024;
 const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
 const FEED_CACHE = "no-store";
+// Pointers written before the repository was renamed carry its old name. The live pointer keeps it until
+// the next promotion, and restoring an older pointer brings it back.
+const SOURCE_REPOSITORIES = ["PatchTray/PatchTray", "PatchTray/PatchTray-Source"] as const;
 
 export type Env = DownloadWorkerEnv;
 
@@ -19,7 +22,7 @@ interface StablePointer {
   feed_id: string;
   version: string;
   promoted_at: string;
-  source_repository: "PatchTray/PatchTray-Source";
+  source_repository: (typeof SOURCE_REPOSITORIES)[number];
   source_commit: string;
   github_run_id: string;
   github_run_attempt: number;
@@ -243,7 +246,7 @@ function isPointer(value: unknown): value is StablePointer {
     typeof p.feed_id === "string" && FEED_ID.test(p.feed_id) &&
     typeof p.version === "string" && VERSION.test(p.version) &&
     typeof p.promoted_at === "string" && RFC3339_UTC.test(p.promoted_at) && !Number.isNaN(Date.parse(p.promoted_at)) &&
-    p.source_repository === "PatchTray/PatchTray-Source" &&
+    SOURCE_REPOSITORIES.some((repository) => repository === p.source_repository) &&
     typeof p.source_commit === "string" && /^[a-f0-9]{40}$/.test(p.source_commit) &&
     typeof p.github_run_id === "string" && /^\d{1,20}$/.test(p.github_run_id) &&
     Number.isInteger(p.github_run_attempt) && Number(p.github_run_attempt) >= 1;

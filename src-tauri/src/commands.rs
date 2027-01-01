@@ -1,15 +1,13 @@
 use crate::audio_config::{self, DeviceBackend, DeviceCapabilities, DeviceDescriptor};
 use crate::bridge::ffi;
 use crate::graph_policy;
-use crate::license_manager;
 use crate::midi_control;
 use crate::plugin_probe::{PluginProbeSpec, PluginQuarantineRecord};
-use crate::preset_policy;
 use crate::presets;
 use crate::settings::{self, AppSettings};
 use crate::state::{
-    self, cmd_kind, AppLicenseState, AppSettingsState, EngineState, PendingGraphRequest,
-    PendingSave, GRAPH_REQUEST_BUSY_MESSAGE,
+    self, cmd_kind, AppSettingsState, EngineState, PendingGraphRequest, PendingSave,
+    GRAPH_REQUEST_BUSY_MESSAGE,
 };
 use crate::state::{ApplyAudioSessionRequest, DeviceCatalogCache};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -49,19 +47,18 @@ use crate::controls::{
 
 /// Prepare a preset graph for restoration. Startup deliberately has no open
 /// audio session, so restoring the canvas must not require a session request.
-/// In that case the graph still crosses the complete entitlement/shape gate;
-/// device-range checks are deferred until a concrete device is probed/applied.
+/// In that case the graph still crosses the complete shape gate; device-range
+/// checks are deferred until a concrete device is probed/applied.
 fn prepare_loaded_preset(
     graph: serde_json::Value,
     current_request: Option<ApplyAudioSessionRequest>,
-    is_pro: bool,
 ) -> Result<Option<ApplyAudioSessionRequest>, String> {
     if let Some(mut request) = current_request {
         request.graph = graph;
         return Ok(Some(request));
     }
 
-    graph_policy::authorize_session_graph(&graph, is_pro, None)?;
+    graph_policy::authorize_session_graph(&graph, None)?;
     Ok(None)
 }
 
@@ -117,49 +114,6 @@ pub fn set_gain(
     controls::set_gain(input_gain_db, output_gain_db, state.inner())
 }
 
-#[tauri::command]
-pub fn get_license_info(
-    license: tauri::State<'_, AppLicenseState>,
-) -> license_manager::LicenseInfo {
-    controls::get_license_info(license.inner())
-}
-
-#[tauri::command]
-pub fn activate_license(
-    license_key: String,
-    license: tauri::State<'_, AppLicenseState>,
-) -> Result<license_manager::LicenseInfo, String> {
-    controls::activate_license(license_key, license.inner())
-}
-
-#[tauri::command]
-pub fn refresh_license(
-    license: tauri::State<'_, AppLicenseState>,
-) -> Result<license_manager::LicenseInfo, String> {
-    controls::refresh_license(license.inner())
-}
-
-#[tauri::command]
-pub fn deactivate_license(license: tauri::State<'_, AppLicenseState>) -> Result<(), String> {
-    controls::deactivate_license(license.inner())
-}
-
-#[tauri::command]
-pub fn request_license_recovery(
-    email: String,
-) -> Result<license_manager::RecoveryRequestResult, String> {
-    controls::request_license_recovery(email)
-}
-
-#[tauri::command]
-pub fn confirm_license_recovery(
-    email: String,
-    code: String,
-    license: tauri::State<'_, AppLicenseState>,
-) -> Result<license_manager::LicenseInfo, String> {
-    controls::confirm_license_recovery(email, code, license.inner())
-}
-
 /// Returns persisted app settings from `%APPDATA%/<identifier>/settings.json`.
 #[tauri::command]
 pub fn get_settings(settings: tauri::State<'_, AppSettingsState>) -> Result<AppSettings, String> {
@@ -184,15 +138,15 @@ pub fn get_settings(settings: tauri::State<'_, AppSettingsState>) -> Result<AppS
 /// held across autostart manager calls.
 ///
 /// `next` is a [`settings::SettingsUpdate`], not a full `AppSettings`:
-/// `active_preset` is entitlement state and is carried over from the currently
-/// held document rather than accepted from the caller. `audio_device` follows
-/// patch semantics: a submitted config replaces the selection (validated at
-/// save time against the V2 structural rules), while `None` carries the
-/// currently held selection over unchanged. `keybindings` follows the same
-/// patch semantics: `None` preserves the persisted map, `Some(empty map)`
-/// resets all overrides, and `Some(map)` replaces the map (each command maps
-/// to 0–2 bindings — an empty vector explicitly unbinds it — and every entry
-/// is validated at save time).
+/// `active_preset` changes only with the preset commands and is carried over
+/// from the currently held document rather than accepted from the caller.
+/// `audio_device` follows patch semantics: a submitted config replaces the
+/// selection (validated at save time against the V2 structural rules), while
+/// `None` carries the currently held selection over unchanged. `keybindings`
+/// follows the same patch semantics: `None` preserves the persisted map,
+/// `Some(empty map)` resets all overrides, and `Some(map)` replaces the map
+/// (each command maps to 0–2 bindings — an empty vector explicitly unbinds it —
+/// and every entry is validated at save time).
 #[tauri::command]
 pub fn update_settings(
     next: settings::SettingsUpdate,
@@ -325,9 +279,8 @@ pub fn probe_device(
 pub async fn apply_audio_session(
     request: ApplyAudioSessionRequest,
     state: tauri::State<'_, EngineState>,
-    license: tauri::State<'_, AppLicenseState>,
 ) -> Result<(), String> {
-    controls::apply_audio_session(request, state.inner(), license.inner(), true, None).await
+    controls::apply_audio_session(request, state.inner(), true, None).await
 }
 
 #[tauri::command]
@@ -510,8 +463,8 @@ fn read_active_preset(settings: &AppSettingsState) -> String {
 
 /// Update `active_preset` in the shared settings state + persist to disk.
 ///
-/// The only writer of `active_preset`, and only ever called after an authorized
-/// save, load, rename, or delete. The field is absent from the settings document
+/// The only writer of `active_preset`, and only ever called once a save, load,
+/// rename, or delete was accepted. The field is absent from the settings document
 /// the frontend may submit, so this is the sole path by which it changes.
 fn write_active_preset(settings_state: &AppSettingsState, new_active: &str) -> Result<(), String> {
     let mut current = settings_state
@@ -529,11 +482,11 @@ fn write_active_preset(settings_state: &AppSettingsState, new_active: &str) -> R
     Ok(())
 }
 
-/// Record the authorized preset slot after the operation that earned it.
+/// Record which preset to open at the next start, after the operation on it.
 ///
 /// A failure here cannot undo work that already succeeded, so it is non-fatal —
-/// but it must not pass silently: this name is what keeps a Free installation
-/// with several presets on disk pointed at the right slot.
+/// but it must not pass silently: the next start would open another preset than
+/// the one last used.
 fn record_active_preset(settings_state: &AppSettingsState, new_active: &str) {
     if let Err(error) = write_active_preset(settings_state, new_active) {
         eprintln!("presets: failed to persist the active preset name: {error}");
@@ -601,7 +554,6 @@ pub fn save_preset(
     current_ui_graph: String,
     unavailable_node_ids: Option<Vec<String>>,
     state: tauri::State<'_, EngineState>,
-    license: tauri::State<'_, AppLicenseState>,
     settings: tauri::State<'_, AppSettingsState>,
 ) -> Result<(), String> {
     // Reject early if the engine is shutting down or in recovery mode, before
@@ -611,7 +563,6 @@ pub fn save_preset(
     state.lifecycle.ensure_engine_work_allowed()?;
     presets::validate_preset_name(&name)?;
     let trimmed_name = name.trim().to_string();
-    let is_pro = state::has_pro_license(&license);
 
     // The UI graph crosses a trust boundary here. Normalize legacy audio
     // connections, then run the same structural/safety policy used for live
@@ -622,20 +573,9 @@ pub fn save_preset(
     presets::migrate_preset_graph(&mut ui_graph)?;
     let mut audio_graph = ui_graph.clone();
     midi_control::strip_for_audio_session(&mut audio_graph);
-    graph_policy::authorize_session_graph(&audio_graph, is_pro, None)?;
+    graph_policy::authorize_session_graph(&audio_graph, None)?;
     let unavailable_node_ids = validate_unavailable_node_ids(unavailable_node_ids, &ui_graph)?;
     let current_ui_graph = serde_json::to_string(&ui_graph).map_err(|e| e.to_string())?;
-
-    if !is_pro {
-        // Free tier: one slot, derived from what is actually on disk.
-        let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
-        let active = read_active_preset(&settings);
-        if !preset_policy::can_save(&existing, &active, &trimmed_name, false) {
-            return Err(
-                "Free tier is limited to 1 preset. Overwrite your existing preset or upgrade to PatchTray Pro.".into(),
-            );
-        }
-    }
 
     // Hold the pending-graph-request mutex through the non-blocking enqueue so
     // a concurrent save/capture cannot make rollback ambiguous if the bounded
@@ -661,7 +601,7 @@ pub fn save_preset(
     }
     drop(pending);
 
-    // Track the free slot only after the capture command was accepted.
+    // Record the name only after the capture command was accepted.
     record_active_preset(&settings, &trimmed_name);
     Ok(())
 }
@@ -1490,7 +1430,6 @@ pub async fn load_preset(
     request_token: Option<String>,
     app: tauri::AppHandle,
     state: tauri::State<'_, EngineState>,
-    license: tauri::State<'_, AppLicenseState>,
     settings: tauri::State<'_, AppSettingsState>,
 ) -> Result<LoadPresetResult, String> {
     presets::validate_preset_name(&name)?;
@@ -1499,29 +1438,12 @@ pub async fn load_preset(
         return Err(preset_load_superseded_error());
     }
     let trimmed_name = name.trim().to_string();
-    let is_pro = state::has_pro_license(&license);
-
-    if !is_pro {
-        // Free tier: only the single authorized slot may be loaded.
-        let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
-        let active = read_active_preset(&settings);
-        match preset_policy::free_slot(&existing, &active) {
-            None => {
-                return Err("No active free-tier preset. Save one first or upgrade to Pro.".into())
-            }
-            Some(slot) if slot != trimmed_name => return Err(
-                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets."
-                    .into(),
-            ),
-            Some(_) => {}
-        }
-    }
 
     let path = presets::preset_path(&state.presets_dir, &trimmed_name);
     let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    // A preset file is untrusted input: it may have been written while the
-    // installation was Pro, or edited by hand. It gets the same authorization
-    // as a live canvas update.
+    // A preset file is untrusted input: it may come from another computer, or
+    // have been edited by hand. It gets the same authorization as a live canvas
+    // update.
     let mut graph: serde_json::Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
     presets::migrate_preset_graph(&mut graph)?;
     let bindings = midi_control::bindings_from_graph(&graph);
@@ -1535,7 +1457,7 @@ pub async fn load_preset(
         .map(|request| (**request).clone());
     let mut audio_graph = graph;
     midi_control::strip_for_audio_session(&mut audio_graph);
-    let prepared_request = prepare_loaded_preset(audio_graph, current_request, is_pro)?;
+    let prepared_request = prepare_loaded_preset(audio_graph, current_request)?;
     let had_audio_apply = prepared_request.is_some();
     let capabilities = if let Some(request) = prepared_request.as_ref() {
         let request_catalog_id = session_catalog_id(&request.device);
@@ -1552,7 +1474,7 @@ pub async fn load_preset(
     if let Some(request) = prepared_request.as_ref() {
         // `apply_authorized_session` repeats this gate, but the preview must
         // never expose a graph that would fail the complete device-aware gate.
-        graph_policy::authorize_session_graph(&request.graph, is_pro, capabilities.as_ref())?;
+        graph_policy::authorize_session_graph(&request.graph, capabilities.as_ref())?;
     }
     if !preset_load_intent_is_current(&settings.preset_load_intent, request_token_value)? {
         return Err(preset_load_superseded_error());
@@ -1581,7 +1503,6 @@ pub async fn load_preset(
         // hard errors and do not update active_preset.
         match state::apply_authorized_session(
             &state,
-            &license,
             request,
             capabilities.as_ref(),
             false,
@@ -1635,40 +1556,18 @@ pub async fn load_preset(
 }
 
 #[tauri::command]
-pub fn list_presets(
-    state: tauri::State<'_, EngineState>,
-    license: tauri::State<'_, AppLicenseState>,
-    settings: tauri::State<'_, AppSettingsState>,
-) -> Result<Vec<String>, String> {
-    let names = list_preset_names(&state.presets_dir)?;
-    let active = read_active_preset(&settings);
-    Ok(preset_policy::visible(
-        &names,
-        &active,
-        state::has_pro_license(&license),
-    ))
+pub fn list_presets(state: tauri::State<'_, EngineState>) -> Result<Vec<String>, String> {
+    list_preset_names(&state.presets_dir)
 }
 
 #[tauri::command]
 pub fn delete_preset(
     name: String,
     state: tauri::State<'_, EngineState>,
-    license: tauri::State<'_, AppLicenseState>,
     settings: tauri::State<'_, AppSettingsState>,
 ) -> Result<(), String> {
     presets::validate_preset_name(&name)?;
     let trimmed_name = name.trim().to_string();
-
-    if !state::has_pro_license(&license) {
-        let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
-        let active = read_active_preset(&settings);
-        if !preset_policy::can_access(&existing, &active, &trimmed_name, false) {
-            return Err(
-                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets."
-                    .into(),
-            );
-        }
-    }
 
     let path = presets::preset_path(&state.presets_dir, &trimmed_name);
     let existed = path.exists();
@@ -1690,7 +1589,6 @@ pub fn rename_preset(
     old_name: String,
     new_name: String,
     state: tauri::State<'_, EngineState>,
-    license: tauri::State<'_, AppLicenseState>,
     settings: tauri::State<'_, AppSettingsState>,
 ) -> Result<(), String> {
     presets::validate_preset_name(&old_name)?;
@@ -1699,17 +1597,6 @@ pub fn rename_preset(
     let new_trimmed = new_name.trim().to_string();
     if old_trimmed == new_trimmed {
         return Ok(());
-    }
-
-    if !state::has_pro_license(&license) {
-        let existing = list_preset_names(&state.presets_dir).unwrap_or_default();
-        let active = read_active_preset(&settings);
-        if !preset_policy::can_access(&existing, &active, &old_trimmed, false) {
-            return Err(
-                "Free tier is limited to 1 preset. Upgrade to PatchTray Pro for unlimited presets."
-                    .into(),
-            );
-        }
     }
 
     let old_path = presets::preset_path(&state.presets_dir, &old_trimmed);
@@ -1861,22 +1748,36 @@ mod tests {
 
     #[test]
     fn startup_can_restore_an_authorized_preset_without_an_open_device() {
-        let restored = prepare_loaded_preset(two_chain_preset_graph(), None, true)
-            .expect("a Pro preset can restore before device selection");
+        let restored = prepare_loaded_preset(two_chain_preset_graph(), None)
+            .expect("a preset can restore before device selection");
         assert!(restored.is_none(), "startup restore must not open a device");
     }
 
     #[test]
-    fn startup_preset_restore_still_enforces_entitlement() {
-        let error = prepare_loaded_preset(two_chain_preset_graph(), None, false)
-            .expect_err("free tier cannot restore multiple I/O nodes");
-        assert_eq!(error, graph_policy::FREE_TIER_IO_UPSELL_MESSAGE);
+    fn startup_preset_restore_still_enforces_the_graph_rules() {
+        let mut graph = two_chain_preset_graph();
+        graph["nodes"][3]["device_binding"] = graph["nodes"][2]["device_binding"].clone();
+        let error = prepare_loaded_preset(graph, None)
+            .expect_err("two outputs cannot restore on the same channels");
+        assert!(error.contains("\"code\":\"V9\""), "{error}");
+    }
+
+    #[test]
+    fn every_saved_preset_is_listed() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        for name in ["Stream", "Practice", "g|nc|c"] {
+            fs::write(presets::preset_path(directory.path(), name), "{}").expect("write preset");
+        }
+        fs::write(directory.path().join("notes.txt"), "not a preset").expect("write note");
+
+        let names = list_preset_names(directory.path()).expect("list presets");
+        assert_eq!(names, ["Practice", "Stream", "g|nc|c"]);
     }
 
     /// The generic `send_command(cmd_type, payload)` bridge accepted the string
     /// `"set_graph"` and forwarded an arbitrary payload to the engine without
-    /// consulting the license. It must stay gone from the invoke handler — an
-    /// unregistered command is not reachable over IPC at all.
+    /// validating it. It must stay gone from the invoke handler — an unregistered
+    /// command is not reachable over IPC at all.
     #[test]
     fn no_generic_engine_command_bridge_is_registered() {
         let lib_source = include_str!("lib.rs");
@@ -1890,8 +1791,9 @@ mod tests {
         );
     }
 
-    /// `active_preset` is entitlement state. A submitted settings document must
-    /// not be able to carry one, no matter what the caller puts in the JSON.
+    /// `active_preset` changes only with the preset commands. A submitted settings
+    /// document must not be able to carry one, no matter what the caller puts in
+    /// the JSON.
     #[test]
     fn a_submitted_settings_document_cannot_carry_an_active_preset() {
         let submitted = serde_json::json!({
@@ -2104,7 +2006,6 @@ mod tests {
                 kind,
                 id: 0,
                 payload,
-                max_plugin_nodes: 0,
             };
             assert!(
                 ffi::engine_send_command(engine.as_mut(), cmd),

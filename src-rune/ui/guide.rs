@@ -126,15 +126,10 @@ fn line(s: &State, step: Step, word: &str) -> String {
         }
         Step::Save => {
             // The same button writes over a preset that has a name.
-            let line = if s.files.current.is_some() {
+            if s.files.current.is_some() {
                 format!("keep these changes with [ {word} ].")
             } else {
                 format!("name this patch with [ {word} ].")
-            };
-            if s.license.is_pro {
-                line
-            } else {
-                format!("{line} // free includes 1 preset — upgrade for unlimited.")
             }
         }
         Step::Share if uses_copy(s) => {
@@ -174,14 +169,9 @@ fn spoken(s: &State, step: Step, at: Option<&str>) -> String {
         }
         Step::Save => {
             let at = at("Save preset");
-            let line = match &s.files.current {
+            match &s.files.current {
                 Some(name) => format!("choose {at} to keep the changes to {name}."),
                 None => format!("choose {at} and name the patch."),
-            };
-            if s.license.is_pro {
-                line
-            } else {
-                format!("{line} Free includes one preset. Upgrade for unlimited.")
             }
         }
         Step::Share if uses_copy(s) => {

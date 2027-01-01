@@ -553,7 +553,7 @@
                 <article class="rule-card"><h3><span class="do">do</span> mono for state</h3><p>Anything that describes a value — CPU load, latency, bypass flag, channel count — is monospace. Anything that describes a thing — a sentence, a dialog, an empty state — is sans.</p></article>
                 <article class="rule-card"><h3><span class="dont">don’t</span> invert the split</h3><p>Body text in monospace is a tell that the design forgot it was reading the user, not routing audio. Never use mono for prose.</p></article>
               </div>
-              <p class="rule" style="margin-top:12px"><strong>The lowercase rule.</strong> Labels, button text, and section headers are lowercase. Always. The system tells the user when a word needs uppercase — license keys, file paths, and hardware label plates. Telemetry reads cleaner as <code>[ active ]</code> than as <code>[ Active ]</code>.</p>
+              <p class="rule" style="margin-top:12px"><strong>The lowercase rule.</strong> Labels, button text, and section headers are lowercase. Always. The system tells the user when a word needs uppercase — file paths and hardware label plates. Telemetry reads cleaner as <code>[ active ]</code> than as <code>[ Active ]</code>.</p>
             </div>
 
             <div class="subsection">
@@ -660,7 +660,7 @@
                   </div>
                   <div class="toast-card">
                     <div class="toast-head"><span class="toast-type"><i class="toast-led warning"></i> system // warning</span><button class="toast-dismiss">[ dismiss ]</button></div>
-                    <div class="toast-body">free tier is limited to 1 preset.</div>
+                    <div class="toast-body">midi input overflowed; held notes were reset</div>
                   </div>
                   <div class="toast-card">
                     <div class="toast-head"><span class="toast-type"><i class="toast-led error"></i> system // error</span><button class="toast-dismiss">[ dismiss ]</button></div>
@@ -907,7 +907,7 @@
     const toastMessages = {
       info: "already on the latest version",
       success: "preset saved: default chain",
-      warning: "free tier is limited to 1 preset.",
+      warning: "midi input overflowed; held notes were reset",
       error: "failed to scan plugins: vst3 directory not found"
     };
     function showToast(message, type = "info") {

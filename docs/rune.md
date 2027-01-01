@@ -1,6 +1,8 @@
 # PatchTray for Windows in Rune
 
-This preview runs on 64-bit Windows 10 and 11. The app is a Rune desktop executable linked to the existing JUCE engine. There is no WebView or JavaScript runtime in the native package. The names and levels in the [editor screenshot](images/rune-editor.png) come from a repeatable test scene. The package includes one optional VST3 effect.
+PatchTray is free and open source, under the [AGPL-3.0](../LICENSE). This guide is about its native Windows app: how to use it, build it and test it. The app runs on 64-bit Windows 10 and 11. It is written in Rust, with [Rune](https://github.com/anomalyco/rune) for the window and an audio engine made with [JUCE](https://juce.com). There is no WebView or JavaScript runtime in the native package. The names and levels in the [editor screenshot](images/rune-editor.png) come from a repeatable test scene. The package includes one optional VST3 effect, [PatchTray Voice](#try-patchtray-voice).
+
+This app is a preview. PatchTray 0.5.7 and older are an earlier app made with Tauri and React. Its code is in `src` and `src-tauri`, and this guide calls it 0.5.x or the earlier version. Both have the same audio engine and use the same presets folder. [Existing installations and rollback](#existing-installations-and-rollback) explains how to move to this app and back.
 
 ## Getting started
 
@@ -11,7 +13,7 @@ This preview runs on 64-bit Windows 10 and 11. The app is a Rune desktop executa
 5. Choose an effect from the plug-in library on the left, under **VST3 plugins**. If the library is hidden, **Plug-ins** at the left edge shows it. Select an existing node to place an effect after it or select a cable to modify only that branch. You can also drag an effect onto the board or the middle of a cable. **Ctrl+S** saves the patch and plug-in state. Use a separate backup for the existing preset before overwriting it.
 6. **Stop audio** ends the stream. The close button can hide the app and leave audio running. To exit, use **Quit** at the end of the **Preferences** tab or **Exit** in the tray menu.
 
-You can start without an account. Free includes one saved preset, one input node, one output node and up to four VST3 effects. PatchTray Voice uses one effect slot. Extra output mirrors the processed signal without adding a node. If you use an existing Pro license, open the **License & Pro tiers** tab of **Settings** to check its status. The word `free` or `pro` beside the name at the top opens it too.
+You do not need an account, and you can save as many presets as you like. A patch can have up to 128 nodes, inputs and outputs included, and up to 512 connections. Each channel is a connection of its own, so a stereo cable counts as two. Extra output mirrors the processed signal without adding a node.
 
 ### Try PatchTray Voice
 
@@ -23,9 +25,9 @@ Select **PatchTray Voice** at the top of the plug-in library. It has no separate
 
 Start with **Low cut** for rumble. If quiet syllables disappear, turn **Gate** down. Use **Compress** to reduce peaks, **Presence** to change clarity, **Mix** to blend the result with your input and **Output** to match the original level. To compare, bypass the effect with `on` at the top of its card.
 
-The starter patch passes audio through unchanged until you add an effect. Voice counts as one plug-in and goes through the same isolated checks as other VST3s. Keep `PatchTray Voice.vst3` and `PatchTray.exe` from the same build together. Presets saved with the included effect follow it when you move or update the package. Your other plug-ins stay at their original paths.
+The starter patch passes audio through unchanged until you add an effect. Voice goes through the same isolated checks as other VST3s. Keep `PatchTray Voice.vst3` and `PatchTray.exe` from the same build together. Presets saved with the included effect follow it when you move or update the package. Your other plug-ins stay at their original paths.
 
-![PatchTray Voice between Mic 1 and Main Output. Its six knobs appear on the card, with larger sliders in the inspector.](images/rune-voice.png)
+![PatchTray Voice between Mic 1 and Main Output. Its six knobs are on the card.](images/rune-voice.png)
 
 This test session uses simulated devices. The plug-in card shows its six controls. Select the card for larger sliders in the inspector. The inspector shows the settings of the selected card or cable, and **Ctrl+I** opens and closes it. If a selection should not open it, turn off **Open the inspector when something is selected** in **Settings**, on the **Preferences** tab.
 
@@ -141,9 +143,9 @@ Both distributions use the current user's PatchTray data. The ZIP keeps its conf
 | `%APPDATA%\io.patchtray.desktop\settings.json` | The same for 0.5.x and the first Rune previews. This version reads it once and never writes it |
 | `%APPDATA%\io.patchtray.desktop\settings.pre-rune.json` | Copy of the 0.5.x settings, made when this version took them over |
 | `%APPDATA%\io.patchtray.desktop\presets\` | Preset JSON, plug-in state and per-preset MIDI assignments |
-| `%LOCALAPPDATA%\io.patchtray.desktop\` | Local license, quarantine, crash files, window placement, session marker and the unsaved changes that a Windows shutdown interrupted |
+| `%LOCALAPPDATA%\io.patchtray.desktop\` | Quarantine, crash files, window placement, session marker and the unsaved changes that a Windows shutdown interrupted |
 
-Before upgrading, make a private copy of the roaming folder. Never share the license file. Older presets are read in memory. Explicitly saving writes the current preset format. The settings backup does **not** back up the presets.
+Before upgrading, make a private copy of the roaming folder. Older presets are read in memory. Explicitly saving writes the current preset format. The settings backup does **not** back up the presets.
 
 The first launch imports the settings of 0.5.x or of an earlier Rune preview into `settings.rune.json`. After that the two files are independent. Changes in one version do not appear in the other, and an older version cannot drop preferences it does not know. A settings file that is unreadable or from a future version blocks saving to prevent data loss. If `settings.rune.json` is damaged, PatchTray keeps a copy and starts with defaults. It does not return to the older settings by itself. To import `settings.json` again, quit PatchTray and rename `settings.rune.json`.
 
@@ -151,7 +153,7 @@ The first launch after migrating older settings requires manual audio start. **S
 
 Windows has one startup entry for PatchTray, whichever version it opens. If it opens another copy, such as 0.5.x, this version leaves it alone and says so after importing the settings. To switch, choose **Start this copy instead** in **Settings**, on the **Preferences** tab under **Windows**. The offer stays there for as long as the entry opens another copy. An entry that is turned off in Windows stays off until you turn on **Start PatchTray with Windows**. If you keep both versions, turning startup on in the older one points the entry back to it.
 
-To roll back, quit the Rune app from the tray and start the previous executable. Its `settings.json` is as that version last left it. Check its startup setting and device selection. If you saved presets in the Rune app, first restore the `presets` folder from your copy. If you used a Rune preview that still wrote `settings.json`, copy `settings.pre-rune.json` over it while both apps are closed to get the original settings back. Uninstalling the preview retains the profile, including `settings.rune.json` for a later return. Do not run both editions together.
+To roll back, quit the Rune app from the tray and start the previous executable. Its `settings.json` is as that version last left it. Check its startup setting and device selection. If you saved presets in the Rune app, first restore the `presets` folder from your copy. If you used a Rune preview that still wrote `settings.json`, copy `settings.pre-rune.json` over it while both apps are closed to get the original settings back. PatchTray 0.5.7 and older still have the limits of the old Free edition: up to 4 VST3 nodes, 1 saved preset, and one input and one output. This app leaves `license.dat` in the local folder as it is, so a license that you activated there is still in place. Uninstalling the preview retains the profile, including `settings.rune.json` for a later return. Do not run both editions together.
 
 ## Building and testing
 
@@ -175,7 +177,7 @@ $exe = '.\target\debug\PatchTray.exe'
 & $exe --scene editor --size 1280x768 --scale 1 --snap editor.png --tree editor.json
 ```
 
-The test-only scene and desktop paths never start the production host. The [private desktop test](../testing/rune-window/README.md) verifies live accessibility values, the window lifecycle and the answer to a Windows shutdown. The separate `--check-engine` mode reads the machine's device catalog without starting a stream. The [VST3 harness](../testing/rune-vst3/README.md) builds a local test plug-in and exercises accepted and rejected files. No test requires a paid account.
+The test-only scene and desktop paths never start the production host. The [private desktop test](../testing/rune-window/README.md) verifies live accessibility values, the window lifecycle and the answer to a Windows shutdown. The separate `--check-engine` mode reads the machine's device catalog without starting a stream. The [VST3 harness](../testing/rune-vst3/README.md) builds a local test plug-in and exercises accepted and rejected files.
 
 A window of a test (`Runtime<State>`) takes 70 KiB, and the thread of a test has 2 MiB of stack. Do not put windows into an array to `map` or to loop over them: without optimization that puts many copies of them on the stack, and a stack that is over ends the whole run. Return what the test compares. No test takes more than 1.4 MiB now, and a run with `RUST_MIN_STACK=1572864` ends at one that does and names it. The application has 1 MiB for its window, and `src-rune/ui/tests/stack.rs` keeps a fifth of that free in every scene and after every command. A debug build draws what is in a `memo` anew where the released app copies what it has kept, so a test for that calls `rt.set_paint_keep_copies(true)`.
 
@@ -283,16 +285,6 @@ The dashes of live cables and the squares of a loader move with the clock. Add `
 | `folders` | Page of the plug-ins with two folders, one with a long path |
 | `blocked-files` | Blocked plug-ins, one with a long path |
 | `blocked-none` | No plug-in is blocked |
-| `account` | License page of the free edition |
-| `account-pro` | Active Pro license |
-| `account-lapsed` | Pro license that was offline for too long |
-| `account-managed` | The same, managed by an administrator |
-| `account-managed-pro` | Active Pro license managed by an administrator |
-| `account-working` | A key is being activated |
-| `account-error` | The license service could not be reached |
-| `account-recover` | Recovery by email |
-| `account-code` | Recovery with the code from the email |
-| `account-deactivate` | Question: deactivate this device |
 | `update-idle` | Updates, not checked yet |
 | `update-checking` | Checking |
 | `update-none` | No release for this edition |
@@ -380,11 +372,11 @@ A menu opens only when something is pressed. The menu scenes lay the window out 
 ### Native components
 
 - [The Rust shell](../src-rune/main.rs) starts Rune. [Application state](../src-rune/app.rs) owns editing, preferences, async work and guarded session changes. [The window shell](../src-rune/shell.rs) owns the tray, startup and single-instance behavior.
-- [Shared controls](../src-core/controls.rs) and [the event pump](../src-core/event_pump.rs) serve both editions. The native app reuses the settings, licensing, graph policy, MIDI, plug-in preflight and bridge modules in `src-tauri/src`. Its executable has no Tauri dependency.
+- [Shared controls](../src-core/controls.rs) and [the event pump](../src-core/event_pump.rs) serve both editions. The native app reuses the settings, preset, graph policy, MIDI, plug-in preflight and bridge modules in `src-tauri/src`. Its executable has no Tauri dependency.
 - [PatchTray Voice](../src-voice) is a mono and stereo VST3 built against the SDK in the pinned JUCE checkout. It is bundled locally and never installed into a shared plug-in folder.
 - [JUCE](../src-cpp) owns the callbacks, VST3 instances and published graphs. Shared endpoints on separate clocks use a bounded buffer and a drift-correcting resampler. The main render callback drives the graph. A separate post-gain tap feeds the optional copy. The Windows capture wait change is applied to a private JUCE build copy.
 - Plug-ins are probed separately before first use. Plug-ins processing live audio run in the app process. A later bug in a plug-in can still crash the host.
-- [The updater](../packaging/rune/updates/README.md) checks manually by default. Quiet checks are optional. Downloading and saving require user actions. The updater never runs setup. Diagnostics are local and omit paths, device names and license details.
+- [The updater](../packaging/rune/updates/README.md) checks manually by default. Quiet checks are optional. Downloading and saving require user actions. The updater never runs setup. Diagnostics are local and omit paths and device names.
 
 ### Presses
 
@@ -446,4 +438,4 @@ Two keys belong to the rule. `controls-…` is an empty element that mounts agai
 
 Use the [packaging guide](../packaging/rune/README.md) and [notice generator](../packaging/rune/notices/README.md). Include the correct x64 Visual C++ runtime and review the recorded JUCE and ASIO licensing choices. Local preview packages are unsigned. Signing, publishing and a live update rollout are separate release operations.
 
-Complete a physical listening and unplug test with real microphones, headphones and a virtual cable. Test ASIO driver panel changes, monitor loss and recovery, a vendor editor, a MIDI controller, Narrator and a fresh install and uninstall on a disposable PC. Verify account activation against the intended environment before release. Automated tests simulate hardware and do not establish these results.
+Complete a physical listening and unplug test with real microphones, headphones and a virtual cable. Test ASIO driver panel changes, monitor loss and recovery, a vendor editor, a MIDI controller, Narrator and a fresh install and uninstall on a disposable PC. Automated tests simulate hardware and do not establish these results.

@@ -1,75 +1,10 @@
-//! The pages of the settings: license, updates, plug-ins and shortcuts.
+//! The pages of the settings: updates, plug-ins and shortcuts.
 use super::*;
 use crate::{
-    license_manager,
     shortcuts::{self, Command},
     updates::{fixture, Package, Step},
 };
 use std::sync::{Arc, Mutex};
-
-/// A license of a customer, with every text that the page can show.
-fn customer(s: &mut State) {
-    editor(s);
-    let info = &mut s.license;
-    info.customer_name = Some("Example Customer".into());
-    info.customer_email = Some("customer@example.com".into());
-    info.max_activations = Some(3);
-    s.open(Dialog::License);
-}
-pub(super) fn pro(s: &mut State) {
-    customer(s);
-    let info = &mut s.license;
-    info.is_pro = true;
-    info.edition = "PatchTray Pro".into();
-    info.status = Some("active".into());
-    // The page counts whole days. From the middle of one, they stay the same
-    // from one picture to the next.
-    info.valid_until = Some(license_manager::now_unix() + 9 * 86_400 + 43_200);
-}
-/// The license has not been checked for too long.
-pub(super) fn lapsed(s: &mut State) {
-    customer(s);
-    s.license.status = Some("offline_grace_expired".into());
-}
-pub(super) fn managed(s: &mut State) {
-    lapsed(s);
-    s.license.management_mode = Some("admin".into());
-}
-pub(super) fn managed_pro(s: &mut State) {
-    pro(s);
-    s.license.management_mode = Some("admin".into());
-}
-pub(super) fn deactivate(s: &mut State) {
-    pro(s);
-    s.account.confirming = true;
-}
-pub(super) fn recover(s: &mut State) {
-    editor(s);
-    s.open(Dialog::License);
-    s.recovering = true;
-    rune::scene_focus("license-email", false);
-}
-pub(super) fn recovery_code(s: &mut State) {
-    recover(s);
-    rune::scene_focus("license-code", false);
-    s.email = rune::TextEdit::new("customer@example.com");
-    s.account.sent = Some("If that address has a license, a code is on its way.".into());
-}
-pub(super) fn activating(s: &mut State) {
-    editor(s);
-    s.open(Dialog::License);
-    s.key = rune::TextEdit::new("EXAMPLE-KEY-0000").secure();
-    s.licensing = true;
-    s.account.work = Some("license-activate");
-}
-pub(super) fn account_error(s: &mut State) {
-    editor(s);
-    s.open(Dialog::License);
-    s.account.error = true;
-    s.account.note =
-        "PatchTray could not reach the license service. Your existing offline lease is unchanged."
-            .into();
-}
 
 fn updating(s: &mut State, step: Step) {
     editor(s);

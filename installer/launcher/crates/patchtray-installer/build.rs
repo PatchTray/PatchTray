@@ -31,7 +31,7 @@ fn main() {
         .expect("crates dir")
         .parent()
         .expect("workspace root");
-    // repo root: PatchTray-Source
+    // repo root
     let repo_root = workspace_root
         .parent()
         .expect("installer dir")

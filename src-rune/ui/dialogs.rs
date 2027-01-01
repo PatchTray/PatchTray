@@ -13,30 +13,30 @@ use follow::follows;
 pub(crate) use follow::Page;
 
 /// What a dialog says or asks. A screen reader reads it with the title.
-pub(super) const MESSAGE: &str = "dialog-message";
+const MESSAGE: &str = "dialog-message";
 /// The bar with a dialog's title, and the space beside its text and answers.
 const HEAD: f32 = 40.;
 const EDGE_SPACE: f32 = 20.;
 /// The space beside the words of an answer, and between two answers.
 const ANSWER_SPACE: f32 = 16.;
-pub(super) const ANSWER_GAP: f32 = 12.;
+const ANSWER_GAP: f32 = 12.;
 /// How wide the tabs are at the left, and how wide what is beside them has to
 /// be. In a narrower window they are above it.
 const RAIL: f32 = 224.;
 const BESIDE_RAIL: f32 = 568.;
 /// How wide a pane has to be for the tabs to share a line above the page. In
 /// the narrowest window they take two.
-const TABS_IN_LINE: f32 = 453.;
+const TABS_IN_LINE: f32 = 400.;
 /// How wide the foot of a dialog that lists things has to be for three answers
 /// side by side in all their words.
-pub(super) const ROOMY: f32 = 490.;
+const ROOMY: f32 = 490.;
 
 /// One of the settings: the dialog, the key of its tab, its name, and the word
 /// of that name which is enough where all of them share a line.
 type Tab = (Dialog, &'static str, &'static str, &'static str);
 /// The settings are one place. These are the tabs the old ones had, and the
 /// updates, which were a part of its last one.
-static TABS: [Tab; 8] = [
+static TABS: [Tab; 7] = [
     (Dialog::Devices, "tab-devices", "Audio device", "audio"),
     (
         Dialog::Preferences,
@@ -47,12 +47,6 @@ static TABS: [Tab; 8] = [
     (Dialog::Shortcuts, "tab-keyboard", "Keyboard", "keyboard"),
     (Dialog::Learn, "tab-midi", "MIDI control", "midi"),
     (Dialog::Quarantine, "tab-plugins", "Plug-ins", "plugins"),
-    (
-        Dialog::License,
-        "tab-license",
-        "License & Pro tiers",
-        "license",
-    ),
     (Dialog::Updates, "tab-updates", "Updates", "updates"),
     (Dialog::About, "tab-about", "About", "about"),
 ];
@@ -62,7 +56,7 @@ const PAGE: &str = "settings-page";
 /// The tab of the dialog on screen, if it is one of the settings and shows as
 /// one. A question about them stands alone, as every question does.
 fn tab(s: &State) -> Option<&'static Tab> {
-    if deactivating(s) || s.dialog == Dialog::Learn && s.midi.confirm.is_some() || first_run(s) {
+    if s.dialog == Dialog::Learn && s.midi.confirm.is_some() || first_run(s) {
         return None;
     }
     let of = match s.dialog {
@@ -86,10 +80,6 @@ pub(super) fn is_settings(s: &State) -> bool {
 pub(super) fn first_run(s: &State) -> bool {
     s.dialog == Dialog::Devices && !s.steady.by_tab && device::first_run(s)
 }
-/// Whether the license dialog asks if it should give up this device.
-fn deactivating(s: &State) -> bool {
-    s.dialog == Dialog::License && s.account.confirming && s.license.is_pro && !s.recovering
-}
 fn choose_tab(s: &mut State, (to, key, ..): &Tab, tx: &mut Tx) {
     if s.dialog != *to {
         if s.dialog == Dialog::Devices {
@@ -112,18 +102,13 @@ fn tabs(s: &State, chosen: &'static Tab, beside: bool, start: bool) -> El {
     let all = TABS.iter().map(|tab| {
         let (_, key, name, short) = tab;
         let active = tab.0 == chosen.0;
-        let plan = (tab.0 == Dialog::License).then_some(s.license.is_pro);
-        let name = match plan {
-            Some(pro) => format!("{name}, {}", if pro { "Pro" } else { "Free" }),
-            None => (*name).to_owned(),
-        };
         // The sign has its room in every tab, so that none of them moves.
         let sign = el().w(COLUMN).shrink_by(0.).child(
             mono("›")
                 .color(if active { ORANGE } else { Color::TRANSPARENT })
                 .group_color(if active { ORANGE } else { DIM }),
         );
-        let words = label(spelled(if beside { tab.2 } else { short }).0)
+        let words = label(spelled(if beside { name } else { short }).0)
             .font(TAB)
             .text_case(TextCase::Lowercase)
             .color(if active { ORANGE } else { MUTED })
@@ -134,11 +119,7 @@ fn tabs(s: &State, chosen: &'static Tab, beside: bool, start: bool) -> El {
             .gap(if beside { 8. } else { 4. })
             .child(sign)
             .child(words);
-        let face = match plan.filter(|_| beside) {
-            Some(pro) => face.child(spacer()).child(badge(pro)),
-            None => face,
-        };
-        let control = ring_inside(control(*key, name, |_| {}))
+        let control = ring_inside(control(*key, *name, |_| {}))
             // They go into the page and out of it with the height of the window, and
             // focus goes along.
             .focus_return(*key)
@@ -200,22 +181,6 @@ fn tabs(s: &State, chosen: &'static Tab, beside: bool, start: bool) -> El {
 
 /// The name of a tab: a label of the rail, as the old settings had them.
 const TAB: TextStyle = sans(12., 500.);
-/// `free` or `pro` in a frame of its own, as the old settings had it. What it is
-/// about has the word in its name.
-pub(super) fn badge(pro: bool) -> El {
-    let (word, ink, edge) = if pro {
-        ("pro", ORANGE, ORANGE.alpha(0.5))
-    } else {
-        ("free", DIM, LINE)
-    };
-    row()
-        .shrink_by(0.)
-        .px(6.)
-        .py(1.)
-        .border(1., border_color(edge))
-        .a11y_hidden()
-        .child(tiny(word).color(ink))
-}
 /// What is drawn for `plug-in` and `dB`, which is `plugin` and `db` as in the old
 /// application, and where a screen reader gets the words as they are written.
 fn spelled(words: &str) -> (String, Vec<(std::ops::Range<usize>, &'static str)>) {
@@ -319,10 +284,6 @@ pub(super) fn overlay(s: &State, w: f32, h: f32) -> El {
             "Quit PatchTray?",
             &["cancel", "keep in tray", "quit", "save and quit"],
         ),
-        Dialog::License if deactivating(s) => {
-            ask("Deactivate this device?", &["keep pro", "deactivating…"])
-        }
-        Dialog::License => ("License", 604., 648.),
         Dialog::Quarantine => ("Plug-ins", 620., 488.),
         Dialog::Shortcuts => ("Keyboard shortcuts", 664., 690.),
         Dialog::Pages => ("Parameter pages", 646., 690.),
@@ -391,7 +352,6 @@ pub(super) fn overlay(s: &State, w: f32, h: f32) -> El {
         Dialog::MatchChannels => channels::panel(s, room),
         Dialog::Headphones => headphones::panel(s, room - headphones::NOTE, inner),
         Dialog::Preferences => preferences(s, guide::leads_to(s, w).is_some()),
-        Dialog::License => account::panel(s),
         Dialog::Quarantine => plugins(s),
         Dialog::Shortcuts => col()
             .w_full()
@@ -412,22 +372,20 @@ pub(super) fn overlay(s: &State, w: f32, h: f32) -> El {
         Dialog::Headphones => Some(headphones::actions(s, inner)),
         Dialog::Pages => Some(pages::actions(s, inner)),
         Dialog::Learn => Some(midi::actions(s, inner)),
-        Dialog::License => account::actions(s, inner),
         _ => simple_actions(s, inner),
     };
-    let asks = deactivating(s)
-        || matches!(
-            s.dialog,
-            Dialog::Start
-                | Dialog::Block
-                | Dialog::Delete
-                | Dialog::Overwrite
-                | Dialog::PartialSave
-                | Dialog::PartialEdit
-                | Dialog::OpenOffline
-                | Dialog::Discard
-                | Dialog::Quit
-        );
+    let asks = matches!(
+        s.dialog,
+        Dialog::Start
+            | Dialog::Block
+            | Dialog::Delete
+            | Dialog::Overwrite
+            | Dialog::PartialSave
+            | Dialog::PartialEdit
+            | Dialog::OpenOffline
+            | Dialog::Discard
+            | Dialog::Quit
+    );
     let small = asks
         || matches!(s.dialog, Dialog::Save | Dialog::Rename)
         || s.dialog == Dialog::Learn && s.midi.confirm.is_some();
@@ -471,10 +429,10 @@ pub(super) fn overlay(s: &State, w: f32, h: f32) -> El {
         Dialog::MatchChannels => Some(true),
         _ => None,
     };
-    // Devices and License show an error beside what it is about, and so does
-    // a MIDI control that is being learned, and a shortcut that is recorded.
+    // Devices show an error beside what it is about, and so does a MIDI
+    // control that is being learned, and a shortcut that is recorded.
     let shown = match s.dialog {
-        Dialog::Devices | Dialog::OtherApps | Dialog::License => true,
+        Dialog::Devices | Dialog::OtherApps => true,
         Dialog::Learn => s.midi.learn.error() == Some(&s.message),
         Dialog::Shortcuts => shortcuts::refused(s),
         _ => false,
@@ -610,11 +568,10 @@ pub(super) fn overlay(s: &State, w: f32, h: f32) -> El {
         // Where they scroll with the page, focus starts on them, or they
         // would be out of sight above what has it. Every step of the MIDI
         // controls has a start of its own that is in sight, and the page goes
-        // down to the field of a recovery, to what led away from the devices, and
-        // to what the quick guide leads to.
+        // down to what led away from the devices, and to what the quick guide
+        // leads to.
         let start = within
             && s.dialog != Dialog::Learn
-            && !(s.dialog == Dialog::License && s.recovering)
             && !(s.dialog == Dialog::Devices && device::starts_on_apps(s))
             && guide::leads_to(s, w).is_none();
         [tabs(s, tab, false, start), rule().shrink_by(0.)]
@@ -1053,6 +1010,19 @@ pub(super) fn foot() -> El {
 pub(super) fn large(button: El) -> El {
     button.h(32.).px(ANSWER_SPACE)
 }
+/// The answers at the foot of a part of a page, the one it asks for last. They
+/// wrap where they do not fit side by side.
+pub(super) fn answers() -> El {
+    row().w_full().gap(ANSWER_GAP).flex_wrap().justify_end()
+}
+/// What an action in a page came to: the state first, then the `words` for it.
+/// This is not a live region itself: the words are one, or something else
+/// announces them.
+pub(super) fn outcome(key: &str, name: &str, ink: Color, words: El) -> El {
+    state(name, ink)
+        .key(key.to_owned())
+        .child(words.w_full().wrap().selectable(true))
+}
 /// How high a foot is whose answers share a line, with the line above it.
 const FOOT: f32 = 61.;
 /// The foot of a dialog that lists things, this wide. A way out of it that is no
@@ -1115,7 +1085,7 @@ fn simple(s: &State) -> El {
             .on_submit(|s: &mut State, _| submit_name(s));
         return body
             .children((s.dialog == Dialog::Save).then(|| {
-                para("Enter a name or choose an existing preset to replace it.").key(MESSAGE)
+                para("Enter a name. PatchTray asks before it replaces a preset.").key(MESSAGE)
             }))
             // The field has this name itself.
             .child(
@@ -2049,7 +2019,6 @@ mod tests {
                 Dialog::OpenOffline,
                 Dialog::Discard,
                 Dialog::Quit,
-                Dialog::License,
                 Dialog::Quarantine,
                 Dialog::Shortcuts,
                 Dialog::Pages,
@@ -2082,7 +2051,7 @@ mod tests {
     /// Everything that asks before it goes on, and the keys of its answers.
     /// The first one changes nothing.
     type Question = (&'static str, fn(&mut State), &'static [&'static str]);
-    const QUESTIONS: [Question; 15] = [
+    const QUESTIONS: [Question; 14] = [
         (
             "block",
             |s| {
@@ -2153,15 +2122,6 @@ mod tests {
             "match channels",
             |s| open_scene(s, "channels"),
             &["channels-cancel", "channel-1-1", "channels-apply"],
-        ),
-        (
-            "deactivate",
-            |s| {
-                s.license.is_pro = true;
-                s.open(Dialog::License);
-                s.account.confirming = true;
-            },
-            &["license-keep", "license-deactivate-now"],
         ),
         (
             "remove a mapping",
@@ -2244,7 +2204,7 @@ mod tests {
         format!(
             "{:?}",
             (
-                (s.dialog, &s.message, &s.account.note, s.account.confirming),
+                (s.dialog, &s.message),
                 plan.map(|plan| plan.rows()[1].selected),
                 (s.mapping_rows().len(), s.midi.confirm.is_some()),
                 (s.editor.dirty, s.session.start.is_some()),
@@ -2426,7 +2386,6 @@ mod tests {
             Dialog::Preferences,
             Dialog::Save,
             Dialog::Start,
-            Dialog::License,
             Dialog::Quarantine,
             Dialog::Updates,
             Dialog::About,

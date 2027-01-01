@@ -59,7 +59,7 @@ installed plug-in. The plug-in runs inside the test process, so a crash in it en
 
 ## Not covered
 
-- Real devices, preset files on disk, the plug-in picker, editor windows and licensing.
+- Real devices, preset files on disk, the plug-in picker and editor windows.
 - Third-party plug-ins. These cases show that the test plug-in accepts a zero-length block, not that
   every plug-in does.
 - Standalone changes made while audio is stopped. The export leaves them out, because only the

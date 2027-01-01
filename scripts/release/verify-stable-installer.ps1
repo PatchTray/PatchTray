@@ -1,7 +1,23 @@
+<#
+.SYNOPSIS
+    Downloads the public stable installer feed and its payload, and verifies
+    both with the production launcher code.
+
+.PARAMETER OutputDirectory
+    Where the feed, the installer and their signatures go, relative to the
+    repository root.
+
+.PARAMETER AllowExpired
+    Accept a correctly signed feed that has expired, so that it can be renewed.
+    Everything except its age is still checked.
+#>
+
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+
+    [switch]$AllowExpired
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,6 +70,15 @@ finally {
 }
 
 $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+if ($AllowExpired) {
+    # The launcher code judges a feed at the time it is given. Judge an expired
+    # one at its own expiry, which its signature covers.
+    $expiresAt = [DateTimeOffset](Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).expires_at
+    if ($now -gt $expiresAt.ToUnixTimeSeconds()) {
+        Write-Warning "The stable feed expired on $($expiresAt.ToString('u')). Checking everything except its age."
+        $now = $expiresAt.ToUnixTimeSeconds()
+    }
+}
 Push-Location (Join-Path $repoRoot "installer\launcher")
 try {
     cargo run --locked -p patchtray-installer --example validate_feed -- `
@@ -72,7 +97,6 @@ Invoke-WebRequest -Uri $manifest.payload.url -OutFile $payloadPath
     [System.Text.UTF8Encoding]::new($false)
 )
 
-$now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 Push-Location (Join-Path $repoRoot "installer\launcher")
 try {
     cargo run --locked -p patchtray-installer --example validate_feed -- `

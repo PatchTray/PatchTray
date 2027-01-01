@@ -1,5 +1,5 @@
 //! Local diagnostics are an allow-list. No names, operating system paths,
-//! endpoints, device IDs, license material, audio or raw logs are included.
+//! endpoints, device IDs, audio or raw logs are included.
 use super::*;
 use serde_json::json;
 use std::io::Read;

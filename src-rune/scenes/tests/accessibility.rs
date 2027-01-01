@@ -27,7 +27,7 @@ fn assert_focus(rt: &Runtime<State>, key: &str) {
 #[test]
 fn dialogs_start_on_a_useful_control() {
     type FirstControl = (fn(&mut State), &'static str);
-    let first: [FirstControl; 15] = [
+    let first: [FirstControl; 14] = [
         // The first step, with a device chosen or not, and as long as nobody knows the
         // devices. Without any it is the way to look again.
         (setup, "input-0"),
@@ -38,7 +38,6 @@ fn dialogs_start_on_a_useful_control() {
         (save, "field-name"),
         (about, "dialog-scroll"),
         (notices, "field-credits"),
-        (account, "license-key"),
         (shortcuts, "field-shortcuts"),
         (updates, "update-download"),
         (headphones, "phones-0"),

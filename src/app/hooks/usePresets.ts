@@ -13,7 +13,6 @@ import type { Edge, Node } from "@xyflow/react";
 import type { ChoiceDialogOptions, DialogOptions } from "../../components/AppDialog";
 import type { ToastOptions } from "../../components/AppToast";
 import type { IpcErrorInfo } from "../../audio/deviceCatalog";
-import { FREE_TIER_PRESET_UPSELL_MESSAGE } from "../../constants";
 import { meterStore } from "../../stores/meterStore";
 import {
   getGraphSnapshot,
@@ -47,7 +46,6 @@ import type { FlowPosition } from "../types";
 import type { PresetDirtyRefs } from "./useParameterControls";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
-type ShowAlert = (options: DialogOptions | string) => Promise<void>;
 type ShowConfirm = (options: DialogOptions | string) => Promise<boolean>;
 type ShowPrompt = (options: DialogOptions | string) => Promise<string | null>;
 type ShowChoice = (
@@ -113,7 +111,6 @@ function manualParamIdsForNode(node: Node<PatchNodeData>): number[] {
 
 type UsePresetsOptions = PresetDirtyRefs & {
   engineRunning: boolean;
-  isProActive: boolean;
   settingsRef: MutableRefObject<AppSettings>;
   presetLoadInProgressRef: MutableRefObject<number>;
   midiControlBindings: MidiControlBindingRecord[];
@@ -131,19 +128,16 @@ type UsePresetsOptions = PresetDirtyRefs & {
   requestSessionSync: () => void;
   onPluginApplyError: (info: IpcErrorInfo) => void;
   flushPendingParams: () => Promise<void>;
-  showDialogAlert: ShowAlert;
   showDialogConfirm: ShowConfirm;
   showDialogPrompt: ShowPrompt;
   showDialogChoice: ShowChoice;
   showToast: ShowToast;
   notifyPresetSaved: () => void;
-  openLicenseSettings: () => void;
 };
 
 /** Owns preset selection, persistence, autoload, and dirty-change guards. */
 export function usePresets({
   engineRunning,
-  isProActive,
   settingsRef,
   presetLoadInProgressRef,
   midiControlBindings,
@@ -161,13 +155,11 @@ export function usePresets({
   paramsDirtyRef,
   suppressParamDirtyRef,
   suppressParamDirtyTimeoutRef,
-  showDialogAlert,
   showDialogConfirm,
   showDialogPrompt,
   showDialogChoice,
   showToast,
   notifyPresetSaved,
-  openLicenseSettings,
 }: UsePresetsOptions) {
   const [presets, setPresets] = useState<string[]>([]);
   const [selectedPreset, setSelectedPreset] = useState("");
@@ -566,14 +558,6 @@ export function usePresets({
       }
     }
 
-    if (!isProActive) {
-      const isNewName = !presets.includes(name);
-      if (presets.length >= 1 && isNewName && name !== selectedPreset) {
-        showToast("free tier is limited to 1 preset.", { type: "warning" });
-        return false;
-      }
-    }
-
     // The loaded preset exceeded the hard five-page model; saving would
     // persist only the first five page layouts. Confirm exactly once per
     // attempt — the user may cancel to consolidate before saving. The source
@@ -667,7 +651,6 @@ export function usePresets({
     baselineFingerprintRef,
     currentDeviceAffinity,
     flushPendingParams,
-    isProActive,
     midiControlBindings,
     notifyPresetSaved,
     paramsDirtyRef,
@@ -691,19 +674,8 @@ export function usePresets({
   }, [runPresetCommand, savePresetFlow]);
 
   const savePresetAs = useCallback(() => {
-    runPresetCommand(async () => {
-      if (!isProActive && presets.length >= 1) {
-        await showDialogAlert({
-          title: "system // pro feature",
-          message: FREE_TIER_PRESET_UPSELL_MESSAGE,
-          confirmLabel: "ok",
-        });
-        openLicenseSettings();
-        return;
-      }
-      await savePresetFlow({ saveAs: true });
-    });
-  }, [isProActive, openLicenseSettings, presets.length, runPresetCommand, savePresetFlow, showDialogAlert]);
+    runPresetCommand(async () => { await savePresetFlow({ saveAs: true }); });
+  }, [runPresetCommand, savePresetFlow]);
 
   const guardUnsavedChanges = useCallback(async (
     pendingAction: "switching" | "closing" = "switching",

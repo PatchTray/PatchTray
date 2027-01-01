@@ -8,8 +8,8 @@
 //! One copy runs per Windows session. A later launch brings its window to the front and exits, or
 //! waits to take over if that copy is closing: two copies would overwrite each other's settings.
 //!
-//! Older, Tauri-based versions (0.5.x) share this one's presets, license and start-with-Windows
-//! entry, so the two must not run together, although this one keeps its own settings, in
+//! Older, Tauri-based versions (0.5.x) share this one's presets and start-with-Windows entry, so
+//! the two must not run together, although this one keeps its own settings, in
 //! `settings.rune.json`. [`launch`] waits for the user to exit the older one, and never closes it
 //! itself.
 //! An older version started later cannot be stopped from here. Holding its mutex would only make
@@ -48,15 +48,15 @@ const UNREACHABLE: &str = "PatchTray seems to be running already, but Windows do
 const LEGACY_MUTEX: &str = "io.patchtray.desktop-sim";
 const LEGACY_POLL: Duration = Duration::from_secs(3);
 const LEGACY_RUNNING: &str = "An older version of PatchTray is already running. Both versions use \
-    the same presets, license and start-with-Windows entry, so only one can be open at a time.\n\n\
+    the same presets and start-with-Windows entry, so only one can be open at a time.\n\n\
     To use this version:\n\
     1. Save any preset changes in the older version.\n\
     2. Right-click its icon in the notification area and choose exit. Closing its window may only \
     hide it.\n\
     3. Choose Retry.";
 const LEGACY_STARTED: &str = "An older version of PatchTray was opened while this one is running. \
-    Both use the same presets, license and start-with-Windows entry, and can overwrite each \
-    other's changes.\n\n\
+    Both use the same presets and start-with-Windows entry, and can overwrite each other's \
+    changes.\n\n\
     Exit one of them from its icon in the notification area. This version's icon menu has \
     \"start audio\" and \"stop audio\"; the older one's does not.";
 

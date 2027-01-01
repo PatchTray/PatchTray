@@ -4,8 +4,8 @@
 
 .DESCRIPTION
     SHA-256 verifies and caches the official actionlint Windows binary, checks
-    the workflow YAML and expressions, runs the release utility tests, and
-    rehearses Tauri's signing hook with a local probe. It does not contact
+    the YAML and expressions of every workflow, runs the release utility tests,
+    and rehearses Tauri's signing hook with a local probe. It does not contact
     Azure or compile Rust.
 #>
 
@@ -42,14 +42,8 @@ if (-not (Test-Path -LiteralPath $actionlintPath -PathType Leaf)) {
 
 Push-Location $repoRoot
 try {
-    Write-Host "Linting GitHub Actions workflow..."
-    $releaseWorkflows = @(
-        ".github/workflows/beta-release.yml",
-        ".github/workflows/publish-installer-r2-reusable.yml",
-        ".github/workflows/refresh-installer-feed.yml",
-        ".github/workflows/refresh-installer-feed-reusable.yml"
-    )
-    & $actionlintPath @releaseWorkflows
+    Write-Host "Linting GitHub Actions workflows..."
+    & $actionlintPath
     if ($LASTEXITCODE -ne 0) {
         throw "actionlint failed with exit code $LASTEXITCODE."
     }

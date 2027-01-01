@@ -17,8 +17,8 @@
  * - toggle-plugin-editor (Ctrl+Shift+E): open/close IPC invokes captured on
  *   the mock invoke log; multi-selection is a silent no-op.
  * - open-settings (Ctrl+,): the settings dialog opens on the preferences tab.
- * - add-device-input/output (Ctrl+Shift+I/O): new I/O nodes appear (the mock
- *   license is Pro, so the entitlement gate passes).
+ * - add-device-input/output (Ctrl+Shift+I/O): new I/O nodes appear on a mock
+ *   device with free channels.
  * - toggle-theme (Ctrl+Shift+D): the `dark` class on <html> flips.
  * - clear-graph (Ctrl+Shift+N): confirm dialog first, graph cleared only on
  *   confirm.
@@ -487,9 +487,8 @@ test("Ctrl+Shift+I and Ctrl+Shift+O add device input/output nodes", async ({ pag
   await expect.poll(() => ioCount(page, "input")).toBe(1);
   await expect.poll(() => ioCount(page, "output")).toBe(1);
 
-  // Land the catalog so the app probes the wide device; the entitlement gate
-  // (Pro license) and the binding allocation (8 channels per direction) then
-  // both pass for the second node of each kind.
+  // Land the catalog so the app probes the wide device; the binding allocation
+  // (8 channels per direction) then has room for the second node of each kind.
   await emitMockEvent(page, "audio-device-catalog", { revision: 2, descriptors: [WIDE_DEVICE_DESCRIPTOR] });
   await expect.poll(() => countMockInvokes(page, "probe_device")).toBe(1);
 

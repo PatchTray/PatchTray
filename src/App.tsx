@@ -23,9 +23,6 @@ import { useAppDialog } from "./components/AppDialog";
 import { useAppToast } from "./components/AppToast";
 import { GraphCanvas } from "./components/GraphCanvas";
 import { LearnMode } from "./components/LearnMode";
-import {
-  FREE_TIER_VST3_NODE_LIMIT,
-} from "./constants";
 import type { AppSettings, DeviceBinding, EngineEvent, FontSizeSetting, GraphEdgeData, KeyBinding, MidiBinding, MidiChannelFilter, MidiControlApplyResult, MidiControlBinding, MidiControlBindingRecord, MidiControlIssue, MidiControlStateEvent, MidiRuntimeControlBatchEvent, MidiRuntimeControlEvent, PatchNodeData, PluginLoadFailure, SettingsUpdate, TutorialState } from "./types";
 import { DEFAULT_APP_SETTINGS, DEFAULT_TUTORIAL_STATE, KEYBINDING_MOD } from "./types";
 import { TutorialChrome } from "./tutorial/TutorialChrome";
@@ -39,7 +36,6 @@ import { useWindowReveal } from "./app/hooks/useWindowReveal";
 import { useUpdater } from "./app/hooks/useUpdater";
 import { usePluginLibrary } from "./app/hooks/usePluginLibrary";
 import { useGainControls } from "./app/hooks/useGainControls";
-import { useLicenseManager } from "./app/hooks/useLicenseManager";
 import { useGraphEditor } from "./app/hooks/useGraphEditor";
 import { useShallowStableArray } from "./app/hooks/useShallowStableArray";
 import { useEngineEvents } from "./app/hooks/useEngineEvents";
@@ -288,7 +284,6 @@ function App() {
     window.__PATCHTRAY_APP_RENDER_COUNT__ = (window.__PATCHTRAY_APP_RENDER_COUNT__ ?? 0) + 1;
   }
   const {
-    alert: showDialogAlert,
     confirm: showDialogConfirm,
     prompt: showDialogPrompt,
     choice: showDialogChoice,
@@ -427,24 +422,6 @@ function App() {
   const [fontSize, setFontSize] = useState<FontSizeSetting>("default");
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
 
-  const openLicenseSettings = useCallback(() => {
-    setActiveTab("license");
-    setSettingsOpen(true);
-  }, []);
-
-  const {
-    licenseInfo,
-    licenseKey,
-    setLicenseKey,
-    loadLicenseInfo,
-    activateLicense,
-    deactivateLicense,
-    refreshLicense,
-    requestLicenseRecovery,
-    confirmLicenseRecovery,
-    activateLicenseFromWizard,
-  } = useLicenseManager(showToast);
-
   const { inputGain, outputGain, handleGainChange } = useGainControls(engineRunning);
 
   useEffect(() => {
@@ -469,8 +446,6 @@ function App() {
     retryPluginLoad: handleRetryPluginLoad,
     recordPluginPreflightFailure,
   } = usePluginLibrary(pluginDirs, searchQuery, showToast);
-
-  const isProActive = licenseInfo.is_pro;
 
   const {
     setNodes,
@@ -771,11 +746,8 @@ function App() {
     deviceCapabilities,
     deviceDriverName: deviceState.driver_name,
     selectedDevice,
-    isProActive,
     settingsRef,
-    showDialogAlert,
     showToast,
-    openLicenseSettings,
   });
 
   const applyMidiControlBindings = useCallback(async (next: MidiControlBindingRecord[]) => {
@@ -1144,9 +1116,8 @@ function App() {
             setPluginDirs(settings.plugin_directories);
           }
           // Hydrate selectedPreset from settings.active_preset (authoritative
-          // source, written by the backend after an authorized save or load).
-          // When it is empty and a single preset exists, the backend adopts that
-          // file as the free-tier slot, so no client-side migration is needed.
+          // source, written by the backend after a successful save or load).
+          // When it is empty, the app opens without a preset.
           const savedActivePreset = (settings.active_preset ?? "").trim();
           if (savedActivePreset) {
             setSelectedPreset(savedActivePreset);
@@ -1192,13 +1163,11 @@ function App() {
         console.error("Failed to start audio engine:", e);
         showToast("failed to start audio engine: " + String(e), { type: "error" });
       }
-
-      loadLicenseInfo();
     };
     initApp();
     // tutorial.offerIfEligible is stable enough for one-shot hydrate; omit from deps to avoid re-init.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bootAttempt, checkForUpdateWithStartupRetry, loadLicenseInfo, loadStartupStatus, resetStartupPolicy, showToast]);
+  }, [bootAttempt, checkForUpdateWithStartupRetry, loadStartupStatus, resetStartupPolicy, showToast]);
 
   // Memoized because callbacks handed to memoized children (Sidebar's engine
   // toggle) depend on it; a fresh function each render would reopen those
@@ -1245,20 +1214,8 @@ function App() {
     showToast,
   ]);
 
-  const addPluginByPath = useCallback(async (name: string, path: string, customPosition?: FlowPosition) => {
+  const addPluginByPath = useCallback((name: string, path: string, customPosition?: FlowPosition) => {
     const current = getGraphNodes();
-    if (
-      !isProActive
-      && current.filter((node) => node.data.type === "plugin").length >= FREE_TIER_VST3_NODE_LIMIT
-    ) {
-      await showDialogAlert({
-        title: "system // limit",
-        message: `free tier is limited to ${FREE_TIER_VST3_NODE_LIMIT} vst3 nodes. unlock pro in settings to add unlimited nodes`,
-        confirmLabel: "ok"
-      });
-      setSettingsOpen(true);
-      return;
-    }
     const id = createPluginNodeId();
     const defaultPosition = (nds: Node<PatchNodeData>[]) => ({
       x: 380,
@@ -1299,7 +1256,7 @@ function App() {
     const next = [...current, pluginNode];
     setGraphNodes(next);
     tutorial.notifyPluginAdded(id);
-  }, [isProActive, toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, addParamPage, handleSetParam, renameNode, commitGraphHistory, showDialogAlert, tutorial]);
+  }, [toggleBypass, deletePlugin, openEditor, closeEditor, toggleCollapse, pageChange, toggleConfigure, updateParamGrid, addParamPage, handleSetParam, renameNode, commitGraphHistory, tutorial]);
 
   const addMidiInputNode = useCallback((position: FlowPosition) => {
     const descriptor = midiInputCatalog.inputs.find((input) => input.available) ?? midiInputCatalog.inputs[0];
@@ -1422,7 +1379,6 @@ function App() {
     guardUnsavedChanges,
   } = usePresets({
     engineRunning: engineRunning && pluginQuarantineReady,
-    isProActive,
     settingsRef,
     presetLoadInProgressRef,
     midiControlBindings: midiControlBindingsState,
@@ -1440,13 +1396,11 @@ function App() {
     paramsDirtyRef,
     suppressParamDirtyRef,
     suppressParamDirtyTimeoutRef,
-    showDialogAlert,
     showDialogConfirm,
     showDialogPrompt,
     showDialogChoice,
     showToast,
     notifyPresetSaved: tutorial.notifyPresetSaved,
-    openLicenseSettings,
   });
 
   useEffect(() => {
@@ -1550,7 +1504,6 @@ function App() {
 
   /**
    * Finish / skip-all: write full settings document + setup.completed, apply UI, dismiss.
-   * License activation already ran in-wizard if the user chose pro.
    * `options.startTutorial` — true when the user picked the interactive guide
    * on the finish step; false (skip/skip-all/blank canvas) marks the tutorial skipped.
    */
@@ -1714,9 +1667,6 @@ function App() {
     redoGraph,
     libraryPlugins,
     disabledPlugins,
-    isProActive,
-    showDialogAlert,
-    openLicenseSettings,
     showToast,
     reactFlowInstance,
     savePreset,
@@ -1846,7 +1796,6 @@ function App() {
   const contextMenuItems = useContextMenuItems({
     contextMenu,
     filteredPlugins,
-    isProActive,
     selectedPreset,
     showMiniMap,
     reactFlowInstance,
@@ -1934,7 +1883,6 @@ function App() {
     <main className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground font-sans">
       <Header
         theme={theme}
-        isProActive={isProActive}
         presets={presets}
         selectedPreset={selectedPreset}
         onPresetChange={handlePresetChange}
@@ -2042,14 +1990,12 @@ function App() {
           initialStartWithWindows={startWithWindows}
           initialMinimizeToTray={minimizeToTray}
           initialHardwareAcceleration={hardwareAcceleration}
-          licenseInfo={licenseInfo}
           onSoftToast={(message) => {
             showToast(message, { type: "warning" });
           }}
           onUiScalePreview={(scale) => {
             setUiScale(scale);
           }}
-          onActivateLicense={activateLicenseFromWizard}
           onComplete={(draft, options) => {
             void handleSetupWizardComplete(draft, options);
           }}
@@ -2060,7 +2006,6 @@ function App() {
         <SettingsDialog
           activeTab={activeTab}
           onActiveTabChange={setActiveTab}
-          isProActive={isProActive}
           currentDeviceAffinity={currentDeviceAffinity}
           deviceCatalog={deviceCatalog}
           deviceCapabilities={probedDeviceCapabilities}
@@ -2091,14 +2036,6 @@ function App() {
           onMonoFontFamilyChange={handleMonoFontFamilyChange}
           onFontSizeChange={handleFontSizeChange}
           onResetFontSettings={handleResetFontSettings}
-          licenseInfo={licenseInfo}
-          licenseKey={licenseKey}
-          onLicenseKeyChange={setLicenseKey}
-          onActivateLicense={activateLicense}
-          onDeactivateLicense={deactivateLicense}
-          onRefreshLicense={refreshLicense}
-          onRequestLicenseRecovery={requestLicenseRecovery}
-          onConfirmLicenseRecovery={confirmLicenseRecovery}
           onClose={() => { setSettingsOpen(false); }}
           libraryPlugins={libraryPlugins}
           pluginDirs={pluginDirs}
@@ -2198,7 +2135,7 @@ function App() {
         />
       )}
 
-      <TutorialChrome isPro={isProActive} />
+      <TutorialChrome />
       <LearnMode />
     </main>
   );

@@ -8,7 +8,7 @@ const valid = {
   DEPLOYMENT_EVENT: "workflow_dispatch",
   DEPLOYMENT_REF: "refs/heads/main",
   DEPLOYMENT_ACTOR_ID: "20752426",
-  DEPLOYMENT_ACTOR: "CyR1en",
+  DEPLOYMENT_ACTOR: "release-owner",
   DEPLOYMENT_RUN_ATTEMPT: "1",
 };
 

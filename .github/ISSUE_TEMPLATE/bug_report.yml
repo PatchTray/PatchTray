@@ -1,0 +1,111 @@
+name: Bug report
+description: Report a problem in PatchTray that you can repeat.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem. Everything you write here is public, so leave out keys, serial numbers, email addresses, raw device identifiers and other private details.
+
+        For help with your own setup or anything private, use [PatchTray support](https://patchtray.io/support) instead.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: The problem is still there in the [latest release](https://github.com/PatchTray/PatchTray/releases/latest), or in the newest code if I build PatchTray myself.
+          required: true
+        - label: I searched open and closed issues for the same problem.
+          required: true
+        - label: I removed keys, email addresses and other private details.
+          required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Describe what you saw or heard, and how much it gets in your way.
+      placeholder: PatchTray…
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Give the shortest list of steps that makes the problem happen again.
+      placeholder: |
+        1. Open…
+        2. Select…
+        3. Observe…
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should have happened instead?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: source
+    attributes:
+      label: Where is your PatchTray from?
+      options:
+        - A release from GitHub or patchtray.io
+        - My own build of the next version (Rune)
+        - My own build of the released app (Tauri)
+    validations:
+      required: true
+
+  - type: input
+    id: patchtray-version
+    attributes:
+      label: PatchTray version
+      description: You find it in the settings, under about. If you built PatchTray yourself, add the commit.
+      placeholder: 0.5.7
+    validations:
+      required: true
+
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+
+  - type: input
+    id: audio-device
+    attributes:
+      label: Audio device and setup
+      description: Name the audio system, the driver, and the interface or mixer.
+      placeholder: Focusrite USB ASIO, Windows Audio, or VoiceMeeter Insert
+    validations:
+      required: true
+
+  - type: input
+    id: plugin
+    attributes:
+      label: Affected VST3 plug-in
+      description: Give its name and version, or write "none".
+      placeholder: Plug-in name 1.2.3
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs or screenshots
+      description: Take out secrets, email addresses and other personal data first. Then drag the files here.
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else?
+      description: Add what else could help to find or repeat the problem.

@@ -52,13 +52,11 @@ fn whole(rt: &Runtime<State>, words: &str) -> bool {
 /// FD1. A page can end between two lines and look as if that were all.
 #[test]
 fn what_hides_something_shows_its_thumb_and_nothing_else_does() {
-    const PAGES: [&str; 13] = [
+    const PAGES: [&str; 11] = [
         "preferences",
         "devices",
         "studio",
         "blocked-files",
-        "account",
-        "account-pro",
         "updates",
         "about",
         "shortcuts",
@@ -138,7 +136,6 @@ fn every_page_of_the_settings_opens_with_its_head() {
             (Dialog::Preferences, "Interface"),
             (Dialog::Shortcuts, "Keyboard shortcuts"),
             (Dialog::Quarantine, "VST3 folders"),
-            (Dialog::License, "License management"),
             (Dialog::Updates, "Application updates"),
             (Dialog::About, "About PatchTray"),
         ] {
@@ -179,8 +176,7 @@ fn the_folders_are_on_the_page_of_the_plug_ins() {
 /// of the title. What is left of them is whole.
 #[test]
 fn no_title_is_cut_beside_its_dashes() {
-    const ASKED: [&str; 9] = [
-        "account-deactivate",
+    const ASKED: [&str; 8] = [
         "replace",
         "file-unreadable",
         "discard",
@@ -265,8 +261,6 @@ fn the_least_window_shows_what_each_dialog_is_about() {
             ("partial-save", "changes will remain unsaved."),
             ("partial-edit", "This uses the last known"),
             ("file-unreadable", "Replace overwrites the file"),
-            ("account-pro", "PatchTray Pro"),
-            ("account-managed-pro", "PatchTray Pro"),
             ("devices-error", "The driver did not respond."),
             ("setup-error", "The driver did not respond."),
             ("copy-error", "could not be opened"),
@@ -276,27 +270,16 @@ fn the_least_window_shows_what_each_dialog_is_about() {
             scene(&mut rt, name);
             assert!(whole(&rt, words), "{name}: {words}");
         }
-        for (name, key) in [
-            ("account-recover", "license-email"),
-            ("account-code", "license-code"),
-        ] {
-            scene(&mut rt, name);
-            let field = element(&rt, key).unwrap();
-            let sight = field.visible;
-            assert!(inside(field.rect, sight), "{name}: {sight:?}");
-        }
     });
 }
 
-/// Scenes 16 and 17.
+/// Scene 16.
 #[test]
-fn a_warning_and_the_last_words_of_a_page_are_above_the_fold() {
+fn a_warning_is_above_the_fold() {
     in_every(&FOUR[1..3], |view| {
         let mut rt = window(view, |_| ());
         scene(&mut rt, "devices-inserts");
         assert!(whole(&rt, "PATCH INSERT is off there"), "{view:?}");
-        scene(&mut rt, "account-code");
-        assert!(whole(&rt, "signs out your other devices."), "{view:?}");
     });
 }
 

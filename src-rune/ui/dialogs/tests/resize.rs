@@ -9,7 +9,7 @@ type Size = (f32, f32);
 // ---- The edge of the window ----
 
 /// Each of the settings, and what opens from them.
-const SETTINGS: [&str; 12] = [
+const SETTINGS: [&str; 11] = [
     "devices",
     "studio",
     "preferences",
@@ -18,7 +18,6 @@ const SETTINGS: [&str; 12] = [
     "mapping",
     "learn-picker",
     "blocked-files",
-    "account",
     "updates",
     "about",
     "notices",

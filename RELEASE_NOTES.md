@@ -1,26 +1,27 @@
 # Release Notes
 
+## After v0.5.7
+
+PatchTray is free and open source, under the [GNU AGPL v3](LICENSE). The source
+code is at <https://github.com/PatchTray/PatchTray>.
+
+- **No limits on effects, presets, inputs and outputs.** What remains is a
+  technical limit of the audio engine: 128 nodes and 512 connections in one
+  patch.
+- **No license key.** If you have one, there is nothing to do in the app. For
+  questions about a purchase, use
+  [PatchTray support](https://patchtray.io/support).
+
+Version 0.5.7 and older keep their limits: up to 4 VST3 nodes, 1 saved preset,
+and one input and one output. A license key still lifts them there.
+
 ## Beta (v0.1.0)
 
 ### Installer
 
-The beta ships as an unsigned MSI installer
-(`PatchTray_0.1.0_x64_en-US.msi`).
-
-#### SmartScreen warning (expected)
-
-Because the beta installer is **not code-signed**, Windows SmartScreen will
-display a "Windows protected your PC" warning when you run it. This is expected
-for an unsigned beta and is not an indication of malware.
-
-To proceed:
-
-1. Click **More info**
-2. Click **Run anyway**
-
-The production release will be signed via Azure Artifact Signing (Authenticode
-+ RFC 3161 timestamp), which will resolve this. See `local_doc/installer_spec.md`
-§9.
+The first beta shipped as an MSI installer (`PatchTray_0.1.0_x64_en-US.msi`)
+without a digital signature. Every installer since v0.5.3 is signed. If Windows
+says that the publisher of a newer one is unknown, don't run it.
 
 #### What the installer does
 

@@ -4,7 +4,7 @@ import { afterEach, mock, test } from "node:test";
 import type { ParamDescriptor } from "../types";
 
 mock.module("react", {
-  exports: {
+  namedExports: {
     useCallback: (fn: unknown) => fn,
     useSyncExternalStore: () => undefined,
   },

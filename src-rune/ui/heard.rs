@@ -137,9 +137,7 @@ fn kind(role: Role) -> &'static str {
         Role::CheckBox | Role::MenuItemCheckBox => "CheckBox",
         Role::RadioButton | Role::MenuItemRadio => "RadioButton",
         Role::Slider => "Slider",
-        Role::TextInput | Role::SearchInput | Role::MultilineTextInput | Role::PasswordInput => {
-            "Edit"
-        }
+        Role::TextInput | Role::SearchInput | Role::MultilineTextInput => "Edit",
         Role::Link => "Hyperlink",
         Role::Image | Role::Canvas => "Image",
         Role::Status => "StatusBar",
@@ -521,7 +519,7 @@ mod tests {
 
     #[test]
     fn every_dialog_reads_well() {
-        let open: [(&str, &str, fn(&mut State)); 24] = [
+        let open: [(&str, &str, fn(&mut State)); 23] = [
             ("Block", "editor", |s| {
                 s.files.target = s.files.plugins[0].path.clone();
                 s.open(Dialog::Block)
@@ -537,7 +535,6 @@ mod tests {
                 s.open(Dialog::Delete)
             }),
             ("Discard", "editor", |s| s.open(Dialog::Discard)),
-            ("License", "editor", |s| s.open(Dialog::License)),
             ("Quarantine", "editor", |s| {
                 s.files.quarantine = vec![blocked()];
                 s.open(Dialog::Quarantine)
@@ -624,7 +621,6 @@ mod tests {
                 s.fail("The driver did not stop.");
             }),
             ("blocked", "editor", |s| s.fail("The plug-in is blocked.")),
-            ("license", "editor", |s| s.fail("This needs PatchTray Pro.")),
             ("device", "editor", |s| {
                 s.fail("The driver of the audio device did not answer.")
             }),

@@ -7,10 +7,8 @@ mod midi_commands;
 use tauri::async_runtime as runtime;
 mod event_pump;
 mod graph_policy;
-mod license_manager;
 mod midi_control;
 mod plugin_probe;
-mod preset_policy;
 mod presets;
 mod settings;
 mod shutdown;
@@ -214,7 +212,6 @@ pub fn run() {
 
             let _ = reveal_main_window(app);
         }))
-        .plugin(tauri_plugin_opener::init())
         // Official clipboard plugin: only read_text/write_text are granted in
         // the main-window capability; image/html/clear stay unpermitted.
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -303,11 +300,6 @@ pub fn run() {
             fs::create_dir_all(&presets_dir).map_err(|e| e.to_string())?;
             let settings_path = settings::settings_path(&app_data_dir);
             let loaded_settings = settings::load_settings(&settings_path);
-            let license_path = app_local_data_dir.join("license.dat");
-            let loaded_license = match license_manager::load_local_license(&license_path) {
-                Ok(Some(state)) => Some(state),
-                _ => None,
-            };
             app.manage(state::EngineState {
                 engine: Mutex::new(bridge::ffi::new_audio_engine()),
                 plugin_probe: plugin_probe::PluginProbeState::load(plugin_probe::quarantine_path(
@@ -342,10 +334,6 @@ pub fn run() {
                 sentinel_store,
                 startup_status,
             ));
-            app.manage(state::AppLicenseState {
-                state: RwLock::new(loaded_license.clone()),
-                license_path: license_path.clone(),
-            });
             app.manage(state::MinimizeToTrayState {
                 enabled: RwLock::new(loaded_settings.preferences.minimize_to_system_tray),
             });
@@ -396,52 +384,6 @@ pub fn run() {
             });
             app.manage(TrayMenuAnchor::default());
 
-            if let Some(local) = loaded_license.filter(license_manager::should_refresh) {
-                let handle = app.handle().clone();
-                let license_path_clone = license_path.clone();
-                thread::spawn(move || {
-                    let validation = license_manager::validate_license(&local);
-                    if let Some(license_state) = handle.try_state::<state::AppLicenseState>() {
-                        match validation {
-                            Ok(updated) => {
-                                let info = license_manager::LicenseInfo::from_state(&updated);
-                                let _ = license_manager::save_local_license(
-                                    &license_path_clone,
-                                    &updated,
-                                );
-                                if let Ok(mut guard) = license_state.state.write() {
-                                    *guard = Some(updated);
-                                }
-                                let _ = handle.emit_to("main", "license-updated", info);
-                            }
-                            Err(error) => {
-                                // An expired admin-managed entitlement retains its
-                                // DPAPI-protected key so an administrator can renew the
-                                // term and the app can validate it again. Other terminal
-                                // states still remove unusable credentials.
-                                if error.is_expired() && local.management_mode == "admin" {
-                                    let _ = handle.emit_to(
-                                        "main",
-                                        "license-updated",
-                                        license_manager::LicenseInfo::from_state(&local),
-                                    );
-                                } else if error.is_terminal() {
-                                    let _ =
-                                        license_manager::delete_local_license(&license_path_clone);
-                                    if let Ok(mut guard) = license_state.state.write() {
-                                        *guard = None;
-                                    }
-                                    let _ = handle.emit_to(
-                                        "main",
-                                        "license-updated",
-                                        license_manager::LicenseInfo::free(),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                });
-            }
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
                 .on_tray_icon_event(|tray, event| {
@@ -515,12 +457,6 @@ pub fn run() {
             commands::stop_engine,
             commands::engine_running,
             commands::set_gain,
-            commands::get_license_info,
-            commands::activate_license,
-            commands::refresh_license,
-            commands::deactivate_license,
-            commands::request_license_recovery,
-            commands::confirm_license_recovery,
             commands::set_minimize_to_tray,
             commands::get_settings,
             commands::update_settings,

@@ -4,9 +4,7 @@ export interface TutorialCoachProps {
   step: number;
   title: string;
   body: string;
-  bodyFree?: string;
   targetMissing?: boolean;
-  isPro?: boolean;
   onSkipStep: () => void;
   onExit: () => void;
 }
@@ -15,16 +13,11 @@ export function TutorialCoach({
   step,
   title,
   body,
-  bodyFree,
   targetMissing = false,
-  isPro = false,
   onSkipStep,
   onExit,
 }: TutorialCoachProps) {
   // Esc is owned by useTutorialBridge (dialog-first, then exit tutorial) — not here.
-  // Free and Pro both save on step 5 (free: 1 preset slot). Advance via PRESET_SAVED.
-  const displayBody = !isPro && bodyFree ? bodyFree : body;
-
   return createPortal(
     <div
       role="region"
@@ -57,7 +50,7 @@ export function TutorialCoach({
 
         {/* Content */}
         <div className="text-label leading-relaxed text-[#b2b2b2] lowercase mb-4 select-text">
-          <div>{displayBody}</div>
+          <div>{body}</div>
 
           {targetMissing && (
             <div className="mt-2 font-mono text-label text-[#ef4444] leading-normal">

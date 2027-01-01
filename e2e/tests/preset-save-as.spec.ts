@@ -1,11 +1,12 @@
 /**
  * Preset branching — the [ save ▾ ] split control.
  *
- * The body of the control overwrites the selected preset; the caret opens a
- * menu whose "save as…" item writes the current graph to a new preset and
- * switches to it. Save-as reuses the ordinary save path, so these cases cover
- * the parts unique to branching: the caret's open/close behaviour, the
- * suggested name, and the fact that the new preset becomes the selection.
+ * The body of the control overwrites the selected preset, or asks for a name
+ * when none is selected; the caret opens a menu whose "save as…" item writes
+ * the current graph to a new preset and switches to it. Save-as reuses the
+ * ordinary save path, so these cases cover the parts unique to branching: the
+ * caret's open/close behaviour, the suggested name, and the fact that the new
+ * preset becomes the selection.
  */
 
 import { expect, test } from "../fixtures/browser.fixture";
@@ -55,6 +56,27 @@ test("the caret toggles the save menu shut rather than reopening it", async ({ p
   await caret.click();
   await page.keyboard.press("Escape");
   await expect(caret).toHaveAttribute("aria-expanded", "false");
+});
+
+test("saving without a selected preset adds one beside the others", async ({ page }) => {
+  await trackSavedPresets(page);
+  const presets = page.locator("header select");
+  await expect(presets).toHaveValue("");
+
+  await page.getByRole("button", { name: "[ save ]" }).click();
+  const prompt = page.getByRole("dialog");
+  await prompt.locator('input[type="text"]').fill("Live Set");
+  await prompt.getByRole("button", { name: "[ save ]" }).click();
+
+  await expect.poll(() => savedNames(page)).toEqual(["Live Set"]);
+  await expect(presets).toHaveValue("Live Set");
+  await expect(presets.locator("option")).toHaveText([
+    "no preset",
+    "default",
+    "vocal chain",
+    "guitar rig",
+    "live set",
+  ]);
 });
 
 test("save as branches the current graph into a new preset and selects it", async ({ page }) => {

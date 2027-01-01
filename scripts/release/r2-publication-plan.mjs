@@ -306,6 +306,8 @@ export async function createPublicationPlan({
     ],
     "Release record",
   );
+  // Re-running only the failed jobs raises the attempt and keeps the record that
+  // an earlier attempt of the same run staged.
   if (
     releaseRecord.schema_version !== 1 ||
     releaseRecord.version !== version ||
@@ -314,7 +316,9 @@ export async function createPublicationPlan({
     releaseRecord.updater_signature_sha256 !== updaterSignature.sha256 ||
     releaseRecord.msi_sha256 !== msi.sha256 ||
     releaseRecord.github_run_id !== githubRunId ||
-    releaseRecord.github_run_attempt !== Number(githubRunAttempt)
+    !Number.isSafeInteger(releaseRecord.github_run_attempt) ||
+    releaseRecord.github_run_attempt < 1 ||
+    releaseRecord.github_run_attempt > Number(githubRunAttempt)
   ) {
     throw new Error("Release record does not describe the exact planned release.");
   }
