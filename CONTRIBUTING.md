@@ -53,6 +53,7 @@ Run the checks for the part you changed, from the top folder of the repository i
 
 - `verify.ps1` builds a lot and takes a while. It uses simulated devices, plays no sound and never opens the app. To run a part of it, add for example `-Check Rust`. [Its guide](testing/rune-checks/README.md) explains every part.
 - For the web parts, run `npm ci` once. The browser tests also need `npx playwright install chromium`.
+- Three browser tests in `low-zoom-accessibility.spec.ts` fail on `main` today. A few others only fail now and then, so run a failed test again before you look for the cause.
 - If you changed how the window of the next version draws or behaves, the [window test](testing/rune-window/README.md) opens it out of sight and checks it there.
 
 These tests use no real audio hardware. If your change affects sound or devices, try it with a real device too, starting at a low volume.
