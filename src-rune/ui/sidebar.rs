@@ -972,14 +972,6 @@ fn presets(s: &State, pane: El, fit: Fit) -> El {
         .child(rule())
         .child(list)
         .child(rule())
-        .children((!s.license.is_pro).then(|| {
-            row().w_full().shrink_by(0.).px(pad).pt(8.).child(
-                tiny("Free · one saved preset")
-                    .text_case(TextCase::Lowercase)
-                    .w_full()
-                    .wrap(),
-            )
-        }))
         .child(foot(fit).pr(pad).child(save))
 }
 /// The next row moves up under the pointer, so the second click of a pair must

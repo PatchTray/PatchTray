@@ -2,8 +2,8 @@
 //!
 //! Reads and writes the same documents as earlier PatchTray versions: one
 //! `<encoded name>.json` per preset, schema v1 to v4 on load and v4 on save.
-//! This module only guards the files. The caller applies the entitlement and
-//! graph policies before acting on a loaded graph or saving a new one.
+//! This module only guards the files. The caller applies the graph policy
+//! before acting on a loaded graph or saving a new one.
 
 use crate::presets;
 use serde_json::Value;

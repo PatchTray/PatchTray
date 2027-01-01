@@ -14,8 +14,6 @@ export type SetupIntroProps = {
  * Intentionally ignores OS `prefers-reduced-motion` — the boot sequence is the
  * product moment on first run; Windows "Show animations" off would otherwise
  * force the composed end-state with no choreography.
- *
- * Spec: local_doc/setup_wizard_spec.md §4 · mockup 00-intro-animation.html
  */
 export function SetupIntro({ onComplete }: SetupIntroProps) {
   const [exiting, setExiting] = useState(false);

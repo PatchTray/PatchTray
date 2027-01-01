@@ -25,7 +25,7 @@ type Registration = {
 const registrations: Registration[] = [];
 
 mock.module("react", {
-  exports: {
+  namedExports: {
     useCallback: (fn: unknown) => fn,
     useSyncExternalStore: (
       subscribe: (listener: () => void) => () => void,

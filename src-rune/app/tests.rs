@@ -213,7 +213,7 @@ fn save_first_cannot_leave_a_quit_or_switch_armed_on_failure() {
     }
 }
 #[test]
-fn new_patch_preserves_the_free_slot_and_replacing_it_requires_consent() {
+fn a_new_patch_is_a_preset_of_its_own_and_replacing_another_requires_consent() {
     let mut s = selected();
     let name = "Show".to_string();
     s.settings.active_preset = name.clone();
@@ -227,10 +227,18 @@ fn new_patch_preserves_the_free_slot_and_replacing_it_requires_consent() {
     assert!(s.settings.preferences.native.resume_needs_preset);
     assert!(!s.can_resume());
     s.save();
-    assert_eq!(s.files.name.text, name);
+    assert_eq!(s.dialog, Dialog::Save);
+    assert_eq!(s.files.name.text, "");
     s.save_as(name.clone(), false);
     assert_eq!(s.dialog, Dialog::Overwrite);
     assert!(!s.files.pending);
+    // Any other name makes a preset next to it, without a question.
+    s.cancel_dialog();
+    s.save();
+    s.save_as("Second show".into(), false);
+    assert_eq!(s.dialog, Dialog::Save);
+    let asked = Some(("Second show".into(), Overwrite::Never));
+    assert_eq!(State::asked_to_write(), asked);
 }
 #[test]
 fn a_cleared_patch_has_no_cable_and_a_new_one_starts_with_one() {

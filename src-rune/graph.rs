@@ -10,13 +10,13 @@
 //! cable as two per-channel connections; the model folds and expands them.
 //!
 //! Editing methods either succeed or leave the graph untouched. They reject
-//! routes that can never be valid, but entitlement and device limits are only
-//! checked by [`Graph::validate`], so commit an edit like this:
+//! routes that can never be valid, but the limits of a device are only checked
+//! by [`Graph::validate`], so commit an edit like this:
 //!
 //! ```ignore
 //! let mut next = graph.clone(); // cheap: opaque data is shared
 //! next.insert_plugin(path, name, None)?;
-//! next.validate(is_pro, Some(&capabilities))?;
+//! next.validate(Some(&capabilities))?;
 //! graph = next;
 //! ```
 
@@ -437,7 +437,7 @@ impl Graph {
     /// Fails if the document cannot be represented: malformed or duplicate
     /// nodes, unknown endpoints, impossible channels, duplicate routes. Rules
     /// that a user can repair in the editor (channel ownership, device limits,
-    /// cycles, entitlement) are left to [`Graph::validate`].
+    /// cycles) are left to [`Graph::validate`].
     ///
     /// A v4 document with a missing or malformed `midi_control_bindings` keeps
     /// it that way, so `presets` and `midi_control` can still report it.
@@ -1220,17 +1220,17 @@ impl Graph {
         }
     }
 
-    /// Checks everything that would stop this graph from running: entitlement,
-    /// structure, native limits and, with `caps`, the device's channels.
+    /// Checks everything that would stop this graph from running: structure,
+    /// native limits and, with `caps`, the device's channels.
     ///
     /// Errors keep the format of [`graph_policy::authorize_session_graph`]:
     /// often a JSON object with a stable `code` and a `message`. Pass them
     /// through [`error_message`] before showing them.
-    pub fn validate(&self, is_pro: bool, caps: Option<&DeviceCapabilities>) -> Result<(), String> {
+    pub fn validate(&self, caps: Option<&DeviceCapabilities>) -> Result<(), String> {
         for node in &self.nodes {
             self.check_native_node(node)?;
         }
-        graph_policy::authorize_session_graph(&self.encode(true), is_pro, caps).map(|_| ())
+        graph_policy::authorize_session_graph(&self.encode(true), caps)
     }
 
     /// Limits the engine enforces but `authorize_session_graph` does not.
@@ -2121,9 +2121,7 @@ mod tests {
             [(0, 1), (1, 0)],
             "swap survives"
         );
-        graph
-            .validate(false, Some(&capabilities(4, 2)))
-            .expect("valid");
+        graph.validate(Some(&capabilities(4, 2))).expect("valid");
     }
 
     #[test]
@@ -2163,7 +2161,7 @@ mod tests {
         assert!(saved["nodes"][0].get("portType").is_none());
         assert!(saved["nodes"][2].get("accepts_midi").is_none());
         assert_eq!(Graph::from_json(&saved).unwrap(), graph);
-        graph.validate(true, None).expect("valid");
+        graph.validate(None).expect("valid");
     }
 
     #[test]
@@ -2239,18 +2237,15 @@ mod tests {
             [(0, 0), (0, 1)],
             "mic on both sides"
         );
-        stereo
-            .validate(false, Some(&capabilities(8, 8)))
-            .expect("free tier");
+        stereo.validate(Some(&capabilities(8, 8))).expect("stereo");
         assert_eq!(Graph::from_json(&stereo.to_json()).unwrap(), stereo);
 
         let mono = Graph::starter(1, 1);
         assert_eq!(pairs(&mono, IN, OUT), [(0, 0)]);
-        mono.validate(false, Some(&capabilities(1, 1)))
-            .expect("mono");
+        mono.validate(Some(&capabilities(1, 1))).expect("mono");
 
         assert!(Graph::starter(0, 2).connections.is_empty());
-        assert!(Graph::starter(0, 2).validate(true, None).is_err());
+        assert!(Graph::starter(0, 2).validate(None).is_err());
         assert_eq!(Graph::starter(0, 0), Graph::default());
     }
 
@@ -2276,7 +2271,7 @@ mod tests {
             assert!(right.x > left.x && left.room(right).0 >= COLUMN_GAP - 0.01);
         }
         assert_no_overlap(&graph);
-        graph.validate(false, None).expect("valid");
+        graph.validate(None).expect("valid");
     }
 
     #[test]
@@ -2303,7 +2298,7 @@ mod tests {
         assert!(cables(&graph).contains(&(&eq, &limiter)));
         assert!(cables(&graph).contains(&(&limiter, &other)));
         assert!(cables(&graph).contains(&(&eq, OUT)));
-        graph.validate(true, None).expect("valid");
+        graph.validate(None).expect("valid");
     }
 
     #[test]
@@ -2335,7 +2330,7 @@ mod tests {
         graph.connections.push(Connection::new(&b, &a, false));
         graph.auto_layout();
         assert_no_overlap(&graph);
-        let error = graph.validate(true, None).unwrap_err();
+        let error = graph.validate(None).unwrap_err();
         assert!(error.contains(codes::V25));
         assert!(error_message(&error).ends_with("graph contains a cycle."));
     }
@@ -2355,9 +2350,7 @@ mod tests {
             .unwrap();
         assert_eq!(pairs(&graph, IN, &eq), [(0, 0), (1, 1)]);
         assert_eq!(pairs(&graph, IN, OUT), [(0, 0), (1, 1)]);
-        graph
-            .validate(true, None)
-            .expect("widths follow the binding");
+        graph.validate(None).expect("widths follow the binding");
         let reloaded = Graph::from_json(&graph.to_json()).unwrap();
         assert!(reloaded.same_document(&graph), "a dropped map is no edit");
 
@@ -2365,7 +2358,7 @@ mod tests {
         graph.node_mut(OUT).unwrap().binding = Some(DeviceBinding::mono(3));
         assert_eq!(pairs(&graph, IN, OUT), [(0, 0)]);
         assert_eq!(graph.to_json()["nodes"][1]["num_inputs"], 1);
-        graph.validate(true, None).expect("valid");
+        graph.validate(None).expect("valid");
     }
 
     #[test]
@@ -2386,19 +2379,15 @@ mod tests {
             .expect("own channel");
         assert_no_overlap(&graph);
 
-        assert_eq!(
-            graph.validate(false, None).unwrap_err(),
-            graph_policy::FREE_TIER_IO_UPSELL_MESSAGE
-        );
         graph
-            .validate(true, Some(&capabilities(2, 4)))
-            .expect("pro");
+            .validate(Some(&capabilities(2, 4)))
+            .expect("two inputs and two outputs");
         assert!(graph
-            .validate(true, Some(&capabilities(2, 2)))
+            .validate(Some(&capabilities(2, 2)))
             .unwrap_err()
             .contains(codes::V7));
         graph.node_mut(&second).unwrap().binding = None;
-        assert!(graph.validate(true, None).unwrap_err().contains(codes::V31));
+        assert!(graph.validate(None).unwrap_err().contains(codes::V31));
     }
 
     #[test]
@@ -2417,10 +2406,10 @@ mod tests {
             .connect(&keys, &synth)
             .expect("capability still unknown");
         assert!(graph.connect(&keys, &synth).is_err(), "duplicate");
-        graph.validate(false, None).expect("valid");
+        graph.validate(None).expect("valid");
         graph.node_mut(&synth).unwrap().accepts_midi = Some(false);
         assert!(graph
-            .validate(false, None)
+            .validate(None)
             .unwrap_err()
             .contains(graph_policy::MIDI_03));
 
@@ -2753,11 +2742,7 @@ mod tests {
         }
         assert!(graph.add_plugin(EQ, "EQ").is_err());
         assert_no_overlap(&graph);
-        graph.validate(true, None).expect("at the limit");
-        assert!(graph
-            .validate(false, None)
-            .unwrap_err()
-            .contains("Free tier"));
+        graph.validate(None).expect("at the limit");
 
         let plugins: Vec<String> = graph
             .nodes
@@ -2778,7 +2763,7 @@ mod tests {
         assert!(error.contains("512"), "{error}");
         let encoded = graph.to_json();
         assert!(encoded["connections"].as_array().unwrap().len() <= 512);
-        graph.validate(true, None).expect("still valid");
+        graph.validate(None).expect("still valid");
     }
 
     #[test]
@@ -2807,7 +2792,7 @@ mod tests {
             "the source pair changed after insertion"
         );
         assert_eq!(onward, [(0, 0), (1, 1)], "left stays left in the effect");
-        loaded.validate(true, None).expect("valid");
+        loaded.validate(None).expect("valid");
         assert_eq!(Graph::from_json(&loaded.to_json()).unwrap(), loaded);
     }
 
@@ -2830,7 +2815,7 @@ mod tests {
                 assert_eq!(through(&graph, &id, &effect, OUT), routes, "{on_cable}");
                 assert_eq!(pairs(&graph, IN, &id), [(0, 0), (0, 1)]);
                 assert_eq!(graph.connections.len(), 3);
-                graph.validate(true, None).expect("valid");
+                graph.validate(None).expect("valid");
             }
         }
     }
@@ -2855,7 +2840,7 @@ mod tests {
             assert_eq!(through(&next, &id, &effect, &mono), to_mono);
             assert_eq!(through(&next, &id, &effect, &both), to_both);
             assert_eq!(next.connections.len(), graph.connections.len() + 1);
-            next.validate(true, None).expect("valid");
+            next.validate(None).expect("valid");
         }
     }
 
@@ -2877,7 +2862,7 @@ mod tests {
         let effect = insert(&mut graph, true, &id, &phones);
         assert_eq!(through(&graph, &id, &effect, &phones), [(2, 0), (3, 1)]);
         assert_eq!(pairs(&graph, &id, OUT), [(0, 0), (1, 1)]);
-        graph.validate(true, None).expect("valid");
+        graph.validate(None).expect("valid");
 
         // Four separate channels on one cable do not fit either way.
         let (mut graph, id) = wide(&[]);
@@ -2915,7 +2900,7 @@ mod tests {
                     let both = [(0, 0), (0, 1)];
                     assert_eq!(pairs(&graph, IN, &effect), both, "a mono source");
                 }
-                graph.validate(true, None).expect("valid");
+                graph.validate(None).expect("valid");
             }
         }
     }
@@ -2968,7 +2953,7 @@ mod tests {
         assert_eq!(count(&other), 512);
         let effect = insert(&mut graph, false, &id, OUT);
         assert_eq!(count(&graph), 512);
-        graph.validate(true, None).expect("at the limit");
+        graph.validate(None).expect("at the limit");
 
         let full = graph.clone();
         for error in [

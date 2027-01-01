@@ -108,7 +108,7 @@ fn a_failure_leaves_the_level_of_the_copy_where_it_is() {
 }
 
 /// Every dialog that a failure can come up in.
-const SCENES: [&str; 21] = [
+const SCENES: [&str; 20] = [
     "devices",
     "studio",
     "headphones",
@@ -121,7 +121,6 @@ const SCENES: [&str; 21] = [
     "mapping",
     "learn-picker",
     "blocked-files",
-    "account",
     "updates",
     "about",
     "notices",

@@ -2,7 +2,6 @@ export interface Step {
   stepNumber: number;
   title: string;
   body: string;
-  bodyFree?: string;
   selector: string;
   /**
    * Canvas nodes the viewport must frame when this step becomes active.
@@ -52,9 +51,6 @@ const steps: Record<number, Step> = {
     stepNumber: 5,
     title: "step 05/05 · save configuration",
     body: "click [ save ] and name this routing layout.",
-    /** Free tier: one preset slot (overwrite later; pro unlocks unlimited). */
-    bodyFree:
-      "click [ save ] and name this routing layout. // free includes 1 preset — upgrade for unlimited.",
     selector: '[data-tour="save-preset"]',
   },
 };

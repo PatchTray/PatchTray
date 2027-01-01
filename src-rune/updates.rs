@@ -809,7 +809,7 @@ fn decoded(value: &str) -> Option<String> {
     String::from_utf8(STANDARD.decode(value.trim()).ok()?).ok()
 }
 
-/// Only this file in a release of the public repository. `Url` has already
+/// Only this file in a release of `PatchTray/PatchTray`. `Url` has already
 /// resolved dots and escapes, so nothing can hide in the comparison.
 fn asset(url: &str, name: &str) -> Option<Url> {
     let url = Url::parse(url).ok()?;

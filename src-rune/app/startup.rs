@@ -84,7 +84,6 @@ pub(crate) struct Opened {
     host: Host,
     prefs: crate::settings::SettingsLoadReport,
     login: Login,
-    license: LicenseInfo,
     files: Result<Vec<String>, String>,
     blocked: Result<Vec<PluginQuarantineRecord>, String>,
     active: Result<Option<Graph>, String>,
@@ -105,16 +104,14 @@ fn open(wake: Waker) -> Result<Opened, String> {
     // marker only after the host (which owns its cleanup) exists.
     let host = Host::open(profile, wake)?;
     let clean = host.profile.begin_session();
-    let license = controls::get_license_info(&host.license);
     let name = &prefs.settings.active_preset;
     let dir = &host.state.presets_dir;
-    let files =
-        storage::list(dir).map(|names| preset_policy::visible(&names, name, license.is_pro));
+    let files = storage::list(dir);
     // Loading the saved document must never persist a replacement or arm
     // the starter graph as a fallback when a named preset no longer exists.
     let active = match &files {
         Ok(names) if !name.is_empty() && names.contains(name) => {
-            files::read_patch(dir, name, license.is_pro).map(Some)
+            files::read_patch(dir, name).map(Some)
         }
         Ok(_) if !name.is_empty() => Err(format!("The last preset “{name}” is missing. Audio is stopped. Open a different preset or create a new patch.")),
         _ => Ok(None),
@@ -125,7 +122,6 @@ fn open(wake: Waker) -> Result<Opened, String> {
         host,
         prefs,
         login: login.unwrap_or_default(),
-        license,
         files,
         blocked,
         active,
@@ -257,7 +253,6 @@ impl State {
             host,
             prefs,
             login,
-            license,
             files,
             blocked,
             active,
@@ -275,7 +270,6 @@ impl State {
         self.probe_deadline = Some(Instant::now() + Duration::from_secs(25));
         self.use_preferences(prefs.settings, prefs.pre_rune);
         self.files.login = login;
-        self.license = license;
         if let Some(sh) = &self.shell {
             sh.set_close_to_tray(self.settings.preferences.minimize_to_system_tray);
         }
@@ -337,7 +331,6 @@ impl State {
             }
         }
         self.answer_early_audio();
-        self.refresh_if_due();
         self.scan();
         true
     }

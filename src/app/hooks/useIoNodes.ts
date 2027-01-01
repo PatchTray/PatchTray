@@ -5,12 +5,7 @@ import {
   useRef,
   type MutableRefObject,
 } from "react";
-import type { DialogOptions } from "../../components/AppDialog";
 import type { ToastOptions } from "../../components/AppToast";
-import {
-  FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION,
-  FREE_TIER_IO_UPSELL_MESSAGE,
-} from "../../constants";
 import type {
   AppSettings,
   DeviceAffinity,
@@ -30,7 +25,6 @@ import {
 } from "../../stores/graphStore";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
-type ShowAlert = (options: DialogOptions | string) => Promise<void>;
 
 type UseIoNodesOptions = {
   deleteGraphElementsWithHistory: (
@@ -38,31 +32,25 @@ type UseIoNodesOptions = {
   ) => Promise<DeleteGraphElementsResult>;
   /**
    * Called at the exact point an I/O node will actually be inserted (after
-   * entitlement and binding checks pass). Used to commit a history entry.
+   * the binding checks pass). Used to commit a history entry.
    */
   onBeforeGraphMutation: () => void;
   deviceCapabilities: DeviceCapabilities | null;
   deviceDriverName: string;
   selectedDevice: string;
-  isProActive: boolean;
   settingsRef: MutableRefObject<AppSettings>;
-  showDialogAlert: ShowAlert;
   showToast: ShowToast;
-  openLicenseSettings: () => void;
 };
 
-/** Owns device I/O node limits, bindings, validation, and affinity. */
+/** Owns device I/O nodes, bindings, validation, and affinity. */
 export function useIoNodes({
   deleteGraphElementsWithHistory,
   onBeforeGraphMutation,
   deviceCapabilities,
   deviceDriverName,
   selectedDevice,
-  isProActive,
   settingsRef,
-  showDialogAlert,
   showToast,
-  openLicenseSettings,
 }: UseIoNodesOptions) {
   const nextIoNodeId = useRef(1);
 
@@ -97,19 +85,8 @@ export function useIoNodes({
       });
   }, [deleteGraphElementsWithHistory, showToast]);
 
-  const addIoNode = useCallback(async (kind: "input" | "output", position: FlowPosition) => {
+  const addIoNode = useCallback((kind: "input" | "output", position: FlowPosition) => {
     const current = getGraphNodes();
-    const existingCount = current.filter((node) => node.data.type === kind).length;
-    if (!isProActive && existingCount >= FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION) {
-      await showDialogAlert({
-        title: "system // pro feature",
-        message: FREE_TIER_IO_UPSELL_MESSAGE,
-        confirmLabel: "ok",
-      });
-      openLicenseSettings();
-      return;
-    }
-
     const configuredNames = kind === "input"
       ? deviceCapabilities?.input_channel_names
       : deviceCapabilities?.output_channel_names;
@@ -167,10 +144,7 @@ export function useIoNodes({
   }, [
     deviceCapabilities,
     deviceDriverName,
-    isProActive,
     onBeforeGraphMutation,
-    openLicenseSettings,
-    showDialogAlert,
     showToast,
   ]);
 

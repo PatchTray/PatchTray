@@ -221,21 +221,6 @@ pub fn preset_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{}.json", encode_preset_filename(name)))
 }
 
-#[allow(dead_code)]
-pub fn vst3_node_count(graph_json: &str) -> Result<usize, String> {
-    let graph: serde_json::Value = serde_json::from_str(graph_json).map_err(|e| e.to_string())?;
-    Ok(graph
-        .get("nodes")
-        .and_then(|v| v.as_array())
-        .map(|nodes| {
-            nodes
-                .iter()
-                .filter(|node| node.get("type").and_then(|v| v.as_str()) == Some("plugin"))
-                .count()
-        })
-        .unwrap_or_default())
-}
-
 /// True only when native capture and the authorized UI graph describe the
 /// same audio processor slot. A matching id alone is insufficient: reusing an
 /// id for another plug-in or channel profile must never transplant the prior

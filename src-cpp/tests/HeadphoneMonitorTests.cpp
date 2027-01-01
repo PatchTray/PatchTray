@@ -65,7 +65,6 @@
 #include "../src/engine/HeadphoneMonitor.h"
 #undef private
 
-#include "SafetyLimits.h"
 #include "WindowsEndpointIdentity.h"
 #include "../src/engine/AudioEngineImpl.h"
 #include "../src/engine/AudioEngineSplitDuplex.h"
@@ -1140,9 +1139,7 @@ struct EngineRig {
 
     std::uint64_t submit_payload(const std::string& payload) {
         const auto id = next_request++;
-        impl.apply_audio_session(
-            id, payload,
-            static_cast<std::uint32_t>(patchtray::safety_limits::kGraphNodes));
+        impl.apply_audio_session(id, payload);
         return id;
     }
 

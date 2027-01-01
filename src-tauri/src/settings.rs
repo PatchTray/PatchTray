@@ -316,12 +316,13 @@ pub struct AppSettings {
     /// path; see [`SettingsUpdate::keybindings`] for patch semantics.
     #[serde(default, deserialize_with = "deserialize_keybindings")]
     pub keybindings: HashMap<String, Vec<KeyBinding>>,
-    /// Last selected/saved preset name. Free tier may only use this single
-    /// preset when multiple files exist. Empty string means none selected.
+    /// Last selected/saved preset name, opened again at the next start. Empty
+    /// string means none selected.
     ///
-    /// Authorization state: written by Rust only, after an authorized preset
-    /// save, load, rename, or delete. It is deliberately absent from
-    /// [`SettingsUpdate`], the document the frontend may submit.
+    /// Written by Rust only, as part of a preset save, load, rename, or delete.
+    /// It is deliberately absent from [`SettingsUpdate`], the document the
+    /// frontend may submit, so an older copy of the settings can never bring
+    /// back a name that has changed since.
     #[serde(default)]
     pub active_preset: String,
 }

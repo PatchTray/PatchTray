@@ -181,7 +181,7 @@ try {
     }
     finally { $zip.Dispose() }
 
-    foreach ($name in $exeName, $voiceName, 'START_HERE.txt', 'THIRD_PARTY_NOTICES.txt') {
+    foreach ($name in $exeName, $voiceName, 'START_HERE.txt', 'LICENSE', 'THIRD_PARTY_NOTICES.txt') {
         if (-not $portable.ContainsKey($name)) { $problems.Add("The zip has no $name.") }
     }
     if (-not @($portable.Keys -cmatch '^THIRD_PARTY_NOTICES_NATIVE\.[a-z]+$').Count) {

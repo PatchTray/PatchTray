@@ -661,7 +661,7 @@ fn the_parts_read_well() {
             .child(legend("Sample rate"))
             .child(segmented("Sample rate", choices()))
             .child(card().child(fact("Path", readout("C:\\Plug-ins"))))
-            .child(hint("Paste it from your purchase email."))
+            .child(hint("Needs the same sample rate in VoiceMeeter."))
             .child(state("error", DANGER).child(para("It failed.")))
             .child(scanning("scanning"))
             .child(danger("delete", "delete", |_| {}))
@@ -671,6 +671,6 @@ fn the_parts_read_well() {
     });
     assert_eq!(heard::faults(&rt), [String::new(); 0]);
     let hint = heard::names(&rt);
-    let hint = hint.iter().find(|name| name.contains("purchase")).unwrap();
-    assert_eq!(hint, "Paste it from your purchase email.");
+    let hint = hint.iter().find(|name| name.contains("rate in")).unwrap();
+    assert_eq!(hint, "Needs the same sample rate in VoiceMeeter.");
 }

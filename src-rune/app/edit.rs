@@ -120,10 +120,7 @@ impl State {
     fn change<T>(&mut self, edit: impl FnOnce(&mut Graph) -> Result<T, String>) -> Option<T> {
         let mut g = self.editor.graph.clone();
         let outcome = self.report(edit(&mut g))?;
-        self.report(g.validate(
-            self.license.is_pro,
-            self.session.caps.as_ref().filter(|_| self.running()),
-        ))?;
+        self.report(g.validate(self.session.caps.as_ref().filter(|_| self.running())))?;
         self.editor.commit(g, true);
         self.update_live();
         Some(outcome)
@@ -588,12 +585,11 @@ impl State {
         let mappings = self.editor.graph.metadata("midi_control_bindings").cloned();
         if self.editor.history(redo) {
             if self.running()
-                && self.session.caps.as_ref().is_some_and(|caps| {
-                    self.editor
-                        .graph
-                        .validate(self.license.is_pro, Some(caps))
-                        .is_err()
-                })
+                && self
+                    .session
+                    .caps
+                    .as_ref()
+                    .is_some_and(|caps| self.editor.graph.validate(Some(caps)).is_err())
             {
                 self.editor.history(!redo);
                 self.fail("This edit doesn't fit the active devices. Stop audio to change the patch offline.");

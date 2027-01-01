@@ -10,7 +10,6 @@ import {
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
 
 import type {
   AudioDeviceConfig,
@@ -20,8 +19,6 @@ import type {
   DeviceState,
   DeviceAffinity,
   FontSizeSetting,
-  LicenseInfo,
-  LicenseRecoveryRequestResult,
   MidiControlBinding,
   MidiControlBindingRecord,
   MidiControlDeviceState,
@@ -30,12 +27,6 @@ import type {
   PluginLibraryItem,
   VoiceMeeterObservation,
 } from "../types";
-import {
-  FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION,
-  FREE_TIER_PRESET_LIMIT,
-  FREE_TIER_VST3_NODE_LIMIT,
-  PATCHTRAY_PRICING_URL,
-} from "../constants";
 import { isHeldMutedSession } from "../audio/deviceSessionPresentation";
 import { pluginPathIsDisabled } from "../app/pluginQuarantine";
 import {
@@ -60,12 +51,11 @@ const LicensesDialog = lazy(async () => {
   return { default: module.LicensesDialog };
 });
 
-export type SettingsTab = "audio" | "preferences" | "keyboard" | "midi" | "plugins" | "license" | "about";
+export type SettingsTab = "audio" | "preferences" | "keyboard" | "midi" | "plugins" | "about";
 
 type SettingsDialogProps = {
   activeTab: SettingsTab;
   onActiveTabChange: (tab: SettingsTab) => void;
-  isProActive: boolean;
   /** Device affinity is part of the serialized graph sent at apply time. */
   currentDeviceAffinity?: DeviceAffinity;
   deviceCatalog?: DeviceCatalogSnapshot | null;
@@ -93,14 +83,6 @@ type SettingsDialogProps = {
   onMonoFontFamilyChange: (family: string) => void;
   onFontSizeChange: (size: FontSizeSetting) => void;
   onResetFontSettings: () => void;
-  licenseInfo: LicenseInfo;
-  licenseKey: string;
-  onLicenseKeyChange: (licenseKey: string) => void;
-  onActivateLicense: () => Promise<boolean>;
-  onDeactivateLicense: () => void;
-  onRefreshLicense: () => Promise<boolean>;
-  onRequestLicenseRecovery: (email: string) => Promise<LicenseRecoveryRequestResult>;
-  onConfirmLicenseRecovery: (email: string, code: string) => Promise<boolean>;
   onClose: () => void;
   libraryPlugins: PluginLibraryItem[];
   pluginDirs: string[];
@@ -144,14 +126,12 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: "keyboard", label: "keyboard" },
   { id: "midi", label: "midi control" },
   { id: "plugins", label: "plugins" },
-  { id: "license", label: "license & pro tiers" },
   { id: "about", label: "about" },
 ];
 
 export function SettingsDialog({
   activeTab,
   onActiveTabChange,
-  isProActive,
   deviceState,
   voiceMeeterObservation,
   matchDeviceSampleRateOnStartup,
@@ -172,14 +152,6 @@ export function SettingsDialog({
   onMonoFontFamilyChange,
   onFontSizeChange,
   onResetFontSettings,
-  licenseInfo,
-  licenseKey,
-  onLicenseKeyChange,
-  onActivateLicense,
-  onDeactivateLicense,
-  onRefreshLicense,
-  onRequestLicenseRecovery,
-  onConfirmLicenseRecovery,
   onClose,
   libraryPlugins,
   pluginDirs,
@@ -243,7 +215,6 @@ export function SettingsDialog({
     keyboard: null,
     midi: null,
     plugins: null,
-    license: null,
     about: null,
   });
 
@@ -350,18 +321,7 @@ export function SettingsDialog({
                     >
                       ›
                     </span>
-                    <span className="tracking-tight lowercase flex-1">{tab.label}</span>
-                    {tab.id === "license" && (
-                      <span
-                        className={`font-mono text-tiny tracking-normal lowercase border px-1.5 py-0.5 ${
-                          isProActive
-                            ? "text-[#ff6600] border-[#ff6600]/30"
-                            : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
-                        }`}
-                      >
-                        {isProActive ? "pro" : "free"}
-                      </span>
-                    )}
+                    <span className="tracking-tight lowercase">{tab.label}</span>
                   </button>
                 );
               })}
@@ -486,27 +446,6 @@ export function SettingsDialog({
                   onRemovePluginDir={onRemovePluginDir}
                   disabledPlugins={disabledPlugins}
                   onTogglePluginDisabled={onTogglePluginDisabled}
-                />
-              </div>
-            )}
-
-            {activeTab === "license" && (
-              <div
-                role="tabpanel"
-                id="settings-panel-license"
-                aria-labelledby="settings-tab-license"
-                className="max-w-3xl"
-              >
-                <LicenseSettings
-                  isProActive={isProActive}
-                  licenseInfo={licenseInfo}
-                  licenseKey={licenseKey}
-                  onLicenseKeyChange={onLicenseKeyChange}
-                  onActivateLicense={onActivateLicense}
-                  onDeactivateLicense={onDeactivateLicense}
-                  onRefreshLicense={onRefreshLicense}
-                  onRequestLicenseRecovery={onRequestLicenseRecovery}
-                  onConfirmLicenseRecovery={onConfirmLicenseRecovery}
                 />
               </div>
             )}
@@ -668,7 +607,8 @@ function AboutSettings({
           <VersionRow label="steinberg vst3 sdk" value="bundled" />
         </div>
         <p className="normal-case select-text text-label text-[#a0a0a5]">
-          © 2026 CyR1en (Ethan Bacurio). All rights reserved.
+          © 2026 CyR1en (Ethan Bacurio). PatchTray is free and open source under the GNU AGPL v3, without
+          warranty. Source code: github.com/PatchTray/PatchTray
         </p>
       </SectionCard>
 
@@ -1153,526 +1093,6 @@ function PreferencesSettings({
           </p>
         </div>
       )}
-    </div>
-  );
-}
-
-type LicenseSettingsProps = {
-  isProActive: boolean;
-  licenseInfo: LicenseInfo;
-  licenseKey: string;
-  onLicenseKeyChange: (licenseKey: string) => void;
-  onActivateLicense: () => Promise<boolean>;
-  onDeactivateLicense: () => void;
-  onRefreshLicense: () => Promise<boolean>;
-  onRequestLicenseRecovery: (email: string) => Promise<LicenseRecoveryRequestResult>;
-  onConfirmLicenseRecovery: (email: string, code: string) => Promise<boolean>;
-};
-
-function LicenseSettings({
-  isProActive,
-  licenseInfo,
-  licenseKey,
-  onLicenseKeyChange,
-  onActivateLicense,
-  onDeactivateLicense,
-  onRefreshLicense,
-  onRequestLicenseRecovery,
-  onConfirmLicenseRecovery,
-}: LicenseSettingsProps) {
-  const [activating, setActivating] = useState(false);
-  const [activationFailed, setActivationFailed] = useState(false);
-  const [renewalChecking, setRenewalChecking] = useState(false);
-  const [renewalNotFound, setRenewalNotFound] = useState(false);
-  const [recoveryOpen, setRecoveryOpen] = useState(false);
-  const [recoveryStep, setRecoveryStep] = useState<"email" | "code">("email");
-  const [recoveryEmail, setRecoveryEmail] = useState("");
-  const [recoveryCode, setRecoveryCode] = useState("");
-  const [recoveryBusy, setRecoveryBusy] = useState(false);
-  const [recoveryMessage, setRecoveryMessage] = useState("");
-  const [recoveryError, setRecoveryError] = useState("");
-  const [purchaseOpening, setPurchaseOpening] = useState(false);
-  const [purchaseOpenFailed, setPurchaseOpenFailed] = useState(false);
-
-  const handleOpenPurchasePage = async () => {
-    if (purchaseOpening) return;
-    setPurchaseOpening(true);
-    setPurchaseOpenFailed(false);
-    try {
-      await openUrl(PATCHTRAY_PRICING_URL);
-    } catch {
-      setPurchaseOpenFailed(true);
-    } finally {
-      setPurchaseOpening(false);
-    }
-  };
-
-  const handleActivate = async () => {
-    if (activating) return;
-    setActivating(true);
-    setActivationFailed(false);
-    try {
-      setActivationFailed(!(await onActivateLicense()));
-    } catch {
-      setActivationFailed(true);
-    } finally {
-      setActivating(false);
-    }
-  };
-
-  const handleDeactivate = () => {
-    setActivationFailed(false);
-    onDeactivateLicense();
-  };
-
-  const handleRefresh = async () => {
-    if (renewalChecking) return;
-    setRenewalChecking(true);
-    setRenewalNotFound(false);
-    try {
-      setRenewalNotFound(!(await onRefreshLicense()));
-    } finally {
-      setRenewalChecking(false);
-    }
-  };
-
-  const closeRecovery = () => {
-    if (recoveryBusy) return;
-    setRecoveryOpen(false);
-    setRecoveryStep("email");
-    setRecoveryCode("");
-    setRecoveryMessage("");
-    setRecoveryError("");
-  };
-
-  const handleRecoveryRequest = async () => {
-    const email = recoveryEmail.trim();
-    if (!email || recoveryBusy) return;
-    setRecoveryBusy(true);
-    setRecoveryError("");
-    try {
-      const result = await onRequestLicenseRecovery(email);
-      const minutes = Math.max(1, Math.ceil(result.expires_in_seconds / 60));
-      setRecoveryMessage(`${result.message} the code expires in ${minutes} minutes.`);
-      setRecoveryStep("code");
-    } catch {
-      setRecoveryError("recovery request failed. check your network connection and try again.");
-    } finally {
-      setRecoveryBusy(false);
-    }
-  };
-
-  const handleRecoveryConfirm = async () => {
-    const code = recoveryCode.replace(/[^a-z0-9]/gi, "").toUpperCase();
-    if (code.length !== 10 || recoveryBusy) return;
-    setRecoveryBusy(true);
-    setRecoveryError("");
-    try {
-      if (await onConfirmLicenseRecovery(recoveryEmail.trim(), code)) {
-        setRecoveryOpen(false);
-        setRecoveryStep("email");
-        setRecoveryCode("");
-        setRecoveryMessage("");
-      } else {
-        setRecoveryError("recovery did not activate patchtray pro. request a new code and try again.");
-      }
-    } catch {
-      setRecoveryError("that recovery code is invalid or expired. request a new code and try again.");
-    } finally {
-      setRecoveryBusy(false);
-    }
-  };
-
-  const isAdminManaged = licenseInfo.management_mode === "admin";
-
-  return (
-    <div className="flex flex-col gap-6">
-      <div className="flex items-start justify-between gap-4">
-        <SectionHeader
-          title="license management"
-          description={`activate a license key to unlock the pro edition. the free tier is limited to ${FREE_TIER_VST3_NODE_LIMIT} vst3 nodes and ${FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION} device input/output node per direction.`}
-        />
-        <span
-          aria-label={isProActive ? "pro edition active" : "free edition"}
-          className={`font-mono text-tiny tracking-normal lowercase border px-1.5 py-0.5 shrink-0 ${
-            isProActive
-              ? "text-[#ff6600] border-[#ff6600]/30"
-              : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
-          }`}
-        >
-          {isProActive ? "pro active" : "free tier"}
-        </span>
-      </div>
-
-      {!isProActive && !isAdminManaged && (
-        <div className="flex flex-col gap-3.5 border border-[#ff6600]/25 bg-[#0a090d] p-4">
-          <h4 className="text-body font-semibold lowercase tracking-tight text-[#f5f5f5]">
-            patchtray pro
-          </h4>
-          <Hairline />
-          <div className="grid grid-cols-[auto_7rem_7rem] justify-start items-baseline gap-x-8 gap-y-1.5">
-            <span aria-hidden="true" />
-            <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
-              free
-            </span>
-            <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
-              pro
-            </span>
-            <TierLimitRow
-              label="vst3 nodes"
-              free={String(FREE_TIER_VST3_NODE_LIMIT)}
-              pro="unlimited"
-            />
-            <TierLimitRow
-              label="device i/o nodes"
-              free={`${FREE_TIER_IO_NODE_LIMIT_PER_DIRECTION} per direction`}
-              pro="unlimited"
-            />
-            <TierLimitRow
-              label="presets"
-              free={String(FREE_TIER_PRESET_LIMIT)}
-              pro="unlimited"
-            />
-          </div>
-          <button
-            type="button"
-            disabled={purchaseOpening}
-            onClick={() => { void handleOpenPurchasePage(); }}
-            aria-label="buy patchtray pro, opens patchtray.io in your browser"
-            className="w-full border border-[#ff6600]/40 bg-[#ff6600]/10 px-3 py-2 font-mono text-label tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/60 hover:bg-[#ff6600]/15 hover:text-[#ff8833] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px]"
-          >
-            {purchaseOpening
-              ? "[ opening browser… ]"
-              : licenseInfo.status
-                ? "[ renew patchtray pro ↗ ]"
-                : "[ buy patchtray pro ↗ ]"}
-          </button>
-          {purchaseOpenFailed ? (
-            <p role="alert" className="font-mono text-label tracking-normal text-[#ef4444] lowercase">
-              // could not open your browser. visit{" "}
-              <span className="select-text normal-case text-[#f5f5f5]">{PATCHTRAY_PRICING_URL}</span>{" "}
-              manually.
-            </p>
-          ) : (
-            <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
-              // opens patchtray.io in your browser. your key arrives by email — paste it below to
-              activate this device.
-            </p>
-          )}
-        </div>
-      )}
-
-      <SectionCard>
-        {isProActive ? (
-          <div className="flex flex-col gap-3.5">
-            <div className="grid grid-cols-2 gap-x-6 gap-y-3">
-              <LicenseField label="customer" value={licenseInfo.customer_name ?? "—"} />
-              <LicenseField label="email" value={licenseInfo.customer_email ?? "—"} />
-              <LicenseField label="edition" value={licenseInfo.edition} />
-              <LicenseField
-                label="product"
-                value={licenseInfo.product_name ?? "patchtray pro"}
-              />
-              <LicenseField label="provider" value={licenseInfo.provider ?? "patchtray"} />
-              <LicenseField
-                label="management"
-                value={isAdminManaged ? "admin managed" : "customer managed"}
-              />
-              <LicenseField label="status" value={licenseInfo.status ?? "active"} />
-              <LicenseField
-                label="devices"
-                value={licenseInfo.max_activations ? `up to ${licenseInfo.max_activations}` : "—"}
-              />
-              <LicenseField
-                label="offline until"
-                value={formatLicenseDate(licenseInfo.valid_until)}
-              />
-            </div>
-            <button
-              type="button"
-              onClick={handleDeactivate}
-              className="w-full border border-[#ef4444]/30 hover:bg-[#ef4444]/10 px-3 py-1.5 font-mono text-label tracking-normal text-[#ef4444] transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ef4444] focus-visible:outline-offset-[-2px] lowercase"
-            >
-              [ deactivate license ]
-            </button>
-          </div>
-        ) : isAdminManaged ? (
-          <div className="flex flex-col gap-3.5">
-            <p
-              role="status"
-              className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-label tracking-normal text-[#f59e0b] lowercase"
-            >
-              // this admin-managed license is {licenseInfo.status?.replaceAll("_", " ") ?? "inactive"}.
-              renewal can only be completed by a patchtray administrator. the protected key remains on this device.
-            </p>
-            <div className="grid grid-cols-2 gap-x-6 gap-y-3">
-              <LicenseField label="email" value={licenseInfo.customer_email ?? "—"} />
-              <LicenseField label="management" value="admin managed" />
-              <LicenseField label="edition" value={licenseInfo.edition} />
-              <LicenseField label="status" value={licenseInfo.status ?? "inactive"} />
-            </div>
-          </div>
-        ) : (
-          <div className="flex flex-col gap-2">
-            {licenseInfo.status && (
-              <p
-                role="status"
-                className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-label tracking-normal text-[#f59e0b] lowercase"
-              >
-                // stored license status: {licenseInfo.status.replaceAll("_", " ")}. reconnect and activate again to refresh access.
-              </p>
-            )}
-            <FieldLabel htmlFor="settings-license-key">patchtray license key</FieldLabel>
-            <div className="flex gap-2">
-              <input
-                id="settings-license-key"
-                type="text"
-                value={licenseKey}
-                onChange={(event) => {
-                  setActivationFailed(false);
-                  onLicenseKeyChange(event.target.value);
-                }}
-                placeholder="pt-xxxx-xxxx-xxxx-xxxx"
-                aria-describedby="settings-license-key-help"
-                autoComplete="off"
-                spellCheck={false}
-                className="flex-1 bg-[#0a090d] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-label tracking-normal text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50 disabled:cursor-not-allowed"
-              />
-              <button
-                type="button"
-                disabled={!licenseKey.trim() || activating}
-                onClick={() => { void handleActivate(); }}
-                aria-label="activate license"
-                className="border border-[#ff6600]/30 text-[#ff6600] hover:text-[#ff8833] hover:border-[#ff6600]/50 disabled:opacity-30 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2 lowercase px-4 py-1.5 font-mono text-label tracking-normal"
-              >
-                {activating ? "[ activating… ]" : "[ activate ]"}
-              </button>
-            </div>
-            <p
-              id="settings-license-key-help"
-              className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase"
-            >
-              // paste the license key from your patchtray purchase email.
-            </p>
-            {activationFailed && !isProActive && (
-              <p
-                role="status"
-                aria-live="polite"
-                className="font-mono text-label tracking-normal text-[#ef4444] lowercase"
-              >
-                // activation failed. confirm the key and your network connection, then try again.
-              </p>
-            )}
-          </div>
-        )}
-
-      </SectionCard>
-
-      <div className="flex flex-col gap-3 border border-[#e5e5e5]/10 bg-[#0a090d] p-4">
-        {isAdminManaged ? (
-          <div className="flex items-center justify-between gap-4">
-            <div className="min-w-0">
-              <p className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
-                administrator-managed renewal
-              </p>
-              <p className="mt-1 font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
-                // this license has no self-service recovery. after an administrator renews it, check again to refresh this device.
-              </p>
-              {renewalNotFound && (
-                <p role="status" className="mt-1 font-mono text-label tracking-normal text-[#f59e0b] lowercase">
-                  // no active renewal was found yet. contact your patchtray administrator if you expected access.
-                </p>
-              )}
-            </div>
-            <button
-              type="button"
-              disabled={renewalChecking}
-              onClick={() => { void handleRefresh(); }}
-              aria-label="check license renewal"
-              className="shrink-0 border border-[#ff6600]/30 px-3 py-1.5 font-mono text-label tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
-            >
-              {renewalChecking ? "[ checking… ]" : "[ check renewal ]"}
-            </button>
-          </div>
-        ) : !recoveryOpen ? (
-          <div className="flex items-center justify-between gap-4">
-            <div className="min-w-0">
-              <p className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
-                {isProActive ? "replace a lost or exposed key" : "lost your license key?"}
-              </p>
-              <p className="mt-1 font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
-                // verify your purchase email to issue a replacement and activate this device.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setRecoveryOpen(true);
-                setRecoveryError("");
-              }}
-              aria-label={isProActive ? "rotate or recover license" : "recover lost license"}
-              className="shrink-0 border border-[#ff6600]/30 px-3 py-1.5 font-mono text-label tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
-            >
-              {isProActive ? "[ rotate or recover license ]" : "[ lost your key? ]"}
-            </button>
-          </div>
-        ) : recoveryStep === "email" ? (
-          <form
-            className="flex flex-col gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void handleRecoveryRequest();
-            }}
-          >
-            <FieldLabel htmlFor="settings-recovery-email">purchase email</FieldLabel>
-            <input
-              id="settings-recovery-email"
-              type="email"
-              value={recoveryEmail}
-              onChange={(event) => {
-                setRecoveryEmail(event.target.value);
-                setRecoveryError("");
-              }}
-              autoComplete="email"
-              required
-              disabled={recoveryBusy}
-              className="w-full bg-[#0f0e12] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-label tracking-normal text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50"
-              placeholder="you@example.com"
-            />
-            <p className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
-              // for privacy, patchtray returns the same response whether or not the address is found.
-            </p>
-            {recoveryError && (
-              <p role="alert" className="font-mono text-label tracking-normal text-[#ef4444] lowercase">
-                // {recoveryError}
-              </p>
-            )}
-            <div className="flex gap-2">
-              <button
-                type="submit"
-                disabled={!recoveryEmail.trim() || recoveryBusy}
-                aria-label="send recovery code"
-                className="border border-[#ff6600]/30 px-4 py-1.5 font-mono text-label tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
-              >
-                {recoveryBusy ? "[ sending… ]" : "[ send recovery code ]"}
-              </button>
-              <button
-                type="button"
-                disabled={recoveryBusy}
-                onClick={closeRecovery}
-                aria-label="cancel license recovery"
-                className="border border-[#e5e5e5]/15 px-4 py-1.5 font-mono text-label tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] disabled:opacity-30 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
-              >
-                [ cancel ]
-              </button>
-            </div>
-          </form>
-        ) : (
-          <form
-            className="flex flex-col gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void handleRecoveryConfirm();
-            }}
-          >
-            <p role="status" aria-live="polite" className="font-mono text-label tracking-normal text-[#a0a0a5] lowercase">
-              // {recoveryMessage}
-            </p>
-            <FieldLabel htmlFor="settings-recovery-code">recovery code</FieldLabel>
-            <input
-              id="settings-recovery-code"
-              type="text"
-              value={recoveryCode}
-              onChange={(event) => {
-                const normalized = event.target.value.replace(/[^a-z0-9-]/gi, "").toUpperCase();
-                setRecoveryCode(normalized.slice(0, 11));
-                setRecoveryError("");
-              }}
-              autoComplete="one-time-code"
-              inputMode="text"
-              spellCheck={false}
-              disabled={recoveryBusy}
-              placeholder="XXXXX-XXXXX"
-              className="w-full bg-[#0f0e12] border border-[#e5e5e5]/15 px-3 py-1.5 font-mono text-label tracking-widest text-[#f5f5f5] placeholder:text-[#a0a0a5] outline-none rounded-none transition-colors duration-150 hover:border-[#e5e5e5]/30 focus:border-[#ff6600]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-[-2px] disabled:opacity-50"
-            />
-            <p className="border border-[#f59e0b]/25 bg-[#f59e0b]/5 px-3 py-2 font-mono text-label tracking-normal text-[#f59e0b] lowercase">
-              // confirming replaces the current license key, signs out all other devices, and activates this device.
-            </p>
-            {recoveryError && (
-              <p role="alert" className="font-mono text-label tracking-normal text-[#ef4444] lowercase">
-                // {recoveryError}
-              </p>
-            )}
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="submit"
-                disabled={recoveryCode.replace(/[^a-z0-9]/gi, "").length !== 10 || recoveryBusy}
-                aria-label="confirm license recovery"
-                className="border border-[#ff6600]/30 px-4 py-1.5 font-mono text-label tracking-normal text-[#ff6600] lowercase transition-colors duration-150 hover:border-[#ff6600]/50 hover:text-[#ff8833] disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
-              >
-                {recoveryBusy ? "[ replacing… ]" : "[ replace key & activate this device ]"}
-              </button>
-              <button
-                type="button"
-                disabled={recoveryBusy}
-                onClick={() => {
-                  setRecoveryStep("email");
-                  setRecoveryCode("");
-                  setRecoveryMessage("");
-                  setRecoveryError("");
-                }}
-                aria-label="restart license recovery"
-                className="border border-[#e5e5e5]/15 px-4 py-1.5 font-mono text-label tracking-normal text-[#b2b2b2] lowercase transition-colors duration-150 hover:border-[#e5e5e5]/30 hover:text-[#f5f5f5] disabled:opacity-30 cursor-pointer rounded-none outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#ff6600] focus-visible:outline-offset-2"
-              >
-                [ use another email ]
-              </button>
-            </div>
-          </form>
-        )}
-      </div>
-    </div>
-  );
-}
-
-type LicenseFieldProps = {
-  label: string;
-  value: string;
-};
-
-function formatLicenseDate(unixSeconds?: number | null): string {
-  if (!unixSeconds) return "—";
-  return new Date(unixSeconds * 1000).toLocaleDateString();
-}
-
-/**
- * One row of the free-vs-pro limit table. Renders as a fragment so its three
- * cells land in the parent grid's columns.
- */
-function TierLimitRow({ label, free, pro }: { label: string; free: string; pro: string }) {
-  return (
-    <>
-      <span className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
-        {label}
-      </span>
-      <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
-        {free}
-      </span>
-      <span className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase">
-        {pro}
-      </span>
-    </>
-  );
-}
-
-function LicenseField({ label, value }: LicenseFieldProps) {
-  return (
-    <div className="flex flex-col gap-0.5">
-      <span className="font-mono text-label tracking-normal text-[#b2b2b2] lowercase">
-        {label}
-      </span>
-      <span className="font-mono text-label tracking-normal text-[#f5f5f5] lowercase truncate">
-        {value}
-      </span>
     </div>
   );
 }

@@ -17,10 +17,10 @@ fn all_of(s: &State) -> String {
             (&p.backend, &p.input, &p.selected, p.rate, p.buffer),
             (p.reconnect, p.safer_buffer, s.advanced, s.minimap),
             serde_json::to_string(&s.settings).unwrap(),
-            (&s.headphones.selected, &s.headphones.source, s.recovering),
-            (s.account.confirming, &s.account.note, s.support.copied),
+            (&s.headphones.selected, &s.headphones.source),
             (s.files.quarantine.len(), s.midi.learn.is_active()),
             (s.files.choosing_folder, s.midi.confirm.is_some()),
+            s.support.copied,
         )
     )
 }
@@ -49,7 +49,6 @@ fn a_double_click_in_the_settings_does_one_thing() {
         for dialog in [
             Dialog::Preferences,
             Dialog::Quarantine,
-            Dialog::License,
             Dialog::Updates,
             Dialog::About,
         ] {
@@ -87,7 +86,6 @@ fn a_double_click_in_the_settings_does_one_thing() {
                         continue;
                     }
                     open(&mut rt);
-                    rt.take_url_requests();
                     let first = under(&rt, at);
                     click(&mut rt, at);
                     // The pointer has not moved, but the size of all may have.
@@ -99,37 +97,12 @@ fn a_double_click_in_the_settings_does_one_thing() {
                         let after = all_of(&rt.state);
                         assert_eq!(after, before, "{key} in {dialog:?}, {view:?}: then {now:?}");
                     }
-                    // The browser would have the page twice.
-                    let pages = rt.take_url_requests().len();
-                    let link = first.is_some_and(|first| first.starts_with("license-buy "));
-                    assert_eq!(pages, usize::from(link), "{key}, {view:?}");
                     pressed += 1;
                     done.push(key);
                 }
             }
         }
-        assert!(pressed > 60, "{pressed}");
-    });
-}
-
-/// The link to the prices, wherever the page has it. Another press later is another one.
-#[test]
-fn a_double_click_on_a_link_opens_one_page() {
-    in_every(&VIEWS, |view| {
-        let mut rt = window(view, |s| s.open(Dialog::License));
-        rt.update(|_, tx| tx.scroll_into_view("license-buy"));
-        rt.frame(0.6);
-        rt.frame(0.6);
-        let at = rt.find("license-buy").unwrap();
-        let first = under(&rt, at);
-        assert!(first.is_some_and(|key| key.starts_with("license-buy ")));
-        for _ in 0..2 {
-            click(&mut rt, at);
-            click(&mut rt, at);
-            rt.frame(0.6);
-            rt.frame(0.6);
-            assert_eq!(rt.take_url_requests().len(), 1, "{view:?}");
-        }
+        assert!(pressed > 50, "{pressed}");
     });
 }
 
@@ -223,7 +196,7 @@ fn a_blocked_file_is_known_by_its_path() {
 fn a_double_click_does_not_close_what_the_first_click_opened() {
     in_every(&[VIEWS[0], VIEWS[1]], |view| {
         let mut rt = window(view, |s| open_scene(s, "editor"));
-        for key in ["settings", "headphones", "license"] {
+        for key in ["settings", "headphones"] {
             rt.update(|s, _| s.dismiss());
             rt.frame(0.6);
             rt.frame(0.6);

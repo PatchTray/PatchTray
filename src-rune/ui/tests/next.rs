@@ -35,11 +35,14 @@ fn picture(rt: &Runtime<State>) -> BTreeSet<String> {
         Some(format!("{} {off}: {name} {:?}", e.role, e.text))
     });
     let copied = s.clipboard.iter().flat_map(|g| &g.nodes);
-    let ids: Vec<_> = s.editor.graph.nodes.iter().chain(copied).collect();
+    let nodes = s.editor.graph.nodes.iter().chain(copied);
+    let mut ids: Vec<_> = nodes.map(|node| node.id.as_str()).enumerate().collect();
+    // That of a new input can begin with the whole of another.
+    ids.sort_by_key(|(_, id)| std::cmp::Reverse(id.len()));
     let named = |line: String| {
         let mut line = line;
-        for (i, node) in ids.iter().enumerate() {
-            line = line.replace(&node.id, &format!("#{i}"));
+        for (i, id) in &ids {
+            line = line.replace(id, &format!("#{i}"));
         }
         // A mapping has one that is new each time as well.
         while let Some(at) = line.find("\"mb-") {

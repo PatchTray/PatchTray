@@ -1,6 +1,5 @@
 //! Offered in Preferences while Windows opens another copy of PatchTray at
 //! sign-in. Nothing changes that until the user chooses it here.
-use super::account::answers;
 use super::*;
 use crate::shell::startup::Login;
 

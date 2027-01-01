@@ -25,9 +25,9 @@ struct Write {
     plugin_revision: u64,
 }
 
-pub(super) fn read_patch(dir: &std::path::Path, name: &str, pro: bool) -> Result<Graph, String> {
+pub(super) fn read_patch(dir: &std::path::Path, name: &str) -> Result<Graph, String> {
     let graph = shown(&storage::load(dir, name)?)?;
-    graph.validate(pro, None)?;
+    graph.validate(None)?;
     Ok(graph)
 }
 
@@ -282,8 +282,7 @@ impl State {
             let result = storage::list(&dir);
             handle.update(move |s, _| {
                 if let Some(list) = s.report(result) {
-                    s.files.presets =
-                        preset_policy::visible(&list, &s.settings.active_preset, s.license.is_pro);
+                    s.files.presets = list;
                 }
             });
         });
@@ -338,8 +337,8 @@ impl State {
             self.set_active(name);
         } else {
             self.files.current = None;
-            // A new, unsaved patch must not change which on-disk preset
-            // belongs to a Free install, or resume an earlier patch on login.
+            // A new, unsaved patch must not change which preset opens at the
+            // next start, or resume an earlier patch on login.
             if self.settings.preferences.native.resume_audio {
                 self.settings.preferences.native.resume_needs_preset = true;
                 self.persist();
@@ -496,20 +495,10 @@ impl State {
             return;
         };
         let dir = host.state.presets_dir.clone();
-        let license = host.license.clone();
-        let active = self.settings.active_preset.clone();
         let rev = self.editor.revision;
         self.files.pending = true;
         runtime::pool().spawn_blocking(move || {
-            let read = || -> Result<Graph, String> {
-                let pro = state::has_pro_license(&license);
-                let all = storage::list(&dir)?;
-                if !preset_policy::can_access(&all, &active, &name, pro) {
-                    return Err("This preset needs PatchTray Pro.".into());
-                }
-                read_patch(&dir, &name, pro)
-            };
-            let result = read();
+            let result = read_patch(&dir, &name);
             handle.update(move |s, _| {
                 // An edit that was reported meanwhile has to count below.
                 s.drain_engine_events();
@@ -614,7 +603,6 @@ impl State {
             self.close_plugin_windows();
         }
         let state = host.state.clone();
-        let license = host.license.clone();
         let mut graph = self.editor.graph.clone();
         let known = self.editor.saved().clone();
         let write = Write {
@@ -625,7 +613,6 @@ impl State {
             revision: self.editor.revision,
             plugin_revision: self.editor.plugin_revision,
         };
-        let active = self.settings.active_preset.clone();
         // JUCE keeps the graph after closing a device. Its last parameter
         // values remain authoritative until this document is replaced.
         let live = self.session.hosted && with_capture;
@@ -643,36 +630,32 @@ impl State {
             graph.set_metadata("device_affinity", serde_json::to_value(affinity).ok());
         }
         self.files.pending = true;
-        runtime::pool().spawn_blocking(move||{
-            let mut failed_capture=false;
-            let mut conflict=None;
-            let mut captured=None;
-            let result=(||->Result<(),String>{
-                let pro=state::has_pro_license(&license);
-                if !preset_policy::can_save(&storage::list(&state.presets_dir)?,&active,&name,pro) {
-                    return Err("Free includes one preset. Save over your current preset or upgrade for more.".into());
-                }
-                graph.validate(pro,None)?;
+        runtime::pool().spawn_blocking(move || {
+            let mut failed_capture = false;
+            let mut conflict = None;
+            let mut captured = None;
+            let result = (|| -> Result<(), String> {
+                graph.validate(None)?;
                 if live {
-                    if let Err(e)=engine::capture(&state,&mut graph){
-                        failed_capture=true;
+                    if let Err(e) = engine::capture(&state, &mut graph) {
+                        failed_capture = true;
                         return Err(e);
                     }
-                    captured=Some(graph.clone());
+                    captured = Some(graph.clone());
                 }
                 library::voice::for_save(&mut graph);
-                conflict=conflict::store(&state.presets_dir,&name,&graph,&known,overwrite)?;
+                conflict = conflict::store(&state.presets_dir, &name, &graph, &known, overwrite)?;
                 Ok(())
             })();
-            let result=result.map(|()|graph);
-            handle.update(move|s,_|{
+            let result = result.map(|()| graph);
+            handle.update(move |s, _| {
                 // They are known now, even if the file was not written.
-                if let Some(live)=captured {
-                    s.keep_settings(&live,write.plugin_revision);
+                if let Some(live) = captured {
+                    s.keep_settings(&live, write.plugin_revision);
                 }
                 match conflict {
-                    Some(conflict)=>s.hold_save(write,conflict),
-                    None=>s.finish_write(write,failed_capture,result),
+                    Some(conflict) => s.hold_save(write, conflict),
+                    None => s.finish_write(write, failed_capture, result),
                 }
             });
         });
@@ -753,27 +736,15 @@ impl State {
             return;
         };
         let dir = host.state.presets_dir.clone();
-        let license = host.license.clone();
-        let active = self.settings.active_preset.clone();
         let name = self.files.target.clone();
         let next = self.files.name.text.trim().to_owned();
         self.files.pending = true;
         runtime::pool().spawn_blocking(move || {
-            let result = (|| -> Result<(), String> {
-                if !preset_policy::can_access(
-                    &storage::list(&dir)?,
-                    &active,
-                    &name,
-                    state::has_pro_license(&license),
-                ) {
-                    return Err("This preset needs PatchTray Pro.".into());
-                }
-                if rename {
-                    storage::rename(&dir, &name, &next)
-                } else {
-                    storage::delete(&dir, &name)
-                }
-            })();
+            let result = if rename {
+                storage::rename(&dir, &name, &next)
+            } else {
+                storage::delete(&dir, &name)
+            };
             handle.update(move |s, _| {
                 s.files.pending = false;
                 if s.report(result).is_none() {

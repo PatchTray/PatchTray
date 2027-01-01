@@ -3,7 +3,6 @@ use crate::audio_config::{
     VoiceMeeterObservation,
 };
 use crate::bridge::ffi;
-use crate::license_manager;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -405,11 +404,6 @@ pub const GRAPH_REQUEST_BUSY_MESSAGE: &str =
 /// Upper bound on `capture_plugin_states` node IDs (IPC contract).
 pub const MAX_CAPTURE_NODE_IDS: usize = 256;
 
-pub struct AppLicenseState {
-    pub state: RwLock<Option<license_manager::LocalLicenseState>>,
-    pub license_path: PathBuf,
-}
-
 pub struct MinimizeToTrayState {
     pub enabled: RwLock<bool>,
 }
@@ -448,19 +442,6 @@ pub struct AppSettingsState {
     pub preset_load_intent: Mutex<u64>,
 }
 
-pub fn has_pro_license(license: &AppLicenseState) -> bool {
-    license
-        .state
-        .read()
-        .map(|guard| {
-            guard
-                .as_ref()
-                .map(license_manager::is_entitled)
-                .unwrap_or(false)
-        })
-        .unwrap_or(false)
-}
-
 pub(crate) fn validate_engine_command_payload_size(payload_bytes: usize) -> Result<(), String> {
     if payload_bytes > MAX_ENGINE_COMMAND_PAYLOAD_BYTES {
         return Err(format!(
@@ -481,12 +462,13 @@ pub fn enqueue_engine_command(
     kind: u32,
     payload: String,
 ) -> Result<(), String> {
-    // A complete session carries the device, masks, graph, capability revision,
-    // and entitlement decision together. It may not use the generic path.
+    // A complete session carries the device, masks, graph, and capability
+    // revision together, and has to be validated first. It may not use the
+    // generic path.
     if kind == cmd_kind::APPLY_AUDIO_SESSION {
         return Err(UNAUTHORIZED_SESSION_MESSAGE.to_owned());
     }
-    enqueue(state, kind, payload, 0)
+    enqueue(state, kind, payload)
 }
 
 /// Wire payload for `SET_VOICEMEETER_ENGINE_STATE` (V17). The native side keys
@@ -521,7 +503,6 @@ pub fn push_voicemeeter_engine_state(
         state,
         cmd_kind::SET_VOICEMEETER_ENGINE_STATE,
         voicemeeter_engine_state_payload(observability, option_sample_rate_hz),
-        0,
     )
 }
 
@@ -689,9 +670,8 @@ fn apply_timeout_error(disposition: ApplyTimeoutDisposition) -> String {
 }
 
 /// Single authorization chokepoint for every runnable audio session source.
-/// The graph is parsed/validated once in Rust, the entitlement-derived plug-in
-/// limit travels across FFI, and native repeats the safety checks before any
-/// plug-in construction or device publication.
+/// The graph is parsed/validated once in Rust, and native repeats the safety
+/// checks before any plug-in construction or device publication.
 ///
 /// WIN-11: result-bearing. Registers a waiter keyed by a fresh nonzero
 /// request ID, enqueues the command, and returns only after the event pump
@@ -704,7 +684,6 @@ fn apply_timeout_error(disposition: ApplyTimeoutDisposition) -> String {
 /// the command.
 pub async fn apply_authorized_session(
     state: &EngineState,
-    license: &AppLicenseState,
     mut request: ApplyAudioSessionRequest,
     capabilities: Option<&DeviceCapabilities>,
     preserve_plugin_instances: bool,
@@ -715,11 +694,7 @@ pub async fn apply_authorized_session(
     // audio graph. The separately validated table is published only after
     // this transaction reports Applied.
     crate::midi_control::strip_for_audio_session(&mut request.graph);
-    let max_plugin_nodes = crate::graph_policy::authorize_session_graph(
-        &request.graph,
-        has_pro_license(license),
-        capabilities,
-    )?;
+    crate::graph_policy::authorize_session_graph(&request.graph, capabilities)?;
     let previous_graph = state
         .session_request
         .read()
@@ -811,24 +786,12 @@ pub async fn apply_authorized_session(
 
         let enqueue_result = if reserve_midi_publication {
             crate::midi_control::reserve_publication_after(state, || {
-                enqueue_with_id(
-                    state,
-                    cmd_kind::APPLY_AUDIO_SESSION,
-                    request_id,
-                    payload,
-                    max_plugin_nodes,
-                )
+                enqueue_with_id(state, cmd_kind::APPLY_AUDIO_SESSION, request_id, payload)
             })
             .map(Some)
         } else {
-            enqueue_with_id(
-                state,
-                cmd_kind::APPLY_AUDIO_SESSION,
-                request_id,
-                payload,
-                max_plugin_nodes,
-            )
-            .map(|()| None)
+            enqueue_with_id(state, cmd_kind::APPLY_AUDIO_SESSION, request_id, payload)
+                .map(|()| None)
         };
         match enqueue_result {
             Ok(generation) => generation,
@@ -1039,33 +1002,17 @@ pub fn fail_pending_graph_request(state: &EngineState) {
     }
 }
 
-fn enqueue(
-    state: &EngineState,
-    kind: u32,
-    payload: String,
-    max_plugin_nodes: u32,
-) -> Result<(), String> {
-    enqueue_with_id(state, kind, 0, payload, max_plugin_nodes)
+fn enqueue(state: &EngineState, kind: u32, payload: String) -> Result<(), String> {
+    enqueue_with_id(state, kind, 0, payload)
 }
 
 /// Like `enqueue` with an explicit command ID. Only the apply transaction
 /// path supplies a nonzero ID (WIN-11); every other command is
 /// non-correlated and uses zero.
-fn enqueue_with_id(
-    state: &EngineState,
-    kind: u32,
-    id: u64,
-    payload: String,
-    max_plugin_nodes: u32,
-) -> Result<(), String> {
+fn enqueue_with_id(state: &EngineState, kind: u32, id: u64, payload: String) -> Result<(), String> {
     validate_engine_command_payload_size(payload.len())?;
     state.lifecycle.ensure_engine_work_allowed()?;
-    let cmd = ffi::EngineCommand {
-        kind,
-        id,
-        payload,
-        max_plugin_nodes,
-    };
+    let cmd = ffi::EngineCommand { kind, id, payload };
     let mut guard = state.engine.lock().map_err(|e| e.to_string())?;
     // Recheck under the engine mutex so a command that raced shutdown cannot
     // use the pointer after the teardown caller has established exclusivity.
@@ -1772,14 +1719,9 @@ mod tests {
     #[test]
     fn stop_before_the_apply_worker_starts_cannot_rearm_audio() {
         let state = detached_state();
-        let license = AppLicenseState {
-            state: RwLock::new(None),
-            license_path: PathBuf::new(),
-        };
         let stopped = AtomicBool::new(true);
         let result = crate::runtime::block_on(apply_authorized_session(
             &state,
-            &license,
             sample_request("B"),
             None,
             true,
@@ -1794,15 +1736,10 @@ mod tests {
     #[test]
     fn enqueue_rejection_removes_the_pending_entry() {
         let state = detached_state();
-        let license = AppLicenseState {
-            state: RwLock::new(None),
-            license_path: PathBuf::new(),
-        };
         // The detached state has no engine, so enqueue fails after the waiter
         // was registered — the registration must be rolled back.
         let error = crate::runtime::block_on(apply_authorized_session(
             &state,
-            &license,
             sample_request("B"),
             None,
             true,

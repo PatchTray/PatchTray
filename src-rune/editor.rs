@@ -1746,7 +1746,7 @@ mod tests {
         let cable = cables.find(|c| c.source == source).unwrap();
         assert_eq!(cable.target, target);
         assert_eq!(e.graph.channel_pairs(cable), [(2, 10), (3, 11)]);
-        e.graph.validate(true, None).expect("valid");
+        e.graph.validate(None).expect("valid");
 
         // Here, 8 connections would really become 16.
         let into = [(0, 0), (1, 0), (2, 0), (3, 0)];

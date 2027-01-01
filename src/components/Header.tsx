@@ -5,7 +5,6 @@ import appIcon from "../../src-tauri/icons/32x32.png";
 
 type HeaderProps = {
   theme: "dark" | "light";
-  isProActive: boolean;
   presets: string[];
   selectedPreset: string;
   onPresetChange: (name: string) => void;
@@ -26,7 +25,6 @@ type HeaderProps = {
 
 /** Memoized to stay out of node-drag rerenders; see the note on `Sidebar`. */
 export const Header = memo(function Header({
-  isProActive,
   presets,
   selectedPreset,
   onPresetChange,
@@ -51,13 +49,6 @@ export const Header = memo(function Header({
         <div className="flex items-center gap-2">
           <img src={appIcon} className="h-5 w-5 object-contain" alt="" />
           <span className="font-sans text-label font-semibold tracking-tight text-[#f5f5f5] lowercase">patchtray</span>
-          <span className={`font-mono text-tiny tracking-normal lowercase border px-1.5 py-0.5 ${
-            isProActive
-              ? "text-[#ff6600] border-[#ff6600]/30"
-              : "text-[#b2b2b2]/60 border-[#b2b2b2]/20"
-          }`}>
-            {isProActive ? "pro" : "free"}
-          </span>
         </div>
 
         <span className="text-[#e5e5e5]/20">│</span>

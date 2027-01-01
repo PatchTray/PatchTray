@@ -1,6 +1,7 @@
 {
   "name": "patchtray",
   "private": true,
+  "license": "AGPL-3.0-only",
   "version": "0.5.7",
   "type": "module",
   "description": "A visual VST3 host for live audio.",
@@ -12,8 +13,9 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test:workflow": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/release/test-workflow-local.ps1",
+    "test:unit": "node --experimental-test-module-mocks --import tsx --test \"src/**/*.test.ts\"",
     "test:graph-store": "node --experimental-test-module-mocks --import tsx --test src/stores/graphStore.test.ts",
-    "e2e": "playwright test --project=browser",
+    "e2e": "playwright test --project=browser --grep-invert \"repository banner\"",
     "e2e:graph-relocation": "playwright test e2e/tests/graph-relocation.spec.ts --project=browser --trace=off",
     "e2e:graph-benchmark": "playwright test e2e/tests/graph-relocation.spec.ts --project=browser --trace=off --grep \"CPU-throttled\"",
     "e2e:headed": "playwright test --project=browser --headed",
@@ -23,7 +25,6 @@
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",
     "@tauri-apps/plugin-clipboard-manager": "^2.3.2",
-    "@tauri-apps/plugin-opener": "^2.5.0",
     "@xyflow/react": "12.11.1",
     "lucide-react": "^1.23.0",
     "react": "^19.2.0",

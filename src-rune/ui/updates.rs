@@ -1,6 +1,5 @@
 //! Updates panel, one step at a time. Its dialog supplies width and scrolling.
-use super::account::{answers, beside, fact_list, item, report, title};
-use super::dialogs::large;
+use super::dialogs::{answers, large, outcome};
 use super::*;
 use crate::updates::{Step, CHECK, CURRENT, DOWNLOAD, SAVE};
 use rune::TxHandler;
@@ -23,8 +22,7 @@ pub(super) fn panel(s: &State) -> El {
         .child(lead("Application updates"))
         .child(
             card()
-                // The state goes below the headline where both have no room.
-                .child(beside(title(u.headline()), lamp(name, ink)))
+                .child(headline(&u.headline(), lamp(name, ink)))
                 .child(rule())
                 .child(versions(&u.step))
                 .children(progress(&u.step)),
@@ -37,12 +35,29 @@ pub(super) fn panel(s: &State) -> El {
                 let words = label(problem).w_full().wrap().selectable(true);
                 framed(DANGER).key("update-problem").child(words)
             } else {
-                report("update-problem", "failed", DANGER, problem)
+                outcome("update-problem", "failed", DANGER, label(problem))
             }
         }))
         .child(actions(&u.step))
         .child(rule())
         .child(automatic(s.settings.preferences.native.check_for_updates))
+}
+
+/// What the card is about, with the state of it at the right, or below it where
+/// both have no room.
+fn headline(words: &str, state: El) -> El {
+    let words = heading(words)
+        .font(HEAD)
+        .level(3)
+        .text_case(TextCase::Lowercase)
+        .wrap();
+    row()
+        .w_full()
+        .gap(12.)
+        .flex_wrap()
+        .center_y()
+        .child(words.grow(1.).flex_basis(230.).min_w(0.))
+        .child(state)
 }
 
 /// The step in a word or two. The headline beside it says it in full.
@@ -67,14 +82,29 @@ fn versions(step: &Step) -> El {
         Step::Saved { version, .. } => Some(version),
         _ => None,
     };
-    fact_list("Versions")
-        .child(item("Installed", CURRENT.into()))
-        .children(newer.map(|version| item("Available", version.to_string())))
+    // Side by side, or under each other where that would cut them short.
+    el().role("list")
+        .label("Versions")
+        .w_full()
+        .auto_fit_columns(180.)
+        .gap(12.)
+        .child(version("Installed", CURRENT))
+        .children(newer.map(|newer| version("Available", &newer.to_string())))
+}
+
+/// A `fact` that is one item for a screen reader.
+fn version(name: &str, value: &str) -> El {
+    let shown = readout(value).w_full().wrap_anywhere();
+    el().key(name.to_owned())
+        .role("listitem")
+        .label(format!("{name}: {value}"))
+        .min_w(0.)
+        .child(fact(name, shown).w_full().a11y_hidden())
 }
 
 /// The preference and what it sends, shown before anyone turns it on.
 fn automatic(on: bool) -> El {
-    const SENDS: &str = "GitHub sees your IP address, never your account or patches.";
+    const SENDS: &str = "GitHub sees your IP address, never your patches.";
     card().child(toggle_with(
         AUTOMATIC,
         "Check for updates automatically",

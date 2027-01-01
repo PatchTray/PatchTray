@@ -6,11 +6,7 @@ import { TutorialViewfinder } from "./TutorialViewfinder";
 import { TutorialCoach } from "./TutorialCoach";
 import { createPortal } from "react-dom";
 
-export interface TutorialChromeProps {
-  isPro?: boolean;
-}
-
-export function TutorialChrome({ isPro = false }: TutorialChromeProps) {
+export function TutorialChrome() {
   const { state, dispatch } = useTutorial();
   const { status, step } = state;
 
@@ -47,9 +43,7 @@ export function TutorialChrome({ isPro = false }: TutorialChromeProps) {
 
           {/* Content */}
           <div className="text-label leading-relaxed text-[#b2b2b2] lowercase mb-4 select-text font-mono">
-            {isPro
-              ? "preset saved. routing canvas unlocked."
-              : "preset saved. routing canvas unlocked. // free: 1 preset slot — upgrade for unlimited"}
+            preset saved. routing canvas unlocked.
           </div>
 
           {/* Action */}
@@ -84,9 +78,7 @@ export function TutorialChrome({ isPro = false }: TutorialChromeProps) {
         step={step}
         title={stepInfo.title}
         body={stepInfo.body}
-        bodyFree={stepInfo.bodyFree}
         targetMissing={missing}
-        isPro={isPro}
         onSkipStep={() => dispatch({ type: "SKIP_STEP" })}
         onExit={() => dispatch({ type: "EXIT" })}
       />

@@ -702,7 +702,6 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         std::shared_ptr<ApplySessionSnapshot> snapshot;
         DeviceOpenParams params;
         std::string graph_json;
-        std::uint32_t max_plugin_nodes{};
         bool preserve_plugin_instances{};
         std::uint64_t generation{};
         ApplyScope scope{ApplyScope::unspecified};
@@ -724,7 +723,6 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         std::shared_ptr<ApplySessionSnapshot> snapshot;
         DeviceOpenParams params;
         std::string graph_json;
-        std::uint32_t max_plugin_nodes{};
         bool preserve_plugin_instances{};
         std::uint64_t generation{};
         ExclusiveCadenceQualificationKey qualification_key;
@@ -1319,8 +1317,7 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     // complete before the message-thread post, transactional failures complete
     // only after rollback finishes.
     void apply_audio_session(std::uint64_t request_id,
-                             const std::string& payload,
-                             std::uint32_t max_plugin_nodes);
+                             const std::string& payload);
 
     // The transaction shared_ptr (not a bare request ID) is passed so the
     // message-thread lambda owns the exactly-once completion guard directly
@@ -1330,7 +1327,6 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         std::shared_ptr<ApplyTransaction> transaction,
         DeviceOpenParams params,
         std::string graph_json,
-        std::uint32_t max_plugin_nodes,
         bool preserve_plugin_instances,
         std::uint64_t generation,
         std::shared_ptr<ApplySessionSnapshot> snapshot = {},
@@ -1384,8 +1380,7 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         std::shared_ptr<ApplyTransaction> transaction,
         std::shared_ptr<ApplySessionSnapshot> snapshot,
         DeviceOpenParams params, std::string graph_json,
-        std::uint32_t max_plugin_nodes, bool preserve_plugin_instances,
-        std::uint64_t generation,
+        bool preserve_plugin_instances, std::uint64_t generation,
         ExclusiveCadenceQualificationKey qualification_key,
         ExclusiveCadenceProbeTarget target,
         std::uint32_t default_buffer_size_samples,
@@ -1655,16 +1650,12 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
     void restore_unpublished_plugin_state(const PluginHandle& plugin,
                                           const juce::MemoryBlock& state);
 
-    // `max_plugin_nodes` is the entitlement decision made by the licensing
-    // layer and revalidated here. It is deliberately required rather than
-    // defaulted: a caller that cannot state a limit has not authorized a graph.
     void set_graph(
-        const std::string& graph_json, std::uint32_t max_plugin_nodes,
+        const std::string& graph_json,
         std::optional<std::uint64_t> expected_session_generation = std::nullopt);
 
     void set_graph_async(
-        std::string graph_json, std::uint32_t max_plugin_nodes,
-        std::uint64_t expected_session_generation,
+        std::string graph_json, std::uint64_t expected_session_generation,
         bool preserve_plugin_instances,
         std::shared_ptr<ApplyTransaction> transaction,
         std::function<void(GraphApplyOutcome)> completion,
@@ -1673,7 +1664,7 @@ struct AudioEngine::Impl : private juce::AudioIODeviceType::Listener,
         std::optional<StreamFormat> stream = std::nullopt);
 
     void set_graph_internal(
-        const std::string& graph_json, std::uint32_t max_plugin_nodes,
+        const std::string& graph_json,
         std::optional<std::uint64_t> expected_session_generation,
         const std::unordered_map<std::string, PluginCacheEntry>* prepared_plugins,
         GraphBuildJob* validation_target,

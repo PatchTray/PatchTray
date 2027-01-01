@@ -67,7 +67,7 @@ fn a_preset_of_the_old_application_keeps_everything_but_its_places() {
     std::fs::write(dir.join("Show.json"), &text).unwrap();
     let file = || std::fs::read_to_string(dir.join("Show.json")).unwrap();
     let written = Graph::from_json(&old_file()).unwrap();
-    let opened = read_patch(dir, "Show", true).unwrap();
+    let opened = read_patch(dir, "Show").unwrap();
     assert_eq!(placeless(&opened), placeless(&written));
     assert_eq!(opened.nodes.len(), 5);
     assert_eq!(opened.connections.len(), written.connections.len());
@@ -163,7 +163,7 @@ fn a_pile_that_was_saved_on_purpose_does_not_stay() {
     graph.node_mut("verb").unwrap().y = graph.node("comp").unwrap().y + 60.;
     let mine = places(&graph);
     storage::save(dir, "Pile", &graph.to_json(), false).unwrap();
-    let opened = read_patch(dir, "Pile", true).unwrap();
+    let opened = read_patch(dir, "Pile").unwrap();
     println!(
         "tidy   {tidy:?}\nsaved  {mine:?}\nopened {:?}",
         places(&opened)
@@ -193,7 +193,7 @@ fn rows_that_were_clear_when_they_were_made_open_as_they_were_saved() {
     }
     assert!(!lie_at(&graph, 0.7), "as the person saw it");
     storage::save(dir, "Rows", &graph.to_json(), false).unwrap();
-    let opened = read_patch(dir, "Rows", true).unwrap();
+    let opened = read_patch(dir, "Rows").unwrap();
     assert_eq!(places(&opened), places(&graph));
 }
 

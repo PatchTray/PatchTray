@@ -89,7 +89,7 @@
       "type": "string",
       "maxLength": 256,
       "default": "",
-      "description": "Last selected/saved preset name. Free tier may only use this single preset when multiple files exist."
+      "description": "Last selected or saved preset name, opened again at the next start. Empty means none."
     }
   },
   "allOf": [

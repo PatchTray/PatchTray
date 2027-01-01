@@ -1,9 +1,7 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { Edge, Node, ReactFlowInstance } from "@xyflow/react";
-import type { DialogOptions } from "../../components/AppDialog";
 import type { ToastOptions } from "../../components/AppToast";
-import { FREE_TIER_VST3_NODE_LIMIT } from "../../constants";
 import { setPluginParamCatalogPending } from "../../stores/pluginParamCatalogStore";
 import type { PatchNodeData, PluginLibraryItem } from "../../types";
 import {
@@ -41,7 +39,6 @@ import type {
 } from "./useGraphEditor";
 
 type ShowToast = (message: string, options?: ToastOptions) => void;
-type ShowAlert = (options: DialogOptions | string) => Promise<void>;
 
 /** Horizontal/vertical cascade step for repeated pastes of the same content. */
 const PASTE_CASCADE_STEP = 24;
@@ -74,9 +71,6 @@ export type UseGraphCommandsOptions = {
   redoGraph: () => Promise<void>;
   libraryPlugins: PluginLibraryItem[];
   disabledPlugins: string[];
-  isProActive: boolean;
-  showDialogAlert: ShowAlert;
-  openLicenseSettings: () => void;
   showToast: ShowToast;
   reactFlowInstance: ReactFlowInstance<Node<PatchNodeData>, Edge> | null;
   // App-owned UI callbacks.
@@ -124,9 +118,6 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     redoGraph,
     libraryPlugins,
     disabledPlugins,
-    isProActive,
-    showDialogAlert,
-    openLicenseSettings,
     showToast,
     reactFlowInstance,
     savePreset,
@@ -211,20 +202,6 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     );
     setGraphState({ nodes: nextNodes, edges: nextEdges });
   }, [commitGraphHistory]);
-
-  /** Free-tier capacity gate; identical dialog/license behavior to add-plugin. */
-  const enforcePluginCapacity = useCallback(async (additional: number): Promise<boolean> => {
-    if (isProActive) return true;
-    const pluginCount = getGraphNodes().filter((node) => node.data.type === "plugin").length;
-    if (pluginCount + additional <= FREE_TIER_VST3_NODE_LIMIT) return true;
-    await showDialogAlert({
-      title: "system // limit",
-      message: `free tier is limited to ${FREE_TIER_VST3_NODE_LIMIT} vst3 nodes. unlock pro in settings to add unlimited nodes`,
-      confirmLabel: "ok",
-    });
-    openLicenseSettings();
-    return false;
-  }, [isProActive, openLicenseSettings, showDialogAlert]);
 
   /** Validate that every payload plugin path exists in the current library. */
   const validatePayloadPaths = useCallback((payload: GraphClipboardPayload): boolean => {
@@ -316,7 +293,6 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     const targets = resolveTargetNodes(nodeIds, snapshot.nodes);
     if (targets.length === 0) return; // silent no-op
     const pluginIds = targets.filter((node) => node.data.type === "plugin").map((node) => node.id);
-    if (!(await enforcePluginCapacity(pluginIds.length))) return;
     const states = await capturePluginStates(pluginIds);
     // Transient payload: never touches the OS or in-memory clipboard.
     const payload = createGraphClipboardPayload(targets, snapshot.edges, states);
@@ -329,7 +305,6 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     writeCluster(freshNodes, freshEdges);
   }, [
     capturePluginStates,
-    enforcePluginCapacity,
     resolveTargetNodes,
     viewportCenterAnchor,
     writeCluster,
@@ -361,7 +336,6 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     if (payload.nodes.length === 0) return;
 
     if (!validatePayloadPaths(payload)) return;
-    if (!(await enforcePluginCapacity(payload.nodes.filter((node) => node.type === "plugin").length))) return;
 
     // Same clipboard text cascades +24/+24; a different text resets it.
     const cascadeKey = nativeText ?? clipboardRef.current?.text ?? "";
@@ -381,7 +355,6 @@ export function useGraphCommands(options: UseGraphCommandsOptions) {
     writeCluster(freshNodes, freshEdges);
     cascadeRef.current = { text: cascadeKey, offset: cascadeOffset + PASTE_CASCADE_STEP };
   }, [
-    enforcePluginCapacity,
     payloadSpan,
     validatePayloadPaths,
     viewportCenterAnchor,

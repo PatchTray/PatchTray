@@ -82,7 +82,6 @@ export function tutorialReducer(
       return state;
 
     case "PRESET_SAVED":
-    case "FREE_SOFT_COMPLETE":
       if (state.status === "active" && state.step === 5) {
         return {
           ...state,

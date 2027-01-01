@@ -7,7 +7,6 @@ export type TutorialSignal =
   | { type: "PLUGIN_ADDED"; nodeId: string }
   | { type: "ROUTE_READY"; pluginId: string } // only dispatch when edge-delta armed (bridge responsibility)
   | { type: "PRESET_SAVED" }
-  | { type: "FREE_SOFT_COMPLETE" }
   | { type: "SKIP_STEP" }
   | { type: "EXIT" }
   | { type: "REPLAY" }

@@ -1070,7 +1070,7 @@ void AudioEngine::Impl::handle_command(const Command& c) {
             probe_device(c.payload);
             break;
         case cmd_kind::kApplyAudioSession:
-            apply_audio_session(c.id, c.payload, c.max_plugin_nodes);
+            apply_audio_session(c.id, c.payload);
             break;
         case cmd_kind::kReloadPlugin:
             reload_plugin(juce::String(c.payload));

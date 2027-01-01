@@ -6,11 +6,9 @@ use crate::audio_config::{
     VoiceMeeterObservation,
 };
 use crate::bridge::ffi;
-use crate::state::{
-    self, cmd_kind, AppLicenseState, ApplyAudioSessionRequest, DeviceCatalogCache, EngineState,
-};
+use crate::state::{self, cmd_kind, ApplyAudioSessionRequest, DeviceCatalogCache, EngineState};
 use crate::{
-    license_manager, midi_control,
+    midi_control,
     plugin_probe::{self, PluginQuarantineRecord},
 };
 
@@ -115,71 +113,6 @@ pub fn set_gain(
     })
     .to_string();
     state::enqueue_engine_command(state, cmd_kind::SET_GAIN, payload)
-}
-
-pub fn get_license_info(license: &AppLicenseState) -> license_manager::LicenseInfo {
-    match license.state.read() {
-        Ok(guard) => guard
-            .as_ref()
-            .map(license_manager::LicenseInfo::from_state)
-            .unwrap_or_else(license_manager::LicenseInfo::free),
-        Err(_) => license_manager::LicenseInfo::free(),
-    }
-}
-
-pub fn activate_license(
-    license_key: String,
-    license: &AppLicenseState,
-) -> Result<license_manager::LicenseInfo, String> {
-    let state = license_manager::activate_license(&license_key).map_err(|e| e.to_string())?;
-    license_manager::save_local_license(&license.license_path, &state)?;
-    *license.state.write().map_err(|e| e.to_string())? = Some(state.clone());
-    Ok(license_manager::LicenseInfo::from_state(&state))
-}
-
-pub fn refresh_license(license: &AppLicenseState) -> Result<license_manager::LicenseInfo, String> {
-    let current = license
-        .state
-        .read()
-        .map_err(|e| e.to_string())?
-        .clone()
-        .ok_or_else(|| "No stored license is available to refresh.".to_string())?;
-    let updated = license_manager::validate_license(&current).map_err(|e| e.to_string())?;
-    license_manager::save_local_license(&license.license_path, &updated)?;
-    *license.state.write().map_err(|e| e.to_string())? = Some(updated.clone());
-    Ok(license_manager::LicenseInfo::from_state(&updated))
-}
-
-pub fn deactivate_license(license: &AppLicenseState) -> Result<(), String> {
-    let state = license.state.read().map_err(|e| e.to_string())?.clone();
-    if let Some(state) = state {
-        // Do not strand a device slot by deleting the only local credentials
-        // when the network request failed. The user can retry deactivation.
-        license_manager::deactivate_license(&state).map_err(|e| e.to_string())?;
-    }
-    license_manager::delete_local_license(&license.license_path)?;
-    *license.state.write().map_err(|e| e.to_string())? = None;
-    Ok(())
-}
-
-pub fn request_license_recovery(
-    email: String,
-) -> Result<license_manager::RecoveryRequestResult, String> {
-    license_manager::request_license_recovery(&email).map_err(|e| e.to_string())
-}
-
-pub fn confirm_license_recovery(
-    email: String,
-    code: String,
-    license: &AppLicenseState,
-) -> Result<license_manager::LicenseInfo, String> {
-    let state =
-        license_manager::confirm_license_recovery(&email, &code).map_err(|e| e.to_string())?;
-    // The replacement key exists only in this Rust command and the encrypted
-    // DPAPI file. It is never returned to the webview or written to a log.
-    license_manager::save_local_license(&license.license_path, &state)?;
-    *license.state.write().map_err(|e| e.to_string())? = Some(state.clone());
-    Ok(license_manager::LicenseInfo::from_state(&state))
 }
 
 /// Requests a device scan on the C++ control thread across all supported
@@ -293,23 +226,14 @@ fn mark_scope(
 pub async fn apply_audio_session(
     request: ApplyAudioSessionRequest,
     state: &EngineState,
-    license: &AppLicenseState,
     preserve_plugin_instances: bool,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
-    apply_scoped_session(
-        request,
-        None,
-        state,
-        license,
-        preserve_plugin_instances,
-        cancelled,
-    )
-    .await
+    apply_scoped_session(request, None, state, preserve_plugin_instances, cancelled).await
 }
 
 /// Validates one complete audio session against the cached catalog,
-/// capabilities, graph rules, and license, then runs the native
+/// capabilities, and graph rules, then runs the native
 /// CMD_APPLY_AUDIO_SESSION transaction to completion.
 ///
 /// WIN-11: the command is result-bearing. `Ok` means the correlated native
@@ -321,13 +245,12 @@ pub async fn apply_audio_session(
 ///
 /// Gate order: V2/V4 structure → V27 preflight revision → V28 identity
 /// resolution (endpoint IDs / ASIO driver name, never display names) → V3
-/// direction → V5/V20 capability bounds. Graph validation and entitlement are
-/// applied by `apply_authorized_session` before the native transaction starts.
+/// direction → V5/V20 capability bounds. Graph validation is applied by
+/// `apply_authorized_session` before the native transaction starts.
 pub async fn apply_scoped_session(
     mut request: ApplyAudioSessionRequest,
     scope: Option<ApplyScope>,
     state: &EngineState,
-    license: &AppLicenseState,
     preserve_plugin_instances: bool,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
@@ -391,7 +314,6 @@ pub async fn apply_scoped_session(
     }
     let midi_binding_generation = state::apply_authorized_session(
         state,
-        license,
         accepted,
         matching_capabilities.as_ref(),
         preserve_plugin_instances,
@@ -1552,16 +1474,11 @@ pub(crate) mod tests {
         *state.device_catalog.write().unwrap() = catalog_with(vec![row]);
         *state.device_capabilities.write().unwrap() = Some(caps);
         *state.session_request.write().unwrap() = Some(std::sync::Arc::new(request.clone()));
-        let license = AppLicenseState {
-            state: Default::default(),
-            license_path: Default::default(),
-        };
         let apply = |scope| {
             crate::runtime::block_on(apply_scoped_session(
                 request.clone(),
                 Some(scope),
                 &state,
-                &license,
                 true,
                 None,
             ))
@@ -1590,13 +1507,9 @@ pub(crate) mod tests {
             *state.device_catalog.write().unwrap() = catalog_with(vec![now.clone()]);
             *state.device_capabilities.write().unwrap() = Some(caps);
             *state.session_request.write().unwrap() = Some(std::sync::Arc::new(request.clone()));
-            let license = AppLicenseState {
-                state: Default::default(),
-                license_path: Default::default(),
-            };
             let apply = || {
                 // As the earlier app does it, which does not say what for.
-                let request = apply_audio_session(request.clone(), &state, &license, true, None);
+                let request = apply_audio_session(request.clone(), &state, true, None);
                 crate::runtime::block_on(request).unwrap_err()
             };
             let reviewed = |error: &str| error.contains(messages::V27);

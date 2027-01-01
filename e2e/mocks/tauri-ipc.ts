@@ -31,52 +31,6 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     engine_running: () => false,
     was_launched_with_autostart: () => false,
     set_gain: () => null,
-    get_license_info: () => ({
-      edition: "Pro",
-      is_pro: true,
-      management_mode: "customer",
-      customer_name: "Test User",
-      customer_email: "test@example.com",
-      product_name: "PatchTray Pro",
-      status: "valid",
-      last_verified_at: Date.now(),
-    }),
-    activate_license: () => ({
-      edition: "Pro",
-      is_pro: true,
-      management_mode: "customer",
-      customer_name: "Test User",
-      customer_email: "test@example.com",
-      product_name: "PatchTray Pro",
-      status: "valid",
-      last_verified_at: Date.now(),
-    }),
-    deactivate_license: () => null,
-    refresh_license: () => ({
-      edition: "Pro",
-      is_pro: true,
-      management_mode: "customer",
-      customer_name: "Test User",
-      customer_email: "test@example.com",
-      product_name: "PatchTray Pro",
-      status: "valid",
-      last_verified_at: Date.now(),
-    }),
-    request_license_recovery: () => ({
-      message: "If that address has a PatchTray Pro license, a recovery code has been sent.",
-      expires_in_seconds: 900,
-    }),
-    confirm_license_recovery: () => ({
-      edition: "PatchTray Pro",
-      is_pro: true,
-      management_mode: "customer",
-      customer_email: "t***@example.com",
-      product_name: "PatchTray Pro",
-      provider: "patchtray",
-      status: "active",
-      max_activations: 3,
-      valid_until: 1788000000,
-    }),
     set_minimize_to_tray: () => null,
     // Stateful settings: served from / written to the authoritative
     // per-page document __TAURI_MOCK_SETTINGS_STATE__ (see below).
@@ -411,7 +365,15 @@ export const setupTauriMocks = `(function setupTauriMocks() {
   // Commands deliberately removed from the backend. The real app answers these
   // with "Command <name> not found", so the mock must not quietly resolve them —
   // a spec that starts calling one again should fail.
-  const REMOVED_COMMANDS = ["send_command"];
+  const REMOVED_COMMANDS = [
+    "send_command",
+    "get_license_info",
+    "activate_license",
+    "refresh_license",
+    "deactivate_license",
+    "request_license_recovery",
+    "confirm_license_recovery",
+  ];
 
   window.__TAURI_INTERNALS__.invoke = async (cmd, args = {}) => {
     if (REMOVED_COMMANDS.includes(cmd)) {
@@ -444,12 +406,6 @@ export const setupTauriMocks = `(function setupTauriMocks() {
     }
     if (cmd === "plugin:clipboard-manager|read_text") {
       return window.__TAURI_MOCK_CLIPBOARD__ ?? "";
-    }
-
-    // Opener plugin: no browser is launched under test. The raw invocation is
-    // already in __TAURI_MOCK_INVOKE_LOG__, so tests assert on the url there.
-    if (cmd === "plugin:opener|open_url") {
-      return null;
     }
 
     const handler = MOCK_RESPONSES[cmd];

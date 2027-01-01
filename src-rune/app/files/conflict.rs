@@ -96,7 +96,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         std::fs::write(dir.join("Show.json"), old_preset().to_string()).unwrap();
-        let mut known = read_patch(dir, "Show", false).unwrap();
+        let mut known = read_patch(dir, "Show").unwrap();
         assert_ne!(known.node("fx").unwrap().path, OLD_FOLDER);
 
         // Migrated in memory, then rebound and edited, saved, and edited again.
@@ -148,7 +148,7 @@ mod tests {
         let places = |graph: &Graph| -> Vec<_> { graph.nodes.iter().map(|n| (n.x, n.y)).collect() };
         storage::save(dir, "Show", &narrow_preset(), false).unwrap();
         // The first opening spreads the narrow layout. A pile is made after it.
-        let known = read_patch(dir, "Show", false).unwrap();
+        let known = read_patch(dir, "Show").unwrap();
         let mut piled = known.clone();
         let at = piled.node("fx").map(|n| (n.x + 20., n.y + 30.)).unwrap();
         let eq = piled.nodes.iter_mut().find(|n| n.name == "EQ").unwrap();
@@ -175,7 +175,7 @@ mod tests {
             Ok(None)
         );
         for name in ["Show", "Other"] {
-            let opened = read_patch(dir, name, false).unwrap();
+            let opened = read_patch(dir, name).unwrap();
             assert_eq!(places(&opened), places(&piled), "{name}");
             // Opened and saved again, by somebody who moved nothing, twice.
             let mut known = opened;
@@ -185,14 +185,14 @@ mod tests {
                     store(dir, name, &next, &known, Overwrite::OwnVersion),
                     Ok(None)
                 );
-                known = read_patch(dir, name, false).unwrap();
+                known = read_patch(dir, name).unwrap();
                 assert_eq!(places(&known), places(&piled), "{name} {state}");
             }
         }
 
         // The application before this one drops the mark. What it saved is apart
         // again when it opens here, and is still a version somebody else wrote.
-        let known = read_patch(dir, "Show", false).unwrap();
+        let known = read_patch(dir, "Show").unwrap();
         let mut theirs = known.to_json();
         theirs
             .as_object_mut()
@@ -201,10 +201,7 @@ mod tests {
             .unwrap();
         theirs["nodes"][0]["label"] = json!("Theirs");
         storage::save(dir, "Show", &theirs, true).unwrap();
-        assert_ne!(
-            places(&read_patch(dir, "Show", false).unwrap()),
-            places(&piled)
-        );
+        assert_ne!(places(&read_patch(dir, "Show").unwrap()), places(&piled));
         let stored = store(dir, "Show", &known, &known, Overwrite::OwnVersion);
         assert_eq!(stored, Ok(Some(Conflict::Changed)));
     }
@@ -217,7 +214,7 @@ mod tests {
         let narrow = narrow_preset();
         storage::save(dir, "Show", &narrow, false).unwrap();
         let before = file();
-        let known = read_patch(dir, "Show", false).unwrap();
+        let known = read_patch(dir, "Show").unwrap();
         let places = |graph: &Graph| -> Vec<_> { graph.nodes.iter().map(|n| n.x).collect() };
         let written = decode(&narrow).unwrap();
         assert_ne!(places(&known), places(&written));
@@ -235,10 +232,7 @@ mod tests {
             let next = with_state(&known, state);
             let stored = store(dir, "Show", &next, &known, Overwrite::OwnVersion);
             assert_eq!(stored, Ok(None), "{state}");
-            assert_eq!(
-                places(&read_patch(dir, "Show", false).unwrap()),
-                places(&known)
-            );
+            assert_eq!(places(&read_patch(dir, "Show").unwrap()), places(&known));
             known = next;
         }
         // Cards that the user has put on each other are the same version too.
@@ -274,7 +268,7 @@ mod tests {
         assert!(save(Overwrite::Never).is_err());
         assert_eq!(file(), before);
         assert_eq!(save(Overwrite::Agreed), Ok(None));
-        let saved = read_patch(dir, "Show", false).unwrap();
+        let saved = read_patch(dir, "Show").unwrap();
         assert_eq!(saved.node("fx").unwrap().metadata("state").unwrap(), "MINE");
     }
 

@@ -6,7 +6,6 @@ use rune::{
     canvas, col, el, row, text, text_input, Color, Cx, El, Family, HelpLook, LineCap, Path,
     ScrollSpec, Shape, TextCase, TextEdit, Tx,
 };
-mod account;
 mod board;
 mod chrome;
 mod dialogs;

@@ -10,7 +10,7 @@ import { createEdgeId, createMidiNodeId, createPluginNodeId } from "./operations
  * those nodes. Payload node identity is an opaque source key used solely to
  * reconnect internal edges; it is never trusted as the pasted node ID.
  *
- * No React hooks, listeners, Tauri invokes, stores, or licensing logic.
+ * No React hooks, listeners, Tauri invokes, or stores.
  */
 
 /** Top-level marker and version of the clipboard payload format. */

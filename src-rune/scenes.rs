@@ -31,7 +31,6 @@ pub const SCENES: &[Scene] = &[
     ("file-changed", file_changed),
     ("file-unreadable", file_unreadable),
     ("shortcuts", shortcuts),
-    ("account", account),
     ("midi", midi),
     ("devices", devices),
     ("large", large),
@@ -127,15 +126,6 @@ pub const SCENES: &[Scene] = &[
     ("folders", settings::folders),
     ("blocked-files", settings::blocked_files),
     ("blocked-none", settings::blocked_none),
-    ("account-pro", settings::pro),
-    ("account-lapsed", settings::lapsed),
-    ("account-managed", settings::managed),
-    ("account-managed-pro", settings::managed_pro),
-    ("account-working", settings::activating),
-    ("account-error", settings::account_error),
-    ("account-recover", settings::recover),
-    ("account-code", settings::recovery_code),
-    ("account-deactivate", settings::deactivate),
     ("update-idle", settings::update_idle),
     ("update-checking", settings::update_checking),
     ("update-none", settings::update_none),
@@ -417,10 +407,6 @@ fn shortcuts(s: &mut State) {
     editor(s);
     s.open(Dialog::Shortcuts);
 }
-fn account(s: &mut State) {
-    editor(s);
-    s.open(Dialog::License);
-}
 fn midi(s: &mut State) {
     editor(s);
     s.panel(Panel::Midi);
@@ -501,9 +487,9 @@ fn selected(s: &mut State) {
 mod tests;
 
 /// Headless CPU cost of a meter tick, layout and retained display-list update.
-/// No GPU readback, driver, scanner or license service. The real callback is
-/// timed separately by JUCE. To compare changes, run the same release binary
-/// several times on an otherwise idle machine.
+/// No GPU readback, driver or scanner. The real callback is timed separately by
+/// JUCE. To compare changes, run the same release binary several times on an
+/// otherwise idle machine.
 pub fn measure() {
     use rune::{App, AppSpec, Env};
     use std::time::Instant;

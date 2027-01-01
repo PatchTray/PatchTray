@@ -5,9 +5,9 @@ import type { ParamDescriptor } from "../types";
 
 const invokeMock = mock.fn(async () => {});
 
-mock.module("@tauri-apps/api/core", { exports: { invoke: invokeMock } });
+mock.module("@tauri-apps/api/core", { namedExports: { invoke: invokeMock } });
 mock.module("react", {
-  exports: {
+  namedExports: {
     useCallback: (fn: unknown) => fn,
     useSyncExternalStore: () => undefined,
   },

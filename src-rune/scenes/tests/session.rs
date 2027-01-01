@@ -18,7 +18,7 @@ use std::{
 use tempfile::TempDir;
 
 const SIZE: (f32, f32) = (1450., 860.);
-/// The one preset that the Free profile can save.
+/// The preset that the sessions save and open again.
 const NAME: &str = "In-memory rehearsal";
 /// How long a step may take.
 const LIMIT: Duration = Duration::from_secs(18);
@@ -921,10 +921,9 @@ fn native_signal_roundtrip() {
     rig.master_unity();
     rig.ratio("Voice bypassed by its saved state", 1.);
 
-    // Save first. The free edition has one preset, so here the other patch
-    // replaced the open one on disk, as a synced folder would. The save takes
-    // that file only once this is agreed. What continues then is the saved
-    // Voice, not the old review.
+    // Save first. Here the other patch replaced the open one on disk, as a
+    // synced folder would. The save takes that file only once this is agreed.
+    // What continues then is the saved Voice, not the old review.
     storage::save(&presets, NAME, &incoming, true).unwrap();
     let file = std::fs::read(&preset).unwrap();
     let found = rig.edit_behind_review(NAME, &id, (bypass, 0.), gain);
@@ -976,10 +975,8 @@ fn native_signal_roundtrip() {
     }
     assert_eq!(stored(), found);
 
-    // Discard, with a different preset as the destination. The free edition
-    // opens the only preset in its folder, but could not save Voice next to it.
+    // Discard, with a different preset as the destination, in a file next to Voice.
     const OTHER: &str = "Studio interface";
-    storage::delete(&presets, NAME).unwrap();
     storage::save(&presets, OTHER, &incoming, false).unwrap();
     let other = crate::presets::preset_path(&presets, OTHER);
     let file = std::fs::read(&other).unwrap();
@@ -1007,6 +1004,14 @@ fn native_signal_roundtrip() {
     assert!(s.editor.dirty);
     assert_eq!(std::fs::read(&other).unwrap(), file);
     rig.ratio("reviewed patch with its own gain", 0.5);
+
+    // Once it is saved, both are in the list, and Voice is as it was.
+    rig.save();
+    rig.until("list both presets", |s| {
+        !s.editor.dirty && s.files.presets == [NAME, OTHER]
+    });
+    assert_ne!(std::fs::read(&other).unwrap(), file);
+    assert_eq!(stored(), clean);
     rig.stop("last shutdown");
 }
 

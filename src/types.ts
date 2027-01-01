@@ -277,26 +277,6 @@ export interface DeviceState {
   retry_delay_ms?: number | null;
 }
 
-export interface LicenseInfo {
-  edition: string;
-  is_pro: boolean;
-  management_mode?: "admin" | "customer" | null;
-  provider?: string | null;
-  customer_name?: string | null;
-  customer_email?: string | null;
-  product_name?: string | null;
-  status?: string | null;
-  last_verified_at?: number | null;
-  max_activations?: number | null;
-  refresh_after?: number | null;
-  valid_until?: number | null;
-}
-
-export interface LicenseRecoveryRequestResult {
-  message: string;
-  expires_in_seconds: number;
-}
-
 /** UI font size preset persisted under `preferences.font_size`. */
 export type FontSizeSetting = "small" | "default" | "large";
 
@@ -406,9 +386,9 @@ export interface AppSettings {
    */
   keybindings?: Record<string, KeyBinding[]>;
   /**
-   * Last selected/saved preset name. Free tier may only use this single preset.
+   * Last selected/saved preset name: the preset to open at startup.
    *
-   * Read-only from the frontend: the backend writes it after an authorized
+   * Read-only from the frontend: the backend writes it after a successful
    * preset save, load, rename, or delete, and rejects it as an input. See
    * {@link SettingsUpdate}.
    */
@@ -417,7 +397,7 @@ export interface AppSettings {
 
 /**
  * The v2 settings document `update_settings` accepts, without `active_preset`,
- * which is entitlement state owned by the backend.
+ * which only the backend writes.
  */
 export type SettingsUpdate = Omit<AppSettingsV2, "active_preset">;
 

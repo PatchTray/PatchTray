@@ -1040,17 +1040,14 @@ fn to_compare_takes_sound() {
 #[test]
 fn every_line_is_one_line() {
     let mut s = State::default();
-    let cases = [(false, false), (false, true), (true, false), (true, true)];
     for step in Step::ALL {
-        for (pro, runs) in cases {
-            s.license.is_pro = pro;
+        for runs in [false, true] {
             s.session.running = runs;
             let line = line(&s, step, step.word(&s));
-            assert!(line.chars().count() <= 81, "{line}");
+            assert!(line.chars().count() <= 80, "{line}");
             assert!(line.contains("[ ") && line.contains(" ]"), "{line}");
             assert_eq!(line, line.to_lowercase());
-            let said = line.split(" // ").next().unwrap();
-            assert_eq!(said.matches('.').count(), 1, "{line}");
+            assert_eq!(line.matches('.').count(), 1, "{line}");
             // What a control reads stays on one line of the card.
             let drawn = unbroken(&line);
             assert_eq!(drawn.replace('\u{a0}', " "), line);

@@ -1445,8 +1445,7 @@ void AudioEngine::Impl::start_exclusive_cadence_probe_or_publish(
 // --- CMD_APPLY_AUDIO_SESSION (Phase 1 temporary single-node apply) -----------
 
 void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
-                                            const std::string& payload,
-                                            std::uint32_t max_plugin_nodes) {
+                                            const std::string& payload) {
     // WIN-11 (spec A6/A7.1): register the exactly-once transaction BEFORE any
     // validation so every failure path below — including an exception out of
     // this function caught by the control loop — completes the request. The
@@ -1755,7 +1754,7 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
     if (mm != nullptr && !mm->isThisTheMessageThread()) {
         const bool posted = safe_call_async(mm, [alive = this->alive, this,
                              transaction, params = std::move(params),
-                             graph_json = std::move(graph_json), max_plugin_nodes,
+                             graph_json = std::move(graph_json),
                              preserve_plugin_instances, generation,
                              scope]() mutable {
             // WIN-11 (spec A7.8): the transaction must complete even when the
@@ -1774,8 +1773,7 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
                 }
                 apply_audio_session_on_message_thread(
                     transaction, std::move(params), std::move(graph_json),
-                    max_plugin_nodes, preserve_plugin_instances, generation,
-                    {}, scope);
+                    preserve_plugin_instances, generation, {}, scope);
             } catch (const std::exception& e) {
                 complete_apply_after_exception(transaction, e.what());
             } catch (...) {
@@ -1794,7 +1792,7 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
     } else {
         apply_audio_session_on_message_thread(
             std::move(transaction), std::move(params), std::move(graph_json),
-            max_plugin_nodes, preserve_plugin_instances, generation, {}, scope);
+            preserve_plugin_instances, generation, {}, scope);
     }
 }
 
