@@ -10,7 +10,7 @@ Windows creators and audio users who want to apply VST3 processing to live input
 
 ## Product Purpose
 
-PatchTray is a visual VST3 host for live audio that lives in the system tray and exposes its processing chain as a visual node graph. It routes audio from a compatible duplex device through VST3 plugin instances and back to selected device channels. VoiceMeeter Patch Inserts expand that model across a multichannel insert surface without making VoiceMeeter a requirement. Success means: a streamer can rebuild a five-plugin chain in under two minutes, fix a single broken cable without restarting anything, and trust the tool enough to leave it running across a four-hour stream.
+PatchTray is a free and open-source VST3 host for live audio that lives in the system tray and exposes its processing chain as a visual node graph. It routes audio from a compatible duplex device through VST3 plugin instances and back to selected device channels. VoiceMeeter Patch Inserts expand that model across a multichannel insert surface without making VoiceMeeter a requirement. Success means: a streamer can rebuild a five-plugin chain in under two minutes, fix a single broken cable without restarting anything, and trust the tool enough to leave it running across a four-hour stream.
 
 ## Brand Personality
 
@@ -25,7 +25,7 @@ PatchTray must never look like:
 - **The 2026 SaaS dashboard.** Cream / sand / paper backgrounds, gradient text, glassmorphism cards, hero-metric blocks, identical icon+heading+text card grids, tiny uppercase tracked eyebrows on every section, numbered `01 / 02 / 03` section markers as default scaffolding. If a section of PatchTray could be lifted into a Stripe / Linear / Notion / Figma homepage without anyone noticing, it is wrong.
 - **The "vintage rack" pastiche.** Faux 3D knobs, brushed aluminum, fake LED glows, embossed labels, wood-grain side panels. The hardware aesthetic is *flat* — TE-style, not 1990s-rack-style. Plugin editors in PatchTray's graph are their own surface; PatchTray does not visually imitate them.
 - **The DAW "pro utility" gray.** Default gray panels, blue primary actions, default Windows chrome, multi-color meters, beveled edges, badge-heavy toolbars. PatchTray has a color system: orange and green are reserved for state, never decoration. Gray panels with multi-color accent stripes are the Reaper / Pro Tools / generic-VST-host default and are explicitly the look we are escaping.
-- **AI slop tells.** Auto-generated card grids, gradient accent borders, side-stripe `border-l-2` accents, identical eyebrow + heading + paragraph blocks repeated, opinion-free neutral palettes. The detector's findings are the live backstop.
+- **AI slop tells.** Auto-generated card grids, gradient accent borders, side-stripe `border-l-2` accents, identical eyebrow + heading + paragraph blocks repeated, opinion-free neutral palettes.
 
 ## Design Principles
 
@@ -37,7 +37,7 @@ PatchTray must never look like:
 
 4. **Tactile precision, not tactile decoration.** Sharp corners, 1px hairline rules, segmented meters, monospace telemetry, lowercase labels. Tactile because every spacing decision is intentional and every affordance is honest — not tactile because of fake 3D or shadow stacks.
 
-5. **First hour is the gateway, not a gate.** The TE aesthetic is for daily use, not first impressions. Empty states teach, plugin scans have progress that is *visible*, the pro / free gate explains itself instead of blocking silently, and tooltips exist where labels alone are not enough. Once the user is fluent, the shell stays terse.
+5. **First hour is the gateway, not a gate.** The TE aesthetic is for daily use, not first impressions. Empty states teach, plugin scans have progress that is *visible*, and tooltips exist where labels alone are not enough. Once the user is fluent, the shell stays terse.
 
 ## Accessibility & Inclusion
 

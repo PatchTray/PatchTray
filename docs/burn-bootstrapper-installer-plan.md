@@ -219,7 +219,7 @@ Manual VM testing found that installing or uninstalling while PatchTray is runni
 
 **Restart Manager was tried and does not work.** The BA was changed to return `Result.Ok` for `FilesInUseType.MsiRm`, authorising RM to close the holding processes. VM testing showed the status line reach "Closing PatchTray…" and the app simply carry on running, for both install and uninstall.
 
-The cause is in tao ([`event_loop.rs`](file:///C:/Users/ebacu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tao-0.35.3/src/platform_impl/windows/event_loop.rs), ~line 2382), with an explicit comment:
+The cause is in tao 0.35.3 (`src/platform_impl/windows/event_loop.rs`, ~line 2382), with an explicit comment:
 
 ```rust
 // We don't process `WM_QUERYENDSESSION` yet until we introduce the same mechanism as Tauri's `ExitRequested` event

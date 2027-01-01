@@ -1,0 +1,62 @@
+name: Feature request
+description: Suggest something that would make PatchTray better.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tell us about the problem and what you would like to do, not only about one way to build it. Everything you write here is public, so leave out private details.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched open and closed issues for a similar request.
+          required: true
+        - label: I removed email addresses and other private details.
+          required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Say what is missing or what gets in your way today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would you like to be able to do?
+    validations:
+      required: true
+
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Example
+      description: Describe a real setup where this would help, with your devices and plug-ins if they matter.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What have you tried instead?
+      description: Describe how you work around it today, or another way to solve it.
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else?
+      description: Add sketches, screenshots or examples if they help.
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Would you like to help build it?
+      options:
+        - label: I would like to work on this myself.

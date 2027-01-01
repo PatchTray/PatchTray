@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Private help and support
+    url: https://patchtray.io/support
+    about: Get help with your own setup, or with anything private such as an email address or a past purchase.
+  - name: PatchTray guides
+    url: https://patchtray.io/guides
+    about: Look here for help with setting up and using PatchTray before you report a bug.
+  - name: Security report
+    url: https://patchtray.io/support
+    about: Report a security problem privately, never in a public issue.

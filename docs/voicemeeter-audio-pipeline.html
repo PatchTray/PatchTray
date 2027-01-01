@@ -262,7 +262,7 @@
       <li>The <code>Voicemeeter Insert Virtual ASIO</code> driver is <strong>fully virtual</strong>. It talks to the VoiceMeeter engine, never to your hardware.</li>
       <li>Your input driver mode (<strong>WDM / KS / MME</strong>) only affects how audio is <em>captured into</em> the engine. Once audio is on a strip, inserts behave identically no matter which mode brought it there.</li>
       <li>The insert return <strong>replaces</strong> the strip's signal. Insert enabled + no host app running = <strong>silence</strong> on that strip. PatchTray must be open whenever inserts are on.</li>
-      <li><strong>A1 is the master clock.</strong> The device on A1 (your Focusrite) sets the sample rate that everything else — including PatchTray — must match.</li>
+      <li><strong>A1 is the master clock.</strong> The device on A1 (your audio interface) sets the sample rate that everything else — including PatchTray — must match.</li>
     </ul>
   </div>
 
@@ -325,7 +325,7 @@
   <p>Two things surprise people here:</p>
   <ul>
     <li><strong>You cannot select ASIO on an input strip.</strong> The strip device dropdown offers WDM, KS, MME (and DX) only. ASIO is reserved for A1.</li>
-    <li><strong>…but there is a back door.</strong> If A1 uses an ASIO driver, that driver's <em>input</em> channels can be patched directly onto physical strips via <code>PATCH ASIO Inputs to Strips</code> in Menu → System Settings. So your Focusrite's mic preamps can enter the engine over ASIO after all — routed through the A1 assignment.</li>
+    <li><strong>…but there is a back door.</strong> If A1 uses an ASIO driver, that driver's <em>input</em> channels can be patched directly onto physical strips via <code>PATCH ASIO Inputs to Strips</code> in Menu → System Settings. So your interface's mic preamps can enter the engine over ASIO after all — routed through the A1 assignment.</li>
   </ul>
 
   <!-- ==================== 2 ==================== -->
@@ -381,7 +381,7 @@
     <li>It is the <strong>master clock for the entire engine</strong>. Every hardware input and output, every VAIO virtual device, VBAN network streams, and the Insert ASIO driver are all synchronized — slaved — to A1's clock and sample rate.</li>
   </ul>
   <p>If A1 is unassigned ("No Device"), the engine falls back to its own internal clock at the <code>Preferred Main SampleRate</code> from System Settings (default 48000 Hz, range 32&nbsp;kHz–192&nbsp;kHz).</p>
-  <p>Practical consequence for your setup: with the Focusrite on A1 via its native ASIO driver, <strong>the Focusrite's clock is your studio clock</strong>. VoiceMeeter's engine, the virtual cables, and PatchTray all march to it. That's exactly what you want — one clock, no drift, no resampling.</p>
+  <p>Practical consequence: with an audio interface on A1 via its native ASIO driver, <strong>that interface's clock is your studio clock</strong>. VoiceMeeter's engine, the virtual cables, and PatchTray all march to it. That's exactly what you want — one clock, no drift, no resampling.</p>
 
   <!-- ==================== 4 ==================== -->
   <h2 id="insert"><span class="num">4</span>Patch Insert: the virtual ASIO tap</h2>
@@ -434,7 +434,7 @@
   <h3>Three hard rules for the insert path</h3>
   <ul>
     <li><strong>The engine must be running.</strong> VoiceMeeter (or its audio engine via the API) must be active. Close it and the Insert driver is inert — PatchTray will have nothing to talk to.</li>
-    <li><strong>The sample rate must match.</strong> The Insert driver runs strictly at the engine rate (governed by A1). A host running at a different rate gets pitch-shifted/robotic audio or fails to initialize. If A1 is your Focusrite at 48&nbsp;kHz, PatchTray must run at 48&nbsp;kHz.</li>
+    <li><strong>The sample rate must match.</strong> The Insert driver runs strictly at the engine rate (governed by A1). A host running at a different rate gets pitch-shifted/robotic audio or fails to initialize. If A1 runs at 48&nbsp;kHz, PatchTray must run at 48&nbsp;kHz.</li>
     <li><strong>Latency stacks.</strong> Total insert round-trip = VoiceMeeter engine buffer + host ASIO buffer. The engine side is set by <code>Virtual ASIO I/O Buffer Size</code> in System Settings (128–2048 samples, default 512). At 128–256 samples, the round trip lands roughly under 10–15&nbsp;ms.</li>
   </ul>
 
@@ -443,7 +443,7 @@
 
   <!-- ==================== 5 ==================== -->
   <h2 id="pipeline"><span class="num">5</span>The full pipeline, end to end</h2>
-  <p>Here is the complete signal path using your setup as the concrete example: mic on hardware strip 1 captured via WDM, insert enabled, PatchTray processing, A1 = Focusrite ASIO to your headphones, B1 feeding OBS.</p>
+  <p>Here is the complete signal path of a common setup with a Focusrite interface: mic on hardware strip 1 captured via WDM, insert enabled, PatchTray processing, A1 = Focusrite ASIO to your headphones, B1 feeding OBS.</p>
 
   <div class="diagram">
     <div class="diagram-caption">Main signal chain — mic to headphones &amp; stream</div>
@@ -535,7 +535,7 @@
   <h2 id="rates"><span class="num">6</span>Sample rates &amp; buffers: the two rules that break everything</h2>
 
   <h3>Rule 1 — one sample rate everywhere</h3>
-  <p>The engine rate is set by A1 (your Focusrite, typically 48&nbsp;kHz). Everything else must agree with it:</p>
+  <p>The engine rate is set by A1 (your audio interface, typically at 48&nbsp;kHz). Everything else must agree with it:</p>
   <ul>
     <li>Windows playback/recording device defaults → set to <strong>24-bit, 48000 Hz</strong>.</li>
     <li>PatchTray's ASIO rate → must equal the engine rate.</li>
@@ -545,7 +545,7 @@
   <h3>Rule 2 — crackles mean buffer underruns</h3>
   <p>Robot-sound and crackling are almost always buffer starvation or DPC latency spikes. The official escalation path, in order:</p>
   <ol>
-    <li>Put A1 on native ASIO (you have) or WDM.</li>
+    <li>Put A1 on native ASIO or WDM.</li>
     <li>Match all Windows device formats to 24-bit / 48&nbsp;kHz.</li>
     <li>Raise the WDM buffer in System Settings (512 → 1024 samples).</li>
     <li>Raise <code>Virtual ASIO I/O Buffer Size</code> (affects PatchTray's path).</li>
@@ -561,7 +561,7 @@
       <tr><td><code>Buffering WDM</code></td><td>512 smp</td><td>Capture/playback buffer for WDM-mode devices</td></tr>
       <tr><td><code>Buffering MME</code></td><td>1024 smp</td><td>Buffer for MME-mode devices</td></tr>
       <tr><td><code>Buffering KS</code></td><td>512 smp</td><td>Buffer for Kernel Streaming devices</td></tr>
-      <tr><td><code>Buffering ASIO</code></td><td>Hardware-defined</td><td>Set in the interface's own control panel (Focusrite)</td></tr>
+      <tr><td><code>Buffering ASIO</code></td><td>Hardware-defined</td><td>Set in the interface's own control panel</td></tr>
       <tr><td><code>Virtual ASIO I/O Buffer Size</code></td><td>512 smp</td><td>Engine-side buffer for the Insert driver — PatchTray's path (128–2048)</td></tr>
       <tr><td><code>PATCH ASIO Inputs to Strips</code></td><td>off</td><td>Routes A1's ASIO input channels onto physical strips</td></tr>
       <tr><td><code>PATCH COMPOSITE</code> <span class="badge potato">Potato</span></td><td>off</td><td>8ch bus multitrack to the standard recording driver</td></tr>

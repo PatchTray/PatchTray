@@ -22,8 +22,7 @@ takes precedence over historical implementation details in this plan.
 | 2026-07-28 A | Original design: same-container WASAPI and DirectSound endpoints used a lock-free capture→render FIFO. This was replaced on 2026-07-30 by one full-duplex JUCE device after hardware testing exposed period drift. |
 | 2026-07-28 B | VoiceMeeter observability uses an optional dynamically loaded Remote API module. Missing DLL/install state degrades to generic Insert-driver checks and never blocks non-VoiceMeeter use. |
 | 2026-07-28 C | Rate/buffer changes reconfigure existing plugin instances in place with `prepareToPlay`; automatic format-change teardown/state restore is prohibited. Full reload exists only as an explicit per-slot recovery action. |
-| 2026-07-29 D | Multiple I/O nodes are a Pro entitlement. Free graphs may contain one input node and one output node; Rust rejects larger Free graphs from every session source. |
-| 2026-08-01 E | WASAPI Exclusive buffer selection is user-authoritative. Cadence is advisory only: never qualify, blacklist, substitute, mute, recover to another buffer, or rewrite settings; warn at most once per actual format residency. |
+| 2026-08-01 D | WASAPI Exclusive buffer selection is user-authoritative. Cadence is advisory only: never qualify, blacklist, substitute, mute, recover to another buffer, or rewrite settings; warn at most once per actual format residency. |
 
 ## 1. Goals and non-goals
 
@@ -38,10 +37,9 @@ takes precedence over historical implementation details in this plan.
 2. **G2 — General ASIO.** Preserve VoiceMeeter Insert support while making a
    hardware ASIO interface, such as a Focusrite interface used directly, a
    first-class configuration rather than a VoiceMeeter-shaped special case.
-3. **G3 — Multiple graph endpoints.** A Pro graph may contain `1..N` input nodes
-   and `1..N` output nodes. Free graphs contain exactly one of each. Each I/O
-   node binds one mono channel or one stereo pair from the single selected
-   logical device.
+3. **G3 — Multiple graph endpoints.** A graph may contain `1..N` input nodes and
+   `1..N` output nodes. Each I/O node binds one mono channel or one stereo pair
+   from the single selected logical device.
 4. **G4 — Correct absolute-channel routing.** Device bindings are persisted as
    zero-based absolute device channel indices. The engine maps them to JUCE's
    dense callback slots outside the real-time thread.
@@ -455,9 +453,9 @@ full session transaction and in-place plugin reprepare before unmuting.
    `apply_audio_session` commands. Remove frontend use of the stringly
    `open_device(device_name)` contract. `close_device` remains typed/no-arg.
 4. Replace `state::apply_authorized_graph` at `state.rs:193-205` with
-   `apply_authorized_session`: size-check, license-check, parse the graph once in
-   Rust, run all I/O rules against a matching capability revision, then enqueue
-   `APPLY_AUDIO_SESSION` with `max_plugin_nodes`. Keep native revalidation.
+   `apply_authorized_session`: size-check, parse the graph once in Rust, run all
+   I/O rules against a matching capability revision, then enqueue
+   `APPLY_AUDIO_SESSION`. Keep native revalidation.
 5. Make `load_preset` at `commands.rs:578-612` use the same session chokepoint.
    It must not apply a preset against whatever dense layout happens to be live.
 6. Update `settings.rs`, `commands.rs` settings DTOs, and
@@ -945,7 +943,7 @@ not done.
 | `src-cpp/src/engine/AudioEngineGraph.cpp`, `src-cpp/src/engine/AudioEnginePlugin.cpp` | Parse/migrate bindings, validate rules, derive unions, compile per-node slots, track prepared format, and run graph-wide in-place `prepareToPlay` on format changes. Never serialize state or replace instances for this path. | Two input pairs produce distinct buffers; duplicate output ownership rejects; duplicate input passes; 44.1↔48 kHz retains exact plugin/editor object identities and performs no state capture. |
 | `src-cpp/src/AudioEngineCallback.cpp`, `src-cpp/include/AudioEngineCallback.h` | Route through compiled slots, add `session_ready`, device errors, and silence during transition. | Reference-routing test sends unique tones on four dense callback slots and observes them only on their bound outputs. No allocation/lock instrumentation fires on callback. |
 | `src-tauri/src/graph_policy.rs`, `src-tauri/src/state.rs` | Replace graph-only authorization with session authorization and all V-rules. | Every live/preset graph path invokes the same policy; a direct generic enqueue of session/graph is rejected. |
-| `src-tauri/src/bridge.rs` | Update the `max_plugin_nodes` contract to cover `APPLY_AUDIO_SESSION`, still fail-closed at zero for candidate graphs. | Bridge/command test proves an unauthorized session containing a plugin cannot reach native construction. |
+| `src-tauri/src/bridge.rs` | Extend the command contract to `APPLY_AUDIO_SESSION` without opening a second way to submit a graph. | Bridge/command test proves that a session the policy rejects cannot reach native construction. |
 | `src-tauri/src/commands.rs`, `src-tauri/src/presets.rs` | Apply presets and canvas through complete sessions; merge canonical fields. | Loading invalid multi-I/O preset preserves the running session and returns the exact rule message. |
 | `src-cpp/src/engine/AudioEnginePlugin.cpp`, `src-cpp/src/engine/AudioEngineEditor.cpp`, `src-tauri/src/commands.rs`, `src/App.tsx` | Add explicit per-slot Reload Plugin: same-rate state capture, editor close, destroy/reinstantiate at current format, restore, and failed/bypassed fallback. | Format changes never invoke reload; manual reload affects one slot only, leaves other audio running, and reports V34 on failure. |
 
@@ -957,8 +955,8 @@ schema.
 | File | Task | Acceptance check |
 | --- | --- | --- |
 | `src/utils/graphUtils.ts` | Remove first-I/O assumptions; serialize/load/fingerprint every canonical binding and affinity. | Unit tests round-trip 2× input + 2× output with `[2,3]` and `[4,5]`; graph signature changes when either binding changes. |
-| `src/App.tsx` | Add/remove I/O lifecycle, all-node reachability, complete session submission, warning presentation, multi-node clear behavior, and the Pro upsell gate. | Free keeps one node per direction and is sent to License when adding another; Pro can add/delete nodes but blocks the last of either kind; one mask-changing edit causes one session apply. |
-| `src-tauri/src/graph_policy.rs` | Enforce the I/O-node entitlement at the complete-session trust boundary. | Free accepts one input plus one output and rejects a second of either kind from canvas, preset, or crafted IPC; Pro accepts multiple nodes. |
+| `src/App.tsx` | Add/remove I/O lifecycle, all-node reachability, complete session submission, warning presentation, and multi-node clear behavior. | Input and output nodes can be added and deleted, except the last of either kind; one mask-changing edit causes one session apply. |
+| `src-tauri/src/graph_policy.rs` | Require at least one input and one output node at the complete-session trust boundary. | A graph without an input or without an output is rejected from canvas, preset, or crafted IPC; several nodes of either kind are accepted. |
 | `src/components/PortConfigDialog.tsx` (new) | Dynamic mono/stereo picker, labels, output ownership, and disabled invalid Save. | E2E cannot select stereo `[1,2]` or duplicate output pair; can select duplicate input pair. |
 | `src/components/PatchNode.tsx` | General labels/status and invalid-binding visuals. | Loaded out-of-range preset remains visible and highlighted while Start is disabled. |
 | `src/constants.ts` | Remove fixed eight-channel arrays/counts after migration. | No production import references `channelNames`, `inputChannels`, or `outputChannels`. |
