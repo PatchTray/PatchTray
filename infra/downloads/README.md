@@ -5,6 +5,11 @@ objects. It is an allowlist over three private R2 buckets, not a general R2
 proxy. Production and staging have distinct Worker names, Custom Domains, and
 bucket bindings.
 
+`stable/v1.json` in the channels bucket selects the current installer feed. The
+Worker follows it only if its `source_repository` is `PatchTray/PatchTray` or
+`PatchTray/PatchTray-Source`, the name this repository had before it was renamed.
+Any other value answers `503`.
+
 ## Fixed infrastructure
 
 | Environment | Worker | Domain |
@@ -12,10 +17,9 @@ bucket bindings.
 | Staging | `patchtray-downloads-staging` | `download-staging.patchtray.io` |
 | Production | `patchtray-downloads-production` | `download.patchtray.io` |
 
-The production launcher mapping intentionally remains unpublished until the
-Phase 1 launcher has been frozen, signed, uploaded, and reviewed. Updating
-`CANONICAL_LAUNCHER_KEY` is a one-time launcher-generation ceremony, not part of
-ordinary releases.
+`CANONICAL_LAUNCHER_KEY` selects the launcher that `/PatchTrayInstaller.exe`
+serves. It only changes with a new generation of the launcher, which has to be
+frozen, signed, uploaded, and reviewed first. Ordinary releases leave it alone.
 
 The expected retention configuration is recorded in
 `bucket-locks.production.json`. Compare it to the Cloudflare dashboard before a
@@ -41,7 +45,7 @@ account-scoped Workers Scripts token. The active response is accepted only when
 
 The reviewed Workers Builds settings are recorded in
 `../workers-builds.bootstrap.json`. Automatic push deployments are suppressed
-with the recorded unmatched watch path, so only the hooks in the
-`download-worker-infrastructure` environment activate these Workers. Neither
-hook is present in the broker infrastructure environment. The Worker contains
-no secrets.
+with the recorded unmatched watch path, so apart from the pushes that record warns
+about, only the hooks in the `download-worker-infrastructure` environment activate
+these Workers. Neither hook is present in the broker infrastructure environment.
+The Worker contains no secrets.

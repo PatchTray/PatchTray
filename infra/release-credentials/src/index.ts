@@ -3,7 +3,12 @@ import { createTemporaryCredentials, RELEASE_ACTIONS, type CredentialPaths } fro
 
 const ACCOUNT_ID = "bbf40503411bd5303c04e14eb32ef814";
 const OWNER_ID = "309547892";
+const REPOSITORY = "PatchTray/PatchTray";
 const REPOSITORY_ID = "1286877003";
+const WORKFLOWS = `${REPOSITORY}/.github/workflows`;
+// GitHub writes the numeric IDs into `sub` for repositories created, renamed, or transferred after
+// July 15, 2026. Older ones keep the names-only form until they opt in.
+const SUBJECT_PREFIXES = [`repo:${REPOSITORY}:`, `repo:PatchTray@${OWNER_ID}/PatchTray@${REPOSITORY_ID}:`];
 const ISSUER = "https://token.actions.githubusercontent.com";
 const JWKS = createRemoteJWKSet(new URL("https://token.actions.githubusercontent.com/.well-known/jwks"));
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -15,6 +20,7 @@ type Role = "release-objects" | "channel-promotion" | "promotion-record" | "feed
 export type Env = ReleaseCredentialEnv;
 
 export interface GitHubClaims extends JWTPayload {
+  repository?: string;
   repository_id?: string;
   repository_owner_id?: string;
   environment?: string;
@@ -143,7 +149,9 @@ async function verifyGitHubOidc(token: string, env: Env): Promise<GitHubClaims> 
 
 export function validateBaseClaims(claims: GitHubClaims, env: Env, now = Math.floor(Date.now() / 1000)): void {
   if (claims.iss !== ISSUER || claims.aud !== env.OIDC_AUDIENCE) throw new BrokerError(403, "identity_not_allowed");
-  if (claims.repository_owner_id !== OWNER_ID || claims.repository_id !== REPOSITORY_ID) throw new BrokerError(403, "identity_not_allowed");
+  if (claims.repository !== REPOSITORY || claims.repository_owner_id !== OWNER_ID || claims.repository_id !== REPOSITORY_ID) {
+    throw new BrokerError(403, "identity_not_allowed");
+  }
   if (typeof claims.iat !== "number" || typeof claims.nbf !== "number" || typeof claims.exp !== "number") throw new BrokerError(403, "identity_not_allowed");
   if (claims.nbf > now + 5 || claims.iat > now + 5 || claims.iat < now - 300 || claims.exp <= now - 5 || claims.exp <= claims.iat || claims.nbf > claims.exp) {
     throw new BrokerError(403, "identity_not_allowed");
@@ -152,9 +160,7 @@ export function validateBaseClaims(claims: GitHubClaims, env: Env, now = Math.fl
       typeof claims.run_attempt !== "string" || !/^[1-9]\d{0,9}$/.test(claims.run_attempt)) {
     throw new BrokerError(403, "identity_not_allowed");
   }
-  const legacy = claims.sub?.startsWith("repo:PatchTray/PatchTray-Source:");
-  const immutable = claims.sub?.startsWith(`repo:PatchTray@${OWNER_ID}/PatchTray-Source@${REPOSITORY_ID}:`);
-  if (!legacy && !immutable) throw new BrokerError(403, "identity_not_allowed");
+  if (!SUBJECT_PREFIXES.some((prefix) => claims.sub?.startsWith(prefix))) throw new BrokerError(403, "identity_not_allowed");
 }
 
 export function authorizeScope(body: unknown, claims: GitHubClaims, env: Env): AuthorizedScope {
@@ -209,38 +215,35 @@ function validateRoleIdentity(claims: GitHubClaims, env: Env, role: Role, versio
     throw new BrokerError(403, "identity_not_allowed");
   }
 
-  if (role === "feed-refresh-objects") {
-    requireIdentity(claims, {
-      environment: "production-downloads",
-      jobWorkflow: "PatchTray/PatchTray-Source/.github/workflows/refresh-installer-feed-reusable.yml@refs/heads/main",
-      events: ["schedule", "workflow_dispatch"], refs: ["refs/heads/main"], refType: "branch",
-    });
-    return;
-  }
-
+  // Any workflow can call a reusable one, so both the calling and the called workflow are pinned.
   const releaseIdentity = () => requireIdentity(claims, {
     environment: "production-downloads",
-    jobWorkflow: `PatchTray/PatchTray-Source/.github/workflows/publish-installer-r2-reusable.yml@${claims.ref}`,
+    workflow: `${WORKFLOWS}/beta-release.yml@${claims.ref}`,
+    jobWorkflow: `${WORKFLOWS}/publish-installer-r2-reusable.yml@${claims.ref}`,
     events: ["push"], refs: version ? [`refs/tags/v${version}`] : [/^refs\/tags\/v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/], refType: "tag",
   });
   const refreshIdentity = () => requireIdentity(claims, {
     environment: "production-downloads",
-    jobWorkflow: "PatchTray/PatchTray-Source/.github/workflows/refresh-installer-feed-reusable.yml@refs/heads/main",
+    workflow: `${WORKFLOWS}/refresh-installer-feed.yml@refs/heads/main`,
+    jobWorkflow: `${WORKFLOWS}/refresh-installer-feed-reusable.yml@refs/heads/main`,
     events: ["schedule", "workflow_dispatch"], refs: ["refs/heads/main"], refType: "branch",
   });
 
   if (role === "release-objects") return releaseIdentity();
+  if (role === "feed-refresh-objects") return refreshIdentity();
   try { releaseIdentity(); } catch { refreshIdentity(); }
 }
 
 function requireIdentity(claims: GitHubClaims, expected: {
   environment: string;
+  workflow: string;
   jobWorkflow: string;
   events: string[];
   refs: Array<string | RegExp>;
   refType: string;
 }): void {
-  if (claims.environment !== expected.environment || claims.job_workflow_ref !== expected.jobWorkflow ||
+  if (claims.environment !== expected.environment ||
+      claims.workflow_ref !== expected.workflow || claims.job_workflow_ref !== expected.jobWorkflow ||
       !expected.events.includes(claims.event_name ?? "") || claims.ref_type !== expected.refType ||
       !expected.refs.some((value) => typeof value === "string" ? claims.ref === value : value.test(claims.ref ?? ""))) {
     throw new BrokerError(403, "identity_not_allowed");
@@ -249,7 +252,7 @@ function requireIdentity(claims: GitHubClaims, expected: {
 
 function validateProbeIdentity(claims: GitHubClaims): void {
   if (claims.environment !== "release-credential-infrastructure" ||
-      claims.workflow_ref !== "PatchTray/PatchTray-Source/.github/workflows/deploy-release-credentials.yml@refs/heads/main" ||
+      claims.workflow_ref !== `${WORKFLOWS}/deploy-release-credentials.yml@refs/heads/main` ||
       claims.ref !== "refs/heads/main" || claims.ref_type !== "branch" ||
       !["push", "workflow_dispatch"].includes(claims.event_name ?? "")) throw new BrokerError(403, "identity_not_allowed");
 }

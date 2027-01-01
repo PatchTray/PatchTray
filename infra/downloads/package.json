@@ -2,6 +2,7 @@
   "name": "@patchtray/downloads-worker",
   "version": "0.1.0",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "check": "npm run types:check && tsc --noEmit && vitest run --config vitest.config.ts && npm run test:runtime",

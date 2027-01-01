@@ -197,6 +197,37 @@ test("publishes conditionally and verifies both new and idempotent objects", asy
   }
 });
 
+test("re-running the failed jobs of a run continues with its staged release", async () => {
+  const { directory, options, plan } = await fixture();
+  const r2 = fakeR2();
+  try {
+    await publishPublicationPlan(plan, r2.operations);
+    const rerun = await createPublicationPlan({ ...options, githubRunAttempt: "3" });
+    const results = await publishPublicationPlan(rerun, r2.operations);
+    assert.ok(results.every(({ created }) => !created));
+
+    for (const other of [{ githubRunAttempt: "1" }, { githubRunId: "1234567891" }]) {
+      await assert.rejects(
+        createPublicationPlan({ ...options, ...other }),
+        /does not describe the exact planned release/,
+      );
+    }
+    const record = JSON.parse(await readFile(options.releaseRecordPath, "utf8"));
+    for (const github_run_attempt of [0, 1.5, "2", null]) {
+      await writeFile(
+        options.releaseRecordPath,
+        `${JSON.stringify({ ...record, github_run_attempt })}\n`,
+      );
+      await assert.rejects(
+        createPublicationPlan(options),
+        /does not describe the exact planned release/,
+      );
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("refresh derives the version and publishes only the exact feed pair", async () => {
   const { directory, options, plan: releasePlan } = await fixture();
   const r2 = fakeR2();

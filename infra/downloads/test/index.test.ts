@@ -90,7 +90,7 @@ function pointer(overrides: Record<string, unknown> = {}): string {
     feed_id: FEED_ID,
     version: "0.5.6",
     promoted_at: "2026-08-13T00:00:00Z",
-    source_repository: "PatchTray/PatchTray-Source",
+    source_repository: "PatchTray/PatchTray",
     source_commit: "c".repeat(40),
     github_run_id: "1234",
     github_run_attempt: 1,
@@ -237,6 +237,52 @@ describe("feed pairing", () => {
       expect(response.headers.get("x-patchtray-feed-id")).toBe(FEED_ID);
       expect(response.headers.get("cache-control")).toBe("no-store");
       if (method === "HEAD") expect(response.headers.get("content-length")).toBe(String("manifest".length));
+    }
+  });
+
+  it.each(["PatchTray/PatchTray-Source", "PatchTray/PatchTray"])("serves a feed promoted from %s", async (source_repository) => {
+    const { env, channels, releases } = makeEnv();
+    channels.put("stable/v1.json", pointer({ source_repository }));
+    releases.put(`feeds/v1/${FEED_ID}/manifest.json`, "manifest", { customMetadata: { sha256: FEED_ID } });
+    releases.put(`feeds/v1/${FEED_ID}/manifest.json.sig`, "signature");
+    for (const file of ["manifest.json", "manifest.json.sig"]) {
+      const response = await handleRequest(new Request(`https://download.patchtray.io/installer/v1/${file}`), env, context().ctx);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-patchtray-feed-id")).toBe(FEED_ID);
+    }
+  });
+
+  it("answers 503 for a pointer from any other repository", async () => {
+    const { env, channels, releases } = makeEnv();
+    releases.put(`feeds/v1/${FEED_ID}/manifest.json`, "manifest", { customMetadata: { sha256: FEED_ID } });
+    releases.put(`feeds/v1/${FEED_ID}/manifest.json.sig`, "signature");
+    for (const source_repository of [
+      "CyR1en/PatchTray",
+      "CyR1en/PatchTray-Source",
+      "CyR1en/PatchTray-Releases",
+      "patchtray/patchtray",
+      "PatchTray/patchtray-source",
+      "PATCHTRAY/PATCHTRAY",
+      " PatchTray/PatchTray",
+      "PatchTray/PatchTray ",
+      "PatchTray/PatchTray-Source ",
+      "PatchTray/PatchTray\n",
+      "PatchTray / PatchTray",
+      "PatchTray/PatchTray-Web",
+      "PatchTray/PatchTray-Source-Copy",
+      "https://github.com/PatchTray/PatchTray",
+      "PatchTray",
+      "",
+      null,
+      undefined,
+      ["PatchTray/PatchTray"],
+    ]) {
+      channels.put("stable/v1.json", pointer({ source_repository }));
+      for (const file of ["manifest.json", "manifest.json.sig"]) {
+        const response = await handleRequest(new Request(`https://download.patchtray.io/installer/v1/${file}`), env, context().ctx);
+        expect(response.status, JSON.stringify(source_repository)).toBe(503);
+        expect(await response.text()).toBe("Channel unavailable\n");
+      }
     }
   });
 

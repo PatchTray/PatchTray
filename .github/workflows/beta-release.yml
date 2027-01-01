@@ -20,7 +20,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: beta-release-${{ github.ref_name }}
@@ -32,12 +31,14 @@ jobs:
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 100
     environment: production-authenticode
+    permissions:
+      contents: read
+      id-token: write
     outputs:
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag }}
     env:
       CARGO_TERM_COLOR: always
-      RELEASE_REPOSITORY: PatchTray/PatchTray
 
     steps:
       - name: Check out source
@@ -51,29 +52,34 @@ jobs:
         shell: pwsh
         run: git config --global core.longpaths true
 
-      - name: Validate public release repository
+      # Installed apps look for updates at one fixed address in this repository.
+      # Stop before the long build if a release could not be served from there.
+      - name: Validate release repository and tag
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.PATCHTRAY_RELEASES_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY_IS_PRIVATE: ${{ github.event.repository.private }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
-            throw "PATCHTRAY_RELEASES_TOKEN is not configured."
-          }
-
-          $releaseRepo = gh repo view $env:RELEASE_REPOSITORY `
-            --json nameWithOwner,isPrivate | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) {
-            throw "Cannot access release repository '$env:RELEASE_REPOSITORY'."
-          }
-          if ($releaseRepo.isPrivate) {
-            throw "Release repository '$env:RELEASE_REPOSITORY' must be public."
-          }
-
           $configuredEndpoint = (Get-Content -LiteralPath "src-tauri/tauri.conf.json" -Raw |
             ConvertFrom-Json).plugins.updater.endpoints[0]
-          $expectedEndpoint = "https://github.com/$env:RELEASE_REPOSITORY/releases/latest/download/latest.json"
-          if ($configuredEndpoint -ne $expectedEndpoint) {
+          $expectedEndpoint = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json"
+          if ($configuredEndpoint -cne $expectedEndpoint) {
             throw "Updater endpoint '$configuredEndpoint' does not match '$expectedEndpoint'."
+          }
+
+          if ($env:GITHUB_EVENT_NAME -ne "push") { exit 0 }
+          if ($env:REPOSITORY_IS_PRIVATE -ne "false") {
+            throw "Repository '$env:GITHUB_REPOSITORY' must be public to publish a release."
+          }
+          $publishedTags = @(
+            gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" `
+              --jq '.[] | select(.draft | not) | .tag_name'
+          )
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cannot list the releases of '$env:GITHUB_REPOSITORY'."
+          }
+          if ($publishedTags -ccontains $env:GITHUB_REF_NAME) {
+            throw "'$env:GITHUB_REF_NAME' already has a published release. Re-run only the failed jobs to finish it, or use a new version."
           }
 
       - name: Set up Node.js
@@ -440,7 +446,6 @@ jobs:
     timeout-minutes: 20
     environment: production-updater-signing
     env:
-      RELEASE_REPOSITORY: PatchTray/PatchTray
       RELEASE_VERSION: ${{ needs.build-authenticode.outputs.version }}
       RELEASE_TAG: ${{ needs.build-authenticode.outputs.tag }}
     steps:
@@ -484,7 +489,7 @@ jobs:
             --bootstrapper release-input/PatchTraySetup.exe `
             --output-dir release `
             --server-url $env:GITHUB_SERVER_URL `
-            --repository $env:RELEASE_REPOSITORY
+            --repository $env:GITHUB_REPOSITORY
 
           $now = [DateTime]::UtcNow
           $published = $now.ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -594,7 +599,9 @@ jobs:
           name: patchtray-${{ env.RELEASE_VERSION }}-signed
           path: release
 
-      - name: Validate exact feed with the production launcher parser
+      # This checks the setup program as the launcher does before it runs it, so a
+      # wrong signing key stops the release before anything is public.
+      - name: Validate feed and setup program with the production launcher code
         shell: pwsh
         working-directory: installer/launcher
         run: |
@@ -603,7 +610,7 @@ jobs:
             --locked `
             -p patchtray-installer `
             --example validate_feed `
-            -- ../../release/installer-manifest-v1.json ../../release/installer-manifest-v1.json.sig $now
+            -- ../../release/installer-manifest-v1.json ../../release/installer-manifest-v1.json.sig $now ../../release/PatchTraySetup.exe
 
       - name: Fetch checksum-pinned canonical launcher
         if: ${{ github.event_name == 'push' }}
@@ -639,11 +646,13 @@ jobs:
   publish:
     name: Publish or rehearse immutable release
     needs: [build-authenticode, stage-release]
+    # The most any job of the called workflow may ask for. Each one narrows it.
+    permissions:
+      contents: write
+      id-token: write
     uses: ./.github/workflows/publish-installer-r2-reusable.yml
     with:
       version: ${{ needs.build-authenticode.outputs.version }}
       tag: ${{ needs.build-authenticode.outputs.tag }}
       artifact-name: patchtray-${{ needs.build-authenticode.outputs.version }}-staged
       publish: ${{ github.event_name == 'push' }}
-    secrets:
-      release-token: ${{ secrets.PATCHTRAY_RELEASES_TOKEN }}

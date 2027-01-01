@@ -41,10 +41,11 @@ durable-identity EKU:
 1.3.6.1.4.1.311.97.1848567.365787176.772005326.780433704
 ```
 
-The diagnostic normalized subject is:
+The diagnostic normalized subject starts with the following name. The address after
+it is left out here:
 
 ```text
-CN=Ethan Bacurio, O=Ethan Bacurio, L=Denver, S=CO, C=US, PostalCode=80231
+CN=Ethan Bacurio, O=Ethan Bacurio
 ```
 
 `trust-fixtures/artifact-signing-evidence.json` records two valid public release
@@ -148,13 +149,13 @@ Hook, GitHub environment, and exact-commit activation probe. On 2026-08-14,
 each narrowed token completed its corresponding staging or production deploy
 and live probe before Phase 0 was accepted.
 
-The private repository remains on GitHub Free, where required environment
-reviewers are unavailable. Each production path therefore accepts only a fresh
-`workflow_dispatch` on `main` whose immutable `github.actor_id` is `20752426`
-(`CyR1en` is diagnostic only). Reruns fail closed and require a new dispatch.
-This is an owner authorization, not independent dual control; adopting an
-independent-review policy later requires a deployment gate that supports it for
-private repositories.
+Each production path accepts only a fresh `workflow_dispatch` on `main` whose
+immutable `github.actor_id` is `20752426` (`CyR1en` is diagnostic only). Reruns
+fail closed and require a new dispatch. This gate was chosen while the
+repository was private on GitHub Free, which has no required environment
+reviewers. It is an owner authorization, not independent dual control. In a
+public repository, required reviewers on the two infrastructure environments can
+add that.
 
 ## Phase 4 qualification target
 

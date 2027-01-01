@@ -16,6 +16,10 @@ const R2_ENDPOINT = `https://${ACCOUNT_ID}.r2.cloudflarestorage.com`;
 const RELEASES_BUCKET = "patchtray-releases-production";
 const CHANNELS_BUCKET = "patchtray-channels-production";
 const POINTER_KEY = "stable/v1.json";
+const SOURCE_REPOSITORY = "PatchTray/PatchTray";
+// The repository's former name. The live pointer keeps it until the next
+// promotion, and restoring an older pointer brings it back.
+const FORMER_SOURCE_REPOSITORY = "PatchTray/PatchTray-Source";
 const ACTIONS = ["PutObject", "HeadObject", "GetObject"];
 const SHA256 = /^[a-f0-9]{64}$/;
 const COMMIT_SHA = /^[a-f0-9]{40}$/;
@@ -66,7 +70,7 @@ function validateProvenance(value) {
     ["source_repository", "source_commit", "github_run_id", "github_run_attempt"],
     "Pointer provenance",
   );
-  if (value.source_repository !== "PatchTray/PatchTray-Source") {
+  if (![SOURCE_REPOSITORY, FORMER_SOURCE_REPOSITORY].includes(value.source_repository)) {
     throw new Error("Pointer provenance has the wrong source repository.");
   }
   if (!COMMIT_SHA.test(value.source_commit)) {
@@ -211,7 +215,7 @@ function workflowIdentity(mode, version) {
       ? "publish-installer-r2-reusable.yml"
       : "refresh-installer-feed-reusable.yml";
   const ref = mode === "release" ? `refs/tags/v${version}` : "refs/heads/main";
-  return `PatchTray/PatchTray-Source/.github/workflows/${workflow}@${ref}`;
+  return `${SOURCE_REPOSITORY}/.github/workflows/${workflow}@${ref}`;
 }
 
 export function assertPromotionAllowed({
@@ -252,6 +256,9 @@ export function assertPromotionAllowed({
 }
 
 function provenanceFromEnvironment(environment, mode, version) {
+  if (environment.GITHUB_REPOSITORY !== SOURCE_REPOSITORY) {
+    throw new Error(`Only ${SOURCE_REPOSITORY} may promote the stable channel.`);
+  }
   const value = {
     source_repository: environment.GITHUB_REPOSITORY,
     source_commit: environment.GITHUB_SHA,
@@ -479,6 +486,10 @@ export async function promoteChannel({
   } catch (error) {
     if (httpStatus(error) !== 404) throw error;
   }
+  // A re-run of the job that already promoted this exact feed.
+  if (currentPointer?.feed_id === feedId) {
+    return { feedId, pointer: currentPointer, promotionKey: null };
+  }
 
   const currentManifest =
     mode === "refresh" && currentPointer
@@ -593,7 +604,11 @@ async function main() {
     promotedAt,
   });
   console.log(`feed_id=${result.feedId}`);
-  console.log(`promotion_record_key=${result.promotionKey}`);
+  console.log(
+    result.promotionKey
+      ? `promotion_record_key=${result.promotionKey}`
+      : "The stable pointer already selects this feed.",
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

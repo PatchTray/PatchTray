@@ -24,7 +24,7 @@
   "publisherPolicy": {
     "authenticodeTrustAction": "WINTRUST_ACTION_GENERIC_VERIFY_V2",
     "durableIdentityEku": "1.3.6.1.4.1.311.97.1848567.365787176.772005326.780433704",
-    "normalizedSubjectDiagnosticOnly": "CN=Ethan Bacurio, O=Ethan Bacurio, L=Denver, S=CO, C=US, PostalCode=80231",
+    "normalizedSubjectDiagnosticOnly": "CN=Ethan Bacurio, O=Ethan Bacurio",
     "evidence": "installer/trust-fixtures/artifact-signing-evidence.json",
     "manufacturerDecision": {
       "burnValue": "CyR1en",
@@ -108,7 +108,7 @@
       "releaseOwnerGithubLoginDiagnostic": "CyR1en",
       "releaseOwnerGithubActorId": "20752426",
       "independentReviewer": false,
-      "planConstraint": "The private repository remains on GitHub Free, so production uses a fresh owner-triggered manual dispatch rather than an environment required-reviewer rule."
+      "planConstraint": "The gate was chosen while the repository was private on GitHub Free, which has no environment required-reviewer rule. Production still uses a fresh owner-triggered manual dispatch."
     }
   },
   "phase4QualificationFixtures": {

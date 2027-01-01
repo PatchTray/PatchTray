@@ -575,12 +575,12 @@ mod tests {
     fn test_verified_publisher_identity_debug_redacted() {
         let identity = VerifiedPublisherIdentity::new(
             "1.3.6.1.4.1.311.97.1848567.365787176.772005326.780433704",
-            Some("CN=Ethan Bacurio, O=Ethan Bacurio, L=Denver, S=CO, C=US".to_string()),
+            Some("CN=Example Publisher, O=Example Publisher, L=Example Town, S=Example State, C=US".to_string()),
         );
 
         let debug_str = format!("{identity:?}");
-        assert!(!debug_str.contains("Ethan Bacurio"));
-        assert!(!debug_str.contains("Denver"));
+        assert!(!debug_str.contains("Example Publisher"));
+        assert!(!debug_str.contains("Example Town"));
         assert!(debug_str.contains("durable_identity_matched: true"));
         assert!(debug_str.contains("has_subject: true"));
 
@@ -590,7 +590,7 @@ mod tests {
         );
         assert_eq!(
             identity.normalized_subject(),
-            Some("CN=Ethan Bacurio, O=Ethan Bacurio, L=Denver, S=CO, C=US")
+            Some("CN=Example Publisher, O=Example Publisher, L=Example Town, S=Example State, C=US")
         );
     }
 

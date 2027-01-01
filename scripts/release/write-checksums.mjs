@@ -4,9 +4,17 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs, requiredArg } from "./release-utils.mjs";
 
+// People check a download with this list, so it leaves out what the GitHub release
+// does not have: the list itself and the files that only go to R2 or stay with the run.
+const NOT_IN_THE_RELEASE = new Set([
+  "SHA256SUMS.txt",
+  "release-record.json",
+  "r2-publication-plan.json",
+]);
+
 export async function writeChecksums(directory) {
   const names = (await readdir(directory, { withFileTypes: true }))
-    .filter((entry) => entry.isFile() && entry.name !== "SHA256SUMS.txt")
+    .filter((entry) => entry.isFile() && !NOT_IN_THE_RELEASE.has(entry.name))
     .map((entry) => entry.name)
     .sort();
   const lines = [];

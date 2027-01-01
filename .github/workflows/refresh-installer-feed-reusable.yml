@@ -25,9 +25,27 @@ jobs:
           toolchain: 1.95.0
       - name: Install release dependencies
         run: npm ci
+      # Only a run that somebody starts by hand may renew a feed that has
+      # already expired. A scheduled run fails instead, so that it is noticed.
       - name: Download and fully verify the current stable installer
         shell: pwsh
-        run: ./scripts/release/verify-stable-installer.ps1 -OutputDirectory current
+        run: >-
+          ./scripts/release/verify-stable-installer.ps1
+          -OutputDirectory current
+          -AllowExpired:($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')
+      # Before anything is signed: a feed for an older version must not get a new
+      # signature, even if the stable channel has been pointed back to it.
+      - name: Check that the feed belongs to the newest release
+        shell: pwsh
+        run: |
+          $feed = Get-Content -LiteralPath "current/installer-manifest-v1.json" -Raw | ConvertFrom-Json
+          $latest = Invoke-RestMethod -Uri "https://github.com/PatchTray/PatchTray/releases/latest/download/latest.json"
+          if ($feed.payload.version -cne $latest.version) {
+            throw "The feed is for version $($feed.payload.version), but the newest release is $($latest.version)."
+          }
+          if ($feed.payload.updater_signature -cne $latest.platforms.'windows-x86_64'.signature) {
+            throw "The feed and the newest release have different updater signatures."
+          }
       - name: Generate refreshed feed with an identical payload tuple
         shell: pwsh
         run: |

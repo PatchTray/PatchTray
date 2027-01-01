@@ -44,7 +44,7 @@
   "updaterSignatureSizeBytes": 420,
   "authenticode": {
     "status": "Valid",
-    "signerSubject": "CN=Ethan Bacurio, O=Ethan Bacurio, L=Denver, S=CO, C=US, PostalCode=80231",
+    "signerSubject": "CN=Ethan Bacurio, O=Ethan Bacurio",
     "signerIssuer": "CN=Microsoft ID Verified CS EOC CA 03, O=Microsoft Corporation, C=US",
     "signerSerialNumber": "330004539C34223448495F8E1900000004539C",
     "signerNotBefore": "2026-08-14T08:45:05.0000000Z",

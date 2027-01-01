@@ -1,342 +1,378 @@
-# Public release repository setup
+# Release setup
 
-PatchTray source is private. Public installers and updater metadata are
-published from the private source workflow to the separate public repository
-`PatchTray/PatchTray`.
+PatchTray has one public repository, `PatchTray/PatchTray`. It holds the source
+code, the checks and the releases. This guide is for the people who publish
+releases. It explains what installed apps rely on, what a release needs, how to
+make one, and what to do when something goes wrong.
 
-| Repository | Visibility | Role |
+It is about the released app, in `src-tauri` and `src`. The next version, in
+`src-rune`, has its own [packaging](../packaging/rune/README.md). The release
+workflow does not build it yet.
+
+## What a release is
+
+Pushing a tag such as `vX.Y.Z` starts
+[`beta-release.yml`](workflows/beta-release.yml). It builds PatchTray for
+Windows, signs it, and publishes it in two places:
+
+- as a [release of this repository](https://github.com/PatchTray/PatchTray/releases)
+- in Cloudflare R2, behind `https://download.patchtray.io`
+
+| File | What it is for |
+| --- | --- |
+| `PatchTrayInstaller.exe` | The online installer, for most people. It always installs the newest version. Also at `https://download.patchtray.io/PatchTrayInstaller.exe`. |
+| `PatchTraySetup.exe` | The complete setup program of this version. It works offline, and installed apps update with it. |
+| `PatchTray_X.Y.Z_x64_en-US.msi` | For installing on many computers, with `msiexec /qn`. |
+| `latest.json` | Tells installed apps about this version. |
+| `PatchTraySetup.exe.sig` | The updater signature of the setup program. |
+| `installer-manifest-v1.json` | The installer feed. It tells the online installer which setup program is current. |
+| `installer-manifest-v1.json.sig` | The signature of the feed. |
+| `SHA256SUMS.txt` | Checksums, for checking a download. |
+
+GitHub adds two archives with the source code to every release.
+
+There are three kinds of signatures, and each has its own key:
+
+| Signature | Covers | Made with |
 | --- | --- | --- |
-| `PatchTray/PatchTray-Source` | Private | Source, CI, Actions secrets. The `origin` remote. |
-| `PatchTray/PatchTray` | Public | Installers, updater metadata, media assets, issue tracking. Receives no source. |
-| `PatchTray/PatchTray-License-Service` | Private | Cloudflare Worker that issues and validates Pro licenses. |
-| `PatchTray/PatchTray-Web` | Private | Marketing site and checkout. |
+| Authenticode, the one that Windows shows | The app, the `.msi` and both installers | Azure Artifact Signing |
+| Updater signature | `PatchTraySetup.exe` | The updater key |
+| Feed signature | The installer feed | The feed key |
 
-Every repository moved from the `CyR1en` user account to the `PatchTray`
-organization. Before that, the public repository was named `PatchTray-Releases`,
-and the private source repository held the `PatchTray` name. See the migration
-warning below, because one of those older locations is load-bearing for
-already-released builds.
+In the code, the online installer is called the *launcher*.
 
-Pushing a stable `vX.Y.Z` tag runs `.github/workflows/beta-release.yml`. The
-workflow builds the Windows MSI and the Burn bootstrapper in this repository,
-creates a Tauri updater signature for the bootstrapper, stages the release
-assets, and creates the matching public release in `PatchTray/PatchTray`. No
-source code is copied to the public repository.
+## What installed apps rely on
 
-The public release contains `PatchTraySetup.exe`, the MSI,
-`PatchTraySetup.exe.sig`, `latest.json`, `installer-manifest-v1.json`, its
-detached feed signature, and `SHA256SUMS.txt`. After the Phase 4 launcher freeze,
-normal release staging also downloads the checksum-pinned canonical
-`PatchTrayInstaller.exe`; it is the recommended interactive installer at
-`https://download.patchtray.io/PatchTrayInstaller.exe`. The versioned
-`PatchTraySetup.exe` remains the offline installer and updater target, and the
-MSI remains available for enterprise `msiexec /qn` deployment.
-Azure Artifact Signing Authenticode-signs the installed Tauri executable, the
-custom managed bootstrapper assembly, the MSI, the detached Burn engine, and
-the final bootstrapper. CI also verifies that every other PE in the
-self-contained bootstrapper payload already has a valid Microsoft or WiX
-signature. The `.sig` is the separate Tauri updater signature used to verify
-the downloaded bootstrapper; it is not an Authenticode signature.
+Versions that are already out depend on everything in this list, and nobody can
+change them any more. So keep these things as they are.
 
-## Public repository requirements
+- **The update address.** Every version since 0.4.2 looks for updates here:
 
-1. `PatchTray/PatchTray` must remain **public**. The workflow fails before the
-   expensive build if it is private or inaccessible to the token.
-2. It must have a default branch. Release tags are created from it; the workflow
-   never pushes PatchTray source.
-3. Keep the owner and repository name stable. Released applications use this
-   endpoint:
+  ```text
+  https://github.com/PatchTray/PatchTray/releases/latest/download/latest.json
+  ```
 
-   ```text
-   https://github.com/PatchTray/PatchTray/releases/latest/download/latest.json
+  Keep the names of the organization and the repository, and keep the repository
+  public. The same address is in `src-tauri/tauri.conf.json`. The release
+  workflow stops before the build if it is not the address of the repository it
+  runs in.
+- **The release marked Latest.** The update address leads to its files, so it
+  must be a version of PatchTray with a `latest.json`. Never mark a
+  `launcher-v*` release as Latest, and never mark a version as a pre-release:
+  GitHub leaves those out.
+- **The files of old releases.** Don't replace or delete them. The checks of the
+  online installer download some of them and compare their hashes.
+- **The schema addresses.** Settings and presets have a `$schema` address under
+  `https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/`. It
+  leads straight to [`json_schema`](../json_schema) on `main`. Keep the folder,
+  the file names and the name of the branch. A change on `main` reaches every
+  version at once, so the schemas must also fit files from older versions.
+- **The installer feed.** The online installer refuses a feed that expired more
+  than 24 hours ago. A feed is valid for 90 days, and a workflow
+  [renews it every week](#refresh-the-installer-feed).
+- **The keys.** Installed apps only accept updates that are signed with the
+  updater key. The online installer also knows the feed key and the identity
+  behind the Authenticode certificate. The
+  [trust policy](../installer/PHASE0_TRUST_POLICY.md) says what that means for
+  changing one of them.
+
+### Old addresses
+
+| Version | Looks for updates in |
+| --- | --- |
+| 0.4.2 and newer | `PatchTray/PatchTray` |
+| 0.4.1 and older | `CyR1en/PatchTray` or `CyR1en/PatchTray-Releases` |
+
+GitHub forwards the two `CyR1en` addresses to the old release repository. As long
+as it exists, those versions can still update, and use the new address afterwards.
+The old addresses end when that repository is deleted. From then on, 0.4.1 and
+older find no updates, and people have to install a newer version by hand.
+
+**Never create a repository under an old name**, such as `CyR1en/PatchTray`,
+`CyR1en/PatchTray-Releases` or `PatchTray/PatchTray-Source`. GitHub stops
+forwarding an address as soon as a new repository takes it. Old apps, links and
+clones would then end up in the wrong place.
+
+## What a release needs
+
+### Secrets and variables
+
+They are all under **Settings → Environments**. A job can only read the
+environment that it names, so don't copy a key to another environment or to the
+secrets of the whole repository.
+
+GitHub never shows a secret again. Keep a copy of every key and its password in a
+safe place outside GitHub, and check now and then that you can still open it.
+Without the updater key, installed apps can never update again.
+
+| Environment | Holds | For |
+| --- | --- | --- |
+| `production-authenticode` | Variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_ARTIFACT_SIGNING_ENDPOINT`, `AZURE_ARTIFACT_SIGNING_ACCOUNT`, `AZURE_CERTIFICATE_PROFILE` | Authenticode signing |
+| `production-updater-signing` | Secrets `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | The updater signature |
+| `production-feed-signing` | Secrets `INSTALLER_FEED_SIGNING_PRIVATE_KEY`, `INSTALLER_FEED_SIGNING_PRIVATE_KEY_PASSWORD` | The feed signature |
+| `production-downloads` | Nothing. A job needs the name to ask for R2 credentials. | Publishing to R2 |
+| `download-worker-infrastructure` | Secrets `STAGING_DEPLOY_HOOK_URL`, `PRODUCTION_DEPLOY_HOOK_URL` | Deploying the download Worker |
+| `release-credential-infrastructure` | Secrets with the same two names, but other values | Deploying the credential broker |
+
+The GitHub release needs no secret of its own. One job may write to this
+repository, and it uses the `GITHUB_TOKEN` that GitHub gives to every run.
+
+### GitHub settings
+
+| Where | What |
+| --- | --- |
+| **Settings → General** | The repository is public, and its default branch is `main`. Pull requests can only be squash merged, because Cloudflare deploys every Worker when 20 or more commits reach `main` at once. |
+| **Settings → Actions → General** | Workflows from forks require approval for all external contributors. The workflow permissions are read-only. |
+| **Settings → Environments** | Each environment only allows the branch `main` and the tags `v*`. The two `-infrastructure` environments only allow `main`. |
+| **Settings → Rules → Rulesets** | `main` only changes through a pull request with an approval, and nobody can force-push to it. Only the owner may bypass that. Only maintainers can create a `v*` tag, and nobody can move or delete one. |
+| Organization **Settings → Actions → Runner groups** | This repository may use the Blacksmith runners. By default, GitHub keeps public repositories out. |
+| Organization **Settings → GitHub Apps** | Each app only has the repositories that it needs. |
+
+Every environment accepts `main`, so whoever can change `main` can also reach the
+signing keys. That goes for apps as well as for people.
+
+The workflows that a pull request starts use GitHub's own runners, a read-only
+token and no secrets. But a pull request can change those workflows, also to ask
+for another runner. So look at changes under `.github` before you approve a run
+from a fork.
+
+Some release jobs use [Blacksmith](https://www.blacksmith.sh) runners and a build
+cache. Leave **Branch Protected Caches** on in the Blacksmith dashboard, so that
+nothing from a pull request ends up in a release.
+
+Environments can also have required reviewers. Don't add any to
+`production-feed-signing` and `production-downloads`. The weekly refresh of the
+feed needs both, and would wait for an approval that nobody gives.
+
+### Azure Artifact Signing
+
+`AZURE_CLIENT_ID` names an app registration in Microsoft Entra. It has the role
+**Artifact Signing Certificate Profile Signer** on the certificate profile, and
+no client secret. The workflow signs in with a federated credential instead:
+
+| Field | Value |
+| --- | --- |
+| Issuer | `https://token.actions.githubusercontent.com` |
+| Subject | `repo:PatchTray@309547892/PatchTray@1286877003:environment:production-authenticode` |
+| Audience | `api://AzureADTokenExchange` |
+
+The numbers are the permanent IDs of the organization and the repository. The
+names count as well, so renaming one of them needs a new credential. This command
+shows the first part of the subject as `sub_claim_prefix`:
+
+```text
+gh api repos/PatchTray/PatchTray/actions/oidc/customization/sub
+```
+
+### Cloudflare
+
+Two Workers take part in a release:
+
+| Worker | Address | What it does |
+| --- | --- | --- |
+| [Download Worker](../infra/downloads/README.md) | `download.patchtray.io` | Serves the files in R2. A small file there, `stable/v1.json`, says which feed is current. |
+| [Credential broker](../infra/release-credentials/README.md) | `release-auth.patchtray.io` | Gives a release job R2 credentials that last 20 minutes at most and only work for the files of that release. The job proves what it is with a token from GitHub. |
+
+No R2 credentials are stored in GitHub.
+
+Each Worker has a staging and a production copy, which makes four projects in
+Cloudflare Workers Builds.
+[`workers-builds.bootstrap.json`](../infra/workers-builds.bootstrap.json) records
+their settings. All four are connected to `PatchTray/PatchTray` and only build
+`main`, never another branch.
+
+To deploy a Worker, open **Actions**, choose **Deploy download Worker** or
+**Deploy release credential broker**, and run the workflow on `main`. With
+`production`, it deploys to staging first and then to production. Production only
+accepts a new run, started by hand by the release owner. The
+[trust policy](../installer/phase0-trust-policy.json) has the ID of that account
+as `releaseOwnerGithubActorId`.
+
+The broker knows this repository, its release workflows and their environment by
+name. If you rename one of them, change the broker too, and deploy it before the
+next release or refresh. Until then, it answers `403`.
+
+The download Worker has to know the name of this repository too, and no workflow
+checks that beforehand. It answers `503` for a feed from a repository that it does
+not know. So deploy it before the broker, and never roll it back to a version from
+before a rename.
+
+## How the workflow works
+
+1. **Build and Authenticode.** First it checks that the update address belongs to
+   this repository, that the repository is public, and that the tag has no
+   published release yet. Then it builds the app and signs from the inside out:
+   the app and the `.msi`, the program inside the setup, the setup's engine, and
+   the finished `PatchTraySetup.exe`.
+2. **Updater signature.** It signs the setup program again, with the updater key,
+   and writes `latest.json` and the feed.
+3. **Feed signature.** It signs the feed with the feed key.
+4. **Checks.** The code of the online installer has to accept the feed, the setup
+   program and all their signatures. The workflow also fetches
+   `PatchTrayInstaller.exe` and compares it with
+   [`canonical-launcher-v2.json`](../installer/canonical-launcher-v2.json).
+5. **R2.** It uploads the files to addresses that contain their SHA-256. It never
+   overwrites a file. One that is already there must have the same bytes.
+6. **GitHub release.** It creates the release for the tag that was pushed, uploads
+   the files, and marks it as Latest. Then it downloads them again and compares
+   them. *From here on, installed apps find the update.*
+7. **Promotion.** It checks the public files, stores a permanent record, and
+   points `stable/v1.json` to the new feed. It refuses a version that is not
+   higher than the current one, and stops if something else has changed the file
+   in the meantime. *From here on, the online installer installs the new version.*
+
+Every release gets the same `PatchTrayInstaller.exe`. Don't build it again: a new
+one needs its own number, review, signature and record.
+`canonical-launcher-v1.json` is only there for the history.
+
+### Signing: what is easy to break
+
+- Don't sign `patchtray.exe` between `tauri build --no-bundle` and `tauri bundle`.
+  Tauri changes the file right before packing it, and that breaks the signature.
+  [`prepare-release.mjs`](../scripts/release/prepare-release.mjs) sets a
+  `signCommand`, which Tauri runs at the right moment.
+- That command is written as an object, with the full path of the script. Tauri
+  splits a command written as text at every space, also inside quotes.
+- Tauri also passes the DLLs of its WiX tools to that command.
+  [`sign-artifact.ps1`](../scripts/release/sign-artifact.ps1) skips them.
+- The workflow first signs a throwaway copy of the app. If that fails, the log
+  shows the whole reason. Tauri would only say that the command failed.
+- After packing, Tauri puts the unsigned `patchtray.exe` back. That is why
+  [`verify-signed-msi.ps1`](../scripts/release/verify-signed-msi.ps1) checks the
+  app inside the `.msi`.
+- `installer/build.ps1 -PrepareOnly` prepares the files of the setup program and
+  stops, so that `PatchTrayInstaller.dll` can be signed. `-SkipPublish` then
+  builds the setup from those files. Without either of them, the script does
+  everything at once. That is for local builds.
+- The signing tool may only use the sign-in of the Azure CLI. Otherwise it tries
+  other sources first, and stops at one that does not work on the runner.
+
+## Cut a release
+
+1. **Test.** The workflow does not run the tests of the app. Run the ones for
+   `src-tauri`, `src` and `src-cpp` yourself, as described in
+   [Test your change](../CONTRIBUTING.md#test-your-change). Also
+   [try an update by hand](#windows-updater-install-behavior).
+2. **Set the version.** It has to be higher than every version before it. Only
+   `X.Y.Z` works, without an ending such as `-beta.1`.
+
+   ```powershell
+   npx tsx scripts/bump-version.ts X.Y.Z
    ```
 
-   The same value is committed to `src-tauri/tauri.conf.json` under
-   `plugins.updater.endpoints`, and the workflow refuses to build unless the two
-   match. Changing one without the other is a release-blocking error, which is
-   the intended behaviour.
-4. `json_schema/settings.schema.json` and `json_schema/preset.schema.json` are
-   mirrored into the public repository by hand — no workflow copies them. The
-   `$schema` URL the app writes into every `settings.json` and preset resolves
-   to the *public* copy, so editing either schema here means pushing the same
-   file to `PatchTray/PatchTray` or editors validate against a stale document.
-   Nothing detects the drift; keep the two byte-identical.
+   This changes `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`,
+   `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json`. The workflow stops if
+   they don't match. Merge the change into `main`.
+3. **Check the workflow on your computer.** You need one finished release build,
+   for example from `npm run tauri -- build`.
 
-## Private source repository secrets
+   ```powershell
+   npm run test:workflow
+   ```
 
-Configure these Actions secrets in the private `PatchTray/PatchTray-Source`
-repository:
+   This checks all workflow files, runs the tests of the release scripts, and has
+   Tauri pack your build into an `.msi` with a stand-in for the Azure signer. It
+   compiles no Rust and does not contact Azure.
+4. **Rehearse.** Open **Actions → Beta release → Run workflow** and run it on
+   `main`. This builds and signs everything and checks what would be published.
+   It never publishes. Its files stay with the run for up to 30 days, and anybody
+   who is signed in to GitHub can download them.
+5. **Push the tag, and only the tag.** Do this on an up-to-date `main`.
 
-| Name | Value |
+   ```powershell
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+
+   Don't create the release on GitHub's website. It would be marked as Latest
+   without any files, and installed apps could not look for updates until it is
+   gone.
+6. **Look at the result.** The release is marked as Latest and has all the files
+   [listed above](#what-a-release-is). An older version finds the update, and the
+   online installer offers the new version.
+
+## If a release fails
+
+Open the run under **Actions** and find the job that failed.
+
+| What happened | What to do |
 | --- | --- |
-| `PATCHTRAY_RELEASES_TOKEN` | Fine-grained personal access token limited to `PatchTray/PatchTray`, with repository **Contents: Read and write** permission. A GitHub App installation token with equivalent access can replace it later. |
-| `TAURI_SIGNING_PRIVATE_KEY` | Existing Tauri updater private-key content. Do not generate or commit it here. |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password for that updater key; an empty secret is valid only for an unencrypted key. |
-| `INSTALLER_FEED_SIGNING_PRIVATE_KEY` | Active installer-feed private key, available only to the `production-feed-signing` environment. It is distinct from the updater key. |
-| `INSTALLER_FEED_SIGNING_PRIVATE_KEY_PASSWORD` | Password for the active installer-feed key; an empty secret is valid only for an unencrypted key. |
+| A download, a runner or a service failed | Choose **Re-run failed jobs** within 7 days. Finished jobs keep their files. Don't choose **Re-run all jobs**, because that makes new files. |
+| The code needs a fix, and no release is out yet | Fix it on `main`, set a higher version and push a new tag. Leave the old tag where it is. |
+| The release is out, but the last job failed | Installed apps already get the new version. The online installer still installs the one before. Fix the cause and choose **Re-run failed jobs**. That runs the same code again, so if the code itself needs a fix, publish a higher version instead. |
+| A draft of the release is left over, because a job was stopped | Delete the draft, then choose **Re-run failed jobs**. |
+| The first job says that the tag already has a published release | If somebody made it on GitHub's website, delete that release, keep the tag, and choose **Re-run failed jobs**. If all jobs ran again after the release was out, publish a higher version. |
 
-The automatic `GITHUB_TOKEN` belongs to the private source repository and
-cannot publish to another repository. The workflow therefore uses
-`PATCHTRAY_RELEASES_TOKEN` only for validating and creating the public release.
-It never exposes either signing key or the release token as an artifact.
+## Refresh the installer feed
 
-**The organization move invalidates the old token.** A fine-grained token is
-issued against a single *resource owner*. `PATCHTRAY_RELEASES_TOKEN` was issued
-against the `CyR1en` user account, and the release repository now belongs to the
-`PatchTray` organization, so the old token no longer grants access to it —
-selecting repositories by ID carried the token across the earlier
-`PatchTray-Releases` rename, but it does not carry it across an owner change.
+[`refresh-installer-feed.yml`](workflows/refresh-installer-feed.yml) runs every
+Monday at 03:17 UTC. It downloads the current feed and setup program and checks
+their signatures, publisher, hashes and version again. They also have to belong to
+the release marked as Latest. Then it signs and publishes a new feed for the same
+setup program, which is valid for another 90 days. If one of these checks fails,
+it signs nothing, and the current feed stays.
 
-Reissue it:
+To run it by hand, open **Actions → Refresh stable installer feed → Run
+workflow** and choose `main`. You need to do that in two cases:
 
-1. In the organization's **Settings → Personal access tokens**, allow
-   fine-grained tokens (with or without approval). An org that has not opted in
-   rejects every fine-grained token regardless of its permissions.
-2. Create a new fine-grained token with `PatchTray` as the resource owner, with
-   only `PatchTray/PatchTray` selected and **Contents: Read and write**.
-3. Approve it in the org if approval is required, then replace the
-   `PATCHTRAY_RELEASES_TOKEN` secret in `PatchTray/PatchTray-Source`.
+- **The feed has expired.** A day later, the online installer stops working, and
+  only `PatchTraySetup.exe` still installs PatchTray. The weekly run fails, so that
+  somebody notices. Only a run by hand renews an expired feed, and it still checks
+  everything else.
+- **GitHub has switched the workflow off.** It does that with scheduled workflows
+  of a public repository after 60 days without activity. Choose
+  **Enable workflow** first.
 
-The "Validate public release repository" step fails fast on a stale token, so a
-missed rotation costs a failed tag rather than a partial release.
+Both Workers have to [know this repository by its current name](#cloudflare).
 
-## Azure Artifact Signing configuration
+## Emergencies
 
-The `production-authenticode` environment must expose these repository/environment
-variables:
+Never overwrite or delete a published file, a feed or a record. Stop what is
+running, and then go forward.
 
-| Name | Value |
-| --- | --- |
-| `AZURE_CLIENT_ID` | Client ID of the GitHub OIDC application registration. |
-| `AZURE_TENANT_ID` | Microsoft Entra tenant containing the signing account. |
-| `AZURE_SUBSCRIPTION_ID` | Subscription containing the signing account. |
-| `AZURE_ARTIFACT_SIGNING_ENDPOINT` | Regional Artifact Signing endpoint. |
-| `AZURE_ARTIFACT_SIGNING_ACCOUNT` | Artifact Signing account name. |
-| `AZURE_CERTIFICATE_PROFILE` | Public Trust certificate profile name. |
+- **A version has a serious fault.** Publish a fixed one with a higher number.
+  Until it is out, you can mark the release before it as Latest, and installed
+  apps no longer offer the faulty one. The online installer keeps installing it,
+  because the workflows never go back to an older version. It also remembers the
+  newest version it has seen on a computer, so an older feed would not help
+  everyone.
+- **Somebody else may have a signing key.** Switch off **Beta release** and
+  **Refresh stable installer feed**, and remove the key from its environment.
+  Keep all signed files and records. The
+  [trust policy](../installer/PHASE0_TRUST_POLICY.md#key-custody-and-incidents)
+  says what comes next for each key.
+- **Somebody else may have access to the broker or to R2.** Switch off the same
+  two workflows. Revoke the parent R2 tokens in Cloudflare, which ends every
+  credential made from them. Deploy the broker again from reviewed code, with new
+  tokens. Then compare the stored files and records with what was published. Never
+  publish around the broker, for example in the Cloudflare dashboard.
 
-The application registration needs a federated credential for this repository
-and environment, plus the **Artifact Signing Certificate Profile Signer** role
-on the certificate profile. No client secret or exportable certificate is used.
-The generated Artifact Signing metadata excludes credential sources that occur
-before `AzureCliCredential`; otherwise the client DLIB can stop on the hosted
-runner's unusable DPAPI-backed shared token cache instead of using the OIDC
-Azure CLI session established by `azure/login`.
+## Windows updater install behavior
 
-The workflow deliberately separates compilation from packaging so signing
-happens from the inside out:
+When somebody installs an update, PatchTray downloads `PatchTraySetup.exe`,
+checks its signature, stops the audio, and hands the file to the Tauri updater.
+On Windows, the updater starts the setup program and ends PatchTray in the same
+moment. PatchTray never learns whether the setup program really started.
 
-1. Build the unsigned Tauri application.
-2. Let Tauri patch `patchtray.exe` for the MSI bundle and invoke its configured
-   custom signing hook. The hook uses Microsoft's Artifact Signing Client Tools
-   to sign the patched executable and the resulting MSI with the existing OIDC
-   Azure session.
-3. Publish the custom Burn BA, sign `PatchTrayInstaller.dll`, and verify every
-   EXE/DLL in the self-contained BA payload.
-4. Build Burn, sign its detached engine, reattach it, and sign the final bundle.
+So it writes down beforehand that an update is under way. If the old version
+starts again, it knows that the update was interrupted and says so. It does not
+count this as a failed start of the new version.
 
-Before dispatching the workflow, run the fast local gate after at least one
-release build:
+No automatic test installs a real update. Try these by hand before a release:
 
-```powershell
-npm run test:workflow
-```
-
-The gate downloads a pinned, SHA-256-verified `actionlint` binary into
-`node_modules/.cache`, lints the workflow YAML and expressions, runs the release
-utility tests, and executes the signing-hook rehearsal. The rehearsal reuses
-`src-tauri/target/release/patchtray.exe`, so it does not compile Rust. It
-generates the real release overlay, replaces only the Azure signer with a local
-probe, and asks Tauri to build an MSI. The command fails unless Tauri
-successfully invokes the object-form signing hook for both the post-patch
-application executable and the MSI. This catches config merging, command
-parsing, absolute-path, `%1` substitution, WiX packaging, and MSI payload
-extraction failures locally; Azure OIDC and the remote signing service remain
-CI-only integration points.
-
-Do not sign `patchtray.exe` between `tauri build --no-bundle` and `tauri
-bundle`. Tauri writes bundle metadata into the executable immediately before
-packaging, which would invalidate that earlier signature. The `signCommand`
-added to the release overlay by `scripts/release/prepare-release.mjs` runs at
-the correct post-patch point. The overlay uses Tauri's object-form custom
-command with the wrapper's absolute path; string-form commands are split on
-spaces and cannot safely preserve quoted argument boundaries.
-`scripts/release/sign-artifact.ps1` is the SignTool wrapper used by Tauri. CI
-first signs a disposable copy of the application so OIDC, DLIB, or metadata
-failures retain their full diagnostic outside Tauri's generic custom command
-error. Tauri restores the original build executable after bundling, so CI uses
-`scripts/release/verify-signed-msi.ps1` to extract the MSI and verify the signed
-`patchtray.exe` that will actually be installed rather than checking the
-restored unsigned build input. Tauri also offers its WiX build-tool DLLs to the
-custom hook; the wrapper deliberately skips those non-release files.
-
-`installer/build.ps1 -PrepareOnly` creates the BA payload without building the
-bundle. After signing, `-SkipPublish` reuses that payload so `dotnet publish`
-cannot overwrite the signed assembly. Calling `installer/build.ps1` without
-either switch preserves the normal local one-shot build.
-
-## Publishing
-
-### Evergreen feed authority and order
-
-Release authority is split across jobs and GitHub environments. Do not copy a
-private key or Cloudflare parent credential between them:
-
-| Environment | Sole release authority |
-| --- | --- |
-| `production-authenticode` | Azure Artifact Signing OIDC variables |
-| `production-updater-signing` | `TAURI_SIGNING_PRIVATE_KEY` and its password |
-| `production-feed-signing` | `INSTALLER_FEED_SIGNING_PRIVATE_KEY` and its password |
-| `production-downloads` | GitHub OIDC permission to request short-lived, exact-path R2 sessions |
-
-The normal order is Authenticode build/signing, updater signing, deterministic
-feed generation, distinct feed signing, launcher-parser acceptance, canonical
-launcher fetch/hash enforcement, immutable R2 publication, public byte
-verification, GitHub release verification, immutable promotion record, then a
-conditional stable-pointer write and a full public feed/payload verification
-through the production launcher parser. `latest.json` must still target the versioned
-`PatchTraySetup.exe`; it must never target the evergreen launcher.
-
-`publish-installer-r2-reusable.yml` obtains R2 credentials through GitHub OIDC
-from `https://release-auth.patchtray.io/v1/r2-credentials`. Credentials are
-masked, kept only in the publishing process, scoped to one bucket and exact
-paths, and expire after the bounded role TTL. Long-lived R2 credentials do not
-belong in GitHub. Immutable uploads use `If-None-Match: *`; an existing object is
-accepted only after metadata and downloaded bytes match exactly. Stable
-promotion uses the global `production-installer-stable-v1` concurrency group and
-an ETag precondition, never last-writer-wins.
-
-`installer/canonical-launcher-v2.json` is the current Phase 4 launcher record;
-`installer/canonical-launcher-v1.json` remains historical. Every release tag
-fails if the current record is missing or malformed, or if the first-party
-download differs in size or SHA-256. The production stable route is mapped to
-the record's reviewed content-addressed launcher key.
-
-The initial stable pointer was created once on 2026-08-16 from source release
-run `31926323298/1` at commit `f7c677eca05f698fd56badd10e68a5635c9e7f3d`.
-Bootstrap run `31927587973/1` selected feed
-`b00da2076d3cae059293e76c7bcdb4b46f5affa917a5c77b9cfab6a092108314` and wrote
-promotion record
-`records/promotions/stable/v1/2026-08-16T045114Z-b00da2076d3cae059293e76c7bcdb4b46f5affa917a5c77b9cfab6a092108314-31927587973.json`.
-The one-time workflow and broker authorization were removed immediately after
-the successful public feed and payload verification.
-
-### Refresh, rollback, and incident runbooks
-
-- **Feed refresh:** the scheduled wrapper runs at least weekly. It downloads the
-  current content-addressed feed and bundle, repeats launcher feed, updater,
-  Authenticode, publisher, hash, size, and ProductVersion verification, changes
-  only feed timestamps/ID, signs with the active feed key, publicly verifies the
-  new pair, then conditionally promotes it. A failure leaves the current pointer
-  unchanged.
-- **Launcher freeze:** v2 was qualified, published, and recorded on 2026-08-16.
-  Its one-time signing, rehearsal, archive, and finalization workflows and broker
-  roles were then retired. A future launcher generation requires a newly reviewed
-  ceremony; do not reuse v2's identity or rebuild its frozen bytes.
-- **Rollback:** ordinary automation never promotes an equal/lower release.
-  Restoring a prior pointer requires an explicitly approved incident procedure
-  and helps only clients that have not recorded a higher version. The normal fix
-  for a distributed bad release is a strictly higher corrected version. Never
-  overwrite or delete immutable release/feed objects.
-- **Signing-key incident:** stop feed publication, preserve signed artifacts and
-  audit records, remove the active feed key from CI, and use the offline emergency
-  key only through an approved incident. Suspected updater-key compromise stops
-  all releases and requires a separately planned client trust transition.
-- **R2/broker incident:** freeze promotion, revoke all release/channel parent
-  credentials, redeploy reviewed broker code, and audit immutable objects plus
-  promotion records. Never fall back to the public Worker or a dashboard upload.
-- **Azure reactivation:** resolved on 2026-08-16. Release run `31926323298` and
-  launcher-candidate run `31922127479` both completed Artifact Signing through
-  Azure OIDC, so no support case is required. Keep those runs as the reactivation
-  evidence.
-
-Commit matching application versions, then push the stable tag to the private
-source remote:
-
-```text
-git tag v0.4.3
-git push origin v0.4.3
-```
-
-The tag must go to `origin` (`PatchTray/PatchTray-Source`). The workflow lives there and
-publishes outward; pushing a tag to the public repository does nothing.
-
-Six committed files must carry the same version or the build fails before
-compiling anything: `package.json`, `package-lock.json` (both the root
-`version` and `packages[""].version`), `src-tauri/Cargo.toml`,
-`src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`. Verify with:
-
-```text
-node -e "import('./scripts/release/release-utils.mjs').then(m => m.assertCommittedVersionsAligned()).then(console.log)"
-```
-
-The workflow does not run `cargo test`, the native C++ suite, or the Playwright
-tests. Run them locally before tagging.
+- an update from an older version while audio runs and plug-in windows are open
+- a download that is interrupted, and a setup program that cannot start
 
 ## Microsoft Store packaging
 
-`src-tauri/tauri.microsoftstore.conf.json` contains the Store-only publisher
-and offline WebView2 installer settings. Merge it only when producing the
-installer submitted through Partner Center. The normal GitHub release does not
-use it because embedding the offline WebView2 installer substantially increases
-the download size.
+`src-tauri/tauri.microsoftstore.conf.json` has the publisher and the offline
+WebView2 installer for the Microsoft Store. Use it only for the installer that is
+submitted through Partner Center. A normal release leaves it out, because it
+makes the download much bigger.
 
-The Store build must use the same split sequence as CI: `tauri build
---no-bundle --no-sign`, then run `tauri bundle --bundles msi` with both the
-release signing overlay and the Store configuration merged in. Do not pass
-`--no-sign` to the bundle command; Tauri must run the custom signing hook after
-patching `patchtray.exe`. Submit an immutable, versioned HTTPS URL and keep the
-committed Burn updater argument at `/passive`.
-
-## Existing-install migration warning
-
-The updater endpoint is compiled into each build, so every release in the wild
-polls whichever location was current when it shipped. Three locations are now in
-play:
-
-| Shipped in | Endpoint compiled into the binary |
-| --- | --- |
-| Pre-rename builds | `https://github.com/CyR1en/PatchTray-Releases/releases/latest/download/latest.json` |
-| v0.4.1 and earlier post-rename builds | `https://github.com/CyR1en/PatchTray/releases/latest/download/latest.json` |
-| Current builds | `https://github.com/PatchTray/PatchTray/releases/latest/download/latest.json` |
-
-Each release's `latest.json` carries its updater payload URL under the location
-current at the time. Releases through v0.4.2 pointed at the MSI; beginning with
-v0.4.3, the payload is `PatchTraySetup.exe` so bundle registration remains
-coherent across upgrades. Older installs keep updating only while GitHub
-redirects their location to `PatchTray/PatchTray`, and each update moves that
-install onto the current endpoint.
-
-Both older locations were verified against the live v0.4.1 release after the
-organization move: each resolves to the same release asset as the current
-endpoint, so a rename followed by an owner transfer does keep the original name
-working. Re-check after any future move:
-
-```bash
-curl -sIL -o /dev/null -w '%{url_effective}\n' https://github.com/CyR1en/PatchTray-Releases/releases/latest/download/latest.json https://github.com/CyR1en/PatchTray/releases/latest/download/latest.json
-```
-
-Both should land on the same `release-assets.githubusercontent.com` asset the
-current endpoint returns. If either stops resolving, installs on that endpoint
-cannot self-update and need a manual reinstall.
-
-Those redirects are load-bearing until every install has updated. Three things
-break them:
-
-1. **Creating a repository named `CyR1en/PatchTray-Releases` or
-   `CyR1en/PatchTray`.** GitHub drops a redirect as soon as the old location is
-   occupied, and affected installs would resolve the endpoint to the new,
-   unrelated repository. The `CyR1en` account is still active, so this is now
-   the easiest mistake to make — do not reuse either name there.
-2. **Renaming or transferring `PatchTray/PatchTray` again.** Each additional hop
-   lengthens a redirect chain that already has to survive one rename and one
-   owner change.
-3. **Deleting the organization or renaming it.** The org name is part of every
-   endpoint that current builds poll.
-
-A hijack is not a practical concern here, because the same owner controls both
-the `CyR1en` account and the `PatchTray` organization, and the updater verifies
-every download against the `pubkey` in `tauri.conf.json`. An attacker-served
-installer without the matching updater private key fails signature
-verification. The realistic failure mode is an accidental self-inflicted
-rename, not a takeover.
-
+Build it in the same two steps as the workflow: `tauri build --no-bundle
+--no-sign`, then `tauri bundle --bundles msi` with both the release overlay and
+the Store file merged in. Don't pass `--no-sign` to the second command, or Tauri
+skips the `signCommand`. Submit an HTTPS address that contains the version and
+never changes, and keep the updater argument in `src-tauri/tauri.conf.json` at
+`/passive`.

@@ -22,7 +22,8 @@ foreach ($entry in $evidence.certificates) {
     }
 
     $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($fixturePath)
-    if ($certificate.Subject -cne $evidence.normalizedSubjectDiagnostic) {
+    # The evidence only has the name. The address of the publisher comes after it.
+    if (-not $certificate.Subject.StartsWith("$($evidence.normalizedSubjectDiagnostic), ", [StringComparison]::Ordinal)) {
         throw "Unexpected normalized subject in $($entry.fixture): $($certificate.Subject)"
     }
     if ($certificate.Issuer -cne $entry.issuer -or $certificate.SerialNumber -cne $entry.serialNumber -or

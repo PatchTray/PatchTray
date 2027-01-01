@@ -12,10 +12,9 @@ on:
       - assets/fonts/**
       - json_schema/preset.schema.json
       - json_schema/settings.schema.json
-      # Rust sources, icons and fixtures the Rune build shares with the Tauri shell.
+      # Rust sources and icons the Rune build shares with the Tauri shell.
       - src-tauri/src/**
       - src-tauri/icons/**
-      - src-tauri/tests/fixtures/**
       - src-tauri/tauri.conf.json
       # Packaging. The Rust tests embed the installer script and the example update feed.
       - packaging/rune/**
@@ -39,8 +38,9 @@ concurrency:
 jobs:
   verify:
     name: ${{ matrix.name }}
-    runs-on: blacksmith-4vcpu-windows-2025
-    timeout-minutes: 60
+    runs-on: windows-2025
+    # The interface tests run without optimization and need about an hour on four cores.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
