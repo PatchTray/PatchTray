@@ -18,6 +18,7 @@ See [latest.example.json](latest.example.json). Nothing in the release workflow 
 2. Sign that file with the existing Tauri updater key, in the environment that already holds it: `npm run tauri -- signer sign <path to setup.exe>`. Do not rename the file afterwards. The signature covers its name.
 3. Upload the installer to a release of `PatchTray/PatchTray`, under the same name.
 4. Add the `windows-x86_64-rune` entry to `latest.json`, then regenerate `SHA256SUMS.txt`, which covers that file.
+5. Update the [website](https://github.com/PatchTray/PatchTray-Web) at the same time. Its download button asks the latest release for `PatchTraySetup.exe`, and its version number and limits come from the installer feed. Neither of them knows this edition.
 
 | Field | Value |
 | --- | --- |
@@ -34,7 +35,7 @@ GitHub never serves a release marked as a pre-release from `releases/latest`, so
 
 - The feed is at most 64 KiB. The installer is at most 256 MiB.
 - The version is newer than the running one, by semantic versioning. Build metadata (`+...`) is refused.
-- The link is exactly the expected file in a release of the public repository, over HTTPS. Redirects may only go to `github.com` or `*.githubusercontent.com`.
+- The link is exactly the expected file in a release of `PatchTray/PatchTray`, over HTTPS. Redirects may only go to `github.com` or `*.githubusercontent.com`.
 - The signature was made by the key in `src-tauri/tauri.conf.json`, for a file with exactly the expected name. The feed itself is not signed, so this is what stops an old or different installer from being passed off as a new one.
 - The signature matches every byte, once after the download and again while saving.
 

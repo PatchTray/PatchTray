@@ -1,5 +1,8 @@
 # cargo-about configuration — https://embarkstudios.github.io/cargo-about/
-#
+
+# PatchTray itself is not a third party, so its own license is not checked here.
+private = { ignore = true }
+
 # Every crate in the dependency tree must satisfy this list. A crate whose
 # license falls outside it fails `npm run generate:licenses` on purpose:
 # adding a license here (especially copyleft) is a legal decision, not a

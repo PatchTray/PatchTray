@@ -58,7 +58,7 @@ Var Upgrading
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
 !insertmacro MUI_PAGE_FINISH
 
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "${APP_NAME} will be removed from this folder. Your presets, settings and license stay on this PC, ready for the next installation."
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "${APP_NAME} will be removed from this folder. Your presets and settings stay on this PC, ready for the next installation."
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 
@@ -124,8 +124,8 @@ FunctionEnd
 !insertmacro CLOSE_APP_FUNCTIONS "un."
 
 ; $0 = 1 when no older edition is running, 0 when the user leaves it running. Both editions use the
-; same presets, license and startup entry, and this one refuses to start next to it. The older one is
-; only ever closed by the user: it may be in the middle of a performance.
+; same presets and startup entry, and this one refuses to start next to it. The older one is only
+; ever closed by the user: it may be in the middle of a performance.
 Function CheckLegacyClosed
 retry:
   ; Only looks. 0x00100000 is SYNCHRONIZE.
