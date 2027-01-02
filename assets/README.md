@@ -4,9 +4,17 @@
 | --- | --- |
 | `patchtray-mark.svg` | The PatchTray logo. It has its own dark background, so it works on light and dark pages. |
 | `repository-banner-3200x1120.png` | The banner at the top of the main [README](../README.md) |
-| `repository-banner.html` | The page the banner is made from. After a change, run `npm run e2e:screenshot` to draw the banner again. |
-| `patchtray-canvas.png` | PatchTray 0.5.7 with a small patch, cut off below the title bar. The audio device and the plug-ins in it are made up. |
-| `fonts/` | Geist and Geist Mono, the fonts of the next version, with [their license](fonts/Geist-LICENSE.txt) |
+| `repository-banner.html` | The page the banner is made from |
+| `app-icon.ico`, `app-icon-128.png` | The icon of the program and the installer, and the one in the system tray |
+| `fonts/` | Geist and Geist Mono, the fonts of the app and the banner, with [their license](fonts/Geist-LICENSE.txt) |
+
+To draw the banner again after a change, run this in PowerShell at the top of the repository:
+
+```powershell
+& "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" --headless=new --hide-scrollbars `
+  --user-data-dir="$env:TEMP\patchtray-banner" --window-size=3200,1120 `
+  --screenshot="$PWD\assets\repository-banner-3200x1120.png" "$PWD\assets\repository-banner.html"
+```
 
 ## Using them
 

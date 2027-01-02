@@ -413,7 +413,7 @@
               <article class="card">
                 <div class="card-index">CONSTRAINT</div>
                 <h3>Runnable graphs require audio I/O</h3>
-                <p><a href="../src-tauri/src/graph_policy.rs">graph_policy.rs</a> requires at least one physical audio input and output. Synth/generator graphs therefore remain explicitly out of the first MIDI milestone.</p>
+                <p><a href="../src-core/graph_policy.rs">graph_policy.rs</a> requires at least one physical audio input and output. Synth/generator graphs therefore remain explicitly out of the first MIDI milestone.</p>
               </article>
             </div>
 
@@ -1309,7 +1309,7 @@ struct GraphSnapshot {
               <li><span class="source-kind">Repository</span><a href="../src-cpp/include/GraphTypes.h">src-cpp/include/GraphTypes.h</a> — current audio-only graph snapshot types.</li>
               <li><span class="source-kind">Repository</span><a href="../src-cpp/src/AudioEngineCallback.cpp">src-cpp/src/AudioEngineCallback.cpp</a> — current callback and empty <code>MidiBuffer</code> plugin call.</li>
               <li><span class="source-kind">Repository</span><a href="../src-cpp/src/engine/AudioEngineGraph.cpp">src-cpp/src/engine/AudioEngineGraph.cpp</a> — graph validation, compilation, plugin construction, and publication.</li>
-              <li><span class="source-kind">Repository</span><a href="../src-tauri/src/graph_policy.rs">src-tauri/src/graph_policy.rs</a> — Rust trust-boundary graph validation.</li>
+              <li><span class="source-kind">Repository</span><a href="../src-core/graph_policy.rs">src-core/graph_policy.rs</a> — Rust trust-boundary graph validation.</li>
               <li><span class="source-kind">JUCE</span><a href="https://docs.juce.com/develop/classMidiInput.html">MidiInput class reference</a> — input enumeration, stable identifiers, open/start/stop.</li>
               <li><span class="source-kind">JUCE</span><a href="https://docs.juce.com/master/classjuce_1_1MidiMessageCollector.html">MidiMessageCollector class reference</a> — timestamp-to-audio-block behavior.</li>
               <li><span class="source-kind">JUCE</span><a href="https://docs.juce.com/master/classjuce_1_1AudioProcessor.html">AudioProcessor class reference</a> — <code>processBlock</code>, <code>acceptsMidi</code>, <code>producesMidi</code>, MIDI effect, and MPE capability.</li>

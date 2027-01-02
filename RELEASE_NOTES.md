@@ -1,19 +1,36 @@
 # Release Notes
 
-## After v0.5.7
+## Next version
 
-PatchTray is free and open source, under the [GNU AGPL v3](LICENSE). The source
-code is at <https://github.com/PatchTray/PatchTray>.
+PatchTray is a new app, and it is free and open source under the GNU AGPL v3. The
+source code is at <https://github.com/PatchTray/PatchTray>.
 
-- **No limits on effects, presets, inputs and outputs.** What remains is a
-  technical limit of the audio engine: 128 nodes and 512 connections in one
-  patch.
-- **No license key.** If you have one, there is nothing to do in the app. For
-  questions about a purchase, use
-  [PatchTray support](https://patchtray.io/support).
+- **No limits on effects, presets, inputs and outputs, and no license key.** What
+  remains is a technical limit of the audio engine: 128 nodes and 512 connections
+  in one patch.
+- **Two devices at once.** The input and the output can be different Windows
+  devices, such as a USB microphone and your headphones. An extra output sends a
+  copy of the finished sound somewhere else.
+- **PatchTray Voice is included.** This effect reduces noise and evens out your
+  level, on your own computer.
+- **Send your sound to other apps.** PatchTray shows the steps for calls, Discord
+  and OBS. You install the virtual cable yourself.
+- **Your work survives a shutdown.** If Windows closes before you save, your
+  changes are back the next time you start PatchTray.
 
-Version 0.5.7 and older keep their limits: up to 4 VST3 nodes, 1 saved preset,
-and one input and one output. A license key still lifts them there.
+### Coming from 0.5.7
+
+- This version opens the same presets and takes over your settings.
+- It is installed beside the old one. Quit the old one from the tray before you
+  start it, and copy the presets folder somewhere safe first. It is in
+  `%APPDATA%\io.patchtray.desktop`.
+- If Windows still opens the old one when you sign in, choose **Start this copy
+  instead** in **Settings**, on the **Preferences** tab.
+- When everything works, you can remove the old one under **Installed apps** in
+  the settings of Windows. Your presets stay.
+
+If you have a license key, there is nothing to do in the app. For questions about
+a purchase, use [PatchTray support](https://patchtray.io/support).
 
 ## Beta (v0.1.0)
 
