@@ -1,8 +1,0 @@
-{
-  "version": 1,
-  "inputHash": "2417be48d5b4a5f9890723a219a27fe40232945f715bca30f9f390f5f688a7ea",
-  "outputHashes": {
-    "src/data/licenses.generated.ts": "3bdffb093167b7caf053c19dcbc072ab740ac6a462accb103680ac0b2e2e2f15",
-    "THIRD_PARTY_NOTICES.txt": "3ae248370016bb01cf9fcd388b3aed917362c9f9a8bb2f69907913122dc257f5"
-  }
-}

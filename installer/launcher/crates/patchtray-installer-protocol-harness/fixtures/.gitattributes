@@ -1,3 +1,0 @@
-# Ensure strict LF line endings for all test fixture files
-* text eol=lf
-*.bin binary

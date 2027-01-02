@@ -1,4 +1,0 @@
-*.json text eol=lf
-*.sig binary
-*.minisig text eol=lf
-*.pub text eol=lf
