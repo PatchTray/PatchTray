@@ -1,4 +1,4 @@
-//! Updates for the Rune edition. Nothing here downloads until the user asks, and
+//! Updates from the releases on GitHub. Nothing here downloads until the user asks, and
 //! nothing here starts an installer. A download can only be saved after the
 //! publisher's signature matches every byte of it. If the user opts in, a quiet
 //! check reads the same feed in the background. It can offer a release and
@@ -41,9 +41,11 @@ pub const CHECK: &str = "update-check";
 pub const DOWNLOAD: &str = "update-download";
 pub const SAVE: &str = "update-save";
 
-/// Older editions read `windows-x86_64` from the same feed. A key of its own
-/// keeps their installers out of this edition, and this one's out of theirs.
-const PLATFORM: &str = "windows-x86_64-rune";
+/// Versions 0.4.2 to 0.5.7 have this address, this entry and this key built in
+/// too. Change one, and they never hear of a new version again.
+const FEED: &str = "https://github.com/PatchTray/PatchTray/releases/latest/download/latest.json";
+const PLATFORM: &str = "windows-x86_64";
+const PUBLISHER: &str = include_str!("../packaging/rune/updates/publisher.pub");
 const DOWNLOADS: &str = "https://github.com/PatchTray/PatchTray/releases/download/";
 const MAX_FEED: u64 = 64 * 1024;
 const MAX_INSTALLER: u64 = 256 * 1024 * 1024;
@@ -158,7 +160,7 @@ pub enum Step {
     #[default]
     Idle,
     Checking,
-    /// The feed has nothing for this edition.
+    /// The newest release has no update information.
     Unpublished,
     Current,
     Available(Arc<Release>),
@@ -245,7 +247,7 @@ impl Updates {
         match &self.step {
             Step::Idle => "Check for a new version".into(),
             Step::Checking => "Checking for updates…".into(),
-            Step::Unpublished => "No release for this edition yet".into(),
+            Step::Unpublished => "No update information yet".into(),
             Step::Current => "PatchTray is up to date".into(),
             Step::Available(r) => format!("PatchTray {} is available", r.version),
             Step::Downloading { release, .. } => {
@@ -713,8 +715,9 @@ fn keeps_marks(file: &File) -> bool {
     };
     known != 0 && flags & FILE_NAMED_STREAMS != 0
 }
-/// Read the feed. The entry can name its own version, because the older
-/// edition's version sits at the top of the same file.
+
+/// Read the feed. Its format is that of Tauri's updater, which is what versions
+/// up to 0.5.7 read it with.
 fn offer(feed: &[u8], current: &Version, key: &PublicKey) -> Result<Offer, String> {
     #[derive(Deserialize)]
     struct Feed {
@@ -727,8 +730,6 @@ fn offer(feed: &[u8], current: &Version, key: &PublicKey) -> Result<Offer, Strin
     struct Entry {
         url: String,
         signature: String,
-        version: Option<String>,
-        notes: Option<String>,
     }
 
     let mut feed: Feed = serde_json::from_slice(feed).map_err(|_| UNREADABLE)?;
@@ -736,18 +737,8 @@ fn offer(feed: &[u8], current: &Version, key: &PublicKey) -> Result<Offer, Strin
         return Ok(Offer::Unpublished);
     };
     let entry: Entry = serde_json::from_value(entry).map_err(|_| UNREADABLE)?;
-    // Top-level notes describe this edition only if it shares that version.
-    let notes = entry
-        .notes
-        .or(if entry.version.is_none() {
-            feed.notes
-        } else {
-            None
-        })
-        .unwrap_or_default();
-    let version = entry
+    let version = feed
         .version
-        .or(feed.version)
         .and_then(|v| Version::parse(&v).ok())
         .filter(|v| v.build.is_empty())
         .ok_or(UNREADABLE)?;
@@ -762,12 +753,12 @@ fn offer(feed: &[u8], current: &Version, key: &PublicKey) -> Result<Offer, Strin
         .ok_or(UNREADABLE)?;
     // The feed is not signed, so it could offer an old or different installer
     // as a new one. The signature covers the file name it was made for, and
-    // that name holds the edition and version. `finalize` proves it is genuine.
+    // that name holds the version. `finalize` proves it is genuine.
     if signed_name(&signature) != Some(name.as_str()) || key.verify_stream(&signature).is_err() {
         return Err(UNTRUSTED.into());
     }
     Ok(Offer::Newer(Arc::new(Release {
-        notes: plain(&notes),
+        notes: plain(&feed.notes.unwrap_or_default()),
         version,
         url,
         signature,
@@ -786,25 +777,16 @@ fn signed_name(signature: &Signature) -> Option<&str> {
         .find_map(|part| part.strip_prefix("file:"))
 }
 
-/// The feed address and signing key that the older editions ship with.
+/// Where the feed is, and the key that every installer has to be signed with.
 fn pinned() -> Result<(Url, PublicKey), String> {
-    let config: Value = serde_json::from_str(include_str!("../src-tauri/tauri.conf.json"))
-        .map_err(|_| UNREADABLE)?;
-    let updater = &config["plugins"]["updater"];
-    let endpoint = updater["endpoints"][0]
-        .as_str()
-        .and_then(|url| Url::parse(url).ok())
-        .filter(may_visit);
-    let key = updater["pubkey"]
-        .as_str()
-        .and_then(decoded)
-        .and_then(|text| PublicKey::decode(&text).ok());
-    endpoint
-        .zip(key)
+    Url::parse(FEED)
+        .ok()
+        .filter(may_visit)
+        .zip(PublicKey::decode(PUBLISHER).ok())
         .ok_or_else(|| "This build has no update source.".into())
 }
 
-// Tauri's signer wraps minisign's text in base64.
+// The feed wraps minisign's text in base64, as Tauri's signer writes it.
 fn decoded(value: &str) -> Option<String> {
     String::from_utf8(STANDARD.decode(value.trim()).ok()?).ok()
 }
@@ -1019,10 +1001,14 @@ mod tests {
         STANDARD.encode(text.replace("file:test", &format!("file:{name}")))
     }
     fn feed(v: &str, url: &str, signature: &str) -> Vec<u8> {
-        serde_json::json!({"version":"0.5.9","notes":"For the older edition","platforms":{
-            "windows-x86_64":{"url":"https://example.invalid/PatchTraySetup.exe","signature":"old"},
-            PLATFORM:{"version":v,"url":url,"signature":signature,"notes":"First line\r\nSecond\u{202e} line"},
-        }}).to_string().into_bytes()
+        serde_json::json!({
+            "version": v,
+            "notes": "First line\r\nSecond\u{202e} line",
+            "pub_date": "2026-08-16T16:52:48.663Z",
+            "platforms": {PLATFORM: {"url": url, "signature": signature}},
+        })
+        .to_string()
+        .into_bytes()
     }
     fn names(dir: &Path) -> Vec<String> {
         fs::read_dir(dir)
@@ -1032,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn the_source_is_the_one_released_builds_already_trust() {
+    fn the_source_is_the_one_that_older_versions_have_built_in() {
         let (endpoint, pinned) = pinned().unwrap();
         assert_eq!(
             endpoint.as_str(),
@@ -1047,12 +1033,12 @@ mod tests {
     }
 
     #[test]
-    fn other_editions_and_old_versions_are_never_offered() {
+    fn only_a_newer_version_for_this_system_is_offered() {
         let name = file_name(&version("9.0.0"));
         let good = claiming(SIGNATURE, &name);
         let current = version("0.6.0-alpha.1");
         for empty in [
-            &br#"{"version":"9.0.0","platforms":{"windows-x86_64":{"url":"x","signature":"x"}}}"#[..],
+            &br#"{"version":"9.0.0","platforms":{"linux-x86_64":{"url":"x","signature":"x"}}}"#[..],
             br#"{"version":"9.0.0"}"#,
             b"{}",
         ] {
@@ -1061,7 +1047,7 @@ mod tests {
                 Ok(Offer::Unpublished)
             ));
         }
-        for old in ["0.5.9", "0.6.0-alpha.1", "0.6.0-alpha"] {
+        for old in ["0.5.7", "0.6.0-alpha.1", "0.6.0-alpha"] {
             assert!(
                 matches!(
                     offer(&feed(old, &link(old), &good), &current, &key()),
@@ -1082,7 +1068,7 @@ mod tests {
         for bad in [
             &b"<html>"[..],
             b"[]",
-            br#"{"platforms":{"windows-x86_64-rune":{}}}"#,
+            br#"{"version":"9.0.0","platforms":{"windows-x86_64":{}}}"#,
         ] {
             assert_eq!(
                 offer(bad, &current, &key()).err().as_deref(),
@@ -1098,16 +1084,6 @@ mod tests {
                 "{bad}"
             );
         }
-    }
-
-    #[test]
-    fn a_shared_version_brings_its_notes_along() {
-        let name = file_name(&version("9.0.0"));
-        let text=serde_json::json!({"version":"9.0.0","notes":"Shared","platforms":{PLATFORM:{"url":link("9.0.0"),"signature":claiming(SIGNATURE,&name)}}}).to_string();
-        let Ok(Offer::Newer(found)) = offer(text.as_bytes(), &version("0.6.0"), &key()) else {
-            panic!("no offer")
-        };
-        assert_eq!(found.notes, "Shared");
     }
 
     #[test]
@@ -1594,21 +1570,35 @@ mod tests {
         );
     }
 
+    /// The example is what packaging/rune/release.mjs writes for a release. Its
+    /// own tests make sure of that, and have the secret half of this key.
     #[test]
-    fn the_published_example_matches_what_the_app_reads() {
-        let text = include_str!("../packaging/rune/updates/latest.example.json");
-        let example: Value = serde_json::from_str(text).unwrap();
-        let entry = &example["platforms"][PLATFORM];
-        let next = version(entry["version"].as_str().unwrap());
-        assert!(asset(entry["url"].as_str().unwrap(), &file_name(&next)).is_some());
-        // Its placeholder signature must never be mistaken for a real one.
+    fn a_feed_from_the_release_script_leads_to_its_installer() {
+        let feed = include_bytes!("../packaging/rune/updates/latest.example.json");
+        let key =
+            PublicKey::from_base64("RWT2rlWWY6p0eCRsFqOYTaZr7yEOFQE8tr2FMTHz70Xhj4PQr6B6M4rg")
+                .unwrap();
+        let Ok(Offer::Newer(found)) = offer(feed, &version(CURRENT), &key) else {
+            panic!("no offer")
+        };
+        assert_eq!(found.version, version("9.0.0"));
         assert_eq!(
-            offer(text.as_bytes(), &version("0.1.0"), &key())
+            found.notes,
+            "Plain text about this version.\n\n- At most 4,000 characters."
+        );
+        let save = |bytes: &[u8]| {
+            let mut out = Vec::new();
+            copy_verified(bytes, &mut out, &found, LOST, |_| Ok(())).map(|()| out)
+        };
+        assert_eq!(save(b"example installer").unwrap(), b"example installer");
+        assert_eq!(save(b"another installer").unwrap_err(), UNTRUSTED);
+        // The published versions trust another key.
+        assert_eq!(
+            offer(feed, &version(CURRENT), &pinned().unwrap().1)
                 .err()
                 .as_deref(),
-            Some(UNREADABLE)
+            Some(UNTRUSTED)
         );
-        assert!(example["platforms"]["windows-x86_64"]["url"].is_string());
     }
 
     /// The real view and queue with no window, network, settings or engine.

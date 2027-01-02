@@ -271,7 +271,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["mode", "channels"],
-      "description": "§5.3 per-I/O-node device channel binding. channels are unique, ascending, absolute, zero-based device indices. mono = exactly one channel; stereo = exactly two ADJACENT channels [2n, 2n+1] — reversed or cross-pair bindings are invalid. EXPRESSIVENESS GAP: adjacency ([2n,2n+1]) and ascending order cannot be expressed in JSON Schema draft 2020-12; this schema enforces item count (1 for mono, 2 for stereo), uniqueness, and non-negativity only. Adjacency/order and the §5.3 rule-4 invariant (num_outputs of input / num_inputs of output equal binding length) are enforced in Rust (src-tauri/src/audio_config.rs) and frontend preflight.",
+      "description": "§5.3 per-I/O-node device channel binding. channels are unique, ascending, absolute, zero-based device indices. mono = exactly one channel; stereo = exactly two ADJACENT channels [2n, 2n+1] — reversed or cross-pair bindings are invalid. EXPRESSIVENESS GAP: adjacency ([2n,2n+1]) and ascending order cannot be expressed in JSON Schema draft 2020-12; this schema enforces item count (1 for mono, 2 for stereo), uniqueness, and non-negativity only. Adjacency/order and the §5.3 rule-4 invariant (num_outputs of input / num_inputs of output equal binding length) are enforced in Rust (src-core/audio_config.rs).",
       "properties": {
         "mode": {
           "type": "string",

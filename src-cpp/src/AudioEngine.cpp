@@ -29,8 +29,8 @@
 #include <juce_events/juce_events.h>
 
 // Windows COM headers for the H3 diagnostic probe (apartment model check).
-// JUCE's ScopedJuceInitialiser_GUI calls OleInitialize; if Tauri/WebView2
-// already initialized COM as MTA, OleInitialize returns RPC_E_CHANGED_MODE.
+// JUCE's ScopedJuceInitialiser_GUI calls OleInitialize; if this thread already
+// initialized COM as MTA, OleInitialize returns RPC_E_CHANGED_MODE.
 #if defined(_WIN32)
 #include <objbase.h>
 #include <ole2.h>
@@ -162,7 +162,7 @@ AudioEngine::Impl::Impl(std::atomic<double>& input_gain_ref, std::atomic<double>
 
     // --- Diagnostic: COM apartment model probe (H3) -------------------
     // ScopedJuceInitialiser_GUI runs OleInitialize() on this thread. If
-    // Tauri/WebView2 already initialized COM as COINIT_MULTITHREADED,
+    // something on it already initialized COM as COINIT_MULTITHREADED,
     // OleInitialize returns RPC_E_CHANGED_MODE and JUCE's message manager
     // is left in a partially-initialized state — callAsync may post
     // messages that never dispatch, and ASIO COM objects may have wrong
@@ -172,7 +172,7 @@ AudioEngine::Impl::Impl(std::atomic<double>& input_gain_ref, std::atomic<double>
     HRESULT ole_hr = OleInitialize(nullptr);
     if (ole_hr == RPC_E_CHANGED_MODE) {
         dbg_log("Impl ctor: OleInitialize returned RPC_E_CHANGED_MODE — "
-                "COM apartment conflict! Tauri initialized COM as MTA but "
+                "COM apartment conflict! COM was initialized as MTA but "
                 "JUCE needs STA. This likely breaks ASIO callback dispatch. (H3)");
     } else if (SUCCEEDED(ole_hr)) {
         // We successfully initialized OLE (or it was already initialized
@@ -1020,7 +1020,7 @@ void AudioEngine::Impl::control_loop() {
 
     // --- Diagnostic: log control loop exit + reason. ---
     // The loop exits when running==false, which happens when stop() is
-    // called (either from stop_engine Tauri command or ~AudioEngine).
+    // called (either through engine_stop or from ~AudioEngine).
     dbg_log("control_loop: EXITING (running=false) — calling epilogue close_device");
 
     // Close the device if it's still open. This is the safety-net close
@@ -1282,7 +1282,7 @@ bool AudioEngine::start() {
     // true before joining would let that loop resume and prevent the join.
     if (impl_->control_thread.joinable()) {
         dbg_log("AudioEngine::start: joining leftover control thread "
-                "(stop_engine was called without ~AudioEngine join)");
+                "(stop() was called without ~AudioEngine join)");
         impl_->control_thread.join();
     }
     bool expected = false;

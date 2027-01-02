@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/PatchTray/PatchTray/main/json_schema/settings.schema.json",
   "title": "PatchTray App Settings",
-  "description": "User settings document stored at %APPDATA%/io.patchtray.desktop/settings.json. Validated by the Rust backend before save; this schema is for editor tooling and documentation.\n\nVersion 2 (General Device I/O — docs/general-device-io-plan.md §5.2): documents with schema_version=2 persist a nullable structured audio_device object in place of the legacy flat selected_device string. Migration (implemented in src-tauri/src/settings.rs): a missing schema_version means v1; a non-empty v1 selected_device becomes an audio_device with backend \"asio\", juce_type_name \"ASIO\", identical input/output endpoint names, null sample_rate_hz/buffer_size_samples, and auto_reconnect=true; an empty selected_device becomes audio_device=null. Migration does not assert the driver still exists. Before the first successful v2 write the original file is copied to settings.v1.backup.json; invalid JSON is preserved as settings.corrupt-<UTC timestamp>.json; unknown future versions are not rewritten (fail-closed).\n\nEditable keybindings are an additive v2 field (no version bump; corrected to per-command arrays without bumping): a missing keybindings key means no overrides (empty map). On update_settings, an omitted or null keybindings value preserves the persisted map, an empty object resets all overrides, and a map replaces it. Each command maps to an array of 0–2 bindings; an empty array explicitly unbinds that command, and duplicate chords are rejected both within a command and across commands. Documents written by the pre-array implementation (one binding object per command) are accepted by the backend and migrated to one-element arrays on load; saves always write arrays.",
+  "description": "User settings document stored in %APPDATA%/io.patchtray.desktop as settings.rune.json, and as settings.json by versions up to 0.5.7. PatchTray validates it before each save; this schema is for editor tooling and documentation.\n\nVersion 2 (General Device I/O — docs/general-device-io-plan.md §5.2): documents with schema_version=2 persist a nullable structured audio_device object in place of the legacy flat selected_device string. Migration (implemented in src-core/settings.rs): a missing schema_version means v1; a non-empty v1 selected_device becomes an audio_device with backend \"asio\", juce_type_name \"ASIO\", identical input/output endpoint names, null sample_rate_hz/buffer_size_samples, and auto_reconnect=true; an empty selected_device becomes audio_device=null. Migration does not assert the driver still exists. Before PatchTray takes over a settings.json, it copies that file to settings.pre-rune.json; invalid JSON is preserved beside the original with corrupt-<UTC timestamp> in its name; unknown future versions are not rewritten (fail-closed).\n\nEditable keybindings are an additive v2 field (no version bump; corrected to per-command arrays without bumping): a missing keybindings key means no overrides (empty map). Each command maps to an array of 0–2 bindings; an empty array explicitly unbinds that command, and duplicate chords are rejected both within a command and across commands. Documents written by the pre-array implementation (one binding object per command) are accepted by the backend and migrated to one-element arrays on load; saves always write arrays.",
   "type": "object",
   "additionalProperties": false,
   "required": ["preferences", "plugin_directories"],
@@ -62,7 +62,7 @@
       "type": "object",
       "maxProperties": 128,
       "default": {},
-      "description": "Editable per-command keybinding overrides: command id → array of 0–2 bindings (the settings UI emits a full shortcut map with arrays). An empty array explicitly unbinds the command; a missing keybindings key on older documents means no overrides. On update_settings, omitting keybindings (or passing null) preserves the persisted map, an empty object resets all overrides, and a non-empty map replaces it. Command ids are deliberately NOT allowlisted: unknown ids are forward-compatible with commands added by newer frontends and are preserved as long as the shape is valid. Each binding must have exactly one of code (physical KeyboardEvent.code) or key (logical KeyboardEvent.key); modifiers are a 0-15 bitmask (Ctrl=1, Alt=2, Shift=4, Meta=8); an explicit shift must agree with the Shift bit of mod. Chords (code/key + effective modifiers) must be unique within a command and across all commands. The backend also accepts (and migrates on load) the legacy pre-array single-binding-object form; saves always write arrays.",
+      "description": "Editable per-command keybinding overrides: command id → array of 0–2 bindings (the settings UI emits a full shortcut map with arrays). An empty array explicitly unbinds the command; a missing keybindings key on older documents means no overrides. Command ids are deliberately NOT allowlisted: unknown ids are forward-compatible with commands added by newer versions and are preserved as long as the shape is valid. Each binding must have exactly one of code (physical KeyboardEvent.code) or key (logical KeyboardEvent.key); modifiers are a 0-15 bitmask (Ctrl=1, Alt=2, Shift=4, Meta=8); an explicit shift must agree with the Shift bit of mod. Chords (code/key + effective modifiers) must be unique within a command and across all commands. The backend also accepts (and migrates on load) the legacy pre-array single-binding-object form; saves always write arrays.",
       "propertyNames": {
         "type": "string",
         "minLength": 1,
@@ -292,7 +292,7 @@
           "maximum": 150,
           "multipleOf": 1,
           "default": 100,
-          "description": "UI scale percent applied via webview zoom (settings slider uses step 5)."
+          "description": "UI scale in percent."
         },
         "start_with_windows": {
           "type": "boolean",
@@ -384,7 +384,7 @@
         "guide": {
           "type": "object",
           "additionalProperties": false,
-          "description": "The quick guide of the Rune edition. Optional; missing key → no place to go on from, and it is not offered.",
+          "description": "The quick guide. Optional; missing key → no place to go on from, and it is not offered. Versions up to 0.5.7 do not write it.",
           "properties": {
             "offer": {
               "type": "boolean",

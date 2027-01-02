@@ -3,7 +3,7 @@
 //! when somebody has done what it is about, whichever way they did it, and one whose
 //! aim is met when it comes up is passed without being shown.
 //!
-//! Where it stands is in the settings, beside what the older edition kept there. That one
+//! Where it stands is in the settings, beside what versions up to 0.5.7 kept there. Those
 //! had other steps, so only whether it was finished or turned down counts here.
 use super::*;
 use crate::audio_config::DeviceBackend;

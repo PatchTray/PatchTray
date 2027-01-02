@@ -99,7 +99,7 @@ pub(super) fn midi_error(s: &mut State) {
     long_error(s);
     s.panel(Panel::Midi);
 }
-/// The first start with settings from the older edition.
+/// The first start with settings from an older version.
 pub(super) fn settings_offer(s: &mut State) {
     editor(s);
     silence(s, Status::Stopped);

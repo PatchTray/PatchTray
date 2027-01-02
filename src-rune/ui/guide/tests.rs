@@ -405,10 +405,10 @@ fn leaving_it_keeps_the_place_and_the_guide_goes_on_from_there() {
     assert_eq!(at(&rt), Some(1));
 }
 
-/// The older edition had five other steps. Where somebody stopped there is no place here,
+/// Versions up to 0.5.7 had five other steps. Where somebody stopped there is no place here,
 /// but whoever finished it or turned it down is not asked again.
 #[test]
-fn a_place_that_the_older_edition_left_starts_at_the_first_step() {
+fn a_place_that_an_older_version_left_starts_at_the_first_step() {
     for left in 0..=5 {
         let mut rt = driver("first-use", SIZES[1]);
         rt.update(move |s, _| s.settings.tutorial.current_step = left);
@@ -850,7 +850,7 @@ fn a_new_profile_is_offered_the_guide_after_a_restart_too() {
     }
 }
 
-/// Settings that were there before this edition, or that it copies from an earlier
+/// Settings that were there before this version, or that it copies from an earlier
 /// release, belong to somebody who knows the program. The guide is there when they ask.
 #[test]
 fn an_existing_profile_is_not_offered_the_guide() {
@@ -873,7 +873,7 @@ fn an_existing_profile_is_not_offered_the_guide() {
             std::fs::write(&path, words).unwrap();
             assert_eq!(profile.settings_source(), path);
             assert_eq!(first_sound(dir.path()), Stage::Away);
-            // The first save of this edition does not make them new either.
+            // The first save of this version does not make them new either.
             let Started { profile, state } = start(dir.path());
             profile.save(&state.settings, 1).unwrap();
             assert_eq!(first_sound(dir.path()), Stage::Away);

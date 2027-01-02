@@ -1249,7 +1249,7 @@ struct AsioRig final : EngineRig {
     bool auto_reconnect = true;
     std::string rate = "null";  // the saved format; null is the driver's own
     std::string buffer = "null";
-    std::string revision = "null";  // the earlier shell asserts one every time
+    std::string revision = "null";  // a request may assert one
     decltype(Impl::test_open_hook) open_windows;  // of the base class
     // Input channels 1 and 2 to output channels 1 and 2.
     std::string graph =
@@ -3650,8 +3650,7 @@ void test_49_a_graph_edit_never_follows_a_changed_device() {
 }
 
 void test_50_graph_edits_keep_the_live_asio_or_windows_route() {
-    // The earlier shell asserts a revision with everything it sends, including
-    // presets that it has read from a file. A marker in one of those is ignored.
+    // A marker in a request that asserts a revision is ignored.
     for (const std::string scope : {"", "graph", "device"}) {
         AsioRig away;
         away.leave_saved_format(44'100.0, 256, false);

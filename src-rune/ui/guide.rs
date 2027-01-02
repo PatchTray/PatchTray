@@ -1,4 +1,4 @@
-//! The quick guide on the window itself, as the older edition had it: a frame around the
+//! The quick guide on the window itself, as versions up to 0.5.7 had it: a frame around the
 //! control that the step is about, and a card in a corner with one line on what to do.
 //! `app::guide` says which step it is and when it is passed.
 //!

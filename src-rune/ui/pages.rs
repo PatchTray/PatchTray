@@ -2039,7 +2039,7 @@ mod tests {
             }
         }
         // A debug build draws everything anew and only compares it with what it has kept,
-        // unless it is told to copy that, as the released app does.
+        // unless it is told to copy that, as a release build does.
         for copies in [true, false] {
             for (size, zoom) in [((571., 1360.), Some(1.5)), ((1280., 800.), None)] {
                 let mut rt = driver(voice, size.0, size.1);
