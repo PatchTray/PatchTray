@@ -143,8 +143,12 @@ function Get-ZipNames([string]$Path) {
     try { return @($zip.Entries | ForEach-Object { $_.FullName }) } finally { $zip.Dispose() }
 }
 
+function Write-Script([string]$Path, [string]$Text) {
+    [IO.File]::WriteAllText($Path, $Text.Replace("`r`n", "`n").Replace("`n", "`r`n"))
+}
+
 $environment = @{}
-foreach ($name in 'PATH', 'CARGO_TARGET_DIR', 'PT_TEST_CAPTURE', 'PT_TEST_EXE') {
+foreach ($name in 'PATH', 'CARGO_TARGET_DIR', 'PT_TEST_CAPTURE', 'PT_TEST_EXE', 'PT_TEST_SIGNER') {
     $environment[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 $culture = [Threading.Thread]::CurrentThread.CurrentCulture
@@ -163,30 +167,32 @@ try {
     foreach ($name in 'VCRUNTIME140.dll', 'vcruntime140_1.dll', 'msvcp140_atomic_wait.dll', 'msvcp140d.dll', 'other.dll') {
         New-Pe (Join-Path $crt $name)
     }
-    $native = Join-Path (New-Folder 'notices') 'native [2].txt'
-    [IO.File]::WriteAllText($native, 'native notices')
+    $notices = Join-Path (New-Folder 'notices') 'notices [2].txt'
+    [IO.File]::WriteAllText($notices, 'third-party notices')
 
     $tools = New-Folder 'tools'
     $capture = New-Folder 'capture'
     $env:PT_TEST_CAPTURE = $capture
     $fakeNsis = Join-Path $tools 'makensis.cmd'
-    [IO.File]::WriteAllText($fakeNsis, @'
+    Write-Script $fakeNsis @'
 @echo off
 if "%~1"=="/VERSION" (echo v3.10& exit /b 0)
 echo %*>"%PT_TEST_CAPTURE%\arguments.txt"
 copy /y payload.nsh "%PT_TEST_CAPTURE%" >nul
 copy /y installer.nsi PatchTray-Install.exe >nul
-'@.Replace("`r`n", "`n").Replace("`n", "`r`n"))
+findstr /c:"!define SIGN_UNINSTALLER" payload.nsh >nul || exit /b 0
+rem What !uninstfinalize in installer.nsi does.
+echo uninstaller>"a b.tmp"
+call .\sign.cmd "a b.tmp"
+'@
 
-    $documents = @('START_HERE.txt', 'THIRD_PARTY_NOTICES.txt') + @('LICENSE', 'LICENSE.txt', 'LICENSE.md' |
-        Where-Object { [IO.File]::Exists((Join-Path $repo $_)) })
     $everything = @('PatchTray.exe', 'PatchTray Voice.vst3', 'msvcp140.dll', 'msvcp140_atomic_wait.dll', 'vcruntime140.dll',
-        'vcruntime140_1.dll', 'THIRD_PARTY_NOTICES_NATIVE.txt') + $documents
+        'vcruntime140_1.dll', 'START_HERE.txt', 'LICENSE', 'THIRD_PARTY_NOTICES.txt')
 
     Test 'portable zip has the program, release runtime, quick start and notices' {
         $out = Join-Path $scratch 'portable'
         $result = Invoke-Package @{ SkipBuild = $true; PortableOnly = $true; TargetDir = $target
-            RuntimeDir = $crt; Notices = $native; OutputDir = $out }
+            RuntimeDir = $crt; Notices = $notices; OutputDir = $out }
         Assert-Equal $result.Error '' 'error'
         Assert-Equal $result.Warnings @() 'warnings'
         Assert-Equal $result.Files.Name @("$base-portable.zip", 'SHA256SUMS.txt') 'returned files'
@@ -200,7 +206,7 @@ copy /y installer.nsi PatchTray-Install.exe >nul
 
     Test 'installer gets the same files, the program last in and first out' {
         $out = Join-Path $scratch 'full'
-        $arguments = @{ SkipBuild = $true; TargetDir = $target; RuntimeDir = $crt; Notices = $native
+        $arguments = @{ SkipBuild = $true; TargetDir = $target; RuntimeDir = $crt; Notices = $notices
             OutputDir = $out; Makensis = $fakeNsis }
         Assert-Equal (Invoke-Package $arguments).Error '' 'error'
         # Again, over the first run's packages.
@@ -218,13 +224,14 @@ copy /y installer.nsi PatchTray-Install.exe >nul
         Assert ($script.Contains("!define APP_VERSION `"$version`"")) 'version missing'
         Assert ($script -cmatch '!define APP_VERSION_NUMERIC "[0-9]+\.[0-9]+\.[0-9]+\.0"') 'numeric version missing'
         Assert ($script -cmatch '!define APP_SIZE_KB [1-9][0-9]*\r?\n') 'size missing'
+        Assert (-not $script.Contains('SIGN_UNINSTALLER')) 'the uninstaller would be signed'
     }
 
     Test 'Turkish casing and German numbers change nothing' {
         foreach ($name in 'tr-TR', 'de-DE') {
             [Threading.Thread]::CurrentThread.CurrentCulture = New-Object Globalization.CultureInfo $name
             $result = Invoke-Package @{ SkipBuild = $true; TargetDir = $target; RuntimeDir = $crt
-                Notices = $native; OutputDir = (Join-Path $scratch $name); Makensis = $fakeNsis }
+                Notices = $notices; OutputDir = (Join-Path $scratch $name); Makensis = $fakeNsis }
             Assert-Equal "$($result.Error)$($result.Warnings)" '' $name
             Assert-Equal (Get-ZipNames $result.Files[0].FullName).Count $everything.Count "$name files"
         }
@@ -234,7 +241,7 @@ copy /y installer.nsi PatchTray-Install.exe >nul
         Push-Location -LiteralPath $scratch
         try {
             $result = Invoke-Package @{ SkipBuild = $true; PortableOnly = $true; TargetDir = 'target'
-                RuntimeDir = 'crt'; Notices = '.\notices\native [2].txt'; OutputDir = 'relative' }
+                RuntimeDir = 'crt'; Notices = '.\notices\notices [2].txt'; OutputDir = 'relative' }
         }
         finally { Pop-Location }
         Assert-Equal $result.Error '' 'error'
@@ -243,7 +250,7 @@ copy /y installer.nsi PatchTray-Install.exe >nul
 
     Test 'builds with the release command and honors CARGO_TARGET_DIR' {
         $built = Join-Path $scratch 'built'
-        [IO.File]::WriteAllText((Join-Path $tools 'cargo.cmd'), @'
+        Write-Script (Join-Path $tools 'cargo.cmd') @'
 @echo off
 cd>"%PT_TEST_CAPTURE%\cargo-folder.txt"
 echo %*>"%PT_TEST_CAPTURE%\cargo-arguments.txt"
@@ -251,7 +258,7 @@ if "%PT_TEST_EXE%"=="" exit /b 101
 mkdir "%CARGO_TARGET_DIR%\release"
 copy /y "%PT_TEST_EXE%" "%CARGO_TARGET_DIR%\release\PatchTray.exe" >nul
 for %%F in ("%PT_TEST_EXE%") do copy /y "%%~dpFPatchTray Voice.vst3" "%CARGO_TARGET_DIR%\release\PatchTray Voice.vst3" >nul
-'@.Replace("`r`n", "`n").Replace("`n", "`r`n"))
+'@
         $env:PATH = $tools + ';' + $env:PATH
         $env:CARGO_TARGET_DIR = $built
         $env:PT_TEST_EXE = Join-Path $target 'release\PatchTray.exe'
@@ -263,6 +270,81 @@ for %%F in ("%PT_TEST_EXE%") do copy /y "%%~dpFPatchTray Voice.vst3" "%CARGO_TAR
         Assert-Equal $folder.TrimEnd('\') $repo.TrimEnd('\') 'cargo folder'
         $env:PT_TEST_EXE = $null
         Assert-Refused @{ PortableOnly = $true; RuntimeDir = $crt } 'cargo build failed with exit code 101'
+    }
+
+    # Like the real build script: the program records the digest of the effect it is built with,
+    # which is the one in PATCHTRAY_SIGNED_VOICE if that is set.
+    $signing = New-Folder 'signing'
+    $signer = Join-Path $signing 'sign [3].ps1'
+    Write-Script (Join-Path $signing 'cargo.ps1') @'
+$ErrorActionPreference = 'Stop'
+$source = [IO.Path]::GetDirectoryName($env:PT_TEST_EXE)
+$release = [IO.Directory]::CreateDirectory("$env:CARGO_TARGET_DIR\release").FullName
+$voice = if ($env:PATCHTRAY_SIGNED_VOICE) { $env:PATCHTRAY_SIGNED_VOICE } else { "$source\PatchTray Voice.vst3" }
+[IO.File]::Copy($voice, "$release\PatchTray Voice.vst3", $true)
+$digest = (Get-FileHash -LiteralPath $voice -Algorithm SHA256).Hash.ToLowerInvariant()
+$program = [IO.File]::ReadAllBytes($env:PT_TEST_EXE)
+[IO.File]::WriteAllBytes("$release\PatchTray.exe", [byte[]]($program[0..0x7FF] + [Text.Encoding]::ASCII.GetBytes($digest)))
+[IO.File]::AppendAllText("$env:PT_TEST_CAPTURE\steps.txt", "build|")
+'@
+    Write-Script $signer @'
+param([string]$Path)
+$name = [IO.Path]::GetFileName($Path)
+[IO.File]::AppendAllText("$env:PT_TEST_CAPTURE\steps.txt", "$name|")
+if ("fails at $name" -like $env:PT_TEST_SIGNER) { exit 7 }
+if ("skips $name" -notlike $env:PT_TEST_SIGNER) { [IO.File]::AppendAllText($Path, 'SIGNED') }
+'@
+    $steps = Join-Path $capture 'steps.txt'
+    $signed = @{ Sign = $signer; RuntimeDir = $crt; Notices = $notices; Makensis = $fakeNsis }
+
+    Test 'signs the effect, the program built around it, the uninstaller and the setup' {
+        Write-Script (Join-Path $signing 'cargo.cmd') "@echo off`n`"$((Get-Process -Id $PID).Path)`" -NoProfile -ExecutionPolicy Bypass -File `"%~dp0cargo.ps1`"`n"
+        $env:PATH = $signing + ';' + $env:PATH
+        $env:CARGO_TARGET_DIR = Join-Path $scratch 'signed build'
+        $env:PT_TEST_EXE = Join-Path $target 'release\PatchTray.exe'
+        $out = Join-Path $scratch 'signed'
+        $result = Invoke-Package ($signed + @{ OutputDir = $out })
+        Assert-Equal "$($result.Error)$($result.Warnings)" '' 'error and warnings'
+        Assert-Equal ([IO.File]::ReadAllText($steps)) 'build|PatchTray Voice.vst3|build|PatchTray.exe|a b.tmp|PatchTray-Install.exe|' 'steps'
+        Assert ([IO.File]::ReadAllText((Join-Path $capture 'payload.nsh')).Contains('!define SIGN_UNINSTALLER')) 'the uninstaller is not signed'
+
+        $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $out "$base-portable.zip"))
+        try {
+            foreach ($name in 'PatchTray.exe', 'PatchTray Voice.vst3') {
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry("PatchTray/$name"), (Join-Path $signing $name))
+            }
+        }
+        finally { $zip.Dispose() }
+        $program = [IO.File]::ReadAllText((Join-Path $signing 'PatchTray.exe'))
+        $digest = (Get-FileHash -LiteralPath (Join-Path $signing 'PatchTray Voice.vst3')).Hash.ToLowerInvariant()
+        Assert ($program.EndsWith("${digest}SIGNED")) 'the program is not signed or has the digest of another effect'
+        Assert ([IO.File]::ReadAllText((Join-Path $signing 'PatchTray Voice.vst3')).EndsWith('SIGNED')) 'the effect is not signed'
+        $setup = Join-Path $out "$base-setup.exe"
+        Assert ([IO.File]::ReadAllText($setup).EndsWith('SIGNED')) 'the setup is not signed'
+        # Made last, so the checksums are those of the signed files.
+        Assert ([IO.File]::ReadAllText((Join-Path $out 'SHA256SUMS.txt')).Contains((Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant())) 'checksum of the setup'
+        foreach ($name in 'PATCHTRAY_SIGNED_VOICE', 'PATCHTRAY_SIGN_HOST', 'PATCHTRAY_SIGN_SCRIPT') {
+            Assert ($null -eq [Environment]::GetEnvironmentVariable($name)) "$name is still set"
+        }
+    }
+
+    Test 'makes nothing if a file is not signed' {
+        foreach ($name in 'PatchTray Voice.vst3', 'PatchTray.exe', 'PatchTray-Install.exe') {
+            $env:PT_TEST_SIGNER = "fails at $name"
+            Assert-Refused $signed 'Signing .* failed with exit code 7'
+            $env:PT_TEST_SIGNER = "skips $name"
+            Assert-Refused $signed 'did not change'
+        }
+        $env:PT_TEST_SIGNER = 'fails at a b.tmp'
+        Assert-Refused $signed 'makensis failed with exit code 7'
+        $env:PT_TEST_SIGNER = $null
+
+        Assert-Refused ($signed + @{ SkipBuild = $true }) '-Sign needs a build'
+        Assert-Refused @{ Sign = (Join-Path $signing 'none.ps1'); PortableOnly = $true } 'none\.ps1 does not exist'
+        $old = Join-Path $tools 'old.cmd'
+        Write-Script $old "@echo off`necho v3.07`n"
+        $signed['Makensis'] = $old
+        Assert-Refused $signed 'version 3\.08 or later is needed'
     }
     $env:PATH = $environment['PATH']
     $env:CARGO_TARGET_DIR = $environment['CARGO_TARGET_DIR']
@@ -395,7 +477,7 @@ for %%F in ("%PT_TEST_EXE%") do copy /y "%%~dpFPatchTray Voice.vst3" "%CARGO_TAR
         $kept = Join-Path $out "$base-portable.zip"
         [IO.File]::WriteAllText($kept, 'previous')
         $broken = Join-Path $tools 'broken.cmd'
-        [IO.File]::WriteAllText($broken, "@echo off`r`nif `"%~1`"==`"/VERSION`" (echo v3.10& exit /b 0)`r`nexit /b 1`r`n")
+        Write-Script $broken "@echo off`nif `"%~1`"==`"/VERSION`" (echo v3.10& exit /b 0)`nexit /b 1`n"
         $result = Invoke-Package @{ SkipBuild = $true; TargetDir = $target; RuntimeDir = $crt; OutputDir = $out; Makensis = $broken }
         Assert ($result.Error -cmatch 'makensis failed with exit code 1') "got '$($result.Error)'"
         Assert-Equal ([IO.File]::ReadAllText($kept)) 'previous' 'previous zip'
@@ -406,11 +488,25 @@ for %%F in ("%PT_TEST_EXE%") do copy /y "%%~dpFPatchTray Voice.vst3" "%CARGO_TAR
     if ($Makensis) {
         Test 'NSIS compiles the real installer' {
             # Not quiet: this shows the compiler's warnings.
-            $files = @(& $package -SkipBuild -TargetDir $target -RuntimeDir $crt -Notices $native -Makensis $Makensis `
+            $files = @(& $package -SkipBuild -TargetDir $target -RuntimeDir $crt -Notices $notices -Makensis $Makensis `
                     -OutputDir (Join-Path $scratch 'nsis'))
             $setup = $files | Where-Object { $_.Name -ceq "$base-setup.exe" }
             Assert ($null -ne $setup -and $setup.Length -gt 50KB) 'no plausible installer'
             Assert-Equal ([Diagnostics.FileVersionInfo]::GetVersionInfo($setup.FullName).ProductVersion.Trim()) $version 'version'
+        }
+
+        Test 'NSIS has the uninstaller signed' {
+            $env:PATH = $signing + ';' + $env:PATH
+            $env:CARGO_TARGET_DIR = Join-Path $scratch 'nsis build'
+            [IO.File]::Delete($steps)
+            $signed['Makensis'] = $Makensis
+            Assert-Equal (Invoke-Package ($signed + @{ OutputDir = (Join-Path $scratch 'nsis signed') })).Error '' 'error'
+            $names = [IO.File]::ReadAllText($steps).Split('|')
+            Assert-Equal $names.Count 7 'signed files and builds'
+            Assert-Equal @($names[0..3] + $names[5]) @('build', 'PatchTray Voice.vst3', 'build', 'PatchTray.exe', 'PatchTray-Install.exe') 'steps'
+            Assert ($names[4] -clike '*.tmp') "NSIS had $($names[4]) signed"
+            $env:PT_TEST_SIGNER = 'fails at *.tmp'
+            Assert-Refused $signed 'makensis failed with exit code'
         }
     }
     else {

@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Writes the third-party notices for the native (Rune) Windows x64 build of PatchTray.
+    Writes the third-party notices of PatchTray for Windows x64.
 
 .DESCRIPTION
     Lists what PatchTray.exe is made of and copies the license texts that came with it:
@@ -16,7 +16,8 @@
     Everything is read from this PC: the cargo cache, the Rust toolchain, a JUCE checkout
     and the license files in the upstream folder next to this script, whose hashes are
     checked. Nothing is built or downloaded. A license is never guessed: names come
-    from the package manifests or from JUCE's own list, and texts are copied.
+    from the package manifests or from JUCE's own list, and texts are copied. Where a
+    person has to choose between licenses, the choice comes from decisions.json.
 
     Anything that needs a person to look at it is printed as a warning and returned in
     the Review property. It does not stop the script.
@@ -440,23 +441,14 @@ function Write-JuceSection {
         $review.Add("The JUCE checkout is version $version, but src-cpp\CMakeLists.txt asks for '$pinned'.")
     }
 
-    # What the project itself says about the licenses it holds.
-    $statements = @()
-    $statementFile = Join-Path $repo 'src\data\licenses.curated.json'
-    if ([IO.File]::Exists($statementFile)) { $statements = @(Read-TextFile $statementFile | ConvertFrom-Json | ForEach-Object { $_ }) }
-    $juceStatement = $statements | Where-Object { $_.name -like 'JUCE*' } | Select-Object -First 1
-    $asioStatement = $statements | Where-Object { $_.name -like '*ASIO*' } | Select-Object -First 1
-
     $header = Get-OpeningComment (Join-Path $JuceDir 'modules\juce_core\juce_core.h') '^\s*/\*[\s\S]*?\*/'
     $holder = [regex]::Match($header, 'Copyright \(c\) .+').Value.Trim()
-    $note = if ($juceStatement) { $juceStatement.note }
-    if (-not $note) { $review.Add('Project decision: JUCE is offered under the AGPLv3 or a commercial license, and src\data\licenses.curated.json does not say which one PatchTray uses.') }
-    if ($juceStatement -and $juceStatement.copyright -cne $holder) {
-        $review.Add("Project decision: src\data\licenses.curated.json credits JUCE as '$($juceStatement.copyright)'; the JUCE $version sources say '$holder'. The notices use the sources.")
+    if ($decisions.juce.copyright -cne $holder) {
+        $review.Add("decisions.json was written for JUCE by '$($decisions.juce.copyright)'; the JUCE $version sources say '$holder'. The notices use the sources.")
     }
     Write-Entry "JUCE $version" ([ordered]@{
         Copyright = $holder -replace '^Copyright ', ''; License = 'AGPLv3 or the commercial JUCE licence, as offered by JUCE'
-        PatchTray = $note; Source = 'https://github.com/juce-framework/JUCE'
+        PatchTray = $decisions.juce.note; Source = 'https://github.com/juce-framework/JUCE'
         Texts = Add-Text $header "License notice in the JUCE $version sources" })
 
     $changed = Test-JuceChange
@@ -512,9 +504,11 @@ function Write-JuceSection {
         })
         # JUCE's copy of HarfBuzz lacks the license of the Microsoft data in one of its tables.
         if ($name -ceq 'HarfBuzz') { $references += Add-UpstreamFiles 'harfbuzz' 'src/ms-use/COPYING' }
+        # JUCE's copy of the ASIO SDK names the GPLv3 without its text.
+        if ($name -ceq 'ASIO') { $references += Add-UpstreamFiles 'gpl-3.0' 'gpl-3.0.txt' }
         $fields = [ordered]@{ License = "$($entry.Groups['license'].Value) (as listed by JUCE)"; Texts = Join-References $references }
         if ($name -ceq 'jpeglib') { $fields['Note'] = 'This software is based in part on the work of the Independent JPEG Group.' }
-        if ($name -ceq 'ASIO' -and $asioStatement) { $fields['PatchTray'] = $asioStatement.note }
+        if ($name -ceq 'ASIO') { $fields['PatchTray'] = $decisions.asio.note }
         Write-Entry $name $fields
     })
     if ($names -ccontains 'HarfBuzz' -or $names -ccontains 'SheenBidi') {
@@ -528,9 +522,6 @@ function Write-JuceSection {
         } else {
             $review.Add('The native build log is missing Voice inputs. RNNoise notices are omitted because the AI setting is unknown.')
         }
-    }
-    if ($names -ccontains 'ASIO' -and -not $asioStatement) {
-        $review.Add('Project decision: ASIO is compiled in. Its license offers the Steinberg ASIO License, which asks for a signed agreement before publishing, or the GPLv3. The repository does not say which one PatchTray uses.')
     }
     [pscustomobject]@{ Version = $version; Log = if ($compiled) { $compiled.Log }; Libraries = $names }
 }
@@ -784,6 +775,7 @@ foreach ($file in 'LICENSE.md', 'CMakeLists.txt') {
 }
 
 $upstream = Read-UpstreamProjects
+$decisions = Read-TextFile (Join-Path $PSScriptRoot 'decisions.json') | ConvertFrom-Json
 
 # rustup must not fetch a missing toolchain.
 $previousAutoInstall = $env:RUSTUP_AUTO_INSTALL
@@ -811,13 +803,12 @@ try {
     $lockHash = (Get-FileHash -LiteralPath (Join-Path $repo 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant()
     $hasVoice = Test-VoiceBundled
     foreach ($line in @(
-        "PatchTray $($root.version) - third-party notices for the native Windows x64 build"
+        "PatchTray $($root.version) - third-party notices for Windows x64"
         ''
         'PatchTray.exe contains the third-party software listed here. Numbers in brackets'
         'refer to the license texts at the end, copied from each component. Where a component'
-        'offers a choice of licenses, the texts it ships are all included; this file does not'
-        'make a choice. A line that starts with "PatchTray:" repeats what the PatchTray project'
-        'already states about the license it uses.'
+        'offers a choice of licenses, the texts it ships are all included. This file makes no'
+        'choice, except on a line that starts with "PatchTray:".'
         ''
         if ($hasVoice) {
             'Section 1 also says what is in PatchTray Voice.vst3, the effect next to PatchTray.exe.'
@@ -837,7 +828,7 @@ try {
     $crates = @(& $select $linked | ForEach-Object { Read-Package $_ })
     $rune = @($crates | Where-Object { $_.IsRune })
     Write-Heading '2. USER INTERFACE TOOLKIT'
-    if ($rune.Count -eq 0) { throw 'Rune is not among the dependencies. This script is for the native build.' }
+    if ($rune.Count -eq 0) { throw 'Rune is not among the dependencies.' }
     Write-RuneSection $rune
     # The typefaces PatchTray adds itself, see register_fonts in src-rune\main.rs.
     Write-Entry 'Geist and Geist Mono fonts (variable, version 1.900), embedded in PatchTray.exe' ([ordered]@{

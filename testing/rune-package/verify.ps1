@@ -184,9 +184,6 @@ try {
     foreach ($name in $exeName, $voiceName, 'START_HERE.txt', 'LICENSE', 'THIRD_PARTY_NOTICES.txt') {
         if (-not $portable.ContainsKey($name)) { $problems.Add("The zip has no $name.") }
     }
-    if (-not @($portable.Keys -cmatch '^THIRD_PARTY_NOTICES_NATIVE\.[a-z]+$').Count) {
-        $problems.Add('The zip has no THIRD_PARTY_NOTICES_NATIVE file.')
-    }
     # The program hides an effect whose SHA-256 is not the one recorded in it at build time.
     if ($exeText -and $portable.ContainsKey($voiceName) -and -not $exeText.Contains($portable[$voiceName])) {
         $problems.Add("$voiceName is not the effect that $exeName was built with.")
@@ -231,7 +228,7 @@ try {
     Write-Host "ok    read      $($installed.Count) files in the setup"
     foreach ($path in $extras) { Write-Host "      not in the zip, not compared: $path" }
     $uninstallers = @($extras | Where-Object { $_ -cmatch '^(\$INSTDIR\\)?Uninstall\.exe$' }).Count
-    # Official 7-Zip misreads some commands of newer NSIS versions, says so, and may then leave files out.
+    # Some versions of 7-Zip misread commands of newer NSIS versions, say so, and may then leave files out.
     if (@($listing[0..$first] -cmatch '^SubType = .*BadCmd=').Count) {
         $result = 'PASS (limited by this 7z)'
         Write-Warning ("This 7z misread the installer's script and shows $uninstallers Uninstall.exe files. It may have " +

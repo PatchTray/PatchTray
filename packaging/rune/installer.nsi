@@ -26,11 +26,15 @@ AllowSkipFiles off
 ; Written by the app's start-with-Windows setting (src-rune/shell/startup.rs).
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define APPROVED_KEY "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-; Held by the older, Tauri-based editions while they run (see LEGACY_MUTEX in src-rune/shell.rs).
+; Held by versions up to 0.5.7 while they run (see LEGACY_MUTEX in src-rune/shell.rs).
 !define LEGACY_MUTEX "${APP_ID}-sim"
 
 Name "${APP_NAME}"
 OutFile "PatchTray-Install.exe"
+!ifdef SIGN_UNINSTALLER
+  ; package.ps1 writes sign.cmd, and signs this setup itself once it is finished.
+  !uninstfinalize '.\sign.cmd "%1"' = 0
+!endif
 InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 BrandingText "${APP_NAME} ${APP_VERSION}"
 
@@ -123,20 +127,44 @@ FunctionEnd
 !insertmacro CLOSE_APP_FUNCTIONS ""
 !insertmacro CLOSE_APP_FUNCTIONS "un."
 
-; $0 = 1 when no older edition is running, 0 when the user leaves it running. Both editions use the
-; same presets and startup entry, and this one refuses to start next to it. The older one is only
-; ever closed by the user: it may be in the middle of a performance.
+; $0 = 1 when no version up to 0.5.7 is running.
+Function IsLegacyClosed
+  StrCpy $0 1
+  ; Only looks. 0x00100000 is SYNCHRONIZE.
+  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "${LEGACY_MUTEX}") p .r2 ?e'
+  Pop $1
+  ${If} $2 <> 0
+    System::Call 'kernel32::CloseHandle(p r2)'
+    StrCpy $0 0
+  ${ElseIf} $1 = 5 ; ERROR_ACCESS_DENIED: it runs with more rights
+    StrCpy $0 0
+  ${EndIf}
+FunctionEnd
+
+; $0 = 1 when no older version is running, 0 when the user leaves it running. Both use the same
+; presets and startup entry, and this one refuses to start next to it. The older one is only ever
+; closed by the user: it may be in the middle of a performance.
 Function CheckLegacyClosed
 retry:
-  ; Only looks. 0x00100000 is SYNCHRONIZE.
-  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "${LEGACY_MUTEX}") p .r0 ?e'
-  Pop $1
-  ${If} $0 <> 0
-    System::Call 'kernel32::CloseHandle(p r0)'
-  ${ElseIf} $1 <> 5 ; ERROR_ACCESS_DENIED: it runs with more rights
-    StrCpy $0 1
+  Call IsLegacyClosed
+  ${If} $0 = 1
     Return
   ${EndIf}
+
+  ; When it installs an update, it starts this setup with /UPDATE and closes right after that.
+  ${GetParameters} $2
+  ClearErrors
+  ${GetOptions} $2 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    ${For} $3 1 40
+      Sleep 250
+      Call IsLegacyClosed
+      ${If} $0 = 1
+        Return
+      ${EndIf}
+    ${Next}
+  ${EndIf}
+
   MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "An older version of ${APP_NAME} is running. Setup cannot continue while it is open.$\n$\nSave any preset changes in it, then right-click its icon in the notification area and choose exit. Closing its window may only hide it.$\n$\nThen choose Retry." /SD IDCANCEL IDRETRY retry
   StrCpy $0 0
 FunctionEnd
@@ -291,7 +319,7 @@ Section "Uninstall"
   ${EndIf}
 
   ; Start with Windows may belong to another copy, such as a portable one. The app also accepts an
-  ; entry without quotes, which is how older editions wrote it.
+  ; entry without quotes, which is how older versions wrote it.
   ReadRegStr $0 HKCU "${RUN_KEY}" "${APP_NAME}"
   ${If} $0 == '"$INSTDIR\${APP_EXE}" --autostart'
   ${OrIf} $0 == '$INSTDIR\${APP_EXE} --autostart'
