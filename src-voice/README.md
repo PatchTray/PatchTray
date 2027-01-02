@@ -194,7 +194,7 @@ A parent project can set `PATCHTRAY_JUCE_DIR` and call `add_subdirectory(src-voi
 ## Distribution
 
 The library and Little arrays use BSD-3-Clause under [Xiph's weight clarification](https://github.com/xiph/rnnoise/issues/284#issuecomment-7873150126).
-The [native notices generator](../packaging/rune/notices/README.md) checks the compiled input
+The [notices generator](../packaging/rune/notices/README.md) checks the compiled input
 list against [the inventory](cmake/RNNoise.sha256) and includes the license and per-file notices.
 The default package includes the model. Generate notices from the same native build
 and keep the program with its matching plug-in. See [packaging](../packaging/rune/README.md)

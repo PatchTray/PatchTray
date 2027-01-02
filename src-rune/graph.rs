@@ -498,9 +498,9 @@ impl Graph {
     }
 
     /// Serializes a complete schema v4 document, ready for
-    /// `presets::format_preset_json`, `presets::merge_ui_graph` and the session
-    /// commands. The C++ engine itself reads at most v3: a graph sent straight
-    /// to it must first pass `midi_control::strip_for_audio_session`.
+    /// `presets::format_preset_json` and the session commands. The C++ engine
+    /// itself reads at most v3: a graph sent straight to it must first pass
+    /// `midi_control::strip_for_audio_session`.
     pub fn to_json(&self) -> Value {
         self.encode(false)
     }
@@ -1286,7 +1286,8 @@ impl Graph {
     /// cables and layout stay as edited. Returns how many plug-ins changed.
     ///
     /// State is only accepted for the same id, path and channel counts, and
-    /// never for `unavailable` ids, matching `presets::merge_ui_graph`.
+    /// never for `unavailable` ids: for those, the engine may still hold an
+    /// older instance.
     pub fn merge_engine_capture(
         &mut self,
         engine: &Value,
@@ -2686,6 +2687,11 @@ mod tests {
         let mut replaced = engine.clone();
         replaced["nodes"][1]["path"] = json!("C:/VST3/Other.vst3");
         assert_eq!(graph.merge_engine_capture(&replaced, &[]), Ok(0));
+        for width in ["num_inputs", "num_outputs"] {
+            let mut resized = engine.clone();
+            resized["nodes"][1][width] = json!(1);
+            assert_eq!(graph.merge_engine_capture(&resized, &[]), Ok(0), "{width}");
+        }
         assert_eq!(graph.merge_engine_capture(&engine, &["fx".into()]), Ok(0));
         assert_eq!(graph, untouched);
 
@@ -2704,22 +2710,6 @@ mod tests {
             graph.node("fx").unwrap().metadata("state"),
             Some(&json!("Rg=="))
         );
-    }
-
-    #[test]
-    fn output_is_accepted_by_the_preset_merge() {
-        let graph = Graph::from_json(&rich_preset()).unwrap();
-        let ui = graph.to_json().to_string();
-        let mut engine = graph.to_json();
-        engine["schema_version"] = json!(3);
-        engine["nodes"][1]["state"] = json!("TkVX");
-        let merged = presets::merge_ui_graph(&engine.to_string(), &ui, &[]).expect("merge");
-        let merged = Graph::from_json(&serde_json::from_str(&merged).unwrap()).unwrap();
-        assert_eq!(
-            merged.node("fx").unwrap().metadata("state"),
-            Some(&json!("TkVX"))
-        );
-        assert_eq!(merged.connections, graph.connections);
     }
 
     #[test]

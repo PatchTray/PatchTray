@@ -27,32 +27,32 @@ mod updates;
 #[cfg(all(windows, feature = "inspection"))]
 mod window_probe;
 
-// Keep the mature, tested native host contracts in one place. These are
-// Rust sources shared with the previous shell, with no WebView dependency.
-#[path = "../src-tauri/src/audio_config.rs"]
-pub mod audio_config;
-#[path = "../src-tauri/src/bridge.rs"]
-pub mod bridge;
+// What the app does without its window: the engine bridge, devices, patches,
+// presets, settings, MIDI and plug-in checks.
+#[path = "../src-core/audio_config.rs"]
+mod audio_config;
+#[path = "../src-core/bridge.rs"]
+mod bridge;
 #[path = "../src-core/controls.rs"]
-pub mod controls;
-pub mod event_pump;
-#[path = "../src-tauri/src/graph_policy.rs"]
-pub mod graph_policy;
-#[path = "../src-tauri/src/midi_control.rs"]
-pub mod midi_control;
-#[path = "../src-tauri/src/plugin_probe.rs"]
-pub mod plugin_probe;
-#[path = "../src-tauri/src/presets.rs"]
-pub mod presets;
-#[path = "../src-tauri/src/settings.rs"]
-pub mod settings;
-#[path = "../src-tauri/src/state.rs"]
-pub mod state;
-#[path = "../src-tauri/src/utils.rs"]
+mod controls;
+mod event_pump;
+#[path = "../src-core/graph_policy.rs"]
+mod graph_policy;
+#[path = "../src-core/midi_control.rs"]
+mod midi_control;
+#[path = "../src-core/plugin_probe.rs"]
+mod plugin_probe;
+#[path = "../src-core/presets.rs"]
+mod presets;
+#[path = "../src-core/settings.rs"]
+mod settings;
+#[path = "../src-core/state.rs"]
+mod state;
+#[path = "../src-core/utils.rs"]
 mod utils;
-#[path = "../src-tauri/src/voicemeeter_remote.rs"]
-pub mod voicemeeter_remote;
-#[path = "../src-tauri/src/windows_audio_policy.rs"]
+#[path = "../src-core/voicemeeter_remote.rs"]
+mod voicemeeter_remote;
+#[path = "../src-core/windows_audio_policy.rs"]
 mod windows_audio_policy;
 
 mod runtime {

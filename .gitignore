@@ -1,17 +1,10 @@
-# Dependencies
-node_modules/
-
 # Build output
 /target/
 dist/
-dist-ssr/
-.wrangler/
-*.local
 
 # Local CMake tree for the native test suite:
 # cmake -S src-cpp -B build-tests -DPATCHTRAY_BUILD_TESTS=ON
 build-tests/
-installer/launcher/target/
 
 # Local release/signing secrets. Keep private keys in this dedicated directory.
 .signing/**/*.key
@@ -27,10 +20,6 @@ installer/launcher/target/
 # Logs
 logs/
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
 
 # Editor / OS
 .DS_Store
@@ -42,13 +31,6 @@ pnpm-debug.log*
 *.njsproj
 *.sln
 *.sw?
-
-# Playwright
-e2e/results/
-e2e/screenshots/
-playwright-report/
-test-results/
-blob-report/
 
 # Local project ignores
 local_doc/

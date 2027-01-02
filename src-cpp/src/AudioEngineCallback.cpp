@@ -34,8 +34,8 @@ namespace {
 // Lightweight stderr logger for real-time-adjacent diagnostics. Used in
 // audioDeviceAboutToStart / audioDeviceStopped and on the first few callback
 // invocations only — NOT on every callback (would violate the real-time
-// contract). Output goes to stderr so it surfaces in the Tauri dev console
-// and is independent of the event-pump telemetry path that this bug breaks.
+// contract). Output goes to stderr so it surfaces in a console and is
+// independent of the event-pump telemetry path that this bug breaks.
 inline std::int64_t dbg_now_ms() noexcept {
     static const auto engine_start = juce::Time::currentTimeMillis();
     return juce::Time::currentTimeMillis() - engine_start;

@@ -1,7 +1,7 @@
-# Rune checks on Windows
+# Checks for the app and the engine
 
-`verify.ps1` builds and tests the Rune edition of PatchTray. The
-[Rune Windows checks](../../.github/workflows/rune-windows.yml) workflow runs the same script.
+`verify.ps1` builds and tests PatchTray. The [Checks](../../.github/workflows/checks.yml) workflow runs
+the same script.
 
 ## Run it
 
@@ -26,7 +26,7 @@ Use Windows x64, PowerShell 7.4 or later for the JSON Schema checks, Git, Rust, 
 | `Rust` | Runs `cargo test --locked --features inspection`. |
 | `Session` | Drives the Rune device picker and graph with a simulated signal. Checks a real VST3, bypass, gain, save, reload and restart, then separate cable and monitor signals and the saved JSON documents. Six more tests check that removing a muted effect stays silent, that a new patch is silent until it is connected, that a mute is heard after an edit that failed, that Discard keeps an edit made after it, that stopping during a preset change never saves old plug-in settings without a warning, and that a Windows shutdown keeps settings that only the plug-ins had. |
 | `Release` | Runs `cargo build --release --locked`, then loads the [test VST3](../rune-vst3/README.md) through the plug-in probe in that `PatchTray.exe`. Uses `-RequireVoice`, so it also fails unless the `PatchTray Voice.vst3` next to the program matches the SHA-256 recorded in it and passes the probe at 44.1, 48 and 96 kHz. |
-| `Native` | Builds and runs three CTest tests: the audio engine, the [PatchTray Voice](../../src-voice/README.md) signal processing, and the Voice plug-in, both compiled into its test and as the built `.vst3`. Fails if the engine tests did not load the test VST3, because CTest reports skipped cases as passed. |
+| `Native` | Builds and runs the CTest tests: the audio engine, its waiting for DirectSound, the signal processing and the noise reduction of [PatchTray Voice](../../src-voice/README.md), and the Voice plug-in, both compiled into its test and as the built `.vst3`. Fails if the engine tests did not load the test VST3, because CTest reports skipped cases as passed. |
 
 The script stops at the first failure and exits with a code other than 0.
 
@@ -66,11 +66,14 @@ The script checks the generated `session-documents/settings.json`, `preset.json`
 
 ## Packaging checks
 
-`verify.ps1` does not run these. Neither one installs or starts PatchTray, or uses the network.
+`verify.ps1` does not run these. None of them installs or starts PatchTray, or uses the network.
 
 ```powershell
 # Test package.ps1 with stand-in programs. Needs no build and no NSIS
 ./packaging/rune/test-package.ps1
+
+# Test the script that makes the files of a release. Needs Node.js 22
+node --test packaging/rune/release.test.mjs
 
 # Optional: compare the files in a finished zip and installer. Needs 7z.exe
 ./testing/rune-package/verify.ps1
@@ -82,14 +85,15 @@ See [packaging/rune](../../packaging/rune/README.md) and
 ## In GitHub Actions
 
 The workflow runs on pull requests and pushes to `main` that change the files listed in it, or by
-hand once it is on `main`. It has read-only access, uses no secrets, and uploads and caches nothing.
-Do not make it a required check as it is: GitHub leaves a required check pending when the path filter
-skips the workflow.
+hand. It has read-only access, uses no secrets and uploads nothing. Runs on `main` save the compiled
+Rust libraries in a cache, and pull requests read it. Do not make it a required check as it is: GitHub
+leaves a required check pending when the path filter skips the workflow.
 
-The job for `Release` and `Native` runs `test-package.ps1` first. No job makes real packages, so none
-runs the package comparison.
+The job for `Release` and `Native` first tests the packaging and release scripts. Real packages come
+from the [Release](../../.github/workflows/release.yml) workflow. It runs the `Release` check, makes
+the packages, compares them, and installs and uninstalls PatchTray once.
 
-When you change the Rust version, change it in the workflow. When you change the JUCE version, change
+When you change the Rust version, change it in both workflows. When you change the JUCE version, change
 it in `src-cpp/CMakeLists.txt` and `testing/rune-vst3/CMakeLists.txt`.
 
 ## Not covered
@@ -97,5 +101,5 @@ it in `src-cpp/CMakeLists.txt` and `testing/rune-vst3/CMakeLists.txt`.
 - Real audio devices, vendor plug-ins and the app's windows. Run [the separate native window test](../rune-window/README.md) to check the desktop and Windows UI Automation on an isolated desktop.
 - The `plugin-probe-diagnostic` feature. `Release` tests the probe child in the shipping build, not
   the parent process that times and contains it.
-- Installing, updating and uninstalling: follow the
-  [Windows Sandbox steps](../../packaging/rune/README.md#test).
+- Installing, updating and uninstalling. The Release workflow installs and uninstalls once. For the rest,
+  follow the [Windows Sandbox steps](../../packaging/rune/README.md#test).

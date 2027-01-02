@@ -1,8 +1,8 @@
-# PatchTray for Windows in Rune
+# PatchTray for Windows
 
-PatchTray is free and open source, under the [AGPL-3.0](../LICENSE). This guide is about its native Windows app: how to use it, build it and test it. The app runs on 64-bit Windows 10 and 11. It is written in Rust, with [Rune](https://github.com/anomalyco/rune) for the window and an audio engine made with [JUCE](https://juce.com). There is no WebView or JavaScript runtime in the native package. The names and levels in the [editor screenshot](images/rune-editor.png) come from a repeatable test scene. The package includes one optional VST3 effect, [PatchTray Voice](#try-patchtray-voice).
+PatchTray is free and open source, under the [AGPL-3.0](../LICENSE). This guide is about the app in this repository, version 0.6 and newer: how to use it, build it and test it. It runs on 64-bit Windows 10 and 11. It is written in Rust, with [Rune](https://github.com/anomalyco/rune) for the window and an audio engine made with [JUCE](https://juce.com). It needs no WebView or JavaScript runtime. The names and levels in the [editor screenshot](images/rune-editor.png) come from a repeatable test scene. The package includes one optional VST3 effect, [PatchTray Voice](#try-patchtray-voice).
 
-This app is a preview. PatchTray 0.5.7 and older are an earlier app made with Tauri and React. Its code is in `src` and `src-tauri`, and this guide calls it 0.5.x or the earlier version. Both have the same audio engine and use the same presets folder. [Existing installations and rollback](#existing-installations-and-rollback) explains how to move to this app and back.
+PatchTray 0.5.7 and older are an earlier app made with Tauri and React. This guide calls it 0.5.x or the earlier version. Both use the same presets folder. [Existing installations and rollback](#existing-installations-and-rollback) explains how to move to this app and back.
 
 ## Getting started
 
@@ -44,7 +44,7 @@ The extra output mirrors one routed mono or stereo output **after** plug-ins and
 
 For a call or stream, install a virtual cable separately. Select its **playback** end as the main output and put headphones on **Extra output**, which opens from the top of the window. With VB-CABLE, that means CABLE Input in PatchTray and CABLE Output as the microphone in the calling app. Turn off duplicate monitoring in the receiving app. On an ASIO interface you can reverse the roles, keeping ASIO as the main route and sending the copy to the cable. The main ASIO outputs are still live. Avoid opening the same interface again through Windows. Some drivers cannot share it.
 
-The app and its installer supply no virtual driver, leave Windows defaults alone and do not change other apps' settings. Cross-backend selection for every input and output and a dedicated mixer are outside this preview. The [independent routing design](independent-device-routing-spec.md) describes a broader scope.
+The app and its installer supply no virtual driver, leave Windows defaults alone and do not change other apps' settings. There is no separate backend for each input and output, and no dedicated mixer. The [independent routing design](independent-device-routing-spec.md) describes a broader scope.
 
 ### Virtual cables
 
@@ -140,24 +140,24 @@ Both distributions use the current user's PatchTray data. The ZIP keeps its conf
 | Location | Contents |
 | --- | --- |
 | `%APPDATA%\io.patchtray.desktop\settings.rune.json` | Devices, interface preferences, key bindings, folders and active preset of this version |
-| `%APPDATA%\io.patchtray.desktop\settings.json` | The same for 0.5.x and the first Rune previews. This version reads it once and never writes it |
+| `%APPDATA%\io.patchtray.desktop\settings.json` | The same for 0.5.x and the first test builds of 0.6. This version reads it once and never writes it |
 | `%APPDATA%\io.patchtray.desktop\settings.pre-rune.json` | Copy of the 0.5.x settings, made when this version took them over |
 | `%APPDATA%\io.patchtray.desktop\presets\` | Preset JSON, plug-in state and per-preset MIDI assignments |
 | `%LOCALAPPDATA%\io.patchtray.desktop\` | Quarantine, crash files, window placement, session marker and the unsaved changes that a Windows shutdown interrupted |
 
 Before upgrading, make a private copy of the roaming folder. Older presets are read in memory. Explicitly saving writes the current preset format. The settings backup does **not** back up the presets.
 
-The first launch imports the settings of 0.5.x or of an earlier Rune preview into `settings.rune.json`. After that the two files are independent. Changes in one version do not appear in the other, and an older version cannot drop preferences it does not know. A settings file that is unreadable or from a future version blocks saving to prevent data loss. If `settings.rune.json` is damaged, PatchTray keeps a copy and starts with defaults. It does not return to the older settings by itself. To import `settings.json` again, quit PatchTray and rename `settings.rune.json`.
+The first launch imports the settings of 0.5.x or of an early test build into `settings.rune.json`. After that the two files are independent. Changes in one version do not appear in the other, and an older version cannot drop preferences it does not know. A settings file that is unreadable or from a future version blocks saving to prevent data loss. If `settings.rune.json` is damaged, PatchTray keeps a copy and starts with defaults. It does not return to the older settings by itself. To import `settings.json` again, quit PatchTray and rename `settings.rune.json`.
 
 The first launch after migrating older settings requires manual audio start. **Start PatchTray with Windows** and **Start audio with my saved preset when PatchTray opens** are separate preferences. Start and save a connected patch before enabling automatic audio. A previous interruption or a missing or changed route pauses automatic start. Unsaved changes that a Windows shutdown interrupted start with the preset only if exactly this patch was playing then. If it was not, the start is paused, and you can look at the patch first. A blocked plug-in is listed in **Settings**, on the **Plug-ins** tab under **Blocked files**. One whose file is missing is not listed there, but the error names it. Open the patch offline to repair it.
 
 Windows has one startup entry for PatchTray, whichever version it opens. If it opens another copy, such as 0.5.x, this version leaves it alone and says so after importing the settings. To switch, choose **Start this copy instead** in **Settings**, on the **Preferences** tab under **Windows**. The offer stays there for as long as the entry opens another copy. An entry that is turned off in Windows stays off until you turn on **Start PatchTray with Windows**. If you keep both versions, turning startup on in the older one points the entry back to it.
 
-To roll back, quit the Rune app from the tray and start the previous executable. Its `settings.json` is as that version last left it. Check its startup setting and device selection. If you saved presets in the Rune app, first restore the `presets` folder from your copy. If you used a Rune preview that still wrote `settings.json`, copy `settings.pre-rune.json` over it while both apps are closed to get the original settings back. PatchTray 0.5.7 and older still have the limits of the old Free edition: up to 4 VST3 nodes, 1 saved preset, and one input and one output. This app leaves `license.dat` in the local folder as it is, so a license that you activated there is still in place. Uninstalling the preview retains the profile, including `settings.rune.json` for a later return. Do not run both editions together.
+To roll back, quit this app from the tray and start the earlier version. Its `settings.json` is as that version last left it. Check its startup setting and device selection. If you saved presets in this app, first restore the `presets` folder from your copy. If you used a test build that still wrote `settings.json`, copy `settings.pre-rune.json` over it while both apps are closed to get the original settings back. PatchTray 0.5.7 and older still have the limits of the old Free edition: up to 4 VST3 nodes, 1 saved preset, and one input and one output. This app leaves `license.dat` in the local folder as it is, so a license that you activated there is still in place. Uninstalling this app keeps the profile, including `settings.rune.json` for a later return. Do not run both apps together.
 
 ## Building and testing
 
-Use a short checkout path on Windows x64, Git, Visual Studio 2022 C++ tools with a Windows SDK, the Rust MSVC toolchain, CMake and Ninja. CI pins Rust in [rune-windows.yml](../.github/workflows/rune-windows.yml). The root Cargo package pins Rune by Git revision. CMake fetches JUCE 8.0.14, or uses a matching local checkout from `PATCHTRAY_JUCE_DIR`.
+Use a short checkout path on Windows x64, Git, the C++ tools of Visual Studio 2022 or newer with a Windows SDK, the Rust MSVC toolchain, CMake and Ninja. CI pins Rust in [checks.yml](../.github/workflows/checks.yml). The root Cargo package pins Rune by Git revision. CMake fetches JUCE 8.0.14, or uses a matching local checkout from `PATCHTRAY_JUCE_DIR`.
 
 ```powershell
 # From an x64 MSVC developer shell at the repository root
@@ -179,7 +179,7 @@ $exe = '.\target\debug\PatchTray.exe'
 
 The test-only scene and desktop paths never start the production host. The [private desktop test](../testing/rune-window/README.md) verifies live accessibility values, the window lifecycle and the answer to a Windows shutdown. The separate `--check-engine` mode reads the machine's device catalog without starting a stream. The [VST3 harness](../testing/rune-vst3/README.md) builds a local test plug-in and exercises accepted and rejected files.
 
-A window of a test (`Runtime<State>`) takes 70 KiB, and the thread of a test has 2 MiB of stack. Do not put windows into an array to `map` or to loop over them: without optimization that puts many copies of them on the stack, and a stack that is over ends the whole run. Return what the test compares. No test takes more than 1.4 MiB now, and a run with `RUST_MIN_STACK=1572864` ends at one that does and names it. The application has 1 MiB for its window, and `src-rune/ui/tests/stack.rs` keeps a fifth of that free in every scene and after every command. A debug build draws what is in a `memo` anew where the released app copies what it has kept, so a test for that calls `rt.set_paint_keep_copies(true)`.
+A window of a test (`Runtime<State>`) takes 70 KiB, and the thread of a test has 2 MiB of stack. Do not put windows into an array to `map` or to loop over them: without optimization that puts many copies of them on the stack, and a stack that is over ends the whole run. Return what the test compares. No test takes more than 1.4 MiB now, and a run with `RUST_MIN_STACK=1572864` ends at one that does and names it. The application has 1 MiB for its window, and `src-rune/ui/tests/stack.rs` keeps a fifth of that free in every scene and after every command. A debug build draws what is in a `memo` anew where a release build copies what it has kept, so a test for that calls `rt.set_paint_keep_copies(true)`.
 
 For UI timings, run `cargo run --release --locked --features inspection -- --benchmark-ui`. The result covers headless meter updates, layout and display-list work. Each case discards 20 warm-up frames and measures 240 frames. It excludes GPU presentation, physical audio latency and vendor plug-in cost. **Rebuild with default features after benchmarking** before packaging.
 
@@ -287,7 +287,7 @@ The dashes of live cables and the squares of a loader move with the clock. Add `
 | `blocked-none` | No plug-in is blocked |
 | `update-idle` | Updates, not checked yet |
 | `update-checking` | Checking |
-| `update-none` | No release for this edition |
+| `update-none` | The newest release has no update information |
 | `update-current` | Up to date |
 | `updates` | An update is available |
 | `update-downloading` | Downloading |
@@ -372,7 +372,7 @@ A menu opens only when something is pressed. The menu scenes lay the window out 
 ### Native components
 
 - [The Rust shell](../src-rune/main.rs) starts Rune. [Application state](../src-rune/app.rs) owns editing, preferences, async work and guarded session changes. [The window shell](../src-rune/shell.rs) owns the tray, startup and single-instance behavior.
-- [Shared controls](../src-core/controls.rs) and [the event pump](../src-core/event_pump.rs) serve both editions. The native app reuses the settings, preset, graph policy, MIDI, plug-in preflight and bridge modules in `src-tauri/src`. Its executable has no Tauri dependency.
+- [The core](../src-core) is the Rust code between the window and the engine: [controls](../src-core/controls.rs), [the event pump](../src-core/event_pump.rs), settings, presets, the graph policy, MIDI, the plug-in preflight and the bridge into C++.
 - [PatchTray Voice](../src-voice) is a mono and stereo VST3 built against the SDK in the pinned JUCE checkout. It is bundled locally and never installed into a shared plug-in folder.
 - [JUCE](../src-cpp) owns the callbacks, VST3 instances and published graphs. Shared endpoints on separate clocks use a bounded buffer and a drift-correcting resampler. The main render callback drives the graph. A separate post-gain tap feeds the optional copy. The Windows capture wait change is applied to a private JUCE build copy.
 - Plug-ins are probed separately before first use. Plug-ins processing live audio run in the app process. A later bug in a plug-in can still crash the host.
@@ -434,8 +434,8 @@ Two keys belong to the rule. `controls-…` is an empty element that mounts agai
 
 `STRAY` in `steady.rs` is how far the pointer can stray between the two presses, 8 points. The length of the wait is not set here: it is the double-click time of Windows. A test that presses something right after it came up has to let that time pass first, as with `rt.frame(0.6)`.
 
-### Before wider distribution
+### Before a release
 
-Use the [packaging guide](../packaging/rune/README.md) and [notice generator](../packaging/rune/notices/README.md). Include the correct x64 Visual C++ runtime and review the recorded JUCE and ASIO licensing choices. Local preview packages are unsigned. Signing, publishing and a live update rollout are separate release operations.
+[Release setup](../.github/RELEASE_SETUP.md) has the steps. The release workflow builds, signs, installs and checks the packages, and the [packaging guide](../packaging/rune/README.md) explains what is in them.
 
-Complete a physical listening and unplug test with real microphones, headphones and a virtual cable. Test ASIO driver panel changes, monitor loss and recovery, a vendor editor, a MIDI controller, Narrator and a fresh install and uninstall on a disposable PC. Automated tests simulate hardware and do not establish these results.
+What it cannot check needs a person. Complete a physical listening and unplug test with real microphones, headphones and a virtual cable. Test ASIO driver panel changes, monitor loss and recovery, a vendor editor, a MIDI controller, Narrator and a fresh install and uninstall on a disposable PC. Automated tests simulate hardware and do not establish these results.

@@ -1,5 +1,5 @@
-# CMake build output (the Rust build.rs drives CMake into src-tauri/target,
-# but guard against any local out-of-source or in-source builds here too).
+# CMake build output (build.rs drives CMake into Cargo's target folder, but
+# guard against any local out-of-source or in-source builds here too).
 /build/
 /cmake-build-*/
 CMakeCache.txt

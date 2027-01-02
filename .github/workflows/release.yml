@@ -1,0 +1,270 @@
+name: Release
+
+# A tag such as v0.6.0 publishes that version. Starting this workflow by hand is a rehearsal: it
+# makes the same files and keeps them for a week, but never publishes them. See RELEASE_SETUP.md.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: Sign the files, as a release does
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  SIGN: ${{ github.event_name == 'push' || inputs.sign }}
+
+jobs:
+  package:
+    name: Build and package
+    if: github.repository == 'PatchTray/PatchTray'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    # Azure accepts only runs in this environment. Without signing there is none.
+    environment: ${{ (github.event_name == 'push' || inputs.sign) && 'production-authenticode' || '' }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CMAKE_GENERATOR: Ninja
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that this version can be published
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node packaging/rune/release.mjs check $env:GITHUB_REF_NAME
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # pinned stable snapshot
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-pc-windows-msvc
+
+      # No cache, so that nothing from an earlier build can end up in a release. This also clones
+      # JUCE and tests the plug-in probe and the included effect in the program.
+      - name: Build and test the program
+        run: ./testing/rune-checks/verify.ps1 -Check Release
+
+      - name: Download NSIS
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'nsis.zip'
+          curl.exe --fail --silent --show-error --location --retry 5 --retry-all-errors --output $zip `
+            'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip'
+          if ($LASTEXITCODE) { throw 'NSIS could not be downloaded.' }
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          if ($hash -ne 'ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8') { throw "NSIS has the SHA-256 $hash." }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+
+      # Azure takes GitHub's proof of identity only for some minutes, so this comes after the long build.
+      - name: Sign in to Azure
+        if: env.SIGN == 'true'
+        uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up signing
+        if: env.SIGN == 'true'
+        env:
+          ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          PROFILE: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+        run: |
+          $tools = (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'signing')).FullName
+          $msi = Join-Path $tools 'ArtifactSigningClientTools.msi'
+          Invoke-WebRequest -OutFile $msi -MaximumRetryCount 5 -RetryIntervalSec 5 `
+            'https://download.microsoft.com/download/70ad2c3b-761f-4aa9-a9de-e7405aa2b4c1/ArtifactSigningClientTools.msi'
+          $signature = Get-AuthenticodeSignature -LiteralPath $msi
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+            throw 'The signing tools do not have a valid signature of Microsoft.'
+          }
+          $setup = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i', "`"$msi`"", "TARGETDIR=`"$tools`"", '/quiet', '/norestart'
+          if ($setup.ExitCode -notin 0, 3010) { throw "Installing the signing tools failed with exit code $($setup.ExitCode)." }
+
+          $library = Get-ChildItem $tools -Recurse -File -Filter Azure.CodeSigning.Dlib.dll | Select-Object -First 1
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+          if (-not $library -or -not $signtool) { throw 'The signing tools are incomplete.' }
+          $metadata = Join-Path $tools 'metadata.json'
+          @{
+            Endpoint = $env:ENDPOINT
+            CodeSigningAccountName = $env:ACCOUNT
+            CertificateProfileName = $env:PROFILE
+            CorrelationId = "PatchTray-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            # Leaves the session of the Azure CLI, which the step before has opened.
+            ExcludeCredentials = @('EnvironmentCredential', 'WorkloadIdentityCredential', 'ManagedIdentityCredential',
+              'SharedTokenCacheCredential', 'VisualStudioCredential', 'VisualStudioCodeCredential')
+          } | ConvertTo-Json | Set-Content -LiteralPath $metadata
+          $env:ARTIFACT_SIGNTOOL_PATH = $signtool.FullName
+          $env:ARTIFACT_SIGNING_DLIB_PATH = $library.FullName
+          $env:ARTIFACT_SIGNING_METADATA_PATH = $metadata
+          foreach ($name in 'ARTIFACT_SIGNTOOL_PATH', 'ARTIFACT_SIGNING_DLIB_PATH', 'ARTIFACT_SIGNING_METADATA_PATH') {
+            "$name=$([Environment]::GetEnvironmentVariable($name))" >> $env:GITHUB_ENV
+          }
+
+          # Shows a problem with Azure at once. Its token then stays valid for the files below.
+          $probe = Join-Path $tools 'probe.exe'
+          Copy-Item target/release/PatchTray.exe $probe
+          ./packaging/rune/sign.ps1 $probe
+
+      - name: Package
+        run: |
+          # The tools of Visual Studio, because a signed package builds the program a second time.
+          $studio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -property installationPath -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+          Import-Module "$studio\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $studio -SkipAutomaticLocation -Arch amd64 -HostArch amd64
+          $runtime = Get-Item "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT"
+
+          # The same folder as in the build above. Another one would compile the engine again.
+          $env:PATCHTRAY_JUCE_DIR = "$PWD\target\rune-checks\juce"
+          $notices = Join-Path $env:RUNNER_TEMP 'notices.txt'
+          ./packaging/rune/notices/generate-notices.ps1 -JuceDir $env:PATCHTRAY_JUCE_DIR -OutputPath $notices
+
+          $options = @{ RuntimeDir = $runtime.FullName; Notices = $notices; Makensis = "$env:RUNNER_TEMP\nsis-3.13\makensis.exe" }
+          if ($env:SIGN -eq 'true') { $options.Sign = 'packaging/rune/sign.ps1' }
+          ./packaging/rune/package.ps1 @options
+          ./testing/rune-package/verify.ps1
+
+      - name: Install, start the engine and uninstall
+        run: ./testing/rune-package/install.ps1 -Signed:($env:SIGN -eq 'true')
+
+      - name: Keep the packages for the next job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: dist/rune
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  update:
+    name: Sign the update
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ (github.event_name == 'push' || inputs.sign) && 'production-updater-signing' || '' }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packages
+
+      # The names of the secrets are from the versions made with Tauri. So is the key itself, which
+      # every installed copy trusts.
+      - name: Make the files of the release
+        if: env.SIGN == 'true'
+        env:
+          UPDATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node packaging/rune/release.mjs make packages release
+
+      - name: Make the files of a rehearsal
+        if: env.SIGN != 'true'
+        run: node packaging/rune/release.mjs make packages release --throwaway-key
+
+      - name: Show the feed and the checksums
+        run: cat release/latest.json release/SHA256SUMS.txt
+
+      - name: Keep the files of the release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    name: Publish
+    # Only a tag publishes. No choice in the form above can.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: update
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the files of the release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          node packaging/rune/release.mjs verify release
+          node packaging/rune/release.mjs notes > notes.md
+          # Installed copies and the website follow the release marked as latest. A version with a
+          # suffix, such as 0.6.0-beta.1, must not become that.
+          case "$TAG" in
+            *-*) kind=--prerelease ;;
+            *) kind=--latest ;;
+          esac
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "PatchTray ${TAG#v}" --notes-file notes.md "$kind"
+
+  # A job of its own, so that it can run again. The one above cannot once the release is out.
+  compare:
+    name: Compare with what everyone gets
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Get the files of the release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - name: Download and compare
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir public
+          for path in release/*; do
+            curl --fail --silent --show-error --location --retry 8 --retry-all-errors --output "public/${path##*/}" \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/${path##*/}"
+          done
+          diff --recursive release public
+          case "$TAG" in
+            *-*) ;;
+            *)
+              curl --fail --silent --show-error --location --retry 8 --retry-all-errors --output newest.json \
+                "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json"
+              cmp newest.json release/latest.json
+              ;;
+          esac

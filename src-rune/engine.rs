@@ -362,8 +362,8 @@ impl Host {
                 &profile.local,
             )),
             presets_dir,
-            lifecycle: Arc::new(state::ApplicationLifecycle::new(false)),
-            pending_graph_request: Default::default(),
+            lifecycle: Default::default(),
+            pending_capture: Default::default(),
             event_pump: Default::default(),
             open_editors: Default::default(),
             device_catalog: Default::default(),
@@ -491,17 +491,11 @@ pub fn capture_within(
     let (sender, receiver) = mpsc::sync_channel(1);
     let token = state::allocate_capture_token(state);
     {
-        let mut slot = state
-            .pending_graph_request
-            .lock()
-            .map_err(|e| e.to_string())?;
+        let mut slot = state.pending_capture.lock().map_err(|e| e.to_string())?;
         if slot.is_some() {
             return Err(state::GRAPH_REQUEST_BUSY_MESSAGE.into());
         }
-        *slot = Some(state::PendingGraphRequest::Capture(state::PendingCapture {
-            token,
-            sender,
-        }));
+        *slot = Some(state::PendingCapture { token, sender });
         if let Err(error) = state::enqueue_engine_command(state, cmd_kind::GET_GRAPH, String::new())
         {
             *slot = None;

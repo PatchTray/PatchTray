@@ -58,10 +58,8 @@ impl Book {
 
 fn read_notices(directory: &Path) -> Result<String, String> {
     const LIMIT: u64 = 6 * 1024 * 1024;
-    let file = ["THIRD_PARTY_NOTICES_NATIVE.txt", "THIRD_PARTY_NOTICES_NATIVE.md"]
-        .into_iter().map(|name| directory.join(name))
-        .find_map(|p| std::fs::File::open(p).ok())
-        .ok_or("No native notices file was found beside PatchTray.exe. Use the complete Windows package to read these notices.")?;
+    let file = std::fs::File::open(directory.join("THIRD_PARTY_NOTICES.txt"))
+        .map_err(|_| "No notices file was found beside PatchTray.exe. Use the complete Windows package to read these notices.")?;
     let mut body = String::new();
     file.take(LIMIT + 1)
         .read_to_string(&mut body)
@@ -174,7 +172,7 @@ mod tests {
     fn notices_are_read_only_from_the_bundle_and_page_losslessly() {
         let temp = tempfile::tempdir().unwrap();
         assert!(read_notices(temp.path()).is_err());
-        let file = temp.path().join("THIRD_PARTY_NOTICES_NATIVE.txt");
+        let file = temp.path().join("THIRD_PARTY_NOTICES.txt");
         let text = "A licensed library — 著作権\r\n".repeat(250) + "Only ONCE\n";
         std::fs::write(&file, &text).unwrap();
         let mut book = Book::from_text(&read_notices(temp.path()).unwrap());

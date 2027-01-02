@@ -2,7 +2,7 @@
 
 <#
 .SYNOPSIS
-Builds and tests the Rune edition of PatchTray on Windows x64. See README.md.
+Builds and tests PatchTray on Windows x64. See README.md.
 .DESCRIPTION
 Runs the selected checks in order and stops at the first failure.
 

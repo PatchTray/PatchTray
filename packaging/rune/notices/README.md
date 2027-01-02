@@ -1,6 +1,6 @@
-# Notices for the native build
+# Third-party notices
 
-`generate-notices.ps1` writes the third-party notices for the Rune build of PatchTray on Windows x64. Pass the result to `package.ps1 -Notices`. It runs in Windows PowerShell 5.1 and PowerShell 7, and it builds and downloads nothing.
+`generate-notices.ps1` writes the third-party notices of PatchTray for Windows x64. Pass the result to `package.ps1 -Notices`, which puts it in the packages as `THIRD_PARTY_NOTICES.txt`. The script runs in Windows PowerShell 5.1 and PowerShell 7, and it builds and downloads nothing.
 
 ```powershell
 .\packaging\rune\notices\generate-notices.ps1 -OutputPath <file.txt> -JuceDir <JUCE checkout>
@@ -24,7 +24,7 @@ Run it after `cargo build --release --locked`, with the same `CARGO_HOME`, `CARG
 | JUCE libraries | The list in JUCE's `LICENSE.md`, reduced to what the build's dependency log shows was compiled |
 | `PatchTray Voice.vst3` | Voice objects in the same log, the MIT VST3 SDK inside JUCE and, when built in, the RNNoise sources and Little arrays |
 | PatchTray's change to JUCE | `src-cpp/src/juce`, when `src-cpp/CMakeLists.txt` applies it |
-| AccessKit, kurbo, Chromium, Unicode, CLDR and Microsoft shaping data | `upstream`, because Rune or JUCE ships no copy of these license files |
+| AccessKit, kurbo, Chromium, Unicode, CLDR, Microsoft shaping data and the GPLv3 | `upstream`, because Rune or JUCE ships no copy of these license files |
 | Rust standard library | `COPYRIGHT-library.html` in the toolchain |
 
 Where a component offers several licenses, all the texts it ships are included. For RNNoise, we use BSD-3-Clause for the library and weights together under the [upstream clarification](https://github.com/xiph/rnnoise/issues/284#issuecomment-7873150126).
@@ -41,20 +41,18 @@ The RNNoise entry credits the data sources identified upstream. The [training da
 
 To replace a file, download it from the pinned address in its project, then update `sources.json`.
 
-## Existing licensing decisions
+## Licensing decisions
 
-The script repeats these from the project and does not check or change them:
+[`decisions.json`](decisions.json) says which license PatchTray uses where a component asks for a choice. The script prints its notes on lines that start with `PatchTray:`.
 
 - JUCE is used under the AGPLv3, the license of PatchTray itself. The packages include its text as `LICENSE`.
-- The ASIO SDK is used under the GPLv3. `THIRD_PARTY_NOTICES.txt` in the packages has its text.
-
-Both come from the `note` fields in `src/data/licenses.curated.json`. The notices show them on a line that starts with `PatchTray:`.
+- The ASIO SDK is used under the GPLv3. The notices include its text.
 
 Voice uses only the MIT-licensed VST3 SDK from the JUCE checkout. The script warns if the build log shows anything else from that checkout in Voice.
 
 ## Warnings
 
-Warnings name facts that a person must check. They do not stop the script, and they are also in the `Review` property of the result. The ones that start with `Project decision:` concern the section above.
+Warnings name facts that a person must check. They do not stop the script, and they are also in the `Review` property of the result.
 
 ## Open items
 
@@ -64,8 +62,8 @@ Warnings name facts that a person must check. They do not stop the script, and t
 ## Upkeep
 
 Facts checked by hand are at the top of the script. It warns when the version of Rune or JUCE is no longer the one that was checked. Then recheck Rune's bundled fonts, images, adapted code and Unicode data, the list of JUCE libraries, and `upstream`.
+
 ## Not covered
 
 - The Microsoft Visual C++ runtime DLLs that `package.ps1 -RuntimeDir` adds. The notices only say that they are Microsoft components.
 - NSIS, which provides the code of the installer itself.
-- The older Tauri edition, which has its own `THIRD_PARTY_NOTICES.txt`.

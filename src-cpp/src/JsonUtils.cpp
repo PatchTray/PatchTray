@@ -56,7 +56,7 @@ juce::var nullable_string(const std::string& value) {
 // --- Embedded SHA-256 (FIPS 180-4) ------------------------------------------
 // JUCE 8 no longer ships juce::SHA256, so the catalog-id scheme embeds this
 // compact implementation. It must produce byte-identical digests to Rust's
-// sha2 crate (see src-tauri/src/audio_config.rs) — parity is pinned by the
+// sha2 crate (see src-core/audio_config.rs) — parity is pinned by the
 // hardcoded fixtures in tests/DeviceCatalogTests.cpp.
 
 class Sha256 {

@@ -6,11 +6,11 @@ product
 
 ## Users
 
-Windows creators and audio users who want to apply VST3 processing to live inputs. They may connect PatchTray directly to a compatible duplex ASIO, Windows Audio, or DirectSound device, or use VoiceMeeter Patch Inserts for a larger multichannel routing surface. They open PatchTray for one of three reasons: setting up a new chain before going live, fixing a routing problem mid-stream, or iterating on their sound in a recording session. They think in inputs and outputs, not in rack units. They do not want to learn a tool — they want their chain to work. They have varying levels of audio literacy: hobbyists who just want their mic to sound good, and ex-broadcaster engineers who expect the canvas to behave like a hardware patch bay.
+Windows creators and audio users who want to apply VST3 processing to live inputs. They may use an ASIO interface, two separate Windows Audio devices such as a microphone and headphones, or VoiceMeeter Patch Inserts for a larger multichannel routing surface. They open PatchTray for one of three reasons: setting up a new chain before going live, fixing a routing problem mid-stream, or iterating on their sound in a recording session. They think in inputs and outputs, not in rack units. They do not want to learn a tool — they want their chain to work. They have varying levels of audio literacy: hobbyists who just want their mic to sound good, and ex-broadcaster engineers who expect the canvas to behave like a hardware patch bay.
 
 ## Product Purpose
 
-PatchTray is a free and open-source VST3 host for live audio that lives in the system tray and exposes its processing chain as a visual node graph. It routes audio from a compatible duplex device through VST3 plugin instances and back to selected device channels. VoiceMeeter Patch Inserts expand that model across a multichannel insert surface without making VoiceMeeter a requirement. Success means: a streamer can rebuild a five-plugin chain in under two minutes, fix a single broken cable without restarting anything, and trust the tool enough to leave it running across a four-hour stream.
+PatchTray is a free and open-source VST3 host for live audio that lives in the system tray and exposes its processing chain as a visual node graph. It routes audio from an input device through VST3 plugin instances to selected channels of an output device, and can send a copy to an extra output. VoiceMeeter Patch Inserts expand that model across a multichannel insert surface without making VoiceMeeter a requirement. Success means: a streamer can rebuild a five-plugin chain in under two minutes, fix a single broken cable without restarting anything, and trust the tool enough to leave it running across a four-hour stream.
 
 ## Brand Personality
 

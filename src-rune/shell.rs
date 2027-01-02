@@ -60,7 +60,7 @@ const LEGACY_STARTED: &str = "An older version of PatchTray was opened while thi
     Exit one of them from its icon in the notification area. This version's icon menu has \
     \"start audio\" and \"stop audio\"; the older one's does not.";
 
-const ICON_PNG: &[u8] = include_bytes!("../src-tauri/icons/128x128.png");
+const ICON_PNG: &[u8] = include_bytes!("../assets/app-icon-128.png");
 /// Small-icon sizes from 100% to 400% scaling; Windows picks the closest one that is big enough.
 const ICON_SIZES: [u32; 6] = [16, 20, 24, 32, 48, 64];
 
@@ -1046,8 +1046,6 @@ mod tests {
     #[test]
     fn legacy_mutex_is_named_after_the_shared_identifier() {
         assert_eq!(LEGACY_MUTEX, format!("{APP_ID}-sim"));
-        let config = include_str!("../src-tauri/tauri.conf.json");
-        assert!(config.contains(&format!("\"identifier\": \"{APP_ID}\"")));
         let installer = include_str!("../packaging/rune/installer.nsi");
         assert!(installer.contains(&format!("!define APP_ID \"{APP_ID}\"")));
         assert!(installer.contains("!define LEGACY_MUTEX \"${APP_ID}-sim\""));

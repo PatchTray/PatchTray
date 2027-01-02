@@ -1,4 +1,4 @@
-//! Typed desktop commands shared by Rune and the compatibility Tauri shell.
+//! Typed commands for the audio engine.
 //! The UI submits intent here. Only the engine can acknowledge a live session.
 
 use crate::audio_config::{
@@ -7,19 +7,15 @@ use crate::audio_config::{
 };
 use crate::bridge::ffi;
 use crate::state::{self, cmd_kind, ApplyAudioSessionRequest, DeviceCatalogCache, EngineState};
-use crate::{
-    midi_control,
-    plugin_probe::{self, PluginQuarantineRecord},
-};
+use crate::{midi_control, plugin_probe};
 
 /// Native per-direction device channel ceiling (spec §6 V5; mirrors the C++
 /// `SafetyLimits.h` ceiling Lane C3 owns).
 const MAX_DEVICE_CHANNELS_PER_DIRECTION: usize = 64;
 
-/// Exact §6 UI copy for the validation rules this module can raise. These
-/// strings are part of the IPC contract — the frontend shows them verbatim.
-/// Rules with runtime placeholders (V20, V28) are formatted at the raise
-/// site instead of appearing here.
+/// Exact §6 UI copy for the validation rules this module can raise. The user
+/// interface shows these strings verbatim. Rules with runtime placeholders
+/// (V20, V28) are formatted at the raise site instead of appearing here.
 pub(crate) mod messages {
     pub const V2: &str =
         "This audio device type is not supported. Choose ASIO, Windows Audio, or DirectSound.";
@@ -45,9 +41,9 @@ fn voicemeeter_rate_mismatch_message(vm_rate_hz: u32, device_rate_hz: u32) -> St
     )
 }
 
-/// A stable structured IPC failure (spec §4.2 item 8): the command's `Err`
-/// string is JSON `{ "code": <Vxx>, "message": <exact §6 copy> }` so the
-/// frontend maps codes to UI and never parses engine prose.
+/// A stable structured failure (spec §4.2 item 8): the command's `Err` string
+/// is JSON `{ "code": <Vxx>, "message": <exact §6 copy> }` so the user
+/// interface goes by the code and never parses engine prose.
 fn structured_error(code: &str, message: impl Into<String>) -> String {
     serde_json::json!({ "code": code, "message": message.into() }).to_string()
 }
@@ -74,31 +70,7 @@ pub fn start_engine(state: &EngineState) -> Result<bool, String> {
     Ok(ffi::engine_start(engine))
 }
 
-/// Signals the C++ engine control thread to stop.
-pub fn stop_engine(state: &EngineState) -> Result<(), String> {
-    state.lifecycle.ensure_engine_work_allowed()?;
-    let mut guard = state.engine.lock().map_err(|e| e.to_string())?;
-    state.lifecycle.ensure_engine_work_allowed()?;
-    let engine = guard.as_mut().ok_or("engine not initialized")?;
-    ffi::engine_stop(engine);
-    Ok(())
-}
-
-/// Reports whether the engine threads are currently running.
-pub fn engine_running(state: &EngineState) -> Result<bool, String> {
-    state.lifecycle.ensure_engine_work_allowed()?;
-    let guard = state.engine.lock().map_err(|e| e.to_string())?;
-    state.lifecycle.ensure_engine_work_allowed()?;
-    let engine = guard.as_ref().ok_or("engine not initialized")?;
-    Ok(ffi::engine_is_running(engine))
-}
-
 /// Sets the input and output gain in decibels.
-///
-/// Deliberately typed: this replaced a generic `send_command(cmd_type, payload)`
-/// bridge that let any caller name an arbitrary engine command — including
-/// `set_graph` — and hand it an unvalidated payload. Every engine command now
-/// has its own IPC entry point carrying its own arguments and its own checks.
 pub fn set_gain(
     input_gain_db: f64,
     output_gain_db: f64,
@@ -121,14 +93,6 @@ pub fn set_gain(
 /// re-emitted as `audio-device-catalog`.
 pub fn enumerate_devices(state: &EngineState) -> Result<(), String> {
     state::enqueue_engine_command(state, cmd_kind::ENUMERATE_DEVICES, String::new())
-}
-
-pub fn list_midi_inputs(state: &EngineState) -> Result<state::MidiInputCatalogCache, String> {
-    state
-        .midi_input_catalog
-        .read()
-        .map(|catalog| catalog.clone())
-        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -185,7 +149,6 @@ pub fn probe_device(descriptor: DeviceDescriptor, state: &EngineState) -> Result
 /// itself: an ASIO driver has one for all of its clients, and a Windows route
 /// can come back from a reconnect at another one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // The Tauri shell does not say.
 pub enum ApplyScope {
     /// An edit of the live patch. The stream keeps its format, and the engine
     /// refuses the edit if it was made for another device than the open one.
@@ -219,17 +182,6 @@ fn mark_scope(
     };
     graph.insert(APPLY_SCOPE.into(), name.into());
     Some(scope)
-}
-
-/// [`apply_scoped_session`] for a caller that does not say what it is for.
-#[allow(dead_code)] // Only the Tauri shell calls this.
-pub async fn apply_audio_session(
-    request: ApplyAudioSessionRequest,
-    state: &EngineState,
-    preserve_plugin_instances: bool,
-    cancelled: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), String> {
-    apply_scoped_session(request, None, state, preserve_plugin_instances, cancelled).await
 }
 
 /// Validates one complete audio session against the cached catalog,
@@ -471,9 +423,9 @@ fn descriptor_is_exact(descriptor: &DeviceDescriptor, device: &AudioDeviceConfig
     }
 }
 
-/// The Phase 1 apply gate behind [`apply_scoped_session`], factored out of the
-/// Tauri command so the validation matrix is testable without an app handle.
-/// Returns the normalized config ready to enqueue.
+/// The Phase 1 apply gate behind [`apply_scoped_session`], on its own so that
+/// the validation matrix is testable without an engine. Returns the normalized
+/// config ready to enqueue.
 ///
 /// `live` is the committed device of the open session. When Windows regroups
 /// its endpoints, an edit keeps the stream open as it was started. Opening a
@@ -603,163 +555,6 @@ pub fn close_device(state: &EngineState) -> Result<(), String> {
     state::enqueue_engine_command(state, cmd_kind::CLOSE_DEVICE, String::new())
 }
 
-/// Requests the parameters for a specific plugin node. The payload is emitted
-/// asynchronously as EVENT_PLUGIN_PARAMS (kind 13).
-///
-/// `hydrate_param_ids` is optional: when provided, those parameter IDs receive
-/// expensive detail work (discrete options, taper probes, plain text) in
-/// addition to the curated top-N. Tauri JS callers pass `hydrateParamIds`
-/// (camelCase is mapped to the snake_case argument automatically). Hydration
-/// callers also pass the complete `pluginGeneration` / `catalogRevision`
-/// identity learned from the catalog snapshot; base requests may omit both.
-/// Frontend catalog requests pass a canonical decimal `requestToken`, forwarded
-/// as `request_token`; it remains optional for native and older callers.
-const MAX_PLUGIN_PARAM_NODE_ID_BYTES: usize = 128;
-const MAX_PLUGIN_PARAM_HYDRATE_IDS: usize = 128;
-
-fn validate_plugin_param_node_id(node_id: &str) -> Result<(), String> {
-    if node_id.is_empty() {
-        return Err("get_plugin_params: node_id must not be empty".to_string());
-    }
-    // String::len is the UTF-8 byte length, matching native kNodeIdBytes.
-    if node_id.len() > MAX_PLUGIN_PARAM_NODE_ID_BYTES {
-        return Err("get_plugin_params: node_id exceeds 128 UTF-8 bytes".to_string());
-    }
-    Ok(())
-}
-
-fn validate_plugin_param_hydrate_ids(ids: Option<&[u32]>) -> Result<(), String> {
-    if ids.is_some_and(|values| values.len() > MAX_PLUGIN_PARAM_HYDRATE_IDS) {
-        return Err("get_plugin_params: hydrate_param_ids exceeds 128 entries".to_string());
-    }
-    Ok(())
-}
-
-fn validate_plugin_param_request_token(request_token: Option<&str>) -> Result<(), String> {
-    let Some(token) = request_token else {
-        // Optional for native/older callers; the frontend catalog coordinator
-        // supplies it for the pre-identity lifecycle guard.
-        return Ok(());
-    };
-    let parsed = token
-        .parse::<u64>()
-        .map_err(|_| "get_plugin_params: request_token must be a decimal u64 string".to_string())?;
-    if parsed == 0 || token != parsed.to_string() {
-        return Err(
-            "get_plugin_params: request_token must be a canonical non-zero decimal u64 string"
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
-fn validate_plugin_param_identity(
-    plugin_generation: Option<&str>,
-    catalog_revision: Option<u64>,
-    has_hydration: bool,
-) -> Result<(), String> {
-    match (plugin_generation, catalog_revision) {
-        (None, None) if has_hydration => Err(
-            "get_plugin_params: hydration requires plugin_generation and catalog_revision"
-                .to_string(),
-        ),
-        (None, None) => Ok(()),
-        (Some(generation), Some(revision)) => {
-            let parsed = generation.parse::<u64>().map_err(|_| {
-                "get_plugin_params: plugin_generation must be a decimal u64 string".to_string()
-            })?;
-            if parsed == 0 || generation != parsed.to_string() {
-                return Err(
-                    "get_plugin_params: plugin_generation must be a canonical non-zero decimal u64 string"
-                        .to_string(),
-                );
-            }
-            if revision == 0 {
-                return Err(
-                    "get_plugin_params: catalog_revision must be greater than zero".to_string(),
-                );
-            }
-            Ok(())
-        }
-        _ => Err(
-            "get_plugin_params: plugin_generation and catalog_revision must be provided together"
-                .to_string(),
-        ),
-    }
-}
-
-#[derive(serde::Serialize)]
-struct PluginParamsRequestPayload<'a> {
-    node_id: &'a str,
-    hydrate_param_ids: &'a [u32],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    request_token: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    plugin_generation: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    catalog_revision: Option<u64>,
-}
-
-fn plugin_params_request_payload(
-    node_id: &str,
-    hydrate_param_ids: Option<&[u32]>,
-    request_token: Option<&str>,
-    plugin_generation: Option<&str>,
-    catalog_revision: Option<u64>,
-) -> Result<String, String> {
-    validate_plugin_param_node_id(node_id)?;
-    validate_plugin_param_hydrate_ids(hydrate_param_ids)?;
-    validate_plugin_param_request_token(request_token)?;
-    let hydrate_param_ids = hydrate_param_ids.unwrap_or_default();
-    validate_plugin_param_identity(
-        plugin_generation,
-        catalog_revision,
-        !hydrate_param_ids.is_empty(),
-    )?;
-    serde_json::to_string(&PluginParamsRequestPayload {
-        node_id,
-        hydrate_param_ids,
-        request_token,
-        plugin_generation,
-        catalog_revision,
-    })
-    .map_err(|error| error.to_string())
-}
-
-pub fn get_plugin_params(
-    node_id: String,
-    hydrate_param_ids: Option<Vec<u32>>,
-    request_token: Option<String>,
-    plugin_generation: Option<String>,
-    catalog_revision: Option<u64>,
-    state: &EngineState,
-) -> Result<(), String> {
-    let payload = plugin_params_request_payload(
-        &node_id,
-        hydrate_param_ids.as_deref(),
-        request_token.as_deref(),
-        plugin_generation.as_deref(),
-        catalog_revision,
-    )?;
-    state::enqueue_engine_command(state, cmd_kind::GET_PLUGIN_PARAMS, payload)
-}
-
-/// Changes the normalized value of a specific parameter on a plugin node.
-pub fn set_param(
-    node_id: String,
-    param_id: u32,
-    value_norm: f64,
-    state: &EngineState,
-) -> Result<(), String> {
-    let payload = serde_json::json!({
-        "node_id": node_id,
-        "param_id": param_id,
-        "value_norm": value_norm
-    })
-    .to_string();
-    state::enqueue_engine_command(state, cmd_kind::SET_PARAM, payload)
-}
-
 /// Enqueues editor creation/focus on the independent JUCE message thread.
 pub async fn open_plugin_editor(
     node_id: String,
@@ -810,29 +605,6 @@ pub async fn reload_plugin(node_id: String, state: &EngineState) -> Result<(), S
     let spec = plugin_probe::probe_spec_for_node(&committed, node_id, capabilities.as_ref())?;
     state.plugin_probe.preflight(vec![spec]).await?;
     state::enqueue_engine_command(state, cmd_kind::RELOAD_PLUGIN, node_id.to_string())
-}
-
-pub async fn list_plugin_quarantine(
-    state: &EngineState,
-) -> Result<Vec<PluginQuarantineRecord>, String> {
-    let probe = state.plugin_probe.clone();
-    crate::runtime::spawn_blocking(move || probe.list_quarantine())
-        .await
-        .map_err(|error| format!("plug-in quarantine task failed: {error}"))?
-}
-
-pub async fn set_plugin_quarantine(path: String, state: &EngineState) -> Result<(), String> {
-    let probe = state.plugin_probe.clone();
-    crate::runtime::spawn_blocking(move || probe.set_manual_quarantine(path))
-        .await
-        .map_err(|error| format!("plug-in quarantine task failed: {error}"))?
-}
-
-pub async fn clear_plugin_quarantine(path: String, state: &EngineState) -> Result<(), String> {
-    let probe = state.plugin_probe.clone();
-    crate::runtime::spawn_blocking(move || probe.clear_quarantine(path))
-        .await
-        .map_err(|error| format!("plug-in quarantine task failed: {error}"))?
 }
 
 #[cfg(test)]
@@ -933,7 +705,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Parse a structured IPC error back into its pinned `{code, message}`
+    /// Parse a structured error back into its pinned `{code, message}`
     /// shape (spec §4.2 item 8).
     pub(crate) fn error_parts(error: &str) -> (String, String) {
         let value: serde_json::Value =
@@ -1508,8 +1280,8 @@ pub(crate) mod tests {
             *state.device_capabilities.write().unwrap() = Some(caps);
             *state.session_request.write().unwrap() = Some(std::sync::Arc::new(request.clone()));
             let apply = || {
-                // As the earlier app does it, which does not say what for.
-                let request = apply_audio_session(request.clone(), &state, true, None);
+                // For a caller that does not say what it is for.
+                let request = apply_scoped_session(request.clone(), None, &state, true, None);
                 crate::runtime::block_on(request).unwrap_err()
             };
             let reviewed = |error: &str| error.contains(messages::V27);
@@ -1526,10 +1298,10 @@ pub(crate) mod tests {
             engine: std::sync::Mutex::new(cxx::UniquePtr::null()),
             plugin_probe: plugin_probe::PluginProbeState::allow_all_for_tests(),
             presets_dir: Default::default(),
-            pending_graph_request: Default::default(),
+            pending_capture: Default::default(),
             event_pump: Default::default(),
             open_editors: Default::default(),
-            lifecycle: std::sync::Arc::new(state::ApplicationLifecycle::new(false)),
+            lifecycle: Default::default(),
             device_catalog: Default::default(),
             midi_input_catalog: Default::default(),
             active_midi_learn_token: Default::default(),
@@ -1731,90 +1503,5 @@ pub(crate) mod tests {
         let error = validate_probe_request(&catalog, &descriptor).unwrap_err();
         let (code, _) = error_parts(&error);
         assert_eq!(code, "V2");
-    }
-
-    #[test]
-    fn plugin_param_node_id_limit_is_utf8_bytes() {
-        validate_plugin_param_node_id(&"x".repeat(128)).expect("128 ASCII bytes accepted");
-        validate_plugin_param_node_id(&"é".repeat(64)).expect("128 multibyte UTF-8 bytes accepted");
-        let error =
-            validate_plugin_param_node_id(&"é".repeat(65)).expect_err("130 UTF-8 bytes rejected");
-        assert!(error.contains("128 UTF-8 bytes"));
-        assert!(validate_plugin_param_node_id("").is_err());
-    }
-
-    #[test]
-    fn plugin_param_hydrate_id_limit_is_bounded_before_serialization() {
-        let accepted = vec![0; MAX_PLUGIN_PARAM_HYDRATE_IDS];
-        validate_plugin_param_hydrate_ids(Some(&accepted)).expect("128 IDs accepted");
-        let rejected = vec![0; MAX_PLUGIN_PARAM_HYDRATE_IDS + 1];
-        let error =
-            validate_plugin_param_hydrate_ids(Some(&rejected)).expect_err("129 IDs rejected");
-        assert!(error.contains("128 entries"));
-        validate_plugin_param_hydrate_ids(None).expect("omitted IDs accepted");
-    }
-
-    #[test]
-    fn plugin_param_base_request_omits_unknown_identity() {
-        let payload = plugin_params_request_payload("plugin-a", None, Some("7"), None, None)
-            .expect("base request accepted");
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["node_id"], "plugin-a");
-        assert_eq!(value["hydrate_param_ids"], serde_json::json!([]));
-        assert_eq!(value["request_token"], "7");
-        assert!(value.get("plugin_generation").is_none());
-        assert!(value.get("catalog_revision").is_none());
-    }
-
-    #[test]
-    fn plugin_param_request_token_is_optional_but_must_be_canonical_nonzero_u64() {
-        plugin_params_request_payload("plugin-a", None, None, None, None)
-            .expect("legacy native caller may omit the token");
-        for token in ["", "0", "01", "-1", "18446744073709551616"] {
-            assert!(
-                plugin_params_request_payload("plugin-a", None, Some(token), None, None,).is_err()
-            );
-        }
-        let maximum = plugin_params_request_payload(
-            "plugin-a",
-            None,
-            Some("18446744073709551615"),
-            None,
-            None,
-        )
-        .expect("u64 maximum accepted");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&maximum).unwrap()["request_token"],
-            "18446744073709551615"
-        );
-    }
-
-    #[test]
-    fn plugin_param_hydration_forwards_a_complete_snake_case_identity() {
-        let payload = plugin_params_request_payload(
-            "plugin-a",
-            Some(&[7, 9]),
-            Some("8"),
-            Some("18446744073709551615"),
-            Some(3),
-        )
-        .expect("identified hydration accepted");
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["hydrate_param_ids"], serde_json::json!([7, 9]));
-        assert_eq!(value["request_token"], "8");
-        assert_eq!(value["plugin_generation"], "18446744073709551615");
-        assert_eq!(value["catalog_revision"], 3);
-    }
-
-    #[test]
-    fn plugin_param_hydration_rejects_missing_or_malformed_identity() {
-        for result in [
-            plugin_params_request_payload("plugin-a", Some(&[7]), Some("9"), None, None),
-            plugin_params_request_payload("plugin-a", Some(&[7]), Some("9"), Some("42"), None),
-            plugin_params_request_payload("plugin-a", Some(&[7]), Some("9"), Some("042"), Some(3)),
-            plugin_params_request_payload("plugin-a", Some(&[7]), Some("9"), Some("42"), Some(0)),
-        ] {
-            assert!(result.is_err());
-        }
     }
 }

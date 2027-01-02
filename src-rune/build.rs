@@ -10,8 +10,13 @@ use std::{
 // The engine archive stays private, only the app-local VST3 travels with the EXE.
 fn stage_voice(out: &Path) {
     const FILE: &str = "PatchTray Voice.vst3";
-    let module =
-        fs::read(out.join("effects").join(FILE)).expect("CMake did not install PatchTray Voice");
+    // A signature changes the file, so a release signs it before its digest is
+    // recorded here. See -Sign in packaging/rune/package.ps1.
+    println!("cargo:rerun-if-env-changed=PATCHTRAY_SIGNED_VOICE");
+    let source = env::var_os("PATCHTRAY_SIGNED_VOICE")
+        .map_or_else(|| out.join("effects").join(FILE), PathBuf::from);
+    let module = fs::read(&source)
+        .unwrap_or_else(|e| panic!("PatchTray Voice is not at {}: {e}", source.display()));
     println!(
         "cargo:rustc-env=PATCHTRAY_VOICE_SHA256={:x}",
         Sha256::digest(&module)
@@ -102,10 +107,9 @@ fn main() {
     ] {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
-    const BRIDGE: &str = "src-tauri/src/bridge.rs";
+    const BRIDGE: &str = "src-core/bridge.rs";
     const MANIFEST: &str = "src-rune/app.manifest";
     cxx_build::bridge(BRIDGE)
-        .define("PATCHTRAY_RUNE", None)
         .file(cpp.join("src/bridge.cpp"))
         .include(cpp.join("include"))
         .std("c++20")
@@ -116,14 +120,14 @@ fn main() {
         "src-cpp/CMakeLists.txt",
         "src-cpp/src",
         "src-cpp/include",
-        "src-tauri/icons/icon.ico",
+        "assets/app-icon.ico",
         MANIFEST,
     ] {
         println!("cargo:rerun-if-changed={file}");
     }
     let mut resources = winresource::WindowsResource::new();
     resources
-        .set_icon("src-tauri/icons/icon.ico")
+        .set_icon("assets/app-icon.ico")
         .set_manifest_file(MANIFEST)
         .set("ProductName", "PatchTray")
         .set("FileDescription", "PatchTray • Visual VST3 host")

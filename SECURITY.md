@@ -17,16 +17,16 @@ Don't send license keys, recovery codes, payment details, passwords or another p
 
 Security fixes come with the newest [public release](https://github.com/PatchTray/PatchTray/releases/latest). Update to it before you report a problem that may already be fixed.
 
-The next version in `src-rune` has not been released yet. Reports about the newest code on `main` are welcome too.
+The code on `main` is ahead of that release. Reports about it are welcome too.
 
 ## What is covered
 
 The source code is public, so you can read it, build it and test it on your own computer. Reports about any of this are welcome:
 
-- both apps and the audio engine, including how they open presets, settings and plug-ins
+- the app and the audio engine, including how they open presets, settings and plug-ins
 - PatchTray Voice
-- the installers and the updates, including how signatures are checked
-- the download and release services in `infra/`, and the release tools in `scripts/` and `.github/workflows/`
+- the installer and the updates, including how signatures are checked
+- the release tools in `packaging/` and `.github/workflows/`
 - a password, key or token in the code or its history. Say where it is, and don't send the secret itself.
 
 Problems with [patchtray.io](https://patchtray.io) and its other services go the same way, even though their code is not in this repository.

@@ -1631,8 +1631,7 @@ void AudioEngine::Impl::apply_audio_session(std::uint64_t request_id,
         return;
     }
     // Set by src-core/controls.rs, which also removes any that came with the
-    // request. The earlier shell passes graphs on unchecked, but it asserts a
-    // revision with each of them, and then the marker does not count.
+    // request. In a request that asserts a revision the marker does not count.
     const auto scope_name = graph->getProperty("apply_scope").toString();
     graph->removeProperty("apply_scope");
     auto scope = ApplyScope::unspecified;

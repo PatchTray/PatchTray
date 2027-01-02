@@ -6,7 +6,7 @@
 // device ceiling boundary (V5), command/event discriminant stability (pinned
 // wire contract), JSON catalog/capabilities/state round-trips with escaped
 // and non-ASCII names, and catalog-id parity with the documented Rust
-// preimage scheme (src-tauri/src/audio_config.rs).
+// preimage scheme (src-core/audio_config.rs).
 //
 // Compiled into the patchtray_engine target when PATCHTRAY_BUILD_TESTS is on,
 // so it receives the same include dirs and compile definitions as production
@@ -615,7 +615,7 @@ void test_07_capabilities_and_state_json() {
 // --- 08: catalog-id parity with the documented Rust preimage scheme --------------
 void test_08_catalog_id_parity() {
     // Expected values are pinned by the Rust-side scheme in
-    // src-tauri/src/audio_config.rs: fields appended as "<len>:<field>\n",
+    // src-core/audio_config.rs: fields appended as "<len>:<field>\n",
     // SHA-256 over the UTF-8 preimage, "sha256:" + lowercase hex.
     PT_REQUIRE(patchtray::asio_catalog_id(
                    "Voicemeeter Potato Insert Virtual ASIO") ==

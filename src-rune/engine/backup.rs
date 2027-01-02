@@ -114,7 +114,7 @@ mod tests {
     use super::*;
     use crate::{
         audio_config::{AudioDeviceConfig, DeviceBackend, LatencyProfile},
-        settings::{self, AppSettings, NativePreferences, RememberedRoute, SettingsLoadIssue},
+        settings::{AppSettings, NativePreferences, RememberedRoute, SettingsLoadIssue},
     };
     use tempfile::{tempdir, TempDir};
 
@@ -262,7 +262,7 @@ mod tests {
         for preview in [false, true] {
             let (temp, path, backup) = with_settings(V2);
             if preview {
-                settings::save_settings(&path, &everything()).unwrap();
+                fs::write(&path, serde_json::to_vec_pretty(&everything()).unwrap()).unwrap();
             }
             let profile = session(&temp);
             let report = profile.load();

@@ -58,8 +58,7 @@ body:
       label: Where is your PatchTray from?
       options:
         - A release from GitHub or patchtray.io
-        - My own build of the next version (Rune)
-        - My own build of the released app (Tauri)
+        - My own build
     validations:
       required: true
 

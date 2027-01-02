@@ -5,11 +5,7 @@
 #include "AudioEngine.h"
 
 // cxx-generated header.
-#ifdef PATCHTRAY_RUNE
-#include "patchtray/src-tauri/src/bridge.rs.h"
-#else
-#include "patchtray/src/bridge.rs.h"
-#endif
+#include "patchtray/src-core/bridge.rs.h"
 
 #include <chrono>
 #include <cstdio>
@@ -125,14 +121,6 @@ std::uint8_t engine_cancel_apply(AudioEngine& engine,
     } catch (...) {
         return static_cast<std::uint8_t>(
             ApplyCancellationOutcome::not_found);
-    }
-}
-
-bool engine_is_running(const AudioEngine& engine) {
-    try {
-        return engine.is_running();
-    } catch (...) {
-        return false;
     }
 }
 

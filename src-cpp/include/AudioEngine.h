@@ -114,7 +114,7 @@ enum EventKind : std::uint32_t {
     EVENT_LATENCY_CHANGED = 9, // graph total latency changed (JSON)
     // 10 is intentionally unused.
     EVENT_GRAPH_STATE = 11,   // complete preset graph with plugin states (JSON)
-    EVENT_EDITOR_RESIZE = 12, // plugin editor measured size -> resize Tauri window (JSON)
+    EVENT_EDITOR_RESIZE = 12, // plugin editor measured size (JSON)
     EVENT_PLUGIN_PARAMS = 13,      // parameter descriptors for a node (JSON)
     EVENT_PARAMETER_CHANGED = 14,  // a parameter value changed (JSON, polling fallback)
     EVENT_METER_UPDATE = 15,       // read-only meter values for a node (JSON)
@@ -139,7 +139,7 @@ enum EventKind : std::uint32_t {
 // ---------------------------------------------------------------------------
 // General Device I/O runtime value types (docs/general-device-io-plan.md
 // sections 3.1 and 5.1). These mirror the Rust DTOs in
-// src-tauri/src/audio_config.rs; serializers live in JsonUtils.cpp.
+// src-core/audio_config.rs; serializers live in JsonUtils.cpp.
 // ---------------------------------------------------------------------------
 
 // The five supported backends (spec section 3.1). Wire form is snake_case.
@@ -305,7 +305,7 @@ inline constexpr const char* kExclusiveCadenceUnstable =
 }  // namespace device_error_code
 
 // Catalog identity hashing (spec section 5.1, lines 569-575). Mirrors the
-// Rust scheme in src-tauri/src/audio_config.rs exactly: each field is
+// Rust scheme in src-core/audio_config.rs exactly: each field is
 // appended to a canonical preimage as "<utf8-byte-len>:<field>\n", the
 // preimage is SHA-256 hashed, and the ID is "sha256:" + lowercase hex.
 std::string asio_catalog_id(const std::string& driver_name_utf8);
@@ -447,6 +447,5 @@ bool engine_poll_apply_result(AudioEngine& engine, EngineApplyResult& out);
 // pinned wire values are those of ApplyCancellationOutcome (0/1/2).
 std::uint8_t engine_cancel_apply(AudioEngine& engine,
                                  std::uint64_t request_id);
-bool engine_is_running(const AudioEngine& engine);
 
 }  // namespace patchtray

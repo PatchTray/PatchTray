@@ -1,0 +1,10 @@
+{
+  "description": "Which license PatchTray uses where a component asks for a choice. generate-notices.ps1 prints the notes on lines that start with PatchTray:.",
+  "juce": {
+    "copyright": "Copyright (c) Raw Material Software Limited",
+    "note": "PatchTray uses JUCE under the GNU Affero General Public License version 3, one of the two licenses JUCE offers. PatchTray has the same license, and the LICENSE file has its full text. PatchTray changes parts of JUCE's Windows audio code when it is built: https://github.com/PatchTray/PatchTray/tree/main/src-cpp/src/juce"
+  },
+  "asio": {
+    "note": "PatchTray uses the ASIO SDK under the GNU General Public License version 3, one of the two licenses Steinberg offers. Its full text is one of the texts named above."
+  }
+}

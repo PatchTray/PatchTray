@@ -34,9 +34,9 @@ where
     }
 }
 
-/// Produces the same JSON the Tauri frontend receives. Engine messages can be
-/// megabytes long (parameter catalogs), so they are moved rather than run
-/// through the serializer, which would copy them.
+/// The payload as JSON. Engine messages can be megabytes long (parameter
+/// catalogs), so they are moved rather than run through the serializer, which
+/// would copy them.
 fn into_value(payload: PumpPayload) -> Value {
     let converted = match payload {
         PumpPayload::Engine(EngineEventPayload {

@@ -1,24 +1,17 @@
-//! Framework-neutral event pump shared by the Tauri and Rune applications.
-//!
 //! One background thread drains the C++ engine queues, keeps the caches in
 //! `EngineState` current, resolves apply and GET_GRAPH waiters, and forwards
-//! frontend events. Everything that depends on the UI framework goes through
-//! [`PumpHost`]; `src-tauri/src/event_pump.rs` and `src-rune/event_pump.rs`
-//! include this file with `#[path]` and implement that trait.
+//! frontend events. Everything that depends on the user interface goes through
+//! [`PumpHost`]; `src-rune/event_pump.rs` includes this file with `#[path]` and
+//! implements that trait.
 
 use crate::audio_config::{
     AudioDeviceConfig, DeviceBackend, DeviceCapabilities, VmObservability, VoiceMeeterObservation,
 };
 use crate::bridge::ffi;
-use crate::presets;
-use crate::state::{
-    DeviceCatalogCache, EngineEventPayload, EngineState, MidiInputCatalogCache,
-    PendingGraphRequest, PendingSave,
-};
+use crate::state::{DeviceCatalogCache, EngineEventPayload, EngineState, MidiInputCatalogCache};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -56,7 +49,6 @@ pub enum PumpPayload {
 /// EVENT_DEVICES_LIST / EVENT_DEVICE_STATE.
 const EVENT_TELEMETRY: u32 = 3;
 const EVENT_WINDOW: u32 = 4;
-const EVENT_ERROR: u32 = 5;
 const EVENT_DEVICE_STATE: u32 = 7;
 const EVENT_LATENCY_CHANGED: u32 = 9;
 const EVENT_GRAPH_STATE: u32 = 11;
@@ -101,7 +93,7 @@ fn midi_control_event_channel(kind: u32) -> Option<&'static str> {
 }
 
 /// Presentation-only frames (telemetry, plugin meters, IO meters) are
-/// forwarded to the frontend at most once per interval, which bounds IPC churn
+/// forwarded to the frontend at most once per interval, which bounds its work
 /// and keeps the in-process event queue from backing up. Telemetry repeats, so
 /// its intermediate frames are dropped. The engine reports a meter only when
 /// it changes, so those are coalesced instead: see [`PluginMeters`] and
@@ -127,10 +119,9 @@ const VOICEMEETER_INSERT_DRIVERS: [&str; 2] = [
     "Voicemeeter Potato Insert Virtual ASIO",
 ];
 
-/// Events with a typed frontend channel (or a native-only consumer) must not
-/// also cross the WebView2 bridge as `engine-event`. The old double delivery
-/// was particularly expensive for meter frames, and the generic React listener
-/// used to log every duplicate frame to Chromium's production console.
+/// Events with a typed frontend channel (or a native-only consumer) are not
+/// delivered a second time as `engine-event`, which would be particularly
+/// expensive for meter frames.
 fn needs_generic_frontend_event(kind: u32) -> bool {
     plugin_param_event_channel(kind).is_none()
         && midi_control_event_channel(kind).is_none()
@@ -407,7 +398,7 @@ fn log_plugin_param_transport(kind: u32, payload_bytes: usize, polled_at: Instan
 
 /// Meter and telemetry frames are presentation-only. The audio engine keeps
 /// processing while the UI is backgrounded, but these frames must not allocate
-/// IPC payloads or wake Chromium until the main window is visible again.
+/// payloads or wake the user interface until the main window is visible again.
 fn should_forward_to_frontend(kind: u32, backgrounded: bool) -> bool {
     !backgrounded
         || !matches!(
@@ -592,7 +583,6 @@ fn ingest_device_capabilities(slot: &mut Option<DeviceCapabilities>, message: &s
 
 pub struct EventPumpHandle {
     pub shutdown: Arc<AtomicBool>,
-    running: Arc<AtomicBool>,
     pub join_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -629,82 +619,6 @@ impl EventPumpHandle {
             thread::sleep(Duration::from_millis(1));
         }
         let _ = handle.join();
-    }
-
-    pub fn is_alive(&self) -> bool {
-        self.running.load(Ordering::Acquire) && !self.shutdown.load(Ordering::Acquire)
-    }
-}
-
-/// Process one kind-11 GET_GRAPH result for a pending preset save. This is
-/// the preset-save completion path, preserved verbatim from the pre-slot
-/// implementation: engine graph merged with the UI graph, UI fallback when
-/// the engine capture is empty/failed, `preset-saved` event on success and
-/// failure, plus an `engine-event` diagnostic on failure.
-fn resolve_preset_save(
-    host: &impl PumpHost,
-    state: &EngineState,
-    save: PendingSave,
-    engine_graph: &str,
-) {
-    let write_ui_fallback =
-        |presets_dir: &std::path::Path, preset_name: &str, ui_graph: &str| -> Result<(), String> {
-            let path = presets::preset_path(presets_dir, preset_name);
-            let body = match serde_json::from_str::<serde_json::Value>(ui_graph) {
-                Ok(v) => presets::format_preset_json(v)?,
-                Err(_) => ui_graph.to_string(),
-            };
-            fs::write(path, body).map_err(|e| e.to_string())
-        };
-
-    let result = if engine_graph.trim().is_empty() || engine_graph.trim() == "{}" {
-        // Engine capture failed/empty — still persist UI layout/routing.
-        write_ui_fallback(&state.presets_dir, &save.name, &save.ui_graph).map(|_| {
-            // Mark as partial so UI can still treat as success.
-            "ui-fallback".to_string()
-        })
-    } else {
-        match presets::merge_ui_graph(engine_graph, &save.ui_graph, &save.unavailable_node_ids) {
-            Ok(final_json) => {
-                let path = presets::preset_path(&state.presets_dir, &save.name);
-                fs::write(&path, final_json)
-                    .map(|_| "merged".to_string())
-                    .map_err(|e| e.to_string())
-            }
-            Err(err) => {
-                // Merge failed — fall back to UI graph write.
-                write_ui_fallback(&state.presets_dir, &save.name, &save.ui_graph)
-                    .map(|_| format!("ui-fallback-after-merge-error: {err}"))
-            }
-        }
-    };
-
-    match result {
-        Ok(_) => host.emit(
-            "preset-saved",
-            PumpPayload::Json(serde_json::json!({
-                "ok": true,
-                "name": save.name,
-            })),
-        ),
-        Err(err) => {
-            host.emit(
-                "preset-saved",
-                PumpPayload::Json(serde_json::json!({
-                    "ok": false,
-                    "name": save.name,
-                    "error": err,
-                })),
-            );
-            host.emit(
-                "engine-event",
-                PumpPayload::Engine(EngineEventPayload {
-                    kind: EVENT_ERROR,
-                    code: 1,
-                    message: format!("preset save failed: {err}"),
-                }),
-            );
-        }
     }
 }
 
@@ -1295,7 +1209,7 @@ impl EventPump {
             }
             EVENT_TELEMETRY => self.io_meters.telemetry(&payload.message),
             EVENT_GRAPH_STATE => {
-                resolve_graph_request(host, state, payload.message);
+                resolve_capture(state, payload.message);
                 return;
             }
             EVENT_WINDOW => track_open_editor(state, &payload.message),
@@ -1479,23 +1393,18 @@ impl EventPump {
 
 /// Hands one GET_GRAPH result to its waiter. The event carries no correlation
 /// ID: arbitration happens by slot occupancy. The engine supports one
-/// outstanding GET_GRAPH, so the pump takes exactly one pending request and
-/// dispatches by variant.
-fn resolve_graph_request(host: &impl PumpHost, state: &EngineState, engine_graph: String) {
-    let request = state
-        .pending_graph_request
+/// outstanding GET_GRAPH, so the pump takes exactly one pending request.
+fn resolve_capture(state: &EngineState, engine_graph: String) {
+    let capture = state
+        .pending_capture
         .lock()
         .ok()
         .and_then(|mut slot| slot.take());
-    match request {
-        Some(PendingGraphRequest::Save(save)) => {
-            resolve_preset_save(host, state, save, &engine_graph);
-        }
-        Some(PendingGraphRequest::Capture(capture)) => {
-            // The raw graph travels as Ok; parsing and filtering happen in the
-            // capture command's waiter. A send error only means the IPC future
-            // was dropped (window closed) — the slot is already taken, nothing
-            // to clean up.
+    match capture {
+        Some(capture) => {
+            // The raw graph travels as Ok; the waiter parses and filters it. A
+            // send error only means that nobody waits any more — the slot is
+            // already taken, nothing to clean up.
             let _ = capture.sender.send(Ok(engine_graph));
         }
         None => {
@@ -1530,30 +1439,21 @@ fn track_open_editor(state: &EngineState, message: &str) {
     }
 }
 
-struct RunningGuard(Arc<AtomicBool>);
-
-impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 /// WIN-11 orphan guard: however the pump exits (shutdown flag or a panic),
 /// fail every still-registered apply waiter without committing any candidate
 /// request. The native shutdown path normally produces `apply_cancelled`
-/// results before this runs; this drain is the final guarantee that no IPC
-/// waiter blocks forever.
+/// results before this runs; this drain is the final guarantee that no waiter
+/// blocks forever.
 ///
-/// The single GET_GRAPH slot gets the same guarantee: a capture waiter gets an
-/// error, a pending save is dropped (it can never be written without the
-/// pump). If the state is already gone, dropping it disconnected the waiters.
+/// The single GET_GRAPH slot gets the same guarantee. If the state is already
+/// gone, dropping it disconnected the waiters.
 struct OrphanGuard<'a, H: PumpHost>(&'a H);
 
 impl<H: PumpHost> Drop for OrphanGuard<'_, H> {
     fn drop(&mut self) {
         self.0.with_state(|state| {
             crate::state::fail_all_pending_applies(state);
-            crate::state::fail_pending_graph_request(state);
+            crate::state::fail_pending_capture(state);
         });
     }
 }
@@ -1562,15 +1462,11 @@ impl<H: PumpHost> Drop for OrphanGuard<'_, H> {
 /// `host`. The host must be able to reach the engine state already.
 pub fn spawn(host: impl PumpHost) -> EventPumpHandle {
     let shutdown = Arc::new(AtomicBool::new(false));
-    let running = Arc::new(AtomicBool::new(true));
 
     let stop = shutdown.clone();
-    let running_guard = RunningGuard(running.clone());
     let join_handle = thread::spawn(move || {
         // Locals drop in reverse order: waiters are released first, then
-        // VoiceMeeter Remote logs out, then the host goes, and only then does
-        // the pump stop reporting itself as running.
-        let _running = running_guard;
+        // VoiceMeeter Remote logs out, and then the host goes.
         let host = host;
         let mut pump = EventPump::new();
         let _orphans = OrphanGuard(&host);
@@ -1588,7 +1484,6 @@ pub fn spawn(host: impl PumpHost) -> EventPumpHandle {
 
     EventPumpHandle {
         shutdown,
-        running,
         join_handle: Mutex::new(Some(join_handle)),
     }
 }
@@ -2067,10 +1962,10 @@ pub(super) mod tests {
             engine: Mutex::new(cxx::UniquePtr::null()),
             plugin_probe: crate::plugin_probe::PluginProbeState::allow_all_for_tests(),
             presets_dir: std::path::PathBuf::new(),
-            pending_graph_request: Mutex::new(None),
+            pending_capture: Mutex::new(None),
             event_pump: Mutex::new(None),
             open_editors: Mutex::new(std::collections::HashSet::new()),
-            lifecycle: Arc::new(crate::state::ApplicationLifecycle::new(false)),
+            lifecycle: Default::default(),
             device_catalog: RwLock::new(DeviceCatalogCache::default()),
             midi_input_catalog: RwLock::new(MidiInputCatalogCache::default()),
             active_midi_learn_token: AtomicU64::new(0),
@@ -2156,7 +2051,7 @@ pub(super) mod tests {
             if let Some(state) = self.state.lock().expect("state").as_ref() {
                 assert!(state.device_catalog.try_write().is_ok());
                 assert!(state.device_capabilities.try_write().is_ok());
-                assert!(state.pending_graph_request.try_lock().is_ok());
+                assert!(state.pending_capture.try_lock().is_ok());
             }
             let payload = serde_json::to_value(payload).expect("payload serializes");
             self.emitted
@@ -2622,11 +2517,8 @@ pub(super) mod tests {
         let state = Arc::new(detached_state());
         let host = FakeHost::new(Some(state.clone()));
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        *state.pending_graph_request.lock().expect("lock") =
-            Some(PendingGraphRequest::Capture(crate::state::PendingCapture {
-                token: 1,
-                sender,
-            }));
+        *state.pending_capture.lock().expect("lock") =
+            Some(crate::state::PendingCapture { token: 1, sender });
 
         dispatch(&host, &state, EVENT_GRAPH_STATE, r#"{"nodes":[]}"#);
         // A second result has no waiter and must be dropped quietly.
@@ -2714,21 +2606,22 @@ pub(super) mod tests {
         assert!(host.take_emitted().is_empty());
     }
 
+    fn has_exited(pump: &EventPumpHandle) -> bool {
+        let thread = pump.join_handle.lock().expect("lock");
+        thread.as_ref().expect("not joined yet").is_finished()
+    }
+
     #[test]
     fn shutdown_stops_the_thread_and_fails_the_pending_capture() {
         let state = Arc::new(detached_state());
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        *state.pending_graph_request.lock().expect("lock") =
-            Some(PendingGraphRequest::Capture(crate::state::PendingCapture {
-                token: 1,
-                sender,
-            }));
+        *state.pending_capture.lock().expect("lock") =
+            Some(crate::state::PendingCapture { token: 1, sender });
 
         let pump = spawn(FakeHost::new(Some(state)));
-        assert!(pump.is_alive());
+        assert!(!has_exited(&pump));
         pump.shutdown();
 
-        assert!(!pump.is_alive());
         assert!(pump.join_handle.lock().expect("lock").is_none());
         assert_eq!(
             receiver.recv().expect("orphan guard ran"),
@@ -2741,7 +2634,7 @@ pub(super) mod tests {
     #[test]
     fn pump_exits_on_its_own_once_the_state_is_gone() {
         let pump = spawn(FakeHost::new(None));
-        wait_until("the pump to exit", || !pump.is_alive());
+        wait_until("the pump to exit", || has_exited(&pump));
     }
 
     #[test]
@@ -2751,20 +2644,18 @@ pub(super) mod tests {
         let join_handle = thread::spawn(move || {
             let handle = receive_handle.recv().expect("own handle");
             handle.shutdown();
-            send_done.send(handle.is_alive()).expect("report");
+            send_done
+                .send(handle.shutdown.load(Ordering::SeqCst))
+                .expect("report");
         });
         send_handle
             .send(EventPumpHandle {
                 shutdown: Arc::new(AtomicBool::new(false)),
-                running: Arc::new(AtomicBool::new(true)),
                 join_handle: Mutex::new(Some(join_handle)),
             })
             .expect("send handle");
 
-        assert_eq!(
-            receive_done.recv_timeout(Duration::from_secs(10)),
-            Ok(false)
-        );
+        assert_eq!(receive_done.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 
     #[test]
@@ -2772,7 +2663,6 @@ pub(super) mod tests {
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let handle = EventPumpHandle {
             shutdown: Arc::new(AtomicBool::new(false)),
-            running: Arc::new(AtomicBool::new(true)),
             join_handle: Mutex::new(Some(thread::spawn(move || {
                 let _ = blocked.recv();
             }))),
@@ -2780,7 +2670,7 @@ pub(super) mod tests {
 
         handle.shutdown_within(Duration::from_millis(20));
 
-        assert!(!handle.is_alive());
+        assert!(handle.shutdown.load(Ordering::SeqCst));
         drop(release);
     }
 }

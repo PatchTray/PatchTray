@@ -1,42 +1,39 @@
-# Updates for the native edition
+# Updates
 
-By default, the Rune edition checks for updates when the user presses the button. Users can opt into a quiet check after startup and every four hours. An available update adds a link to the status bar. Downloads require an explicit click. PatchTray verifies the installer before letting the user save it and never runs it.
+PatchTray looks for a new version when the user presses the button. Users can opt into a quiet check after startup and every four hours. An available update adds a link to the status bar. Downloads require an explicit click. PatchTray verifies the installer before letting the user save it and never runs it.
 
-It reads the same feed as released builds.
+It reads the feed of the newest release:
 
 ```text
 https://github.com/PatchTray/PatchTray/releases/latest/download/latest.json
 ```
 
-Its entry has its own key, `windows-x86_64-rune`. The Tauri edition reads `windows-x86_64`, so neither edition is offered the other's installer. Until the key exists, the app says that this edition has no release yet.
+Versions 0.4.2 to 0.5.7 read the same feed, with the updater of [Tauri](https://tauri.app). So the address, the format and the entry `windows-x86_64` have to stay as they are, and so does the key. These versions download the installer and start it themselves.
 
-## Add a release to the feed
+GitHub never serves a release marked as a pre-release from `releases/latest`, so a beta published that way is not offered.
 
-See [latest.example.json](latest.example.json). Nothing in the release workflow does this yet.
+## The feed
 
-1. Build `PatchTray-<version>-windows-x64-setup.exe` with `packaging/rune/package.ps1`. Finish any Authenticode signing first, because it changes the file.
-2. Sign that file with the existing Tauri updater key, in the environment that already holds it: `npm run tauri -- signer sign <path to setup.exe>`. Do not rename the file afterwards. The signature covers its name.
-3. Upload the installer to a release of `PatchTray/PatchTray`, under the same name.
-4. Add the `windows-x86_64-rune` entry to `latest.json`, then regenerate `SHA256SUMS.txt`, which covers that file.
-5. Update the [website](https://github.com/PatchTray/PatchTray-Web) at the same time. Its download button asks the latest release for `PatchTraySetup.exe`, and its version number and limits come from the installer feed. Neither of them knows this edition.
+[`release.mjs`](../release.mjs) writes `latest.json` for each release. [latest.example.json](latest.example.json) is what it makes in its tests.
 
 | Field | Value |
 | --- | --- |
-| `url` | `https://github.com/PatchTray/PatchTray/releases/download/<tag>/PatchTray-<version>-windows-x64-setup.exe` |
-| `signature` | The contents of the `.sig` file, unchanged |
-| `version` | This edition's version, without a `v`. If absent, the version at the top of the file applies |
-| `notes` | Optional plain text, up to 4,000 characters |
+| `version` | The version, without a `v` |
+| `notes` | Plain text, up to 4,000 characters |
+| `pub_date` | When the files were made |
+| `platforms.windows-x86_64.url` | `https://github.com/PatchTray/PatchTray/releases/download/<tag>/PatchTray-<version>-windows-x64-setup.exe` |
+| `platforms.windows-x86_64.signature` | The contents of the `.sig` file |
 
-**Keep the `windows-x86_64` entry.** `releases/latest` serves one feed to both editions. If the newest release leaves that entry out, update checks fail in every installed Tauri build. Its `url` may point to an older release. Both entries also need a valid `url` and a `signature`, or the Tauri updater rejects the whole file.
+The signature has the format of [minisign](https://jedisct1.github.io/minisign/), once more in base64, as Tauri's signer writes it. It covers the name of the installer as well, so the file cannot be renamed afterwards. Any Authenticode signature has to be there already, because it changes the file.
 
-GitHub never serves a release marked as a pre-release from `releases/latest`, so a beta published that way is not offered.
+[`publisher.pub`](publisher.pub) is the public half of the key. The app has it built in, and the release workflow refuses to sign with any other key.
 
 ## What the app checks
 
 - The feed is at most 64 KiB. The installer is at most 256 MiB.
 - The version is newer than the running one, by semantic versioning. Build metadata (`+...`) is refused.
 - The link is exactly the expected file in a release of `PatchTray/PatchTray`, over HTTPS. Redirects may only go to `github.com` or `*.githubusercontent.com`.
-- The signature was made by the key in `src-tauri/tauri.conf.json`, for a file with exactly the expected name. The feed itself is not signed, so this is what stops an old or different installer from being passed off as a new one.
+- The signature was made by the key in `publisher.pub`, for a file with exactly the expected name. The feed itself is not signed, so this is what stops an old or different installer from being passed off as a new one.
 - The signature matches every byte, once after the download and again while saving.
 
 A download waits in a temporary file that no other program can open and that Windows deletes when PatchTray closes. Saving writes a partial file next to the destination and renames it when it is complete. An existing file is replaced only if the user agreed to that in the Windows dialog. A link is replaced itself; the file it points to is not touched.

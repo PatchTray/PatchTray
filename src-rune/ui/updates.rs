@@ -65,7 +65,7 @@ fn standing(step: &Step) -> (&'static str, Color) {
     match step {
         Step::Idle => ("not checked", MUTED),
         Step::Checking => ("checking", ORANGE),
-        Step::Unpublished => ("no release", MUTED),
+        Step::Unpublished => ("unknown", MUTED),
         Step::Current => ("up to date", GREEN),
         Step::Available(_) => ("available", ORANGE),
         Step::Downloading { .. } => ("downloading", ORANGE),

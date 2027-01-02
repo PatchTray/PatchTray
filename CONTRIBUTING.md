@@ -30,11 +30,9 @@ A preset can contain folder names from your computer, such as your Windows user 
 
 A small fix can go straight to a pull request. For anything bigger, please [suggest it](https://github.com/PatchTray/PatchTray/issues/new?template=feature_request.yml) first. That covers new features, new dependencies, and changes to the audio engine or to the format of presets and settings. It saves you from building something that does not fit.
 
-There are two apps in this repository, and most new work goes into the next version in `src-rune`. The [README](README.md#the-next-version) explains the difference.
-
 ## Set up
 
-[Build it yourself](README.md#build-it-yourself) lists the tools and the commands for both apps.
+[Build it yourself](README.md#build-it-yourself) lists the tools and the commands. [Find your way around](README.md#find-your-way-around) says what is in each folder.
 
 Your own build uses the same presets as an installed PatchTray. Before you start it, quit the installed one from the tray and copy `%APPDATA%\io.patchtray.desktop` somewhere safe.
 
@@ -44,17 +42,12 @@ Run the checks for the part you changed, from the top folder of the repository i
 
 | You changed | Run |
 | --- | --- |
-| `src-rune`, `src-core`, `src-cpp`, `src-voice`, `src-tauri/src` or `json_schema` | `./testing/rune-checks/verify.ps1` |
+| `src-rune`, `src-core`, `src-cpp`, `src-voice` or `json_schema` | `./testing/rune-checks/verify.ps1` |
 | `packaging/rune` | `./packaging/rune/test-package.ps1` |
-| `src-tauri` | `cargo test --manifest-path src-tauri/Cargo.toml` |
-| `src` or `e2e` | `npx tsc --noEmit`, `npm run test:unit`, then `npx vite build` and `npm run e2e` |
-| `scripts` | `node --test scripts/release/*.test.mjs scripts/licenses/*.test.mjs` |
-| `infra/downloads` or `infra/release-credentials` | `npm ci` and `npm run check` in that folder |
+| `packaging/rune/release.mjs` | `node --test packaging/rune/release.test.mjs`, with [Node.js](https://nodejs.org) 22 |
 
 - `verify.ps1` builds a lot and takes a while. It uses simulated devices, plays no sound and never opens the app. To run a part of it, add for example `-Check Rust`. [Its guide](testing/rune-checks/README.md) explains every part.
-- For the web parts, run `npm ci` once. The browser tests also need `npx playwright install chromium`.
-- Three browser tests in `low-zoom-accessibility.spec.ts` fail on `main` today. A few others only fail now and then, so run a failed test again before you look for the cause.
-- If you changed how the window of the next version draws or behaves, the [window test](testing/rune-window/README.md) opens it out of sight and checks it there.
+- If you changed how the window draws or behaves, the [window test](testing/rune-window/README.md) opens it out of sight and checks it there.
 
 These tests use no real audio hardware. If your change affects sound or devices, try it with a real device too, starting at a low volume.
 
@@ -82,9 +75,7 @@ Queues and buffers have a fixed size, and a rule for when they are full. The lim
 
 ### New dependencies
 
-Ask first, and say what the dependency is for. Its license has to be compatible with the [AGPL-3.0](LICENSE), and it has to appear in the third-party notices.
-
-After a change to the npm packages or to the crates of the released app, run `npm run generate:licenses`. It needs [cargo-about](https://github.com/EmbarkStudios/cargo-about) for the crates. The notices of the next version are [made for each build](packaging/rune/notices/README.md).
+Ask first, and say what the dependency is for. Its license has to be compatible with the [AGPL-3.0](LICENSE), and it has to appear in the third-party notices. Those are [made for each build](packaging/rune/notices/README.md).
 
 ## Send a pull request
 

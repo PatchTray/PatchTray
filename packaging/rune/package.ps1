@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Packages the native PatchTray build as a portable zip and a per-user installer.
+    Packages PatchTray as a portable zip and a per-user installer.
 
 .DESCRIPTION
     Builds PatchTray.exe and PatchTray Voice.vst3 (unless -SkipBuild), checks that
@@ -12,9 +12,10 @@
       PatchTray-<version>-windows-x64-setup.exe     (unless -PortableOnly)
       SHA256SUMS.txt                                (the files made by this run)
 
-    The version comes from Cargo.toml. Nothing is downloaded, signed, installed
-    or published. Everything is assembled in a temporary folder inside the output
-    folder, and existing packages are replaced only after every step succeeded.
+    The version comes from Cargo.toml. Nothing is installed or published, and
+    nothing is signed without -Sign. Everything is assembled in a temporary folder
+    inside the output folder, and existing packages are replaced only after every
+    step succeeded.
 
     Works in Windows PowerShell 5.1 and PowerShell 7.
 
@@ -36,8 +37,14 @@
     Where the packages go. Defaults to dist\rune in the repository.
 
 .PARAMETER Notices
-    Notices file for the native build's dependencies. It is shipped next to the
-    repository's THIRD_PARTY_NOTICES.txt.
+    Text file with the third-party notices, as notices\generate-notices.ps1 writes it.
+    The packages have it as THIRD_PARTY_NOTICES.txt.
+
+.PARAMETER Sign
+    PowerShell script that signs the file it gets as its only argument, such as
+    sign.ps1. It gets PatchTray Voice.vst3, PatchTray.exe, the uninstaller and the
+    setup, in this order. PatchTray.exe records the digest of the signed effect, so
+    it is built twice, and -SkipBuild is refused. Needs NSIS 3.08 or later.
 
 .PARAMETER PortableOnly
     Make only the portable zip. NSIS is not needed.
@@ -56,6 +63,7 @@ param(
     [string]$Makensis,
     [string]$OutputDir,
     [string]$Notices,
+    [string]$Sign,
     [switch]$PortableOnly
 )
 
@@ -118,6 +126,26 @@ function Find-Makensis([string]$Requested) {
         }
     }
     throw 'NSIS was not found. Pass -Makensis <path to makensis.exe>, or -PortableOnly to make just the zip.'
+}
+
+function Invoke-Build {
+    Push-Location -LiteralPath $repo
+    try {
+        & cargo build --release --locked --target-dir $target | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+# Signs a file in place. The script gets a process of its own, as it does from makensis.
+function Invoke-Signing([string]$Path) {
+    Write-Host "Signing   $([IO.Path]::GetFileName($Path))"
+    $before = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $signer $Path | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Signing $Path failed with exit code $LASTEXITCODE." }
+    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ceq $before) { throw "$signer did not change $Path." }
 }
 
 # The few PE header fields that tell a shippable build from a wrong one.
@@ -291,6 +319,7 @@ function New-Installer([string]$Compiler, [string]$Work, [string]$Version, [stri
         "!define APP_VERSION `"$Version`""
         "!define APP_VERSION_NUMERIC `"$NumericVersion`""
         "!define APP_SIZE_KB $([int64][Math]::Ceiling($bytes / 1024))"
+        if ($signer) { '!define SIGN_UNINSTALLER' }
         '!macro INSTALL_PAYLOAD'
         foreach ($name in $names) { "  File `"payload\$name`"" }
         '!macroend'
@@ -300,7 +329,14 @@ function New-Installer([string]$Compiler, [string]$Work, [string]$Version, [stri
     )
     [IO.File]::WriteAllLines((Join-Path $Work 'payload.nsh'), [string[]]$lines, (New-Object Text.UTF8Encoding $true))
     [IO.File]::Copy((Join-Path $PSScriptRoot 'installer.nsi'), (Join-Path $Work 'installer.nsi'))
-    [IO.File]::Copy((Join-Path $repo 'src-tauri\icons\icon.ico'), (Join-Path $Work 'icon.ico'))
+    [IO.File]::Copy((Join-Path $repo 'assets\app-icon.ico'), (Join-Path $Work 'icon.ico'))
+    if ($signer) {
+        # Only makensis has the uninstaller as a file. It hands it to this one.
+        [IO.File]::WriteAllText((Join-Path $Work 'sign.cmd'), "@echo off`r`n" +
+            '"%PATCHTRAY_SIGN_HOST%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%PATCHTRAY_SIGN_SCRIPT%" "%~1"' + "`r`n")
+        $env:PATCHTRAY_SIGN_HOST = $powershell
+        $env:PATCHTRAY_SIGN_SCRIPT = $signer
+    }
 
     Push-Location -LiteralPath $Work
     try {
@@ -310,6 +346,8 @@ function New-Installer([string]$Compiler, [string]$Work, [string]$Version, [stri
     }
     finally {
         Pop-Location
+        $env:PATCHTRAY_SIGN_HOST = $null
+        $env:PATCHTRAY_SIGN_SCRIPT = $null
     }
     if (-not [IO.File]::Exists((Join-Path $Work 'PatchTray-Install.exe'))) { throw 'makensis reported success but wrote no installer.' }
 }
@@ -326,23 +364,20 @@ $output = if ($OutputDir) { Resolve-FullPath $OutputDir } else { Join-Path $repo
 
 $documents = [ordered]@{}
 $documents['START_HERE.txt'] = Join-Path $PSScriptRoot 'START_HERE.txt'
-$documents['THIRD_PARTY_NOTICES.txt'] = Join-Path $repo 'THIRD_PARTY_NOTICES.txt'
-foreach ($name in 'LICENSE', 'LICENSE.txt', 'LICENSE.md') {
-    $path = Join-Path $repo $name
-    if ([IO.File]::Exists($path)) { $documents[$name] = $path }
-}
-if ($Notices) {
-    $path = Resolve-FullPath $Notices
-    $extension = [IO.Path]::GetExtension($path).ToLowerInvariant()
-    if ('.txt', '.md', '.html', '.htm' -cnotcontains $extension) { throw "-Notices must be a .txt, .md or .html file: $path" }
-    $documents["THIRD_PARTY_NOTICES_NATIVE$extension"] = $path
-}
-else {
-    Write-Warning 'No -Notices file: the packages will lack the notices for the native build''s own dependencies.'
-}
+$documents['LICENSE'] = Join-Path $repo 'LICENSE'
+if ($Notices) { $documents['THIRD_PARTY_NOTICES.txt'] = Resolve-FullPath $Notices }
+else { Write-Warning 'No -Notices file: the packages will lack the third-party notices, so do not give them to anyone.' }
 foreach ($path in $documents.Values) {
     if (-not [IO.File]::Exists($path)) { throw "$path does not exist." }
     if ((New-Object IO.FileInfo $path).Length -eq 0) { throw "$path is empty." }
+}
+
+$signer = $null
+$powershell = (Get-Process -Id $PID).Path
+if ($Sign) {
+    if ($SkipBuild) { throw '-Sign needs a build: PatchTray.exe records the digest of the signed effect. Leave out -SkipBuild.' }
+    $signer = Resolve-FullPath $Sign
+    if (-not [IO.File]::Exists($signer)) { throw "The signing script $signer does not exist." }
 }
 
 $compiler = $null
@@ -351,34 +386,44 @@ if (-not $PortableOnly) {
     # Read to the end: cutting the pipeline short would lose the exit code.
     $compilerVersion = "$(& $compiler /VERSION)".Trim()
     if ($LASTEXITCODE -ne 0) { throw "$compiler /VERSION failed with exit code $LASTEXITCODE." }
-    if ($compilerVersion -cmatch '^v([0-9]+)\.' -and [int]$Matches[1] -lt 3) {
-        throw "$compiler is NSIS $compilerVersion; version 3 or later is needed."
+    $needed = if ($signer) { '3.08' } else { '3.0' }
+    if ($compilerVersion -cmatch '^v([0-9]+\.[0-9]+)' -and [version]$Matches[1] -lt [version]$needed) {
+        throw "$compiler is NSIS $compilerVersion; version $needed or later is needed."
     }
     Write-Host "NSIS      $compilerVersion ($compiler)"
 }
 
 # --- Build --------------------------------------------------------------------
 
+$exe = Join-Path $target "release\$exeName"
+$voice = Join-Path $target "release\$voiceName"
 if (-not $SkipBuild) {
     Write-Host "Building  PatchTray $version"
-    Push-Location -LiteralPath $repo
-    try {
-        & cargo build --release --locked --target-dir $target | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
-    }
-    finally {
-        Pop-Location
+    Invoke-Build
+    if ($signer) {
+        # Signing changes the effect, so the program is built again around the signed one.
+        # src-rune/build.rs takes it from here instead of from CMake.
+        $signed = Join-Path ([IO.Path]::GetTempPath()) ('patchtray-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void][IO.Directory]::CreateDirectory($signed)
+        try {
+            $env:PATCHTRAY_SIGNED_VOICE = Join-Path $signed $voiceName
+            [IO.File]::Copy($voice, $env:PATCHTRAY_SIGNED_VOICE)
+            Invoke-Signing $env:PATCHTRAY_SIGNED_VOICE
+            Invoke-Build
+        }
+        finally {
+            $env:PATCHTRAY_SIGNED_VOICE = $null
+            Remove-Item -LiteralPath $signed -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
-$exe = Join-Path $target "release\$exeName"
 if (-not [IO.File]::Exists($exe)) {
     throw "$exe does not exist. -TargetDir is the folder that contains release\$exeName."
 }
 $exeInfo = Read-PeInfo $exe
 Assert-ShippableExe $exe $exeInfo $version
-$voice = Join-Path $target "release\$voiceName"
-if (-not [IO.File]::Exists($voice)) { throw "$voice is missing. Rebuild the Rune host with its bundled effect." }
+if (-not [IO.File]::Exists($voice)) { throw "$voice is missing. Build PatchTray again with its bundled effect." }
 $voiceInfo = Read-PeInfo $voice
 if (-not $voiceInfo.IsDll) { throw "$voice is not a VST3 DLL." }
 if (@($voiceInfo.Imports | Where-Object { $_ -cmatch $debugRuntimePattern }).Count) {
@@ -407,11 +452,14 @@ try {
     }
     # The copies, not the originals: a build that runs meanwhile could replace one of the pair.
     Assert-MatchingVoice (Join-Path $payload $exeName) (Join-Path $payload $voiceName)
+    # The effect is signed already, and Microsoft has signed its runtime.
+    if ($signer) { Invoke-Signing (Join-Path $payload $exeName) }
 
     $packages = [ordered]@{ "$base-portable.zip" = 'portable.zip' }
     New-PortableZip $payload (Join-Path $work 'portable.zip')
     if (-not $PortableOnly) {
         New-Installer $compiler $work $version $numericVersion
+        if ($signer) { Invoke-Signing (Join-Path $work 'PatchTray-Install.exe') }
         $packages["$base-setup.exe"] = 'PatchTray-Install.exe'
     }
 
